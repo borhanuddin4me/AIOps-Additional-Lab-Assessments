@@ -1,0 +1,1206 @@
+Designing and Validating a Defense-in-Depth Security Architecture: Threat Modeling, Segmentation, IAM, PKI and Policy-as-Code
+Overview
+Scenario. You are the security architect for MedLedger, a small health-records platform. Its architecture review board will not approve the platform for production until you show evidence for five things:
+1. The system has a documented threat model.
+2. The network is segmented into trust zones.
+3. All external traffic uses certificates from an internal PKI.
+4. Identities and roles are managed centrally, and access decisions are made by a policy engine.
+5. The deployment configuration and images are checked automatically against written rules.
+You will build a working reference implementation on one Ubuntu server and produce verifiable evidence for each control.
+What you will build.
+                 Internet zone                      |  IAM zone (host-local only)
+   curl (clinician / ops-admin with client cert)    |  Keycloak  127.0.0.1:8081
+              |  HTTPS 8443 (TLS 1.2/1.3, mTLS /admin)  OPA PDP   127.0.0.1:8181
+   +----------v-----------+                         |  step-ca   (internal PKI)
+   | DMZ  172.30.10.0/24  |  proxy (nginx, non-root)
+   +----------+-----------+
+              | http 8080 (internal network)
+   +----------v-----------+
+   | APP  172.30.20.0/24  |  records-api (python, non-root, read-only)
+   +----------+-----------+
+              | tcp 5432 (internal network)
+   +----------v-----------+
+   | DATA 172.30.30.0/24  |  PostgreSQL 16 (uid 70, docker secret)
+   +----------------------+
+Tools used: OWASP pytm, Graphviz, Docker Engine and docker compose, nginx (unprivileged image), iptables/nftables (DOCKER-USER chain), step-ca and openssl, Keycloak (kcadm.sh), curl and jq, Open Policy Agent, Conftest, Trivy, docker-bench-security, Lynis. Falco appears in the Challenge Extension.
+Estimated time: 2.5 to 3 hours. Add 45 minutes for the challenge.
+Task	Topic	Time
+1	Threat modeling with pytm and a control matrix	25 min
+2	Internal PKI with step-ca	20 min
+3	Segmented 3-tier deployment, TLS/mTLS edge, egress filtering	35 min
+4	Central IAM with Keycloak (RBAC, password policy, brute-force protection)	25 min
+5	Externalised authorization with OPA (PDP)	20 min
+6	Policy-as-code guardrails with Conftest, and hardening the stack	25 min
+7	Vulnerability and configuration assessment (Trivy, docker-bench, Lynis)	25 min
+Learning Objectives
+By the end of this lab you will be able to:
+• Model a system as trust boundaries, assets and data flows. You will generate STRIDE-style threats with pytm and trace each threat to a control and a verification.
+• Implement network segmentation with Docker internal networks and host-level egress filtering. You will then prove that the segmentation holds by running negative tests.
+• Operate a two-tier internal PKI (root and intermediate) with step-ca. You will issue short-lived server and client certificates and enforce TLS 1.2+ and mutual TLS at the edge.
+• Configure a central identity provider. This covers realms, roles, password policy, brute-force protection, token lifetime and audience restriction. You will inspect the resulting OIDC tokens.
+• Separate the Policy Enforcement Point from the Policy Decision Point. You will write Rego authorization rules that verify JWT signatures, issuer, audience and roles.
+• Write policy-as-code guardrails for deployment manifests and Dockerfiles. You will use them to drive remediation.
+• Run vulnerability and configuration assessments and decide which findings are acceptable as residual risk.
+Prerequisites
+• Comfortable with the Linux shell, editing files, and basic Docker usage.
+• Basic understanding of TLS, X.509, OAuth2/OIDC, JWT, and the STRIDE threat categories.
+• The lab VM: Ubuntu 22.04, a sudo-capable user, internet access, about 6 GB free RAM recommended (Keycloak needs about 700 MB).
+Lab Environment Setup
+Step 1: Install base packages
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq git python3-venv python3-pip \
+  graphviz openssl lynis nftables iptables
+Step 2: Install Docker Engine and the compose plugin from Docker's official repository
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Log out of SSH and log back in so that your group membership takes effect. Then check that Docker works:
+docker version --format '{{.Server.Version}}'
+docker compose version
+26.x.x (or newer)
+Docker Compose version v2.x.x
+Step 3: Create the lab workspace and pin the image versions
+mkdir -p ~/medledger-lab/{threatmodel,docs,tls,proxy,app,secrets,policies,policy,reports}
+cd ~/medledger-lab
+cat <<'EOF' > versions.env
+STEPCA_IMAGE=smallstep/step-ca:0.26.1
+KC_IMAGE=quay.io/keycloak/keycloak:24.0.5
+OPA_IMAGE=openpolicyagent/opa:0.65.0
+CONFTEST_IMAGE=openpolicyagent/conftest:v0.53.0
+TRIVY_IMAGE=aquasec/trivy:0.52.2
+NGINX_IMAGE=nginxinc/nginx-unprivileged:1.27-alpine
+PG_IMAGE=postgres:16-alpine
+PY_IMAGE=python:3.12-slim
+BUSYBOX_IMAGE=busybox:1.36
+EOF
+set -a; source versions.env; set +a
+for i in $STEPCA_IMAGE $KC_IMAGE $OPA_IMAGE $CONFTEST_IMAGE $TRIVY_IMAGE $NGINX_IMAGE $PG_IMAGE $PY_IMAGE $BUSYBOX_IMAGE; do docker pull -q "$i"; done
+Every new shell needs these variables. Add them to your shell startup file now:
+echo 'cd ~/medledger-lab 2>/dev/null && set -a && source ~/medledger-lab/versions.env && set +a' >> ~/.bashrc
+Step 4: Create the Python virtual environment for pytm
+python3 -m venv ~/medledger-lab/.venv
+source ~/medledger-lab/.venv/bin/activate
+pip install --quiet pytm==1.3.1
+python -c "import pytm; print('pytm ok')"
+pytm ok
+
+Task 1: Threat Model the Architecture with pytm
+You start with design-time security. You will describe MedLedger as code, let pytm enumerate threats against each element and data flow, and then build a control traceability matrix. The later tasks will fill that matrix with evidence.
+Step 1.1: Write the threat model
+cd ~/medledger-lab/threatmodel
+cat <<'EOF' > tm_medledger.py
+#!/usr/bin/env python3
+"""MedLedger threat model (OWASP pytm)."""
+from pytm import TM, Actor, Boundary, Dataflow, Datastore, Server, Data, Classification
+tm = TM("MedLedger Records Platform")
+tm.description = "Three-tier health records platform with central IAM and internal PKI."
+# ---- Trust boundaries (zones) ----
+internet  = Boundary("Internet")
+dmz       = Boundary("DMZ")
+app_zone  = Boundary("Application Zone")
+data_zone = Boundary("Data Zone")
+# ---- Actors and elements ----
+clinician = Actor("Clinician")
+clinician.inBoundary = internet
+ops_admin = Actor("Ops Administrator")
+ops_admin.inBoundary = internet
+proxy = Server("Reverse Proxy nginx")
+proxy.inBoundary = dmz
+proxy.controls.isHardened = True
+api = Server("Records API")
+api.inBoundary = app_zone
+api.controls.sanitizesInput = False      # deliberately weak: pytm should flag it
+api.controls.hasAccessControl = True
+db = Datastore("PostgreSQL")
+db.inBoundary = data_zone
+db.isSQL = True
+db.controls.isEncryptedAtRest = False    # residual risk to discuss
+# ---- Data assets ----
+phi = Data("Patient health records", classification=Classification.SENSITIVE)
+creds = Data("Bearer tokens", classification=Classification.SECRET)
+# ---- Data flows ----
+f1 = Dataflow(clinician, proxy, "HTTPS records request")
+f1.protocol = "HTTPS"; f1.dstPort = 8443; f1.controls.isEncrypted = True; f1.data = [phi, creds]
+f2 = Dataflow(proxy, api, "Proxied API request")
+f2.protocol = "HTTP"; f2.dstPort = 8080; f2.controls.isEncrypted = False; f2.data = phi
+f3 = Dataflow(api, db, "SQL query")
+f3.protocol = "PostgreSQL"; f3.dstPort = 5432; f3.controls.isEncrypted = False; f3.data = phi
+f4 = Dataflow(ops_admin, proxy, "mTLS admin request")
+f4.protocol = "HTTPS"; f4.dstPort = 8443; f4.controls.isEncrypted = True
+# TODO (Step 1.3): add an "IAM Zone" boundary containing a Server named "Keycloak IdP"
+#                  and a Server named "OPA PDP", plus these flows:
+#                  - Clinician -> Keycloak IdP  "Token request"     HTTPS, encrypted, data=creds
+#                  - Records API -> OPA PDP     "Authz decision"    HTTP,  dstPort 8181
+if __name__ == "__main__":
+    tm.process()
+EOF
+Step 1.2: Generate the data flow diagram and enumerate the threats
+python tm_medledger.py --dfd | dot -Tsvg -o ../reports/dfd.svg
+head -c 120 ../reports/dfd.svg; echo
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+You have no browser, so you will review the threats in text form. Create a small analysis script:
+cat <<'EOF' > analyze.py
+#!/usr/bin/env python3
+"""Resolve pytm threats and export a CSV for the control matrix."""
+import csv
+from collections import Counter
+import tm_medledger as m
+m.tm.check()
+m.tm.resolve()
+findings = m.tm.findings
+def target(f):
+    t = getattr(f, "target", None)
+    if t:
+        return str(t)
+    el = getattr(f, "element", None)
+    return getattr(el, "name", "?")
+print(f"Total findings: {len(findings)}")
+for sev, n in Counter(getattr(f, "severity", "n/a") for f in findings).most_common():
+    print(f"  {sev:<10} {n}")
+with open("../reports/threats.csv", "w", newline="") as fh:
+    w = csv.writer(fh)
+    w.writerow(["threat_id", "severity", "target", "description"])
+    for f in findings:
+        w.writerow([f.threat_id, getattr(f, "severity", ""), target(f), f.description])
+print("Wrote ../reports/threats.csv")
+EOF
+python analyze.py
+Total findings: 9X            (exact number depends on the pytm rule set; expect 50-150)
+  Very High  ..
+  High       ..
+  Medium     ..
+  Low        ..
+Wrote ../reports/threats.csv
+Look at which threats pytm assigned to the unencrypted, unsanitised elements:
+grep -E 'Records API|PostgreSQL|Proxied API request' ../reports/threats.csv | cut -d, -f1-3 | sort -u | head -20
+The output should include injection-class threats (IDs INP*) against the Records API, and data-in-transit or sniffing threats against the HTTP and SQL flows. Each of these must map to a control in your matrix.
+Step 1.3: Extend the model (independent work)
+Specification. Replace the TODO block in tm_medledger.py with the following:
+• A Boundary("IAM Zone").
+• Server("Keycloak IdP") and Server("OPA PDP"), both inside that boundary.
+• A data flow Token request from clinician to Keycloak. Set it to HTTPS, port 8081, controls.isEncrypted = True, data = creds.
+• A data flow Authz decision from api to OPA. Set it to HTTP, port 8181.
+Then re-run both commands from Step 1.2.
+Expected result:
+grep -c 'Keycloak IdP\|OPA PDP\|Token request\|Authz decision' ../reports/threats.csv
+(a number greater than 0)
+The total number of findings increases.
+Step 1.4: Start the control traceability matrix
+An architecture review needs every significant threat linked to a control and to evidence. Create the matrix now and fill in the Evidence column as you complete the tasks.
+cat <<'EOF' > ../docs/control-matrix.md
+# MedLedger Control Traceability Matrix
+| # | Threat (STRIDE) | Affected element | Control (defense layer) | Implemented in | Evidence command |
+|---|-----------------|------------------|-------------------------|----------------|------------------|
+| 1 | Information disclosure: sniffing on client flow (I) | HTTPS records request | TLS 1.2/1.3 with internal PKI | Task 2-3 | openssl s_client ... |
+| 2 | Spoofing of admin identity (S) | mTLS admin request | Mutual TLS client certificates | Task 3 | curl --cert ... /admin/ |
+| 3 | Lateral movement DMZ -> DB (E) | PostgreSQL | Network segmentation, internal networks | Task 3 | nc from proxy netns to db fails |
+| 4 | Data exfiltration from DMZ (I) | Reverse Proxy nginx | Egress filtering in DOCKER-USER | Task 3 | nc 1.1.1.1 from dmz fails |
+| 5 | Credential stuffing / brute force (S) | Keycloak IdP | Password policy, brute-force lockout | Task 4 | TODO |
+| 6 | Elevation of privilege via role abuse (E) | Records API | OPA RBAC with verified JWT | Task 5 | TODO |
+| 7 | Tampering with deployment config (T) | All containers | Conftest guardrails, cap_drop, no-new-privileges | Task 6 | TODO |
+| 8 | Known vulnerable components (E) | Container images | Trivy gate, docker-bench, Lynis | Task 7 | TODO |
+EOF
+Verification
+cd ~/medledger-lab
+test -s reports/dfd.svg && echo "DFD OK"
+test $(wc -l < reports/threats.csv) -gt 20 && echo "THREATS OK"
+grep -q 'IAM Zone' threatmodel/tm_medledger.py && grep -q 'Keycloak IdP' reports/threats.csv && echo "IAM ZONE MODELLED"
+DFD OK
+THREATS OK
+IAM ZONE MODELLED
+
+Task 2: Build an Internal PKI with step-ca
+The architecture needs an internal PKI: an offline-style root, an online intermediate, and short-lived leaf certificates. step-ca creates exactly this two-tier hierarchy when it initialises.
+Step 2.1: Initialise and run the CA
+cd ~/medledger-lab
+docker volume create stepca_data
+docker run -d --name stepca --restart unless-stopped \
+  -v stepca_data:/home/step \
+  -e DOCKER_STEPCA_INIT_NAME="MedLedger Internal CA" \
+  -e DOCKER_STEPCA_INIT_DNS_NAMES="localhost,stepca" \
+  -e DOCKER_STEPCA_INIT_PROVISIONER_NAME="admin" \
+  "$STEPCA_IMAGE"
+sleep 8
+docker logs stepca 2>&1 | grep -E 'Serving HTTPS|Root fingerprint'
+... Root fingerprint: 3f1c...
+... Serving HTTPS on :9000 ...
+Inspect the hierarchy:
+docker exec stepca step certificate inspect /home/step/certs/root_ca.crt --short
+docker exec stepca step certificate inspect /home/step/certs/intermediate_ca.crt --short
+X.509v3 Root CA Certificate (ECDSA P-256) [Serial: ...]
+  Subject:     MedLedger Internal CA Root CA
+  Issuer:      MedLedger Internal CA Root CA
+  Valid from:  ...
+          to:  ... (10 years)
+X.509v3 Intermediate CA Certificate (ECDSA P-256) [Serial: ...]
+  Subject:     MedLedger Internal CA Intermediate CA
+  Issuer:      MedLedger Internal CA Root CA
+Step 2.2: Issue the server and client certificates
+The admin JWK provisioner key is protected by the password that was generated in /home/step/secrets/password.
+docker exec stepca step ca certificate proxy.lab.local /home/step/proxy.crt /home/step/proxy.key \
+  --san proxy.lab.local --san localhost \
+  --provisioner admin --password-file /home/step/secrets/password --not-after 24h
+docker exec stepca step ca certificate ops-admin /home/step/ops-admin.crt /home/step/ops-admin.key \
+  --provisioner admin --password-file /home/step/secrets/password --not-after 8h
+✔ CA: https://localhost:9000
+✔ Certificate: /home/step/proxy.crt
+✔ Private Key: /home/step/proxy.key
+...
+✔ Certificate: /home/step/ops-admin.crt
+✔ Private Key: /home/step/ops-admin.key
+Copy the material to the host. The CA bundle for verifying clients holds the root and the intermediate.
+for f in proxy.crt proxy.key ops-admin.crt ops-admin.key certs/root_ca.crt certs/intermediate_ca.crt; do
+  docker cp "stepca:/home/step/$f" tls/
+done
+cat tls/root_ca.crt tls/intermediate_ca.crt > tls/client_ca.pem
+ls -l tls/
+Step 2.3: Inspect and validate the chain with openssl
+openssl x509 -in tls/proxy.crt -noout -subject -issuer -dates -ext subjectAltName,extendedKeyUsage
+openssl verify -CAfile tls/root_ca.crt -untrusted tls/intermediate_ca.crt tls/proxy.crt
+openssl verify -CAfile tls/root_ca.crt -untrusted tls/intermediate_ca.crt tls/ops-admin.crt
+subject=CN = proxy.lab.local
+issuer=O = MedLedger Internal CA, CN = MedLedger Internal CA Intermediate CA
+notBefore=...
+notAfter=...            (24 hours later)
+X509v3 Subject Alternative Name:
+    DNS:proxy.lab.local, DNS:localhost
+X509v3 Extended Key Usage:
+    TLS Web Server Authentication, TLS Web Client Authentication
+tls/proxy.crt: OK
+tls/ops-admin.crt: OK
+The issuing CA is the intermediate, not the root. The root signs only the intermediate. This is why you could store the root offline in production.
+Step 2.4: Protect the server private key
+The nginx container runs as UID 101 and needs to read the key. Nobody else should be able to.
+sudo chown 101:101 tls/proxy.key
+sudo chmod 400 tls/proxy.key
+chmod 600 tls/ops-admin.key
+ls -ln tls/proxy.key tls/ops-admin.key
+-r-------- 1  101  101 ... tls/proxy.key
+-rw------- 1 1000 1000 ... tls/ops-admin.key
+Verification
+openssl verify -CAfile tls/root_ca.crt -untrusted tls/intermediate_ca.crt tls/proxy.crt tls/ops-admin.crt
+openssl x509 -in tls/proxy.crt -noout -checkend 3600 && echo "Cert valid for at least 1h"
+sudo openssl pkey -in tls/proxy.key -pubout | sha256sum; openssl x509 -in tls/proxy.crt -pubkey -noout | sha256sum
+tls/proxy.crt: OK
+tls/ops-admin.crt: OK
+Certificate will not expire
+Cert valid for at least 1h
+<hash>  -
+<same hash>  -
+The two hashes must match, which shows that the key belongs to the certificate.
+
+Task 3: Deploy the Segmented Three-Tier Stack with a TLS/mTLS Edge
+You will now build the zones from the threat model. Each zone is its own Docker bridge network. app and data are internal: true, which means they have no route to the outside world. Only the proxy publishes a port. Note that this first version of the compose file contains deliberate hardening gaps. You will find and fix them with policy-as-code in Task 6.
+Step 3.1: Create the application
+cd ~/medledger-lab
+cat <<'EOF' > app/server.py
+import json, os, socket
+from http.server import BaseHTTPRequestHandler, HTTPServer
+RECORDS = [
+    {"id": 1, "patient": "P-1001", "note": "routine check"},
+    {"id": 2, "patient": "P-1002", "note": "follow-up"},
+]
+class Handler(BaseHTTPRequestHandler):
+    server_version = "records-api"
+    sys_version = ""
+def _send(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+def do_GET(self):
+        if self.path == "/health":
+            try:
+                socket.create_connection((os.environ.get("DB_HOST", "db"), 5432), 2).close()
+                db = "reachable"
+            except OSError:
+                db = "unreachable"
+            self._send(200, {"service": "records-api", "status": "ok", "db": db})
+        elif self.path == "/records":
+            self._send(200, RECORDS)
+        else:
+            self._send(404, {"error": "not found"})
+HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+EOF
+cat <<'EOF' > app/Dockerfile
+FROM python:3.12-slim
+RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin app
+WORKDIR /app
+COPY server.py /app/server.py
+USER 10001
+EXPOSE 8080
+CMD ["python3", "-u", "/app/server.py"]
+EOF
+Step 3.2: Create the database secret
+The secret file is passed to PostgreSQL through POSTGRES_PASSWORD_FILE, not as a plain environment variable. The entrypoint reads it as the postgres user (UID 70).
+openssl rand -base64 24 | tr -d '\n' > secrets/db_password.txt
+sudo chown 70:70 secrets/db_password.txt
+sudo chmod 400 secrets/db_password.txt
+Step 3.3: Configure the edge proxy
+cat <<'EOF' > proxy/default.conf
+server {
+    listen 8443 ssl;
+    http2 on;
+    server_name proxy.lab.local;
+    server_tokens off;
+ssl_certificate         /etc/nginx/tls/proxy.crt;
+    ssl_certificate_key     /etc/nginx/tls/proxy.key;
+    ssl_protocols           TLSv1.2 TLSv1.3;
+    ssl_ciphers             ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384;
+    ssl_prefer_server_ciphers off;
+    ssl_session_tickets     off;
+# Mutual TLS: request a client certificate, enforce it only where needed
+    ssl_client_certificate  /etc/nginx/tls/client_ca.pem;
+    ssl_verify_client       optional;
+    ssl_verify_depth        2;
+add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+    add_header X-Content-Type-Options    "nosniff" always;
+    add_header X-Frame-Options           "DENY" always;
+    add_header Content-Security-Policy   "default-src 'none'" always;
+location = /healthz {
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+location /api/ {
+        proxy_pass http://app:8080/;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Client-Verify   $ssl_client_verify;
+    }
+location /admin/ {
+        if ($ssl_client_verify != SUCCESS) {
+            return 403;
+        }
+        default_type text/plain;
+        return 200 "admin area: $ssl_client_s_dn\n";
+    }
+location / {
+        return 404;
+    }
+}
+EOF
+Step 3.4: Write the compose file
+cat <<'EOF' > docker-compose.yml
+name: medledger
+services:
+  proxy:
+    image: nginxinc/nginx-unprivileged:1.27-alpine
+    ports:
+      - "8443:8443"
+    volumes:
+      - ./proxy/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./tls:/etc/nginx/tls:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    networks:
+      - dmz
+      - app
+    depends_on:
+      - app
+app:
+    build: ./app
+    image: medledger/records-api:1.0
+    environment:
+      DB_HOST: db
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - app
+      - data
+    depends_on:
+      - db
+db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: medledger
+      POSTGRES_USER: medledger
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+    networks:
+      data:
+        ipv4_address: 172.30.30.10
+networks:
+  dmz:
+    driver_opts:
+      com.docker.network.bridge.name: br-ml-dmz
+    ipam:
+      config:
+        - subnet: 172.30.10.0/24
+  app:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: br-ml-app
+    ipam:
+      config:
+        - subnet: 172.30.20.0/24
+  data:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: br-ml-data
+    ipam:
+      config:
+        - subnet: 172.30.30.0/24
+secrets:
+  db_password:
+    file: ./secrets/db_password.txt
+volumes:
+  dbdata:
+EOF
+docker compose config --quiet && echo "compose syntax OK"
+docker compose up -d --build
+sleep 10
+docker compose ps --format 'table {{.Service}}\t{{.State}}\t{{.Ports}}'
+compose syntax OK
+SERVICE   STATE     PORTS
+app       running   8080/tcp
+db        running   5432/tcp
+proxy     running   0.0.0.0:8443->8443/tcp, :::8443->8443/tcp
+Step 3.5: Test the edge (TLS, headers, mTLS)
+CURL="curl -s --resolve proxy.lab.local:8443:127.0.0.1 --cacert tls/root_ca.crt"
+$CURL https://proxy.lab.local:8443/healthz
+$CURL https://proxy.lab.local:8443/api/health | jq .
+$CURL -I https://proxy.lab.local:8443/healthz | grep -iE '^(HTTP|strict|x-frame|x-content|server)'
+ok
+{
+  "service": "records-api",
+  "status": "ok",
+  "db": "reachable"
+}
+HTTP/2 200
+server: nginx
+strict-transport-security: max-age=63072000; includeSubDomains
+x-content-type-options: nosniff
+x-frame-options: DENY
+server: nginx shows no version number, because server_tokens off is in effect.
+Test protocol enforcement. The second command explicitly lowers the client's security level, so that it is the server, not the client, that refuses TLS 1.1.
+echo | openssl s_client -connect 127.0.0.1:8443 -servername proxy.lab.local -CAfile tls/root_ca.crt -tls1_3 2>/dev/null | grep -E 'Protocol|Verify return code'
+echo | openssl s_client -connect 127.0.0.1:8443 -tls1_1 -cipher 'DEFAULT@SECLEVEL=0' 2>&1 | grep -iE 'alert|no protocols|error' | head -2
+    Protocol  : TLSv1.3
+    Verify return code: 0 (ok)
+...:tlsv1 alert protocol version:...      (or "no protocols available"; either way the handshake fails)
+Test mutual TLS on the admin location:
+$CURL -o /dev/null -w '%{http_code}\n' https://proxy.lab.local:8443/admin/
+$CURL --cert tls/ops-admin.crt --key tls/ops-admin.key https://proxy.lab.local:8443/admin/
+403
+admin area: CN=ops-admin
+Step 3.6: Prove the segmentation with negative tests
+Each probe runs a throwaway busybox container. Some probes run in a container's network namespace (--network container:<id>). Others run directly on a zone network.
+probe() {  # $1 = docker --network value, $2 = host, $3 = port
+  if docker run --rm --network "$1" "$BUSYBOX_IMAGE" nc -z -w 3 "$2" "$3" 2>/dev/null; then echo "OPEN    $1 -> $2:$3"; else echo "BLOCKED $1 -> $2:$3"; fi
+}
+PROXY_ID=$(docker compose ps -q proxy); APP_ID=$(docker compose ps -q app)
+probe "container:$APP_ID"   db           5432   # app tier -> data tier (allowed)
+probe "container:$PROXY_ID" app          8080   # dmz proxy -> app tier (allowed)
+probe "container:$PROXY_ID" db           5432   # proxy -> db by name (must fail)
+probe "container:$PROXY_ID" 172.30.30.10 5432   # proxy -> db by IP   (must fail)
+probe "medledger_dmz"       172.30.30.10 5432   # any DMZ host -> db  (must fail)
+OPEN    container:<id> -> db:5432
+OPEN    container:<id> -> app:8080
+BLOCKED container:<id> -> db:5432
+BLOCKED container:<id> -> 172.30.30.10:5432
+BLOCKED medledger_dmz -> 172.30.30.10:5432
+The internal networks also have no route to the outside. Even a compromised app container cannot call home:
+docker compose exec app python3 -c "import socket; socket.create_connection(('1.1.1.1', 80), 3)" 2>&1 | tail -1
+OSError: [Errno 101] Network is unreachable
+Step 3.7: Add host-level egress filtering for the DMZ
+The DMZ network is not internal, because it must accept published traffic. As a result, any container on it can still reach the internet. Confirm this:
+probe medledger_dmz 1.1.1.1 80
+OPEN    medledger_dmz -> 1.1.1.1:80
+Docker evaluates the DOCKER-USER chain before its own forwarding rules. You will add two rules: reject new outbound flows from the DMZ subnet, but keep return traffic for established connections. Because -I inserts at the top of the chain, insert the REJECT rule first and the RETURN rule second.
+sudo iptables -I DOCKER-USER -s 172.30.10.0/24 ! -d 172.30.10.0/24 -m comment --comment "medledger-dmz-egress" -j REJECT
+sudo iptables -I DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment "medledger-established" -j RETURN
+sudo iptables -L DOCKER-USER -n --line-numbers
+Chain DOCKER-USER (1 references)
+num  target  prot opt source           destination
+1    RETURN  all  --  0.0.0.0/0        0.0.0.0/0      ctstate RELATED,ESTABLISHED /* medledger-established */
+2    REJECT  all  --  172.30.10.0/24  !172.30.10.0/24 /* medledger-dmz-egress */ reject-with icmp-port-unreachable
+3    RETURN  all  --  0.0.0.0/0        0.0.0.0/0
+On Ubuntu 22.04, iptables is the nftables backend. You can see the same rules natively with nft:
+sudo nft list chain ip filter DOCKER-USER | grep medledger
+Re-test egress, and confirm that the service still works:
+probe medledger_dmz 1.1.1.1 80
+curl -s --resolve proxy.lab.local:8443:127.0.0.1 --cacert tls/root_ca.crt https://proxy.lab.local:8443/api/health | jq -r .status
+BLOCKED medledger_dmz -> 1.1.1.1:80
+ok
+These rules do not survive a reboot. In production you would persist them, for example with the iptables-persistent package or a systemd unit. Write down this operational point in your matrix as a residual risk.
+Verification
+cd ~/medledger-lab
+docker compose ps --status running -q | wc -l
+curl -s --resolve proxy.lab.local:8443:127.0.0.1 --cacert tls/root_ca.crt https://proxy.lab.local:8443/api/health | jq -e '.db=="reachable"' >/dev/null && echo "EDGE+APP+DB OK"
+curl -s --resolve proxy.lab.local:8443:127.0.0.1 --cacert tls/root_ca.crt --cert tls/ops-admin.crt --key tls/ops-admin.key https://proxy.lab.local:8443/admin/ | grep -q ops-admin && echo "MTLS OK"
+docker run --rm --network container:$(docker compose ps -q proxy) "$BUSYBOX_IMAGE" nc -z -w 3 172.30.30.10 5432 || echo "SEGMENTATION OK"
+sudo iptables -C DOCKER-USER -s 172.30.10.0/24 ! -d 172.30.10.0/24 -m comment --comment "medledger-dmz-egress" -j REJECT && echo "EGRESS RULE OK"
+3
+EDGE+APP+DB OK
+MTLS OK
+SEGMENTATION OK
+EGRESS RULE OK
+
+Task 4: Centralise Identity with Keycloak
+Keycloak is the identity provider for the IAM zone. You will configure it entirely from the CLI with kcadm.sh. It is published only on the loopback interface, so its admin console is never exposed to the network.
+Step 4.1: Start Keycloak
+cd ~/medledger-lab
+export KC_ADMIN_PW="$(openssl rand -hex 12)"; echo "$KC_ADMIN_PW" > secrets/kc_admin_pw.txt; chmod 600 secrets/kc_admin_pw.txt
+docker run -d --name keycloak --restart unless-stopped -p 127.0.0.1:8081:8080 \
+  -e KEYCLOAK_ADMIN=admin -e KEYCLOAK_ADMIN_PASSWORD="$KC_ADMIN_PW" \
+  "$KC_IMAGE" start-dev
+until curl -sf http://127.0.0.1:8081/realms/master >/dev/null; do echo "waiting for keycloak..."; sleep 5; done
+ss -ltn | grep 8081
+LISTEN 0  4096  127.0.0.1:8081  0.0.0.0:*
+start-dev runs Keycloak over HTTP with an embedded H2 database. This is acceptable only for a lab. Production mode needs start, a TLS certificate (which your step-ca could issue), and an external database.
+Step 4.2: Create the realm with security policies
+KC="docker exec keycloak /opt/keycloak/bin/kcadm.sh"
+$KC config credentials --server http://localhost:8080 --realm master --user admin --password "$KC_ADMIN_PW"
+$KC create realms -s realm=medledger -s enabled=true \
+  -s accessTokenLifespan=300 \
+  -s bruteForceProtected=true -s failureFactor=5 \
+  -s 'passwordPolicy=length(12) and digits(1) and upperCase(1) and specialChars(1) and notUsername'
+$KC get realms/medledger --fields realm,accessTokenLifespan,bruteForceProtected,failureFactor,passwordPolicy
+Logging into http://localhost:8080 as user admin of realm master
+Created new realm with id 'medledger'
+{
+  "realm" : "medledger",
+  "accessTokenLifespan" : 300,
+  "bruteForceProtected" : true,
+  "failureFactor" : 5,
+  "passwordPolicy" : "length(12) and digits(1) and upperCase(1) and specialChars(1) and notUsername"
+}
+Step 4.3: Create the roles, the client and the audience mapper
+The portal client is public, and the password grant is enabled only so that you can obtain tokens with curl. The audience mapper adds medledger-api to the token's aud claim, so that the API can reject tokens that were minted for other services.
+$KC create roles -r medledger -s name=clinician -s 'description=Read patient records'
+$KC create roles -r medledger -s name=auditor   -s 'description=Read audit trail'
+CID=$($KC create clients -r medledger -s clientId=portal -s publicClient=true \
+      -s directAccessGrantsEnabled=true -s standardFlowEnabled=false -i | tr -d '\r')
+echo "portal client id: $CID"
+$KC create clients/$CID/protocol-mappers/models -r medledger \
+  -s name=aud-medledger-api -s protocol=openid-connect -s protocolMapper=oidc-audience-mapper \
+  -s 'config."included.custom.audience"=medledger-api' -s 'config."access.token.claim"=true'
+Step 4.4: Create the users and test the password policy
+Keycloak 24 enforces a user profile. Users without an email, first name and last name get Account is not fully set up when they log in, so set all three fields.
+mkuser() { $KC create users -r medledger -s username="$1" -s enabled=true -s emailVerified=true \
+             -s email="$1@medledger.lab" -s firstName="$2" -s lastName=Lab; }
+mkuser alice Alice; mkuser bob Bob; mkuser carol Carol
+$KC set-password -r medledger --username bob --new-password 'password'
+Created new user with id '...'   (three times)
+Invalid password: minimum length 12.   (wording may vary; the request is rejected)
+Now set compliant passwords and assign the roles. Carol deliberately gets no role.
+$KC set-password -r medledger --username alice --new-password 'Clinic!an2024x'
+$KC set-password -r medledger --username bob   --new-password 'Aud!tor2024secure'
+$KC set-password -r medledger --username carol --new-password 'Carol#2024welcome'
+$KC add-roles -r medledger --uusername alice --rolename clinician
+$KC add-roles -r medledger --uusername bob   --rolename auditor
+Step 4.5: Obtain and inspect tokens
+cat <<'EOF' > get_token.sh
+#!/usr/bin/env bash
+# usage: get_token.sh <username> <password>
+curl -s http://localhost:8081/realms/medledger/protocol/openid-connect/token \
+  -d client_id=portal -d grant_type=password -d scope=openid \
+  --data-urlencode "username=$1" --data-urlencode "password=$2" | jq -r '.access_token'
+EOF
+cat <<'EOF' > jwt_claims.sh
+#!/usr/bin/env bash
+# usage: jwt_claims.sh <jwt>   -> prints the decoded payload
+python3 -c 'import sys,json,base64; p=sys.argv[1].split(".")[1]; p+="="*(-len(p)%4); print(json.dumps(json.loads(base64.urlsafe_b64decode(p)),indent=1))' "$1"
+EOF
+chmod +x get_token.sh jwt_claims.sh
+ALICE=$(./get_token.sh alice 'Clinic!an2024x')
+./jwt_claims.sh "$ALICE" | jq '{iss, aud, azp, preferred_username, roles: .realm_access.roles, ttl: (.exp - .iat)}'
+{
+  "iss": "http://localhost:8081/realms/medledger",
+  "aud": ["medledger-api", "account"],
+  "azp": "portal",
+  "preferred_username": "alice",
+  "roles": ["default-roles-medledger", "offline_access", "clinician", "uma_authorization"],
+  "ttl": 300
+}
+The token is only signed, not encrypted. Anyone who holds it can read its claims, so tokens must travel only over TLS, as threat #1 in your matrix states.
+Step 4.6: Test brute-force protection
+for i in 1 2 3 4 5 6; do ./get_token.sh carol 'wrong-Passw0rd!' >/dev/null; done
+./get_token.sh carol 'Carol#2024welcome'
+CAROL_ID=$($KC get users -r medledger -q username=carol --fields id --format csv --noquotes | tr -d '\r')
+$KC get attack-detection/brute-force/users/$CAROL_ID -r medledger
+null
+{
+  "numFailures" : 5,           (5 or more)
+  "disabled" : true,
+  ...
+}
+Carol cannot log in even with her correct password. Keycloak returns a generic invalid_grant error, so that an attacker cannot tell a locked account from a wrong password. Clear the lockout so that you can use Carol in Task 5:
+$KC delete attack-detection/brute-force/users -r medledger
+./get_token.sh carol 'Carol#2024welcome' | cut -c1-20
+eyJhbGciOiJSUzI1NiIs
+Verification
+cd ~/medledger-lab
+./jwt_claims.sh "$(./get_token.sh alice 'Clinic!an2024x')" | jq -e '.realm_access.roles | index("clinician")' >/dev/null && echo "ALICE=clinician OK"
+./jwt_claims.sh "$(./get_token.sh bob 'Aud!tor2024secure')" | jq -e '.realm_access.roles | index("auditor")' >/dev/null && echo "BOB=auditor OK"
+./jwt_claims.sh "$(./get_token.sh alice 'Clinic!an2024x')" | jq -e '.aud | index("medledger-api")' >/dev/null && echo "AUDIENCE OK"
+docker exec keycloak /opt/keycloak/bin/kcadm.sh get realms/medledger --fields bruteForceProtected | grep -q true && echo "BRUTE FORCE PROTECTION OK"
+ALICE=clinician OK
+BOB=auditor OK
+AUDIENCE OK
+BRUTE FORCE PROTECTION OK
+Update rows 5 and 6 in docs/control-matrix.md, replacing TODO with the evidence commands you just used.
+
+Task 5: Externalise Authorization with Open Policy Agent
+Authentication only answers "who are you". In a zero-trust design, a separate Policy Decision Point (PDP) decides "may this request proceed". The API or gateway acts as the Policy Enforcement Point (PEP). It sends the request context to the PDP and enforces the answer. OPA verifies the token cryptographically against Keycloak's JWKS endpoint, so a forged or modified token can never be authorised.
+Step 5.1: Write the authorization policy (starter with TODO)
+Specification:
+• Deny by default.
+• A request is valid only if the JWT signature verifies against Keycloak's JWKS, the issuer is http://localhost:8081/realms/medledger, the audience includes medledger-api, and the token has not expired.
+• clinician may GET /records and GET /records/<id>. This rule is provided.
+• TODO: auditor may GET /audit only.
+• TODO: No role may use methods other than GET. Deny-by-default already gives you this, so make sure that your rule does not break it.
+cd ~/medledger-lab
+cat <<'EOF' > policies/authz.rego
+package medledger.authz
+import rego.v1
+default allow := false
+issuer := "http://localhost:8081/realms/medledger"
+jwks := http.send({
+    "method": "GET",
+    "url": "http://127.0.0.1:8081/realms/medledger/protocol/openid-connect/certs",
+    "force_cache": true,
+    "force_cache_duration_seconds": 300,
+}).raw_body
+verified := io.jwt.decode_verify(input.token, {
+    "cert": jwks,
+    "iss": issuer,
+    "aud": "medledger-api",
+})
+token_valid if verified[0]
+claims := verified[2]
+roles contains r if {
+    token_valid
+    some r in claims.realm_access.roles
+}
+# Clinicians may read the record collection and single records
+allow if {
+    input.method == "GET"
+    input.path[0] == "records"
+    count(input.path) <= 2
+    "clinician" in roles
+}
+# TODO: allow auditors to GET exactly ["audit"] and nothing else
+# Explainability helper for the PEP and for troubleshooting
+reason := "invalid or missing token" if not token_valid
+reason := sprintf("roles=%v", [roles]) if token_valid
+EOF
+docker run --rm -v "$PWD/policies":/policies:ro "$OPA_IMAGE" check /policies && echo "policy compiles"
+policy compiles
+Step 5.2: Run OPA as a host-local PDP
+OPA uses the host network namespace so that it can reach Keycloak on loopback. It listens only on 127.0.0.1. The --watch flag reloads the policy whenever you edit it.
+docker run -d --name opa --restart unless-stopped --network host \
+  -v "$PWD/policies":/policies:ro \
+  "$OPA_IMAGE" run --server --addr 127.0.0.1:8181 --watch /policies
+sleep 3
+curl -s http://127.0.0.1:8181/health
+{}
+Step 5.3: Build an access-decision test matrix
+cat <<'EOF' > authz_matrix.sh
+#!/usr/bin/env bash
+# Prints: <case> <expected> <actual> PASS|FAIL
+cd ~/medledger-lab
+ALICE=$(./get_token.sh alice 'Clinic!an2024x')
+BOB=$(./get_token.sh bob 'Aud!tor2024secure')
+CAROL=$(./get_token.sh carol 'Carol#2024welcome')
+FORGED="${ALICE%?????}AAAAA"
+fails=0
+decide() { # name expected token method path_json
+  local body
+  body=$(jq -n --arg t "$3" --arg m "$4" --argjson p "$5" '{input:{token:$t, method:$m, path:$p}}')
+  local got
+  got=$(curl -s -X POST http://127.0.0.1:8181/v1/data/medledger/authz/allow -d "$body" | jq -r .result)
+  if [ "$got" = "$2" ]; then s=PASS; else s=FAIL; fails=$((fails+1)); fi
+  printf '%-34s expected=%-5s got=%-5s %s\n' "$1" "$2" "$got" "$s"
+}
+decide "alice GET /records"         true  "$ALICE"  GET    '["records"]'
+decide "alice GET /records/1"       true  "$ALICE"  GET    '["records","1"]'
+decide "alice DELETE /records/1"    false "$ALICE"  DELETE '["records","1"]'
+decide "alice GET /audit"           false "$ALICE"  GET    '["audit"]'
+decide "bob GET /audit"             true  "$BOB"    GET    '["audit"]'
+decide "bob GET /audit/export"      false "$BOB"    GET    '["audit","export"]'
+decide "bob GET /records"           false "$BOB"    GET    '["records"]'
+decide "carol (no role) GET /records" false "$CAROL" GET   '["records"]'
+decide "forged signature"           false "$FORGED" GET    '["records"]'
+decide "no token"                   false ""        GET    '["records"]'
+echo "failures=$fails"
+exit $fails
+EOF
+chmod +x authz_matrix.sh
+./authz_matrix.sh
+Before you complete the TODO, exactly one line fails:
+bob GET /audit                     expected=true  got=false FAIL
+failures=1
+Step 5.4: Complete the auditor rule (independent work)
+Add the auditor rule to policies/authz.rego in place of the TODO. Use the clinician rule as a pattern. OPA reloads the policy automatically. Then run the matrix again:
+docker run --rm -v "$PWD/policies":/policies:ro "$OPA_IMAGE" check /policies && ./authz_matrix.sh
+alice GET /records                 expected=true  got=true  PASS
+...
+forged signature                   expected=false got=false PASS
+no token                           expected=false got=false PASS
+failures=0
+Look at why a request was denied. This is the information a PEP would log:
+curl -s -X POST http://127.0.0.1:8181/v1/data/medledger/authz/reason \
+  -d "$(jq -n --arg t "$(./get_token.sh alice 'Clinic!an2024x')x" '{input:{token:$t}}')" | jq -r .result
+invalid or missing token
+Verification
+./authz_matrix.sh >/dev/null && echo "AUTHZ MATRIX: ALL PASS"
+ss -ltn | grep -q '127.0.0.1:8181' && echo "PDP bound to loopback only"
+AUTHZ MATRIX: ALL PASS
+PDP bound to loopback only
+
+Task 6: Policy-as-Code Guardrails with Conftest
+Manual review does not scale. You will encode the architecture's deployment standards as Rego rules, run them against docker-compose.yml and the Dockerfile, and fix the stack until it passes. In a real pipeline, this check would block the merge.
+Step 6.1: Write the compose guardrails (starter with TODO)
+Specification for package compose:
+Rule	Type	Provided?
+No privileged: true	deny	yes
+security_opt must contain no-new-privileges:true	deny	yes
+cap_drop must contain ALL	deny	yes
+Image must have an explicit tag and must not be :latest	deny	yes
+No plain-text *PASSWORD* environment variables (use *_FILE)	deny	yes
+Only proxy may publish ports on all interfaces; others must bind 127.0.0.1:	deny	TODO
+No service may attach to both dmz and data (zone skipping)	deny	TODO
+Services should be read_only: true	warn	yes
+cd ~/medledger-lab
+cat <<'EOF' > policy/compose.rego
+package compose
+import rego.v1
+svc_nets(svc) := nets if {
+    is_array(svc.networks)
+    nets := {n | some n in svc.networks}
+}
+svc_nets(svc) := nets if {
+    is_object(svc.networks)
+    nets := {n | some n, _ in svc.networks}
+}
+deny contains msg if {
+    some name, svc in input.services
+    svc.privileged == true
+    msg := sprintf("%s: privileged mode is forbidden", [name])
+}
+deny contains msg if {
+    some name, svc in input.services
+    not "no-new-privileges:true" in object.get(svc, "security_opt", [])
+    msg := sprintf("%s: security_opt must include no-new-privileges:true", [name])
+}
+deny contains msg if {
+    some name, svc in input.services
+    not "ALL" in object.get(svc, "cap_drop", [])
+    msg := sprintf("%s: cap_drop must include ALL", [name])
+}
+deny contains msg if {
+    some name, svc in input.services
+    img := object.get(svc, "image", "")
+    not regex.match(`^[^@]+:[A-Za-z0-9._-]+$`, img)
+    msg := sprintf("%s: image '%s' must have an explicit tag", [name, img])
+}
+deny contains msg if {
+    some name, svc in input.services
+    endswith(object.get(svc, "image", ""), ":latest")
+    msg := sprintf("%s: ':latest' tag is forbidden", [name])
+}
+deny contains msg if {
+    some name, svc in input.services
+    some key, _ in object.get(svc, "environment", {})
+    contains(upper(key), "PASSWORD")
+    not endswith(upper(key), "_FILE")
+    msg := sprintf("%s: secret in plain environment variable %s, use a *_FILE secret", [name, key])
+}
+# TODO 1: deny any service other than "proxy" that publishes a port whose string
+#         form does not start with "127.0.0.1:".
+#         Hint: some p in object.get(svc, "ports", []); sprintf("%v", [p])
+#         Message format: "<service>: port <p> must bind to 127.0.0.1"
+# TODO 2: deny any service whose networks include both "dmz" and "data".
+#         Use the svc_nets helper above.
+#         Message format: "<service>: attaches to dmz and data (zone skipping)"
+warn contains msg if {
+    some name, svc in input.services
+    not svc.read_only == true
+    msg := sprintf("%s: consider read_only: true root filesystem", [name])
+}
+EOF
+cat <<'EOF' > policy/dockerfile.rego
+package dockerfile
+import rego.v1
+deny contains msg if {
+    some instr in input
+    instr.Cmd == "from"
+    some v in instr.Value
+    endswith(v, ":latest")
+    msg := sprintf("base image %s uses :latest", [v])
+}
+deny contains msg if {
+    some instr in input
+    instr.Cmd == "from"
+    some v in instr.Value
+    not contains(v, ":")
+    msg := sprintf("base image %s has no tag", [v])
+}
+has_nonroot_user if {
+    some instr in input
+    instr.Cmd == "user"
+    some v in instr.Value
+    not v in {"root", "0", "0:0"}
+}
+deny contains "Dockerfile must switch to a non-root USER" if not has_nonroot_user
+EOF
+Create a deliberately bad test fixture. It proves that your TODO rules work, the way a unit test would:
+cat <<'EOF' > policy/bad-compose.yml
+services:
+  debug:
+    image: busybox
+    privileged: true
+    ports:
+      - "5432:5432"
+    environment:
+      DB_PASSWORD: hunter2
+    networks:
+      - dmz
+      - data
+EOF
+Step 6.2: Run Conftest
+CONFTEST="docker run --rm -v $PWD:/project -w /project $CONFTEST_IMAGE"
+$CONFTEST test --namespace dockerfile -p policy app/Dockerfile
+$CONFTEST test --namespace compose -p policy docker-compose.yml
+X tests, X passed, 0 warnings, 0 failures, 0 exceptions      (Dockerfile passes)
+WARN - docker-compose.yml - compose - app: consider read_only: true root filesystem
+WARN - docker-compose.yml - compose - db: consider read_only: true root filesystem
+FAIL - docker-compose.yml - compose - app: cap_drop must include ALL
+FAIL - docker-compose.yml - compose - db: cap_drop must include ALL
+FAIL - docker-compose.yml - compose - db: security_opt must include no-new-privileges:true
+... 2 warnings, 3 failures ...
+Step 6.3: Complete the TODO rules and validate them against the fixture
+Implement TODO 1 and TODO 2, then run the policy against the bad fixture:
+$CONFTEST test --namespace compose -p policy policy/bad-compose.yml
+Expected result. You should see at least six failures for debug:
+FAIL - policy/bad-compose.yml - compose - debug: privileged mode is forbidden
+FAIL - policy/bad-compose.yml - compose - debug: security_opt must include no-new-privileges:true
+FAIL - policy/bad-compose.yml - compose - debug: cap_drop must include ALL
+FAIL - policy/bad-compose.yml - compose - debug: image 'busybox' must have an explicit tag
+FAIL - policy/bad-compose.yml - compose - debug: secret in plain environment variable DB_PASSWORD, use a *_FILE secret
+FAIL - policy/bad-compose.yml - compose - debug: port 5432:5432 must bind to 127.0.0.1
+FAIL - policy/bad-compose.yml - compose - debug: attaches to dmz and data (zone skipping)
+If either of the last two lines is missing, your TODO rules are wrong.
+Step 6.4: Remediate the stack
+Harden the app and db services so that the real compose file has zero failures and zero warnings. Requirements:
+• app: add cap_drop: [ALL], read_only: true, and tmpfs: [/tmp].
+• db: add the no-new-privileges:true security option and cap_drop: [ALL]. Run it as the image's postgres user (user: "70:70"). Because the root filesystem is read-only, give PostgreSQL writable tmpfs mounts for /var/run/postgresql and /tmp.
+Try it yourself first. If you get stuck, here is a reference solution you can apply with yq-free plain text editing. Replace the app and db blocks using the following heredoc, which rewrites the whole file:
+cat <<'EOF' > docker-compose.yml
+name: medledger
+services:
+  proxy:
+    image: nginxinc/nginx-unprivileged:1.27-alpine
+    ports:
+      - "8443:8443"
+    volumes:
+      - ./proxy/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./tls:/etc/nginx/tls:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    networks:
+      - dmz
+      - app
+    depends_on:
+      - app
+app:
+    build: ./app
+    image: medledger/records-api:1.0
+    environment:
+      DB_HOST: db
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    networks:
+      - app
+      - data
+    depends_on:
+      - db
+db:
+    image: postgres:16-alpine
+    user: "70:70"
+    environment:
+      POSTGRES_DB: medledger
+      POSTGRES_USER: medledger
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+    read_only: true
+    tmpfs:
+      - /var/run/postgresql
+      - /tmp
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    networks:
+      data:
+        ipv4_address: 172.30.30.10
+networks:
+  dmz:
+    driver_opts:
+      com.docker.network.bridge.name: br-ml-dmz
+    ipam:
+      config:
+        - subnet: 172.30.10.0/24
+  app:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: br-ml-app
+    ipam:
+      config:
+        - subnet: 172.30.20.0/24
+  data:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: br-ml-data
+    ipam:
+      config:
+        - subnet: 172.30.30.0/24
+secrets:
+  db_password:
+    file: ./secrets/db_password.txt
+volumes:
+  dbdata:
+EOF
+$CONFTEST test --namespace compose -p policy docker-compose.yml
+docker compose up -d
+sleep 10
+docker compose ps --format 'table {{.Service}}\t{{.State}}'
+docker compose logs db --tail 3
+X tests, X passed, 0 warnings, 0 failures, 0 exceptions
+SERVICE   STATE
+app       running
+db        running
+proxy     running
+... database system is ready to accept connections
+The hardened database container must actually work, not just pass the policy. Confirm that it accepts an authenticated query:
+docker compose exec db sh -c 'PGPASSWORD="$(cat /run/secrets/db_password)" psql -h 127.0.0.1 -U medledger -d medledger -tAc "select current_user, version();"' | cut -c1-60
+docker inspect $(docker compose ps -q db) --format 'user={{.Config.User}} ro={{.HostConfig.ReadonlyRootfs}} capdrop={{.HostConfig.CapDrop}}'
+medledger|PostgreSQL 16.x on x86_64-pc-linux-musl, compiled ...
+user=70:70 ro=true capdrop=[ALL]
+Verification
+$CONFTEST test --namespace compose -p policy docker-compose.yml && echo "COMPOSE POLICY PASS"
+$CONFTEST test --namespace dockerfile -p policy app/Dockerfile && echo "DOCKERFILE POLICY PASS"
+$CONFTEST test --namespace compose -p policy policy/bad-compose.yml >/dev/null || echo "BAD FIXTURE CORRECTLY REJECTED"
+curl -s --resolve proxy.lab.local:8443:127.0.0.1 --cacert tls/root_ca.crt https://proxy.lab.local:8443/api/health | jq -r .db
+COMPOSE POLICY PASS
+DOCKERFILE POLICY PASS
+BAD FIXTURE CORRECTLY REJECTED
+reachable
+
+Task 7: Vulnerability and Configuration Assessment
+The last defense layer checks the components themselves: image vulnerabilities, Docker daemon and container configuration against the CIS Docker Benchmark, and host hardening. You will also decide what counts as acceptable residual risk.
+Step 7.1: Scan the images with Trivy and apply a release gate
+cd ~/medledger-lab
+docker volume create trivy-cache >/dev/null
+TRIVY="docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache -v $PWD:/work $TRIVY_IMAGE"
+$TRIVY image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --format table medledger/records-api:1.0 | tail -15
+$TRIVY image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --quiet medledger/records-api:1.0 >/dev/null; echo "gate exit code: $?"
+medledger/records-api:1.0 (debian 12.x)
+Total: N (HIGH: n, CRITICAL: n)
+...
+gate exit code: 0 or 1
+The exact findings depend on the day you run the scan, because the vulnerability database is updated daily. Exit code 1 means that the gate blocks the release.
+Produce machine-readable evidence for all three images:
+for img in medledger/records-api:1.0 "$NGINX_IMAGE" "$PG_IMAGE"; do
+  f=reports/trivy-$(echo "$img" | tr '/:' '__').json
+  $TRIVY image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --format json --quiet -o "/work/$f" "$img"
+  printf '%-45s HIGH+CRIT fixable: %s\n' "$img" "$(jq '[.Results[]?.Vulnerabilities[]?] | length' "$f")"
+done
+Scan the Dockerfile for misconfigurations:
+$TRIVY config --quiet /work/app
+Dockerfile (dockerfile)
+Tests: ... Failures: 1 (LOW: 1 ...)
+LOW: Add HEALTHCHECK instruction in your Dockerfile
+Independent work. If the gate fails for records-api, try to make it pass:
+• Option A: rebuild on a smaller base image, for example change the base to python:3.12-alpine. Alpine uses adduser -D -u 10001 app instead of useradd.
+• Option B: document the specific CVEs as accepted residual risk in a .trivyignore file with a justification.
+Whichever option you choose, re-run Conftest and the edge health check afterwards. Write the decision in docs/control-matrix.md, row 8.
+Step 7.2: Benchmark the container runtime with docker-bench-security
+cd ~/medledger-lab
+git clone --depth 1 https://github.com/docker/docker-bench-security.git tools/docker-bench-security
+cd tools/docker-bench-security
+sudo sh docker-bench-security.sh -c container_runtime 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' > ~/medledger-lab/reports/docker-bench.txt
+cd ~/medledger-lab
+grep -c '\[WARN\]' reports/docker-bench.txt
+grep -A3 'root filesystem is mounted as read only' reports/docker-bench.txt | head -6
+<number of warnings>
+[WARN] 5.x - Ensure that the container's root filesystem is mounted as read only
+[WARN]      * Container running with root FS mounted R/W: [/keycloak]
+[WARN]      * Container running with root FS mounted R/W: [/opa]
+[WARN]      * Container running with root FS mounted R/W: [/stepca]
+Notice what does not appear in the list: medledger-proxy-1, medledger-app-1 and medledger-db-1. The guardrails from Task 6 removed those findings. The remaining warnings concern the support services, which were started without Conftest.
+Step 7.3: Audit the host with Lynis
+sudo lynis audit system --quick --no-colors > reports/lynis.txt 2>&1
+sudo grep -E '^hardening_index=' /var/log/lynis-report.dat
+sudo grep -E '^suggestion\[\]=' /var/log/lynis-report.dat | head -5
+hardening_index=6X
+suggestion[]=SSH-7408|Consider hardening SSH configuration|...
+suggestion[]=...
+The host is a layer too. A hardened container stack on a weak host is only as strong as the host.
+Step 7.4: Finish the control matrix
+Replace every remaining TODO in docs/control-matrix.md with the evidence command you used. Add at least one row for a residual risk you accept, for example "PostgreSQL not encrypted at rest" or "App-to-DB traffic is plaintext inside the data zone". Give a justification and a compensating control.
+Verification
+ls reports/trivy-*.json | wc -l
+test -s reports/docker-bench.txt && echo "DOCKER-BENCH EVIDENCE OK"
+sudo grep -q '^hardening_index=' /var/log/lynis-report.dat && echo "LYNIS EVIDENCE OK"
+grep -c TODO docs/control-matrix.md
+3
+DOCKER-BENCH EVIDENCE OK
+LYNIS EVIDENCE OK
+0
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Docker group membership not active yet	Log out of SSH and back in, then check id for docker
+step ca certificate fails with connection refused	CA still initialising	docker logs stepca; wait for Serving HTTPS on :9000
+step ca certificate asks for a password interactively	Wrong --password-file path or wrong provisioner name	Use --provisioner admin --password-file /home/step/secrets/password
+Proxy restarts with cannot load certificate key ... Permission denied	proxy.key is not readable by UID 101	sudo chown 101:101 tls/proxy.key && sudo chmod 400 tls/proxy.key
+Proxy exits with host not found in upstream "app"	App container not running, or proxy not on the app network	docker compose logs app; check the proxy's networks: list
+curl: SSL certificate problem: unable to get local issuer certificate	Root CA not passed, or wrong hostname	Use --cacert tls/root_ca.crt and --resolve proxy.lab.local:8443:127.0.0.1
+/admin/ returns 403 even with a client certificate	Client certificate expired (8 h) or chain not trusted	Re-issue ops-admin.crt; check that tls/client_ca.pem holds the root and intermediate
+Pool overlaps with other one on this address space on compose up	172.30.x.0/24 is already used on the host	Change the three subnets and the DB ipv4_address consistently, and update the iptables rule
+DMZ egress still OPEN after adding the rule	Rule inserted into the wrong chain, or the subnet does not match	sudo iptables -L DOCKER-USER -n -v; the REJECT rule must be above Docker's final RETURN
+Lost egress rules after reboot	iptables rules are not persistent	Re-run Step 3.7, or persist them with iptables-persistent
+Token request returns Account is not fully set up	User is missing email, first name or last name (Keycloak 24 user profile)	Set email, firstName, lastName and emailVerified=true
+Token request returns invalid_grant with the correct password	Brute-force lockout	kcadm.sh delete attack-detection/brute-force/users -r medledger
+OPA allows nothing, reason = invalid or missing token for valid users	Issuer mismatch: the token was fetched via 127.0.0.1 instead of localhost	Always request tokens from http://localhost:8081; check the iss claim with jwt_claims.sh
+OPA rego_parse_error after editing	Syntax error in your TODO rule	docker run --rm -v $PWD/policies:/policies $OPA_IMAGE check /policies
+Conftest reports 0 tests	Wrong --namespace or package name	Packages are compose and dockerfile; pass the matching --namespace
+db restarts with could not open file ... /run/secrets/db_password: Permission denied	Secret not readable by UID 70	sudo chown 70:70 secrets/db_password.txt && sudo chmod 400 secrets/db_password.txt
+db fails with could not create lock file "/var/run/postgresql/..."	Read-only root filesystem without tmpfs	Add /var/run/postgresql under tmpfs:
+Trivy is slow or times out on its first run	Vulnerability DB download (about 60 MB)	Wait; the trivy-cache volume makes later runs fast
+Challenge Extension
+Runtime detection with Falco, and closing the loop with Loki.
+Static controls cannot detect a live intrusion. Add a runtime layer:
+1. Run Falco with the modern eBPF probe. This needs no kernel module, and Ubuntu 22.04's 5.15+ kernel supports it:
+docker run -d --name falco --privileged \
+  -v /var/run/docker.sock:/host/var/run/docker.sock \
+  -v /proc:/host/proc:ro -v /etc:/host/etc:ro \
+  falcosecurity/falco-no-driver:0.38.1 falco -o engine.kind=modern_ebpf
+2. Simulate an attacker who has gained a foothold in the app container. Open an interactive shell and read a sensitive file:
+docker exec -it medledger-app-1 sh -c 'cat /etc/shadow; exit'
+3. Prove that docker logs falco contains both a Terminal shell in container alert and a Read sensitive file untrusted alert.
+4. Your own design work:
+• Write a custom Falco rule file, mounted at /etc/falco/rules.d/medledger.yaml, that raises a CRITICAL alert when any process in a medledger-* container opens an outbound connection to a destination outside 172.30.0.0/16.
+• Ship Falco's JSON output (-o json_output=true) into a Grafana Loki container (grafana/loki:2.9.8). Query the output with curl against /loki/api/v1/query_range.
+5. Falco itself runs --privileged. Explain in your control matrix why Conftest's privileged rule would reject it, and how you would justify and scope this exception in an architecture review.
+Validation Checklist
+Save and run this script. It re-checks every task end to end.
+cat <<'EOF' > ~/medledger-lab/validate.sh
+#!/usr/bin/env bash
+cd ~/medledger-lab || exit 1
+set -a; source versions.env; set +a
+P=0; F=0
+ok()  { echo "[PASS] $1"; P=$((P+1)); }
+bad() { echo "[FAIL] $1"; F=$((F+1)); }
+chk() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
+CURL="curl -s --resolve proxy.lab.local:8443:127.0.0.1 --cacert tls/root_ca.crt"
+echo "== Task 1: Threat model =="
+chk "DFD rendered"                 test -s reports/dfd.svg
+chk "Threat CSV generated"         test "$(wc -l < reports/threats.csv)" -gt 20
+chk "IAM zone in model"            grep -q 'Keycloak IdP' reports/threats.csv
+chk "Control matrix complete"      bash -c '! grep -q TODO docs/control-matrix.md'
+echo "== Task 2: PKI =="
+chk "step-ca running"              bash -c '[ "$(docker inspect -f {{.State.Running}} stepca)" = true ]'
+chk "Server cert chains to root"   openssl verify -CAfile tls/root_ca.crt -untrusted tls/intermediate_ca.crt tls/proxy.crt
+chk "Client cert chains to root"   openssl verify -CAfile tls/root_ca.crt -untrusted tls/intermediate_ca.crt tls/ops-admin.crt
+echo "== Task 3: Segmentation and edge =="
+chk "3 services running"           test "$(docker compose ps --status running -q | wc -l)" -eq 3
+chk "TLS edge -> app -> db"        bash -c "$CURL https://proxy.lab.local:8443/api/health | jq -e '.db==\"reachable\"'"
+chk "HSTS header present"          bash -c "$CURL -I https://proxy.lab.local:8443/healthz | grep -qi strict-transport-security"
+chk "mTLS denies without cert"     bash -c "[ \"\$($CURL -o /dev/null -w '%{http_code}' https://proxy.lab.local:8443/admin/)\" = 403 ]"
+chk "mTLS allows ops-admin"        bash -c "$CURL --cert tls/ops-admin.crt --key tls/ops-admin.key https://proxy.lab.local:8443/admin/ | grep -q ops-admin"
+chk "Proxy cannot reach DB"        bash -c "! docker run --rm --network container:\$(docker compose ps -q proxy) $BUSYBOX_IMAGE nc -z -w 3 172.30.30.10 5432"
+chk "DMZ egress blocked"           bash -c "! docker run --rm --network medledger_dmz $BUSYBOX_IMAGE nc -z -w 3 1.1.1.1 80"
+echo "== Task 4: IAM =="
+chk "Keycloak loopback only"       bash -c "ss -ltn | grep -q '127.0.0.1:8081'"
+chk "Alice has clinician role"     bash -c "./jwt_claims.sh \"\$(./get_token.sh alice 'Clinic!an2024x')\" | jq -e '.realm_access.roles|index(\"clinician\")'"
+chk "Token audience restricted"    bash -c "./jwt_claims.sh \"\$(./get_token.sh bob 'Aud!tor2024secure')\" | jq -e '.aud|index(\"medledger-api\")'"
+echo "== Task 5: OPA =="
+chk "Authorization matrix passes"  ./authz_matrix.sh
+echo "== Task 6: Policy-as-code =="
+CONFTEST="docker run --rm -v $PWD:/project -w /project $CONFTEST_IMAGE"
+chk "Compose passes guardrails"    $CONFTEST test --namespace compose -p policy docker-compose.yml
+chk "Dockerfile passes guardrails" $CONFTEST test --namespace dockerfile -p policy app/Dockerfile
+chk "Bad fixture rejected"         bash -c "! $CONFTEST test --namespace compose -p policy policy/bad-compose.yml"
+chk "Zone-skip rule implemented"   bash -c "$CONFTEST test --namespace compose -p policy policy/bad-compose.yml | grep -q 'zone skipping'"
+chk "DB runs as uid 70, RO fs"     bash -c "docker inspect \$(docker compose ps -q db) -f '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}}' | grep -q '70:70 true'"
+echo "== Task 7: Assessment =="
+chk "Trivy reports present"        test "$(ls reports/trivy-*.json 2>/dev/null | wc -l)" -ge 3
+chk "docker-bench report present"  test -s reports/docker-bench.txt
+chk "Lynis index recorded"         sudo grep -q '^hardening_index=' /var/log/lynis-report.dat
+echo "---------------------------------"
+echo "PASSED: $P   FAILED: $F"
+[ "$F" -eq 0 ]
+EOF
+chmod +x ~/medledger-lab/validate.sh
+~/medledger-lab/validate.sh
+== Task 1: Threat model ==
+[PASS] DFD rendered
+...
+== Task 7: Assessment ==
+[PASS] Lynis index recorded
+---------------------------------
+PASSED: 26   FAILED: 0
+Cleanup
+cd ~/medledger-lab
+docker compose down -v
+docker rm -f stepca keycloak opa falco 2>/dev/null
+docker volume rm stepca_data trivy-cache 2>/dev/null
+sudo iptables -D DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment "medledger-established" -j RETURN
+sudo iptables -D DOCKER-USER -s 172.30.10.0/24 ! -d 172.30.10.0/24 -m comment --comment "medledger-dmz-egress" -j REJECT
+docker image rm medledger/records-api:1.0 2>/dev/null
+# Optional: remove pulled images
+# docker image prune -a
+deactivate 2>/dev/null
+sed -i '/medledger-lab/d' ~/.bashrc
+cd ~ && sudo rm -rf ~/medledger-lab
+sudo is needed for the final rm because tls/proxy.key and secrets/db_password.txt belong to container UIDs.
+Summary and Key Takeaways
+• Start with the threat model. You described MedLedger's boundaries, assets and flows as code. Each threat pytm reported then became a row in a traceability matrix: threat, control, evidence. Architecture review boards expect this artifact, and keeping it as code means it can be regenerated whenever the design changes.
+• Defense in depth means independent layers. These were the layers you built:
+• TLS and mTLS at the edge.
+• Zone segmentation with internal networks.
+• Host egress filtering.
+• Central identity.
+• Externalised authorization.
+• Least-privilege containers.
+• Vulnerability gates.
+• Host hardening.
+Each layer was verified on its own. Several tests were negative ("this must fail"), because they are the only way to prove that a boundary holds.
+• PKI design matters. A root that signs only an intermediate, short-lived leaf certificates (24 h and 8 h), SANs that match the service names, and strict key ownership together limit the damage a compromised key can do.
+• Identity is not authorization. Keycloak authenticates users and asserts their roles. OPA, as the PDP, independently verifies signature, issuer, audience and expiry before it checks roles. Deny-by-default plus a test matrix gives you a regression suite for your access model.
+• Policy-as-code turns standards into gates. The Conftest rules caught real gaps in your own stack: missing cap_drop, missing no-new-privileges, and a writable root filesystem. The bad fixture showed that the rules actually work. Hardening must be validated functionally as well; your hardened PostgreSQL still served queries.
+• Residual risk is a deliberate decision. Trivy, docker-bench and Lynis findings never reach zero. The architect decides what to fix, what to compensate for, and what to accept, and records the decision with a justification.
+
+ 
