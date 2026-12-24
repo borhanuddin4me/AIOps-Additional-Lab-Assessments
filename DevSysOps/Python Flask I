@@ -1,0 +1,1368 @@
+Building, Testing and Containerizing a RESTful Flask Application from the Terminal
+Overview
+Scenario. You have joined the platform team at a mid-sized logistics company. The operations department tracks spare IT equipment (laptops, network switches, cables) in a shared spreadsheet that is often wrong. Your team lead wants a small internal Inventory API with these features:
+• A JSON REST API for creating, reading, updating and deleting inventory items.
+• Persistence in SQLite through Flask-SQLAlchemy, with database management commands on the CLI.
+• A server-rendered HTML stock report (Jinja2) that operations staff can fetch, for example by a cron job that emails it.
+• An automated pytest suite that runs before every release.
+• A production-style runtime: Gunicorn behind a configuration file, driven by environment variables.
+• A hardened Docker image that runs as a non-root user, has a health check, and keeps its data on a volume.
+You will build all of this on a headless Ubuntu 22.04 server. You will use only the terminal, curl, httpie and jq. You will also commit your work to git at each milestone. In the last task you will break the deployment on purpose in realistic ways, diagnose the problems and fix them.
+What you will build.
+inventory-api/
+├── app/
+│   ├── __init__.py          # application factory, error handlers, logging
+│   ├── extensions.py        # SQLAlchemy instance
+│   ├── models.py            # Item model
+│   ├── commands.py          # flask init-db / seed-db
+│   ├── routes.py            # /api blueprint (REST)
+│   ├── views.py             # /report blueprint (HTML)
+│   └── templates/
+│       ├── base.html
+│       └── report.html
+├── tests/
+│   ├── conftest.py
+│   └── test_api.py
+├── config.py
+├── wsgi.py
+├── gunicorn.conf.py
+├── requirements.txt
+├── requirements-dev.txt
+├── pytest.ini
+├── Dockerfile
+├── .dockerignore
+├── docker-entrypoint.sh
+└── .gitignore
+
+Estimated time: 2.5 to 3 hours.
+Task	Topic	Time
+1	Project scaffold, virtual environment, application factory	20 min
+2	Data model, Flask-SQLAlchemy, custom CLI commands	20 min
+3	REST endpoints, validation, JSON error handling	35 min
+4	Jinja2 HTML report and autoescaping	15 min
+5	Automated testing with pytest and coverage	25 min
+6	Configuration by environment and Gunicorn	20 min
+7	Containerizing with Docker	25 min
+8	Troubleshooting drills and release tagging	20 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Create an isolated Python 3.10 environment and pin the project dependencies reproducibly.
+2. Structure a Flask application with the application-factory pattern, blueprints and a separate configuration module.
+3. Model data with Flask-SQLAlchemy 3.x (SQLAlchemy 2.0 style), and manage the database with custom flask CLI commands.
+4. Implement RESTful endpoints with correct HTTP methods, status codes, Location headers, input validation and JSON error responses.
+5. Render server-side HTML with Jinja2 template inheritance, and explain how autoescaping prevents injection.
+6. Write pytest fixtures and tests using the Flask test client, and measure code coverage.
+7. Run the application under Gunicorn with configuration supplied by environment variables.
+8. Build a non-root Docker image with a health check and persistent volume, then diagnose common container failures.
+Prerequisites
+• Comfortable in a bash shell: navigating, editing files with nano or vim, using pipes, running background jobs.
+• Basic Python: functions, dictionaries, imports, exceptions.
+• Basic HTTP: methods (GET, POST, PUT, DELETE), status codes, headers, JSON.
+• Basic git: init, add, commit, log.
+• An SSH session to the lab server as a non-root user with passwordless sudo.
+Lab Environment Setup
+Step 1: Update the system and install the base tooling
+sudo apt-get update
+sudo apt-get install -y python3 python3-venv python3-pip git curl jq httpie tree sqlite3 nano vim
+Confirm the versions:
+python3 --version
+git --version
+jq --version
+http --version
+sqlite3 --version | cut -d' ' -f1
+Expected output (patch versions may differ slightly):
+Python 3.10.12
+git version 2.34.1
+jq-1.6
+2.6.0
+3.37.2
+Step 2: Install Docker Engine
+The Ubuntu-maintained docker.io package is sufficient for this lab.
+sudo apt-get install -y docker.io
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+Group membership only applies to new login sessions. Log out of SSH and reconnect. Then verify:
+id -nG | tr ' ' '\n' | grep -x docker
+docker run --rm hello-world | head -n 2
+Expected output:
+docker
+Hello from Docker!
+If you see permission denied while trying to connect to the Docker daemon socket, you have not started a new session yet. Log out and back in.
+Step 3: Configure git identity
+git config --global user.name "Your Name"
+git config --global user.email "you@example.com"
+git config --global init.defaultBranch main
+
+Task 1: Project Scaffold, Virtual Environment and Application Factory
+Goal: Create a reproducible project with pinned dependencies and a minimal Flask application. The application is built by a factory function and exposes a health endpoint.
+Step 1.1: Create the project and virtual environment
+mkdir -p ~/inventory-api/{app/templates,tests,logs}
+cd ~/inventory-api
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip==24.0
+which python
+Expected output:
+/home/<your-user>/inventory-api/.venv/bin/python
+	Every time you open a new SSH session, run cd ~/inventory-api && source .venv/bin/activate before continuing.
+Step 1.2: Pin dependencies
+Runtime dependencies (these go into the container image):
+cat <<'EOF' > requirements.txt
+Flask==3.0.3
+Werkzeug==3.0.3
+Jinja2==3.1.4
+Flask-SQLAlchemy==3.1.1
+SQLAlchemy==2.0.30
+gunicorn==22.0.0
+EOF
+Development dependencies (only on your workstation or CI):
+cat <<'EOF' > requirements-dev.txt
+-r requirements.txt
+pytest==8.2.2
+pytest-cov==5.0.0
+EOF
+Install them:
+pip install -r requirements-dev.txt
+pip list 2>/dev/null | grep -Ei '^(flask|werkzeug|jinja2|sqlalchemy|gunicorn|pytest)'
+Expected output (key lines):
+Flask              3.0.3
+Flask-SQLAlchemy   3.1.1
+gunicorn           22.0.0
+Jinja2             3.1.4
+pytest             8.2.2
+pytest-cov         5.0.0
+SQLAlchemy         2.0.30
+Werkzeug           3.0.3
+Step 1.3: Configuration module
+Configuration is read from environment variables, with safe defaults. Each environment (development, test, container) can then change settings without code changes.
+cat <<'EOF' > config.py
+import os
+class Config:
+    """Base configuration. Values come from environment variables when set."""
+SECRET_KEY = os.environ.get("SECRET_KEY", "dev-change-me")
+    # Relative SQLite paths are resolved inside the Flask instance folder
+    SQLALCHEMY_DATABASE_URI = os.environ.get("DATABASE_URL", "sqlite:///inventory.db")
+    SQLALCHEMY_TRACK_MODIFICATIONS = False
+    LOW_STOCK_THRESHOLD = int(os.environ.get("LOW_STOCK_THRESHOLD", "5"))
+    LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
+    APP_VERSION = os.environ.get("APP_VERSION", "0.1.0-dev")
+class TestConfig(Config):
+    """Configuration used by the pytest suite: isolated in-memory database."""
+TESTING = True
+    SQLALCHEMY_DATABASE_URI = "sqlite:///:memory:"
+EOF
+Step 1.4: Minimal application factory and health blueprint
+cat <<'EOF' > app/__init__.py
+from flask import Flask
+def create_app(config_object="config.Config"):
+    app = Flask(__name__, instance_relative_config=True)
+    app.config.from_object(config_object)
+from .routes import api_bp
+    app.register_blueprint(api_bp)
+return app
+EOF
+cat <<'EOF' > app/routes.py
+from flask import Blueprint, current_app, jsonify
+api_bp = Blueprint("api", __name__, url_prefix="/api")
+@api_bp.get("/health")
+def health():
+    return jsonify(status="ok", version=current_app.config["APP_VERSION"])
+EOF
+cat <<'EOF' > wsgi.py
+from app import create_app
+app = create_app()
+EOF
+Step 1.5: Run the development server and probe it
+Start the server in the background and send its output to a log file:
+flask --app wsgi run --port 5000 > logs/flask-dev.log 2>&1 &
+sleep 2
+curl -s http://127.0.0.1:5000/api/health | jq
+Expected output:
+{
+  "status": "ok",
+  "version": "0.1.0-dev"
+}
+Look at the full response, including the headers:
+curl -si http://127.0.0.1:5000/api/health | head -n 5
+Expected output (key lines):
+HTTP/1.1 200 OK
+Server: Werkzeug/3.0.3 Python/3.10.12
+Date: ...
+Content-Type: application/json
+Content-Length: ...
+Request a route that does not exist:
+curl -si http://127.0.0.1:5000/api/nothing | head -n 1
+HTTP/1.1 404 NOT FOUND
+The 404 body is currently an HTML page, which is not suitable for an API. You will fix that in Task 2.
+Stop the server:
+pkill -f "flask --app wsgi run"
+Step 1.6: Initialise git
+cat <<'EOF' > .gitignore
+.venv/
+__pycache__/
+*.pyc
+instance/
+logs/
+.pytest_cache/
+.coverage
+htmlcov/
+*.pid
+EOF
+git init
+git add .
+git commit -m "Task 1: project scaffold, app factory, health endpoint"
+Verification
+cd ~/inventory-api && source .venv/bin/activate
+python -c "import flask, flask_sqlalchemy; print(flask.__version__, flask_sqlalchemy.__version__)"
+python -c "from app import create_app; a=create_app(); print(sorted(r.rule for r in a.url_map.iter_rules()))"
+git log --oneline | head -n 1
+Expected output:
+3.0.3 3.1.1
+['/api/health', '/static/<path:filename>']
+xxxxxxx Task 1: project scaffold, app factory, health endpoint
+
+Task 2: Data Model, Flask-SQLAlchemy and Custom CLI Commands
+Goal: Add persistence. You will define an Item model and create management commands (flask init-db, flask seed-db). You will also make the factory return JSON for every HTTP error.
+Step 2.1: Extension instance
+The db object lives in its own module. This prevents circular imports between the factory and the models.
+cat <<'EOF' > app/extensions.py
+from flask_sqlalchemy import SQLAlchemy
+db = SQLAlchemy()
+EOF
+Step 2.2: The Item model
+cat <<'EOF' > app/models.py
+from datetime import datetime, timezone
+from .extensions import db
+class Item(db.Model):
+    __tablename__ = "items"
+id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(80), nullable=False, unique=True)
+    category = db.Column(db.String(40), nullable=False, default="general")
+    quantity = db.Column(db.Integer, nullable=False, default=0)
+    location = db.Column(db.String(80), nullable=False, default="unassigned")
+    created_at = db.Column(
+        db.DateTime, nullable=False, default=lambda: datetime.now(timezone.utc)
+    )
+def to_dict(self):
+        return {
+            "id": self.id,
+            "name": self.name,
+            "category": self.category,
+            "quantity": self.quantity,
+            "location": self.location,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+def __repr__(self):
+        return f"<Item {self.id} {self.name!r} qty={self.quantity}>"
+EOF
+Step 2.3: CLI commands
+cat <<'EOF' > app/commands.py
+import click
+from .extensions import db
+from .models import Item
+SAMPLE_ITEMS = [
+    {"name": "ThinkPad T14", "category": "laptops", "quantity": 12, "location": "Store A"},
+    {"name": "Dell 24in Monitor", "category": "displays", "quantity": 3, "location": "Store A"},
+    {"name": "Cisco 2960 Switch", "category": "network", "quantity": 2, "location": "Server Room"},
+    {"name": "Cat6 Cable 2m", "category": "network", "quantity": 140, "location": "Store B"},
+    {"name": "USB-C Dock", "category": "accessories", "quantity": 0, "location": "Store B"},
+]
+def register_commands(app):
+    @app.cli.command("init-db")
+    def init_db():
+        """Create all database tables (safe to run repeatedly)."""
+        db.create_all()
+        click.echo("Initialized the database.")
+@app.cli.command("seed-db")
+    def seed_db():
+        """Insert sample items that do not already exist."""
+        added = 0
+        for data in SAMPLE_ITEMS:
+            exists = db.session.execute(
+                db.select(Item).filter_by(name=data["name"])
+            ).scalar_one_or_none()
+            if exists is None:
+                db.session.add(Item(**data))
+                added += 1
+        db.session.commit()
+        click.echo(f"Seeded {added} item(s).")
+EOF
+Step 2.4: The full application factory
+This version initialises the database, registers the CLI commands and both blueprints, configures logging, and converts every HTTPException into a JSON body.
+cat <<'EOF' > app/__init__.py
+import logging
+import os
+from flask import Flask, jsonify
+from werkzeug.exceptions import HTTPException
+from .extensions import db
+def create_app(config_object="config.Config"):
+    app = Flask(__name__, instance_relative_config=True)
+    app.config.from_object(config_object)
+# The instance folder holds the SQLite file; make sure it exists
+    os.makedirs(app.instance_path, exist_ok=True)
+app.logger.setLevel(getattr(logging, app.config["LOG_LEVEL"].upper(), logging.INFO))
+db.init_app(app)
+from . import models  # noqa: F401  (register models with SQLAlchemy)
+    from .commands import register_commands
+    from .routes import api_bp
+    from .views import views_bp
+register_commands(app)
+    app.register_blueprint(api_bp)
+    app.register_blueprint(views_bp)
+@app.errorhandler(HTTPException)
+    def handle_http_exception(exc):
+        response = jsonify(error=exc.name, message=exc.description, status=exc.code)
+        return response, exc.code
+return app
+EOF
+Create a placeholder views blueprint. You will replace it in Task 4.
+cat <<'EOF' > app/views.py
+from flask import Blueprint
+views_bp = Blueprint("views", __name__)
+@views_bp.get("/report")
+def report():
+    return "Report coming soon\n"
+EOF
+Step 2.5: Create and seed the database
+flask --app wsgi --help | sed -n '/Commands:/,$p'
+Expected output (key lines):
+Commands:
+  init-db  Create all database tables (safe to run repeatedly).
+  routes   Show the routes for the app.
+  run      Run a development server.
+  seed-db  Insert sample items that do not already exist.
+  shell    Run a shell in the app context.
+flask --app wsgi init-db
+flask --app wsgi seed-db
+flask --app wsgi seed-db
+ls -l instance/
+Expected output:
+Initialized the database.
+Seeded 5 item(s).
+Seeded 0 item(s).
+-rw-r--r-- 1 <user> <user> 16384 ... inventory.db
+The second seed-db added nothing. The command is idempotent, which matters for automation such as container entrypoints.
+Step 2.6: Inspect the database directly
+sqlite3 instance/inventory.db ".schema items"
+sqlite3 -header -column instance/inventory.db "SELECT id, name, quantity FROM items;"
+Expected output:
+CREATE TABLE items (
+    id INTEGER NOT NULL, 
+    name VARCHAR(80) NOT NULL, 
+    category VARCHAR(40) NOT NULL, 
+    quantity INTEGER NOT NULL, 
+    location VARCHAR(80) NOT NULL, 
+    created_at DATETIME NOT NULL, 
+    PRIMARY KEY (id), 
+    UNIQUE (name)
+);
+id  name               quantity
+--  -----------------  --------
+1   ThinkPad T14       12      
+2   Dell 24in Monitor  3       
+3   Cisco 2960 Switch  2       
+4   Cat6 Cable 2m      140     
+5   USB-C Dock         0       
+Step 2.7: Query through the ORM from a script
+python - <<'EOF'
+from app import create_app
+from app.extensions import db
+from app.models import Item
+app = create_app()
+with app.app_context():
+    low = db.session.execute(
+        db.select(Item).where(Item.quantity < 5).order_by(Item.quantity)
+    ).scalars().all()
+    for item in low:
+        print(item)
+EOF
+Expected output:
+<Item 5 'USB-C Dock' qty=0>
+<Item 3 'Cisco 2960 Switch' qty=2>
+<Item 2 'Dell 24in Monitor' qty=3>
+Step 2.8: Confirm that errors are now JSON
+flask --app wsgi run --port 5000 > logs/flask-dev.log 2>&1 &
+sleep 2
+curl -s http://127.0.0.1:5000/api/nothing | jq
+pkill -f "flask --app wsgi run"
+Expected output:
+{
+  "error": "Not Found",
+  "message": "The requested URL was not found on the server. If you entered the URL manually please check your spelling and try again.",
+  "status": 404
+}
+git add .
+git commit -m "Task 2: Item model, SQLite persistence, CLI commands, JSON errors"
+Verification
+flask --app wsgi routes
+sqlite3 instance/inventory.db "SELECT COUNT(*) FROM items;"
+Expected output:
+Endpoint      Methods  Rule
+------------  -------  -----------------------
+api.health    GET      /api/health
+static        GET      /static/<path:filename>
+views.report  GET      /report
+5
+
+Task 3: RESTful Endpoints, Validation and Error Handling
+Goal: Implement the CRUD API. You will receive working GET and POST handlers. You must then implement PUT and DELETE yourself from a specification.
+API contract
+Method	Path	Success	Errors
+GET	/api/health	200 {status, database, version}	503 if the DB is unreachable
+GET	/api/items[?category=x]	200 {count, items:[...]}	-
+GET	/api/items/<id>	200 item	404
+POST	/api/items	201 item + Location header	400 non-JSON, 422 invalid, 409 duplicate name
+PUT	/api/items/<id>	200 updated item	400, 404, 409, 422
+DELETE	/api/items/<id>	204 empty body	404
+Validation rules: name is a non-empty string of at most 80 characters, and quantity is an integer >= 0 (not a boolean). Both are required for POST and PUT. category (max 40) and location (max 80) are optional, non-empty strings. Unknown fields are rejected.
+Step 3.1: Write the blueprint (starter with TODOs)
+cat <<'EOF' > app/routes.py
+from flask import Blueprint, abort, current_app, jsonify, request, url_for
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError, OperationalError
+from .extensions import db
+from .models import Item
+api_bp = Blueprint("api", __name__, url_prefix="/api")
+ALLOWED_FIELDS = {"name", "category", "quantity", "location"}
+def get_json_body():
+    """Return the request JSON as a dict, or abort with 400."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        abort(400, description="Request body must be a JSON object "
+                               "sent with Content-Type: application/json")
+    return data
+def validate_payload(data):
+    """Return a dict of field -> error message. Empty dict means valid."""
+    errors = {}
+    unknown = set(data) - ALLOWED_FIELDS
+    if unknown:
+        errors["unknown_fields"] = sorted(unknown)
+name = data.get("name")
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 80:
+        errors["name"] = "must be a non-empty string of at most 80 characters"
+qty = data.get("quantity")
+    if isinstance(qty, bool) or not isinstance(qty, int) or qty < 0:
+        errors["quantity"] = "must be an integer >= 0"
+for field, maxlen in (("category", 40), ("location", 80)):
+        if field in data:
+            value = data[field]
+            if not isinstance(value, str) or not value.strip() or len(value.strip()) > maxlen:
+                errors[field] = f"must be a non-empty string of at most {maxlen} characters"
+    return errors
+def validation_error(errors):
+    return jsonify(error="Validation failed", details=errors, status=422), 422
+def conflict(name):
+    return jsonify(error="Conflict", message=f"Item '{name}' already exists", status=409), 409
+@api_bp.get("/health")
+def health():
+    try:
+        db.session.execute(text("SELECT 1"))
+        db_state = "ok"
+        code = 200
+    except OperationalError:
+        current_app.logger.exception("Database health check failed")
+        db_state = "unavailable"
+        code = 503
+    return jsonify(status="ok" if code == 200 else "degraded",
+                   database=db_state,
+                   version=current_app.config["APP_VERSION"]), code
+@api_bp.get("/items")
+def list_items():
+    query = db.select(Item).order_by(Item.id)
+    category = request.args.get("category")
+    if category:
+        query = query.where(Item.category == category)
+    items = db.session.execute(query).scalars().all()
+    return jsonify(count=len(items), items=[i.to_dict() for i in items])
+@api_bp.get("/items/<int:item_id>")
+def get_item(item_id):
+    item = db.get_or_404(Item, item_id, description=f"Item {item_id} not found")
+    return jsonify(item.to_dict())
+@api_bp.post("/items")
+def create_item():
+    data = get_json_body()
+    errors = validate_payload(data)
+    if errors:
+        return validation_error(errors)
+name = data["name"].strip()
+    item = Item(
+        name=name,
+        quantity=data["quantity"],
+        category=data.get("category", "general").strip(),
+        location=data.get("location", "unassigned").strip(),
+    )
+    db.session.add(item)
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return conflict(name)
+current_app.logger.info("Created item id=%s name=%s", item.id, name)
+    response = jsonify(item.to_dict())
+    response.status_code = 201
+    response.headers["Location"] = url_for("api.get_item", item_id=item.id)
+    return response
+@api_bp.put("/items/<int:item_id>")
+def update_item(item_id):
+    # TODO 1: load the item or return 404 (see get_item)
+    # TODO 2: read and validate the JSON body (see create_item); return 422 on errors
+    # TODO 3: assign name, quantity, category, location (category/location keep
+    #         their current value when omitted)
+    # TODO 4: commit; on IntegrityError roll back and return conflict(name)
+    # TODO 5: log at INFO level and return the item as JSON with status 200
+    return jsonify(error="Not Implemented", status=501), 501
+@api_bp.delete("/items/<int:item_id>")
+def delete_item(item_id):
+    # TODO 6: load the item or return 404
+    # TODO 7: delete it, commit, log at INFO level
+    # TODO 8: return an empty body with status 204  (hint: return "", 204)
+    return jsonify(error="Not Implemented", status=501), 501
+EOF
+Your task: Edit app/routes.py with nano or vim and replace the two TODO bodies so that they meet the API contract above. Try it yourself before you look at the reference solution below.
+Reference solution (compare after attempting)
+@api_bp.put("/items/<int:item_id>")
+def update_item(item_id):
+    item = db.get_or_404(Item, item_id, description=f"Item {item_id} not found")
+    data = get_json_body()
+    errors = validate_payload(data)
+    if errors:
+        return validation_error(errors)
+name = data["name"].strip()
+    item.name = name
+    item.quantity = data["quantity"]
+    item.category = data.get("category", item.category).strip()
+    item.location = data.get("location", item.location).strip()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return conflict(name)
+current_app.logger.info("Updated item id=%s", item_id)
+    return jsonify(item.to_dict()), 200
+@api_bp.delete("/items/<int:item_id>")
+def delete_item(item_id):
+    item = db.get_or_404(Item, item_id, description=f"Item {item_id} not found")
+    db.session.delete(item)
+    db.session.commit()
+    current_app.logger.info("Deleted item id=%s", item_id)
+    return "", 204
+Check the syntax after editing:
+python -m py_compile app/routes.py && echo "syntax OK"
+Step 3.2: Exercise the API with curl and jq
+flask --app wsgi run --port 5000 > logs/flask-dev.log 2>&1 &
+sleep 2
+BASE=http://127.0.0.1:5000/api
+curl -s $BASE/health | jq
+curl -s "$BASE/items?category=network" | jq '{count, names: [.items[].name]}'
+Expected output:
+{
+  "database": "ok",
+  "status": "ok",
+  "version": "0.1.0-dev"
+}
+{
+  "count": 2,
+  "names": [
+    "Cisco 2960 Switch",
+    "Cat6 Cable 2m"
+  ]
+}
+Flask sorts JSON keys alphabetically by default. That is why database comes before status.
+Create an item and read back the Location header:
+curl -si -X POST $BASE/items \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Yubikey 5","category":"security","quantity":25,"location":"Safe 1"}' \
+  | grep -Ei '^(HTTP|Location)'
+HTTP/1.1 201 CREATED
+Location: /api/items/6
+Step 3.3: Exercise error paths with httpie
+httpie is convenient for JSON work. name=value sends a string, and name:=value sends raw JSON (numbers, booleans).
+http --print=hb POST :5000/api/items name="Yubikey 5" quantity:=1
+Expected output (key lines):
+HTTP/1.1 409 CONFLICT
+...
+{
+    "error": "Conflict",
+    "message": "Item 'Yubikey 5' already exists",
+    "status": 409
+}
+http --print=b POST :5000/api/items name="" quantity:=-3 colour=red
+{
+    "details": {
+        "name": "must be a non-empty string of at most 80 characters",
+        "quantity": "must be an integer >= 0",
+        "unknown_fields": [
+            "colour"
+        ]
+    },
+    "error": "Validation failed",
+    "status": 422
+}
+curl -s -X POST $BASE/items -H 'Content-Type: text/plain' -d 'hello' | jq .status
+curl -s $BASE/items/999 | jq .message
+400
+"Item 999 not found"
+Step 3.4: Test your PUT and DELETE implementation
+http --print=hb PUT :5000/api/items/6 name="Yubikey 5 NFC" quantity:=20
+Expected output (key lines):
+HTTP/1.1 200 OK
+...
+    "name": "Yubikey 5 NFC",
+    "quantity": 20,
+    "category": "security",
+category was not sent, so it kept its previous value.
+curl -s -o /dev/null -w '%{http_code}\n' -X DELETE $BASE/items/6
+curl -s -o /dev/null -w '%{http_code}\n' -X DELETE $BASE/items/6
+curl -s -o /dev/null -w '%{http_code}\n' -X PUT $BASE/items/1 -H 'Content-Type: application/json' -d '{"name":"Cat6 Cable 2m","quantity":1}'
+Expected output:
+204
+404
+409
+Check that the application logged the changes:
+grep -E 'Created|Updated|Deleted' logs/flask-dev.log
+pkill -f "flask --app wsgi run"
+[... ] INFO in routes: Created item id=6 name=Yubikey 5
+[... ] INFO in routes: Updated item id=6
+[... ] INFO in routes: Deleted item id=6
+git add .
+git commit -m "Task 3: CRUD REST API with validation and error handling"
+Verification
+flask --app wsgi routes | grep api
+Expected output:
+api.create_item  POST     /api/items
+api.delete_item  DELETE   /api/items/<int:item_id>
+api.get_item     GET      /api/items/<int:item_id>
+api.health       GET      /api/health
+api.list_items   GET      /api/items
+api.update_item  PUT      /api/items/<int:item_id>
+If update_item or delete_item still return 501, your TODOs are not complete.
+
+Task 4: Jinja2 HTML Report and Autoescaping
+Goal: Render an HTML stock report with template inheritance. Low-stock rows must be marked. You will also prove that user-supplied data cannot inject HTML.
+Step 4.1: Base template
+cat <<'EOF' > app/templates/base.html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{% block title %}Inventory{% endblock %}</title>
+  <style>
+    body { font-family: sans-serif; }
+    table { border-collapse: collapse; }
+    td, th { border: 1px solid #999; padding: 4px 8px; }
+    tr.low-stock { background: #fdd; }
+  </style>
+</head>
+<body>
+  <h1>{% block heading %}Inventory{% endblock %}</h1>
+  {% block content %}{% endblock %}
+  <footer><small>Inventory API v{{ config.APP_VERSION }}</small></footer>
+</body>
+</html>
+EOF
+Step 4.2: Report template (starter with TODOs)
+Specification:
+• Extend base.html. The title and heading are both Stock Report.
+• Show a paragraph like Items: 5 | Total units: 157 | Low-stock threshold: 5.
+• Show a table with the columns ID, Name, Category, Quantity, Location.
+• A row whose quantity is below the threshold gets class="low-stock", and its quantity cell shows LOW after the number.
+• If there are no items, show <p>No items in inventory.</p> instead of the table.
+cat <<'EOF' > app/templates/report.html
+{% extends "base.html" %}
+{% block title %}Stock Report{% endblock %}
+{% block heading %}Stock Report{% endblock %}
+{% block content %}
+<p>Items: {{ items|length }} | Total units: {{ total }} | Low-stock threshold: {{ threshold }}</p>
+{# TODO 1: if items is empty, render the "No items in inventory." paragraph #}
+<table>
+  <tr><th>ID</th><th>Name</th><th>Category</th><th>Quantity</th><th>Location</th></tr>
+  {% for item in items %}
+  {# TODO 2: add class="low-stock" to the <tr> when item.quantity < threshold #}
+  <tr>
+    <td>{{ item.id }}</td>
+    <td>{{ item.name }}</td>
+    <td>{{ item.category }}</td>
+    {# TODO 3: append " LOW" after the quantity when below threshold #}
+    <td>{{ item.quantity }}</td>
+    <td>{{ item.location }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endblock %}
+EOF
+Reference solution
+cat <<'EOF' > app/templates/report.html
+{% extends "base.html" %}
+{% block title %}Stock Report{% endblock %}
+{% block heading %}Stock Report{% endblock %}
+{% block content %}
+<p>Items: {{ items|length }} | Total units: {{ total }} | Low-stock threshold: {{ threshold }}</p>
+{% if not items %}
+<p>No items in inventory.</p>
+{% else %}
+<table>
+  <tr><th>ID</th><th>Name</th><th>Category</th><th>Quantity</th><th>Location</th></tr>
+  {% for item in items %}
+  {% set low = item.quantity < threshold %}
+  <tr{% if low %} class="low-stock"{% endif %}>
+    <td>{{ item.id }}</td>
+    <td>{{ item.name }}</td>
+    <td>{{ item.category }}</td>
+    <td>{{ item.quantity }}{% if low %} LOW{% endif %}</td>
+    <td>{{ item.location }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+{% endblock %}
+EOF
+Step 4.3: The view function
+cat <<'EOF' > app/views.py
+from flask import Blueprint, current_app, render_template
+from .extensions import db
+from .models import Item
+views_bp = Blueprint("views", __name__)
+@views_bp.get("/report")
+def report():
+    items = db.session.execute(db.select(Item).order_by(Item.id)).scalars().all()
+    return render_template(
+        "report.html",
+        items=items,
+        total=sum(i.quantity for i in items),
+        threshold=current_app.config["LOW_STOCK_THRESHOLD"],
+    )
+EOF
+Step 4.4: Fetch the report from the terminal
+flask --app wsgi run --port 5000 > logs/flask-dev.log 2>&1 &
+sleep 2
+curl -s http://127.0.0.1:5000/report | grep -E 'Items:|low-stock"|LOW'
+Expected output:
+<p>Items: 5 | Total units: 157 | Low-stock threshold: 5</p>
+  <tr class="low-stock">
+    <td>3 LOW</td>
+  <tr class="low-stock">
+    <td>2 LOW</td>
+  <tr class="low-stock">
+    <td>0 LOW</td>
+Get a quick text rendering by stripping the tags with sed:
+curl -s http://127.0.0.1:5000/report | sed -e 's/<[^>]*>/ /g' | tr -s ' \n' | head -n 20
+Step 4.5: Prove that autoescaping works
+Create an item whose name contains markup, as an attacker might:
+http --print=b POST :5000/api/items name='<script>alert(1)</script>' quantity:=1 | jq .id
+curl -s http://127.0.0.1:5000/report | grep -F 'alert(1)'
+Expected output:
+7
+    <td>&lt;script&gt;alert(1)&lt;/script&gt;</td>
+Jinja2 escaped < and > because Flask enables autoescaping for .html templates. Never use the |safe filter on user-controlled data. Remove the test item and stop the server:
+curl -s -o /dev/null -w '%{http_code}\n' -X DELETE http://127.0.0.1:5000/api/items/7
+pkill -f "flask --app wsgi run"
+git add . && git commit -m "Task 4: Jinja2 stock report"
+Verification
+python - <<'EOF'
+from app import create_app
+app = create_app()
+html = app.test_client().get("/report").get_data(as_text=True)
+print("title ok:", "<title>Stock Report</title>" in html)
+print("low rows:", html.count('class="low-stock"'))
+print("footer ok:", "Inventory API v0.1.0-dev" in html)
+EOF
+Expected output:
+title ok: True
+low rows: 3
+footer ok: True
+
+Task 5: Automated Testing with pytest and Coverage
+Goal: Build a repeatable test suite that runs against an isolated in-memory database and never touches instance/inventory.db.
+Step 5.1: pytest configuration and fixtures
+cat <<'EOF' > pytest.ini
+[pytest]
+testpaths = tests
+pythonpath = .
+addopts = -ra
+EOF
+cat <<'EOF' > tests/conftest.py
+import pytest
+from app import create_app
+from app.extensions import db
+@pytest.fixture
+def app():
+    app = create_app("config.TestConfig")
+    with app.app_context():
+        db.create_all()
+        yield app
+        db.session.remove()
+        db.drop_all()
+@pytest.fixture
+def client(app):
+    return app.test_client()
+@pytest.fixture
+def make_item(client):
+    """Factory fixture: create an item through the API and return its JSON."""
+    def _make(name="Widget", quantity=10, **extra):
+        payload = {"name": name, "quantity": quantity, **extra}
+        resp = client.post("/api/items", json=payload)
+        assert resp.status_code == 201, resp.get_json()
+        return resp.get_json()
+    return _make
+EOF
+The make_item fixture is a factory fixture. It returns a function, so a test can create as many items as it needs.
+Step 5.2: Test module (starter with TODOs)
+cat <<'EOF' > tests/test_api.py
+def test_health(client):
+    resp = client.get("/api/health")
+    assert resp.status_code == 200
+    assert resp.get_json()["database"] == "ok"
+def test_list_empty(client):
+    resp = client.get("/api/items")
+    assert resp.status_code == 200
+    assert resp.get_json() == {"count": 0, "items": []}
+def test_create_item_returns_201_and_location(client):
+    resp = client.post("/api/items", json={"name": "Laptop", "quantity": 4})
+    assert resp.status_code == 201
+    body = resp.get_json()
+    assert body["category"] == "general"
+    assert resp.headers["Location"] == f"/api/items/{body['id']}"
+def test_create_validation_errors(client):
+    resp = client.post("/api/items", json={"name": "", "quantity": True})
+    assert resp.status_code == 422
+    details = resp.get_json()["details"]
+    assert set(details) == {"name", "quantity"}
+def test_create_rejects_non_json(client):
+    resp = client.post("/api/items", data="hello", content_type="text/plain")
+    assert resp.status_code == 400
+    assert resp.get_json()["status"] == 400
+def test_duplicate_name_conflict(client, make_item):
+    make_item(name="Switch")
+    resp = client.post("/api/items", json={"name": "Switch", "quantity": 1})
+    assert resp.status_code == 409
+def test_get_missing_item_404(client):
+    resp = client.get("/api/items/12345")
+    assert resp.status_code == 404
+    assert resp.is_json
+def test_filter_by_category(client, make_item):
+    make_item(name="A", category="network")
+    make_item(name="B", category="laptops")
+    resp = client.get("/api/items?category=network")
+    assert [i["name"] for i in resp.get_json()["items"]] == ["A"]
+def test_report_escapes_html(client, make_item):
+    make_item(name="<b>bold</b>", quantity=1)
+    html = client.get("/report").get_data(as_text=True)
+    assert "&lt;b&gt;bold&lt;/b&gt;" in html
+    assert 'class="low-stock"' in html
+def test_update_item(client, make_item):
+    # TODO 1: create an item with make_item(name="Old", quantity=1, category="x")
+    # TODO 2: PUT {"name": "New", "quantity": 9} to /api/items/<id>
+    # TODO 3: assert status 200, name == "New", quantity == 9, category still "x"
+    # TODO 4: assert that PUT to a missing id returns 404
+    pass
+def test_delete_item(client, make_item):
+    # TODO 5: create an item, DELETE it, assert 204 and empty body (resp.data == b"")
+    # TODO 6: assert a GET on the same id now returns 404
+    pass
+EOF
+Run the suite now. The two TODO tests pass trivially because their bodies are pass. This is a classic trap: an empty test always passes. Complete them before you continue.
+pytest -q
+...........                                                              [100%]
+11 passed in 0.xxs
+Reference solution for the TODO tests
+def test_update_item(client, make_item):
+    item = make_item(name="Old", quantity=1, category="x")
+    resp = client.put(f"/api/items/{item['id']}", json={"name": "New", "quantity": 9})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["name"] == "New"
+    assert body["quantity"] == 9
+    assert body["category"] == "x"
+    assert client.put("/api/items/9999", json={"name": "Z", "quantity": 1}).status_code == 404
+def test_delete_item(client, make_item):
+    item = make_item(name="Temp")
+    resp = client.delete(f"/api/items/{item['id']}")
+    assert resp.status_code == 204
+    assert resp.data == b""
+    assert client.get(f"/api/items/{item['id']}").status_code == 404
+Step 5.3: Prove that the tests actually catch bugs
+Introduce a deliberate regression by changing the DELETE status code to 200:
+cp app/routes.py /tmp/routes.bak
+sed -i 's/return "", 204/return "", 200/' app/routes.py
+pytest -q 2>&1 | tail -n 3
+Expected output (key lines):
+FAILED tests/test_api.py::test_delete_item - assert 200 == 204
+1 failed, 10 passed in 0.xxs
+If test_delete_item did not fail, your test is not asserting the status code. Fix the test. Then restore the code:
+cp /tmp/routes.bak app/routes.py
+pytest -q | tail -n 1
+11 passed in 0.xxs
+Step 5.4: Measure coverage
+pytest --cov=app --cov-report=term-missing -q | sed -n '/coverage:/,/TOTAL/p'
+Expected output (numbers may vary slightly):
+---------- coverage: platform linux, python 3.10.12-final-0 ----------
+Name              Stmts   Miss  Cover   Missing
+-----------------------------------------------
+app/__init__.py      24      0   100%
+app/commands.py      22     14    36%   ...
+app/extensions.py     2      0   100%
+app/models.py        16      1    94%   ...
+app/routes.py        86      9    90%   ...
+app/views.py          9      0   100%
+-----------------------------------------------
+TOTAL               159     24    85%
+The CLI commands are not covered. The Challenge Extension asks you to fix that with app.test_cli_runner().
+Confirm that the tests never touched the real database. The count must still be 5:
+sqlite3 instance/inventory.db "SELECT COUNT(*) FROM items;"
+git add . && git commit -m "Task 5: pytest suite with fixtures and coverage"
+Verification
+pytest -q | tail -n 1
+grep -c '^def test_' tests/test_api.py
+grep -A8 'def test_delete_item' tests/test_api.py | grep -c assert
+Expected output:
+11 passed in 0.xxs
+11
+3
+The last number must be at least 2. This shows that your delete test contains real assertions.
+
+Task 6: Environment-Driven Configuration and Gunicorn
+Goal: Replace the development server with Gunicorn, a production WSGI server. All runtime settings come from a config file that reads environment variables. This is the same mechanism the container will use.
+Step 6.1: Why not flask run?
+The Werkzeug server is single-process and meant for development, and Flask warns about this itself:
+head -n 5 logs/flask-dev.log
+ * Serving Flask app 'wsgi'
+ * Debug mode: off
+WARNING: This is a development server. Do not use it in a production deployment. Use a production WSGI server instead.
+Step 6.2: Write gunicorn.conf.py (starter with TODOs)
+Specification. Each setting comes from an environment variable with the default shown:
+Setting	Env var	Default
+bind	GUNICORN_BIND	127.0.0.1:8000
+workers	GUNICORN_WORKERS	2 * CPU count + 1
+accesslog	GUNICORN_ACCESS_LOG	- (stdout)
+errorlog	GUNICORN_ERROR_LOG	- (stderr)
+loglevel	GUNICORN_LOG_LEVEL	info
+timeout	(fixed)	30
+cat <<'EOF' > gunicorn.conf.py
+import multiprocessing
+import os
+bind = os.environ.get("GUNICORN_BIND", "127.0.0.1:8000")
+# TODO 1: workers = int(...) from GUNICORN_WORKERS, default 2 * cpu_count + 1
+# TODO 2: accesslog from GUNICORN_ACCESS_LOG, default "-"
+# TODO 3: errorlog from GUNICORN_ERROR_LOG, default "-"
+# TODO 4: loglevel from GUNICORN_LOG_LEVEL, default "info"
+timeout = 30
+EOF
+Reference solution
+cat <<'EOF' > gunicorn.conf.py
+import multiprocessing
+import os
+bind = os.environ.get("GUNICORN_BIND", "127.0.0.1:8000")
+workers = int(os.environ.get("GUNICORN_WORKERS", multiprocessing.cpu_count() * 2 + 1))
+accesslog = os.environ.get("GUNICORN_ACCESS_LOG", "-")
+errorlog = os.environ.get("GUNICORN_ERROR_LOG", "-")
+loglevel = os.environ.get("GUNICORN_LOG_LEVEL", "info")
+timeout = 30
+EOF
+Validate the configuration without starting the server:
+gunicorn --check-config -c gunicorn.conf.py wsgi:app && echo "config OK"
+config OK
+Step 6.3: Run Gunicorn as a daemon with custom settings
+Application settings (APP_VERSION, LOW_STOCK_THRESHOLD) and server settings (GUNICORN_*) are both supplied through the environment:
+APP_VERSION=1.0.0-rc1 LOW_STOCK_THRESHOLD=15 \
+GUNICORN_WORKERS=3 \
+GUNICORN_ACCESS_LOG=logs/access.log GUNICORN_ERROR_LOG=logs/error.log \
+gunicorn -c gunicorn.conf.py --daemon --pid gunicorn.pid wsgi:app
+sleep 2
+cat gunicorn.pid
+ps --ppid "$(cat gunicorn.pid)" -o pid=,cmd= | wc -l
+Expected output:
+<master pid>
+3
+One master process manages three worker processes.
+curl -si http://127.0.0.1:8000/api/health | grep -E '^(HTTP|Server)'
+curl -s http://127.0.0.1:8000/api/health | jq -r .version
+curl -s http://127.0.0.1:8000/report | grep -c 'class="low-stock"'
+Expected output:
+HTTP/1.1 200 OK
+Server: gunicorn
+1.0.0-rc1
+4
+Raising the threshold to 15 made the ThinkPad (12 units) low-stock as well. You changed this without touching any code.
+Step 6.4: Generate some load and read the logs
+for i in $(seq 1 20); do curl -s -o /dev/null http://127.0.0.1:8000/api/items; done
+tail -n 2 logs/access.log
+grep -c 'GET /api/items' logs/access.log
+grep -i 'booting worker' logs/error.log | wc -l
+Expected output (key lines):
+127.0.0.1 - - [..] "GET /api/items HTTP/1.1" 200 ... "-" "curl/7.81.0"
+20
+3
+Step 6.5: Graceful reload and stop
+SIGHUP reloads the configuration and replaces the workers without dropping the listening socket:
+kill -HUP "$(cat gunicorn.pid)"
+sleep 2
+grep -ci 'handling signal: hup' logs/error.log
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/api/health
+1
+200
+Stop the server:
+kill "$(cat gunicorn.pid)"
+sleep 2
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/api/health || true
+git add . && git commit -m "Task 6: Gunicorn configuration via environment"
+000
+000 means curl could not connect, so the server is down.
+Verification
+grep -E '^(bind|workers|accesslog|errorlog|loglevel|timeout)' gunicorn.conf.py | cut -d= -f1
+pgrep -f "gunicorn -c gunicorn.conf.py" || echo "no gunicorn running"
+Expected output:
+bind 
+workers 
+accesslog 
+errorlog 
+loglevel 
+timeout 
+no gunicorn running
+
+Task 7: Containerizing the Application with Docker
+Goal: Package the application in a small image that is non-root, has a health check, and initialises its database on start. Run it with a named volume so the data survives container replacement.
+Step 7.1: Build context hygiene
+cat <<'EOF' > .dockerignore
+.venv/
+.git/
+__pycache__/
+*.pyc
+instance/
+logs/
+tests/
+.pytest_cache/
+.coverage
+htmlcov/
+*.pid
+requirements-dev.txt
+pytest.ini
+EOF
+Without this file, the local .venv (tens of MB) and your local database would be copied into the image.
+Step 7.2: Entrypoint script
+cat <<'EOF' > docker-entrypoint.sh
+#!/bin/sh
+set -e
+# Create tables if needed (idempotent), then hand PID 1 to the main process
+flask --app wsgi init-db
+exec "$@"
+EOF
+chmod +x docker-entrypoint.sh
+exec "$@" replaces the shell with Gunicorn. Gunicorn then becomes PID 1 and receives docker stop signals directly.
+Step 7.3: Dockerfile
+cat <<'EOF' > Dockerfile
+FROM python:3.10-slim
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    GUNICORN_BIND=0.0.0.0:8000 \
+    GUNICORN_WORKERS=2
+WORKDIR /app
+# Dedicated unprivileged user with a fixed UID (matters for bind mounts)
+RUN useradd --create-home --uid 1000 --shell /usr/sbin/nologin appuser
+# Install dependencies first so this layer is cached between code changes
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+COPY . .
+RUN mkdir -p /app/instance && chown -R appuser:appuser /app/instance
+USER appuser
+EXPOSE 8000
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2).status == 200 else 1)"
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
+CMD ["gunicorn", "-c", "gunicorn.conf.py", "wsgi:app"]
+EOF
+The python:3.10-slim image does not include curl, so the health check uses the Python standard library.
+Step 7.4: Build and inspect the image
+docker build -t inventory-api:1.0.0 .
+docker image ls inventory-api
+Expected output (key lines):
+ => exporting to image
+ => => naming to docker.io/library/inventory-api:1.0.0
+REPOSITORY      TAG     IMAGE ID       CREATED          SIZE
+inventory-api   1.0.0   xxxxxxxxxxxx   10 seconds ago   ~170MB
+Check that the excluded files are absent and that the image runs as non-root:
+docker run --rm --entrypoint sh inventory-api:1.0.0 -c 'id; ls -A /app'
+uid=1000(appuser) gid=1000(appuser) groups=1000(appuser)
+.dockerignore
+Dockerfile
+app
+config.py
+docker-entrypoint.sh
+gunicorn.conf.py
+instance
+requirements.txt
+wsgi.py
+There is no .venv, tests or .git in the listing.
+Rebuild once to see layer caching at work:
+docker build -t inventory-api:1.0.0 . 2>&1 | grep -c CACHED
+The count should be 5 or more, because nothing changed.
+Step 7.5: Run with a named volume
+docker volume create inventory-data
+docker run -d --name inventory \
+  -p 8080:8000 \
+  -e APP_VERSION=1.0.0 \
+  -e SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')" \
+  -v inventory-data:/app/instance \
+  --restart unless-stopped \
+  inventory-api:1.0.0
+sleep 15
+docker ps --filter name=inventory --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+Expected output:
+NAMES       STATUS                    PORTS
+inventory   Up 15 seconds (healthy)   0.0.0.0:8080->8000/tcp, :::8080->8000/tcp
+If the status shows (health: starting), wait a few more seconds and run the command again.
+docker logs inventory 2>&1 | head -n 6
+Expected output (key lines):
+Initialized the database.
+[... ] [1] [INFO] Starting gunicorn 22.0.0
+[... ] [1] [INFO] Listening at: http://0.0.0.0:8000 (1)
+[... ] [1] [INFO] Using worker: sync
+[... ] [x] [INFO] Booting worker with pid: x
+[... ] [x] [INFO] Booting worker with pid: x
+[1] confirms that Gunicorn is PID 1.
+Step 7.6: Seed and use the containerized API
+docker exec inventory flask --app wsgi seed-db
+curl -s http://127.0.0.1:8080/api/health | jq -c
+curl -s http://127.0.0.1:8080/api/items | jq '.count'
+http --print=h POST :8080/api/items name="Raspberry Pi 5" category=boards quantity:=6 | head -n 1
+Expected output:
+Seeded 5 item(s).
+{"database":"ok","status":"ok","version":"1.0.0"}
+5
+HTTP/1.1 201 CREATED
+Step 7.7: Prove persistence across container replacement
+docker rm -f inventory
+docker run -d --name inventory -p 8080:8000 -e APP_VERSION=1.0.1 \
+  -v inventory-data:/app/instance --restart unless-stopped inventory-api:1.0.0
+sleep 5
+curl -s http://127.0.0.1:8080/api/items | jq -r '.items[].name' | tail -n 1
+curl -s http://127.0.0.1:8080/api/health | jq -r .version
+Expected output:
+Raspberry Pi 5
+1.0.1
+The container is new, but the data from the volume is still there.
+git add . && git commit -m "Task 7: Dockerfile, entrypoint, healthcheck"
+Verification
+docker inspect --format '{{.State.Health.Status}} user={{.Config.User}}' inventory
+docker inspect --format '{{range .Mounts}}{{.Type}}:{{.Name}}->{{.Destination}}{{end}}' inventory
+docker exec inventory ls -l /app/instance
+Expected output:
+healthy user=appuser
+volume:inventory-data->/app/instance
+-rw-r--r-- 1 appuser appuser 16384 ... inventory.db
+
+Task 8: Troubleshooting Drills and Release Tagging
+Goal: Diagnose three realistic deployment failures from symptoms alone, then tag the release. For each drill, try to diagnose the problem before you read the "Diagnosis" part.
+Drill A: Port already in use
+A colleague left a Gunicorn instance running on the host. Simulate that situation:
+cd ~/inventory-api && source .venv/bin/activate
+gunicorn -c gunicorn.conf.py --daemon --pid gunicorn.pid wsgi:app
+sleep 2
+docker run -d --name inventory-blue -p 8000:8000 -v inventory-data:/app/instance inventory-api:1.0.0
+Symptom (key line):
+docker: Error response from daemon: driver failed programming external connectivity on endpoint inventory-blue (...): Error starting userland proxy: listen tcp4 0.0.0.0:8000: bind: address already in use.
+Diagnosis. Find out which process holds the port:
+sudo ss -ltnp | grep ':8000'
+LISTEN 0  2048  127.0.0.1:8000  0.0.0.0:*  users:(("gunicorn",pid=...),...)
+Fix. Either stop the conflicting process or map a different host port. In this case, stop the stray Gunicorn and remove the half-created container:
+kill "$(cat gunicorn.pid)"
+docker rm -f inventory-blue
+Drill B: Database cannot be opened (bind-mount permissions)
+Operations want the database file under /srv on the host so their backup tool can see it:
+sudo mkdir -p /srv/inventory-data
+docker run -d --name inventory-srv -p 8081:8000 \
+  -v /srv/inventory-data:/app/instance inventory-api:1.0.0
+sleep 5
+docker ps -a --filter name=inventory-srv --format '{{.Status}}'
+docker logs inventory-srv 2>&1 | tail -n 3
+Symptom:
+Exited (1) 4 seconds ago
+...
+sqlalchemy.exc.OperationalError: (sqlite3.OperationalError) unable to open database file
+(Background on this error at: https://sqlalche.me/e/20/e3q8)
+Diagnosis. A bind mount hides the image's /app/instance. The container then sees the host directory with the host's ownership. Compare it with the UID the container runs as:
+ls -ldn /srv/inventory-data
+docker run --rm --entrypoint id inventory-api:1.0.0 -u
+drwxr-xr-x 2 0 0 4096 ... /srv/inventory-data
+1000
+The directory belongs to UID 0 (root) with mode 755, so UID 1000 cannot create inventory.db in it. Named volumes did not have this problem because Docker copies the image directory's ownership into a new, empty named volume.
+Fix. Give the container's UID ownership of the directory. Do not run the container as root.
+sudo chown 1000:1000 /srv/inventory-data
+docker start inventory-srv
+sleep 15
+docker ps --filter name=inventory-srv --format '{{.Status}}'
+ls -l /srv/inventory-data
+Up 15 seconds (healthy)
+-rw-r--r-- 1 1000 1000 16384 ... inventory.db
+The owner may display as your username if your host account also has UID 1000.
+docker rm -f inventory-srv
+Drill C: Health check reports unhealthy
+A developer rebuilt the image with a "small refactor" that changed the health URL. Simulate it:
+sed 's#/api/health#/api/healthz#' Dockerfile > /tmp/Dockerfile.broken
+docker build -q -t inventory-api:broken -f /tmp/Dockerfile.broken .
+docker run -d --name inventory-broken -p 8082:8000 inventory-api:broken
+echo "waiting ~60s for health checks to fail..."; sleep 60
+docker ps --filter name=inventory-broken --format '{{.Status}}'
+Symptom:
+Up About a minute (unhealthy)
+The application itself responds, yet the container is marked unhealthy. Diagnosis. Read the health-check log that Docker records:
+docker inspect --format '{{json .State.Health}}' inventory-broken | jq '.FailingStreak, .Log[-1].Output'
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8082/api/healthz
+3
+"Traceback (most recent call last):\n ... urllib.error.HTTPError: HTTP Error 404: NOT FOUND\n"
+404
+Fix. The probe targets a route that does not exist. Correct the Dockerfile (the real one is already correct), then remove the broken artifacts:
+docker rm -f inventory-broken
+docker rmi inventory-api:broken
+In an orchestrator such as Kubernetes or Swarm, an unhealthy container would be restarted repeatedly or removed from load balancing. Health endpoints are part of the API contract.
+Step 8.1: Release tagging
+Run the tests one final time, then tag both git and the image:
+pytest -q | tail -n 1
+git status --short | wc -l
+git tag -a v1.0.0 -m "Inventory API 1.0.0"
+docker tag inventory-api:1.0.0 inventory-api:latest
+git log --oneline --decorate | head -n 3
+docker image ls inventory-api --format '{{.Repository}}:{{.Tag}}'
+Expected output:
+11 passed in 0.xxs
+0
+xxxxxxx (HEAD -> main, tag: v1.0.0) Task 7: Dockerfile, entrypoint, healthcheck
+xxxxxxx Task 6: Gunicorn configuration via environment
+xxxxxxx Task 5: pytest suite with fixtures and coverage
+inventory-api:1.0.0
+inventory-api:latest
+Verification
+docker ps -a --format '{{.Names}}' | sort
+git tag
+ss -ltn | grep -c ':8000 ' || true
+Expected output:
+inventory
+v1.0.0
+0
+Only the inventory container from Task 7 remains, and nothing is listening on port 8000 on the host.
+
+Troubleshooting
+Symptom	Likely cause	Fix
+flask: command not found	Virtual environment not active	cd ~/inventory-api && source .venv/bin/activate
+Error: Could not import 'wsgi'	Running flask outside the project root	cd ~/inventory-api first; --app wsgi refers to wsgi.py in the current directory
+ImportError: cannot import name 'create_app' / circular import	db = SQLAlchemy() defined in app/__init__.py and imported by models	Keep db in app/extensions.py; import blueprints inside create_app()
+sqlite3.OperationalError: no such table: items	Tables never created	flask --app wsgi init-db
+ModuleNotFoundError: No module named 'app' in pytest	Project root not on sys.path	Ensure pytest.ini contains pythonpath = . and run pytest from the project root
+Tests modify instance/inventory.db	Fixture not using config.TestConfig	create_app("config.TestConfig") in conftest.py
+RuntimeError: Working outside of application context	ORM used in a script without context	Wrap code in with app.app_context():
+POST returns 400 even with a valid body	Missing Content-Type: application/json	curl: -H 'Content-Type: application/json'; httpie sets it automatically
+quantity rejected as invalid in httpie	quantity=5 sends the string "5"	Use quantity:=5 to send raw JSON
+OSError: [Errno 98] Address already in use	Previous server still running	sudo ss -ltnp | grep -E ':(5000|8000)', then pkill -f "flask --app wsgi run" or kill $(cat gunicorn.pid)
+permission denied ... docker.sock	User not yet in the docker group in this session	Log out of SSH and reconnect after usermod -aG docker
+Container exits with unable to open database file	Bind-mounted host dir not writable by UID 1000	sudo chown 1000:1000 <dir> or use a named volume
+Container (unhealthy) while the app works	Health check targets the wrong path or port	docker inspect --format '{{json .State.Health}}' <name> | jq and fix HEALTHCHECK
+exec /app/docker-entrypoint.sh: no such file or directory	Script saved with CRLF line endings or without the shebang	sed -i 's/\r$//' docker-entrypoint.sh, then rebuild
+exec ... permission denied on the entrypoint	Execute bit missing	chmod +x docker-entrypoint.sh and rebuild
+Gunicorn workers keep restarting (WORKER TIMEOUT)	Request blocked longer than timeout	Investigate the slow code; raise timeout only with justification
+
+Challenge Extension
+Pagination, CLI test coverage and a hardened multi-stage build.
+Complete all three parts. Use only the tools already installed.
+1. Pagination. Extend GET /api/items to accept ?page=<n>&per_page=<m> (defaults 1 and 20, max per_page 100). Use Flask-SQLAlchemy's db.paginate(). The response must have this shape:
+{"count": 2, "items": [...], "page": 1, "per_page": 2, "pages": 3, "total": 6}
+
+Out-of-range or non-numeric values must return a JSON 404 or 400 (not HTML). Add at least three pytest tests for it.
+2. CLI coverage. Using app.test_cli_runner(), write tests/test_cli.py. It must invoke init-db and seed-db twice and assert the output strings Seeded 5 item(s). and Seeded 0 item(s).. app/commands.py must reach 100% coverage:
+pytest --cov=app --cov-report=term-missing -q | grep commands.py
+
+Expected: app/commands.py ... 100%
+3. Multi-stage build. Rewrite the Dockerfile with a builder stage that runs pip wheel -r requirements.txt -w /wheels. The final stage installs only from /wheels with pip install --no-index --find-links=/wheels. Also add --read-only and --tmpfs /tmp to your docker run, with the named volume still mounted on /app/instance. The container must still reach healthy. Compare the image sizes:
+docker image ls inventory-api
+docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' inventory
+
+Expected: the second command prints true, and /api/health returns 200.
+
+Validation Checklist
+Save and run this script from the project root while the inventory container from Task 7 is running.
+cat <<'EOF' > ~/inventory-api/validate.sh
+#!/usr/bin/env bash
+cd "$(dirname "$0")" || exit 1
+source .venv/bin/activate
+PASS=0; FAIL=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "[PASS] $desc"; PASS=$((PASS+1));
+  else echo "[FAIL] $desc"; FAIL=$((FAIL+1)); fi
+}
+# Task 1
+check "T1 venv has Flask 3.0.3" python -c "import flask,sys; sys.exit(flask.__version__!='3.0.3')"
+check "T1 requirements pinned" grep -q '^Flask==3.0.3' requirements.txt
+check "T1 git repository exists" git rev-parse --is-inside-work-tree
+# Task 2
+check "T2 database file exists" test -f instance/inventory.db
+check "T2 items table has rows" bash -c '[ "$(sqlite3 instance/inventory.db "SELECT COUNT(*) FROM items;")" -ge 5 ]'
+check "T2 init-db command registered" bash -c 'flask --app wsgi --help | grep -q init-db'
+# Task 3
+check "T3 PUT route implemented" bash -c 'flask --app wsgi routes | grep -q "api.update_item.*PUT"'
+check "T3 no 501 stubs left" bash -c '! grep -q "Not Implemented" app/routes.py'
+# Task 4
+check "T4 report extends base" grep -q 'extends "base.html"' app/templates/report.html
+check "T4 low-stock marker rendered" bash -c 'curl -s http://127.0.0.1:8080/report | grep -q "class=\"low-stock\""'
+# Task 5
+check "T5 pytest suite passes" pytest -q
+check "T5 at least 11 tests" bash -c '[ "$(grep -c "^def test_" tests/test_api.py)" -ge 11 ]'
+check "T5 no empty TODO tests" bash -c '! grep -q "^    pass$" tests/test_api.py'
+# Task 6
+check "T6 gunicorn config valid" gunicorn --check-config -c gunicorn.conf.py wsgi:app
+check "T6 workers configurable" grep -q 'GUNICORN_WORKERS' gunicorn.conf.py
+# Task 7
+check "T7 image built" docker image inspect inventory-api:1.0.0
+check "T7 container healthy" bash -c '[ "$(docker inspect -f "{{.State.Health.Status}}" inventory)" = healthy ]'
+check "T7 runs as non-root" bash -c '[ "$(docker exec inventory id -u)" != 0 ]'
+check "T7 named volume mounted" bash -c 'docker inspect -f "{{range .Mounts}}{{.Name}}{{end}}" inventory | grep -q inventory-data'
+check "T7 API reachable on 8080" bash -c 'curl -sf http://127.0.0.1:8080/api/health | jq -e ".database==\"ok\""'
+check "T7 .dockerignore excludes venv" bash -c '! docker run --rm --entrypoint ls inventory-api:1.0.0 -A /app | grep -q .venv'
+# Task 8
+check "T8 git tag v1.0.0" bash -c 'git tag | grep -qx v1.0.0'
+check "T8 image tagged latest" docker image inspect inventory-api:latest
+check "T8 no stray containers" bash -c '[ -z "$(docker ps -aq --filter name=inventory-broken --filter name=inventory-srv --filter name=inventory-blue)" ]'
+echo "----------------------------------"
+echo "Passed: $PASS  Failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/inventory-api/validate.sh
+~/inventory-api/validate.sh
+Expected output:
+[PASS] T1 venv has Flask 3.0.3
+[PASS] T1 requirements pinned
+...
+[PASS] T8 no stray containers
+----------------------------------
+Passed: 24  Failed: 0
+
+Cleanup
+Remove the runtime artifacts. Keep the source code if you want to use it for the Challenge Extension.
+cd ~/inventory-api
+docker rm -f inventory inventory-blue inventory-srv inventory-broken 2>/dev/null
+docker rmi inventory-api:1.0.0 inventory-api:latest inventory-api:broken 2>/dev/null
+docker volume rm inventory-data
+docker image prune -f
+pkill -f "flask --app wsgi run" 2>/dev/null
+[ -f gunicorn.pid ] && kill "$(cat gunicorn.pid)" 2>/dev/null
+sudo rm -rf /srv/inventory-data
+deactivate 2>/dev/null
+To remove the whole project as well:
+rm -rf ~/inventory-api
+Verify:
+docker ps -a --filter name=inventory -q | wc -l
+docker volume ls -q | grep -c inventory-data
+0
+0
+
+Summary and Key Takeaways
+• Reproducibility starts with isolation and pinning. A per-project venv plus exact == versions in requirements.txt make the laptop, CI and container run the same code. Splitting runtime and development requirements keeps pytest out of the production image.
+• The application factory pattern (create_app) lets the same code base produce differently configured apps: development, an in-memory test app, or a container app. Keeping db in extensions.py and importing blueprints inside the factory avoids circular imports.
+• Flask-SQLAlchemy 3.x with SQLAlchemy 2.0 style (db.select, db.session.execute(...).scalars(), db.get_or_404) is the current idiom. Custom flask CLI commands such as init-db and seed-db should be idempotent so that automation can run them safely.
+• Good REST APIs are precise. Use the correct verbs, 201 with Location for creation, 204 for deletion, 409 for conflicts, 422 for validation failures and 400 for malformed input. Errors must always come back as JSON, never as HTML.
+• Jinja2 autoescaping turns user input such as <script> into harmless text. Template inheritance keeps the layout in one place.
+• Tests must be able to fail. Fixtures give each test a fresh in-memory database. Deliberately breaking the code proved that the assertions are real. Coverage reports show what is still untested.
+• Development servers are not production servers. Gunicorn provides multiple workers, graceful reloads and access logs. Configuration through environment variables (12-factor style) lets one artifact run everywhere.
+• Container images should be small, non-root and observable. .dockerignore keeps the build context clean. A fixed UID makes volume permissions predictable. exec in the entrypoint makes Gunicorn PID 1. A HEALTHCHECK lets the platform detect failures. Named volumes keep data independent of the container lifecycle.
+• Most deployment failures show up as clear symptoms. Port conflicts (ss -ltnp), permission errors on bind mounts (ls -ln against id -u) and failing health checks (docker inspect .State.Health) can all be diagnosed from the terminal in minutes, once you know where to look.
+
+ 
