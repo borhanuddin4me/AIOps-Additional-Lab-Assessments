@@ -1,0 +1,1147 @@
+Ansible II: Roles, Vault, Dynamic Inventory, Molecule Testing and Event-Driven Remediation on Containerized Hosts
+Overview
+Scenario. You are on the platform team of a company that is introducing AIOps practices. The ops team runs a small fleet of Ubuntu hosts: two web nodes behind a load balancer and one database node. The fleet is currently configured by hand and by a "legacy" playbook that nobody trusts. Your job is to turn this into a professional automation pipeline with these properties:
+1. The fleet is discovered automatically through a dynamic inventory. No hand-maintained host lists.
+2. Configuration lives in a reusable, tested role.
+3. Secrets live in Ansible Vault and never appear in plain text in git.
+4. Code quality is enforced with ansible-lint.
+5. The role is tested in throwaway containers with Molecule.
+6. When monitoring raises an alert, Event-Driven Ansible (ansible-rulebook) receives it from Prometheus Alertmanager and remediates the failing host automatically.
+There is no cloud account and no real fleet, so the managed hosts are Docker containers that run OpenSSH. Ansible connects to them over SSH exactly as it would connect to virtual machines.
+What you will build:
+                   +-------------------------- Ubuntu 22.04 lab server --------------------------+
+                   |                                                                              |
+  probe.sh --curl--+--> web1:8081  web2:8082        (containers: sshd + nginx, SSH on 2221-2223)  |
+     |             |        ^          ^      db1                                                 |
+     | POST alert  |        |  SSH     |       ^                                                  |
+     v             |   ansible-playbook / role "webapp"  <--- dynamic inventory (docker labels)  |
+  Alertmanager ----+--webhook--> ansible-rulebook :5000 --run_playbook--> remediate.yml           |
+  (container :9093)|                                                                              |
+                   |   molecule (docker driver) --> ephemeral test container "instance"           |
+                   +------------------------------------------------------------------------------+
+Estimated time: 2.5 to 3 hours. The Molecule image build and the first apt runs account for about 15 minutes of waiting.
+Learning Objectives
+By the end of this lab you will be able to:
+• Build SSH-reachable containerized managed nodes and connect to them with key-based authentication and privilege escalation.
+• Configure the community.docker.docker_containers inventory plugin with label-based keyed_groups and filters.
+• Scaffold a role with ansible-galaxy, and structure it with defaults, templates, handlers, meta and argument assertions.
+• Protect secrets with ansible-vault using whole-file encryption and encrypt_string, and use the vars/vault indirection pattern.
+• Diagnose and fix code-quality problems with ansible-lint using the production profile.
+• Write a Molecule scenario using the Docker driver that covers converge, idempotence and verify.
+• Wire Prometheus Alertmanager to ansible-rulebook and run a remediation playbook automatically from an alert event.
+Prerequisites
+• Comfortable with the Linux shell, SSH keys, sudo and editing files.
+• Ansible fundamentals: inventories, ad-hoc commands, playbooks, modules, variables, handlers. This corresponds to "Ansible I".
+• Basic Docker usage: images, containers, ports and docker compose.
+• An SSH session to the lab server as a non-root user with passwordless sudo.
+Lab Environment Setup
+Step 1: Install system packages, Java 17 (needed by ansible-rulebook) and Docker Engine
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg git jq openssl \
+  python3-venv python3-pip python3-dev build-essential openjdk-17-jdk-headless
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Log out of your SSH session and log back in so that the docker group membership applies. Then confirm Docker works:
+docker run --rm hello-world | grep -m1 Hello
+docker compose version
+java -version 2>&1 | head -1
+Hello from Docker!
+Docker Compose version v2.x.x
+openjdk version "17.0.x" ...
+Step 2: Create the project directory and a Python virtual environment with pinned tooling
+mkdir -p ~/aiops-ansible2 && cd ~/aiops-ansible2
+python3 -m venv ~/venvs/ansible2
+source ~/venvs/ansible2/bin/activate
+pip install --upgrade pip wheel
+pip install \
+  "ansible-core>=2.16,<2.17" \
+  "ansible-lint>=24.2,<25" \
+  "molecule>=24.2,<25" \
+  "molecule-plugins[docker]>=23.5,<24" \
+  "ansible-rulebook>=1.1,<1.2" \
+  "docker>=7.0,<8" \
+  "requests>=2.31" \
+  "aiohttp>=3.9"
+Make the virtual environment and JAVA_HOME persistent for new shells:
+cat <<'EOF' >> ~/.bashrc
+# --- AIOps Ansible II lab ---
+export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+source ~/venvs/ansible2/bin/activate
+EOF
+source ~/.bashrc
+Step 3: Verify the toolchain
+ansible --version | head -1
+ansible-lint --version | head -1
+molecule --version | head -3
+ansible-rulebook --version
+ansible [core 2.16.x]
+ansible-lint 24.x.x using ansible-core:2.16.x ...
+molecule 24.x.x using python 3.10
+    ansible:2.16.x
+    docker:23.x.x from molecule_plugins ...
+1.1.x
+  Executable location = /home/<user>/venvs/ansible2/bin/ansible-rulebook
+  Drools_jpy version = 0.3.x
+  Java home = /usr/lib/jvm/java-17-openjdk-amd64
+  ...
+If ansible-rulebook --version complains about JAVA_HOME, run echo $JAVA_HOME and re-source ~/.bashrc.
+
+Task 1: Build Containerized Managed Hosts Reachable over SSH
+Your "fleet" consists of three Ubuntu 22.04 containers that run sshd. Each container has an ansible user with key-only login and passwordless sudo. Docker labels describe each host's role and environment, and the dynamic inventory will read these labels in Task 2.
+Step 1.1: Generate a dedicated SSH key pair
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+ssh-keygen -t ed25519 -N "" -C "aiops-lab" -f ~/.ssh/aiops_lab
+mkdir -p ~/aiops-ansible2/hosts
+cp ~/.ssh/aiops_lab.pub ~/aiops-ansible2/hosts/authorized_keys
+Step 1.2: Write the managed-node image
+cd ~/aiops-ansible2
+cat <<'EOF' > hosts/Dockerfile
+FROM ubuntu:22.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends openssh-server python3 sudo ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /run/sshd \
+ && ssh-keygen -A
+RUN useradd -m -s /bin/bash ansible \
+ && echo 'ansible ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/ansible \
+ && chmod 0440 /etc/sudoers.d/ansible \
+ && mkdir -p /home/ansible/.ssh
+COPY authorized_keys /home/ansible/.ssh/authorized_keys
+RUN chown -R ansible:ansible /home/ansible/.ssh \
+ && chmod 700 /home/ansible/.ssh \
+ && chmod 600 /home/ansible/.ssh/authorized_keys \
+ && sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config \
+ && sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config
+EXPOSE 22 8080
+CMD ["/usr/sbin/sshd", "-D", "-e"]
+EOF
+Step 1.3: Write the compose file with inventory labels
+SSH and HTTP ports are published only on 127.0.0.1, so nothing is exposed outside the lab server.
+cat <<'EOF' > hosts/compose.yml
+name: aiops-fleet
+x-node: &node
+  build: .
+  image: aiops/managed-node:22.04
+  restart: unless-stopped
+services:
+  web1:
+    <<: *node
+    container_name: web1
+    hostname: web1
+    ports:
+      - "127.0.0.1:2221:22"
+      - "127.0.0.1:8081:8080"
+    labels:
+      com.aiops.lab: "ansible2"
+      com.aiops.role: "web"
+      com.aiops.env: "prod"
+web2:
+    <<: *node
+    container_name: web2
+    hostname: web2
+    ports:
+      - "127.0.0.1:2222:22"
+      - "127.0.0.1:8082:8080"
+    labels:
+      com.aiops.lab: "ansible2"
+      com.aiops.role: "web"
+      com.aiops.env: "prod"
+db1:
+    <<: *node
+    container_name: db1
+    hostname: db1
+    ports:
+      - "127.0.0.1:2223:22"
+    labels:
+      com.aiops.lab: "ansible2"
+      com.aiops.role: "db"
+      com.aiops.env: "prod"
+EOF
+Step 1.4: Build and start the fleet
+cd ~/aiops-ansible2/hosts
+docker compose up -d --build
+docker compose ps --format 'table {{.Name}}\t{{.Status}}\t{{.Ports}}'
+NAME   STATUS         PORTS
+db1    Up X seconds   127.0.0.1:2223->22/tcp, 8080/tcp
+web1   Up X seconds   127.0.0.1:2221->22/tcp, 127.0.0.1:8081->8080/tcp
+web2   Up X seconds   127.0.0.1:2222->22/tcp, 127.0.0.1:8082->8080/tcp
+Step 1.5: Test SSH manually
+ssh -i ~/.ssh/aiops_lab -p 2221 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+  ansible@127.0.0.1 'hostname; sudo -n true && echo sudo-ok; python3 --version'
+Warning: Permanently added '[127.0.0.1]:2221' (ED25519) to the list of known hosts.
+web1
+sudo-ok
+Python 3.10.12
+Verification
+for p in 2221 2222 2223; do
+  ssh -i ~/.ssh/aiops_lab -p $p -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o LogLevel=ERROR ansible@127.0.0.1 'echo "$(hostname) reachable"'
+done
+docker inspect web1 --format '{{json .Config.Labels}}' | jq 'with_entries(select(.key|startswith("com.aiops")))'
+web1 reachable
+web2 reachable
+db1 reachable
+{
+  "com.aiops.env": "prod",
+  "com.aiops.lab": "ansible2",
+  "com.aiops.role": "web"
+}
+
+Task 2: Project Layout, Collections and Dynamic Inventory
+In this task you replace static host lists with an inventory that Ansible builds from the Docker API at runtime.
+Step 2.1: Initialise git and create the project skeleton
+cd ~/aiops-ansible2
+git init -q
+git config user.email "student@aiops.lab"
+git config user.name "AIOps Student"
+mkdir -p inventory/group_vars/all playbooks roles rulebooks eda
+cat <<'EOF' > .gitignore
+*.retry
+.cache/
+eda.log
+__pycache__/
+EOF
+Step 2.2: Pin collection dependencies and install them
+cat <<'EOF' > requirements.yml
+---
+collections:
+  - name: community.docker
+    version: ">=3.10.0,<4.0.0"
+  - name: ansible.eda
+    version: ">=1.4.7,<2.0.0"
+EOF
+ansible-galaxy collection install -r requirements.yml
+ansible-galaxy collection list | grep -E 'community.docker|ansible.eda'
+ansible.eda      1.4.x
+community.docker 3.x.x
+The collections install to ~/.ansible/collections, the default path. This matters later, because ansible-rulebook runs playbooks from a temporary directory and must still find them.
+Step 2.3: Write ansible.cfg
+cat <<'EOF' > ansible.cfg
+[defaults]
+inventory = inventory
+roles_path = roles
+vault_password_file = ~/.ansible/vault_pass_aiops
+forks = 10
+retry_files_enabled = False
+[inventory]
+enable_plugins = community.docker.docker_containers, auto, yaml, ini
+[ssh_connection]
+pipelining = True
+EOF
+Step 2.4: Write the dynamic inventory configuration (student exercise)
+The plugin configuration file must end in docker.yml or docker.yaml.
+Specification:
+• Use the plugin community.docker.docker_containers on the local Docker socket.
+• Use connection_type: ssh. Ansible then connects through the published port that maps to container port 22.
+• Enable verbose_output so that docker_config.Labels is available as a host variable.
+• Create groups role_<value> from label com.aiops.role and env_<value> from label com.aiops.env.
+• Include only containers whose label com.aiops.lab equals ansible2, and exclude everything else. This filter keeps Molecule and Alertmanager containers out of the fleet.
+Starter:
+cat <<'EOF' > inventory/aiops.docker.yml
+---
+plugin: community.docker.docker_containers
+docker_host: unix:///var/run/docker.sock
+connection_type: ssh
+verbose_output: true
+strict: false
+keyed_groups:
+  # TODO: group by label com.aiops.role with prefix "role"
+  # TODO: group by label com.aiops.env with prefix "env"
+filters:
+  # TODO: include containers whose com.aiops.lab label is "ansible2"
+  # TODO: exclude everything else
+EOF
+Reference solution. Compare it with your version, then write it to the file:
+cat <<'EOF' > inventory/aiops.docker.yml
+---
+plugin: community.docker.docker_containers
+docker_host: unix:///var/run/docker.sock
+connection_type: ssh
+verbose_output: true
+strict: false
+keyed_groups:
+  - prefix: role
+    key: docker_config.Labels['com.aiops.role']
+  - prefix: env
+    key: docker_config.Labels['com.aiops.env']
+filters:
+  - include: >-
+      docker_config.Labels['com.aiops.lab'] | default('') == 'ansible2'
+  - exclude: true
+EOF
+Step 2.5: Add connection variables for all hosts
+These variables sit next to the inventory, so they load no matter which tool reads the inventory (ansible, molecule or ansible-rulebook).
+cat <<'EOF' > inventory/group_vars/all/connection.yml
+---
+ansible_user: ansible
+ansible_ssh_private_key_file: ~/.ssh/aiops_lab
+ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+ansible_python_interpreter: /usr/bin/python3
+EOF
+Step 2.6: Explore the inventory
+ansible-inventory --graph
+ansible-inventory --host web1 | jq '{ansible_ssh_host, ansible_ssh_port, ansible_user, docker_name}'
+@all:
+  |--@ungrouped:
+  |--@role_web:
+  |  |--web1
+  |  |--web2
+  |--@env_prod:
+  |  |--db1
+  |  |--web1
+  |  |--web2
+  |--@role_db:
+  |  |--db1
+{
+  "ansible_ssh_host": "127.0.0.1",
+  "ansible_ssh_port": 2221,
+  "ansible_user": "ansible",
+  "docker_name": "web1"
+}
+The order of the groups can differ on your system. What matters is the membership.
+Step 2.7: Troubleshooting exercise
+Start an unrelated container and confirm that the filter keeps it out:
+docker run -d --name intruder ubuntu:22.04 sleep 600
+ansible-inventory --graph | grep -c intruder || true
+docker rm -f intruder
+0
+Verification
+ansible all -m ping -o
+ansible role_web -b -m command -a 'id -un' -o
+web1 | SUCCESS => {"changed": false,"ping": "pong"}
+web2 | SUCCESS => {"changed": false,"ping": "pong"}
+db1 | SUCCESS => {"changed": false,"ping": "pong"}
+web1 | CHANGED | rc=0 | (stdout) root
+web2 | CHANGED | rc=0 | (stdout) root
+Commit your progress:
+git add -A && git commit -qm "Fleet, dynamic inventory" && git log --oneline | head -1
+
+Task 3: Build the webapp Role
+The web nodes need nginx serving two endpoints on port 8080:
+• /health returns public JSON.
+• /api/info is protected by an X-Api-Token header. The token is a secret.
+Step 3.1: Scaffold the role with ansible-galaxy
+cd ~/aiops-ansible2
+ansible-galaxy role init webapp --init-path roles
+rm -rf roles/webapp/tests roles/webapp/vars roles/webapp/files
+find roles/webapp -type f | sort
+- Role webapp was created successfully
+roles/webapp/README.md
+roles/webapp/defaults/main.yml
+roles/webapp/handlers/main.yml
+roles/webapp/meta/main.yml
+roles/webapp/tasks/main.yml
+The galaxy skeleton also contains templates/, which is empty for now.
+Step 3.2: Role metadata and defaults
+All variables are prefixed with the role name, which is the convention that ansible-lint enforces.
+cat <<'EOF' > roles/webapp/meta/main.yml
+---
+galaxy_info:
+  namespace: aiops
+  role_name: webapp
+  author: AIOps Platform Team
+  description: Deploys the nginx-based AIOps demo web application with a token-protected API.
+  license: MIT
+  min_ansible_version: "2.16"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - jammy
+  galaxy_tags:
+    - nginx
+    - aiops
+dependencies: []
+EOF
+cat <<'EOF' > roles/webapp/defaults/main.yml
+---
+webapp_packages:
+  - nginx
+webapp_port: 8080
+webapp_version: "1.0.0"
+webapp_conf_path: /etc/nginx/sites-available/webapp.conf
+# Placeholder only. Real value must come from Vault (see group_vars).
+webapp_api_token: "change-me-in-vault"
+# Molecule sets this to true; production runs must supply a real token.
+webapp_allow_placeholder_token: false
+EOF
+Step 3.3: Handlers
+cat <<'EOF' > roles/webapp/handlers/main.yml
+---
+- name: Reload nginx
+  ansible.builtin.service:
+    name: nginx
+    state: reloaded
+EOF
+Step 3.4: Tasks
+cat <<'EOF' > roles/webapp/tasks/main.yml
+---
+- name: Refuse to deploy with the placeholder API token
+  ansible.builtin.assert:
+    that:
+      - webapp_allow_placeholder_token or webapp_api_token != 'change-me-in-vault'
+      - webapp_api_token | length >= 16
+    fail_msg: "webapp_api_token is missing or too short. Provide it via Ansible Vault."
+    quiet: true
+  no_log: true
+- name: Install web packages
+  ansible.builtin.apt:
+    name: "{{ webapp_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+- name: Deploy nginx site configuration
+  ansible.builtin.template:
+    src: webapp.conf.j2
+    dest: "{{ webapp_conf_path }}"
+    owner: root
+    group: root
+    mode: "0640"
+  no_log: true
+  notify: Reload nginx
+- name: Enable webapp site
+  ansible.builtin.file:
+    src: "{{ webapp_conf_path }}"
+    dest: /etc/nginx/sites-enabled/webapp.conf
+    state: link
+  notify: Reload nginx
+- name: Disable default nginx site
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  notify: Reload nginx
+- name: Validate nginx configuration
+  ansible.builtin.command: nginx -t
+  changed_when: false
+- name: Ensure nginx is running
+  ansible.builtin.service:
+    name: nginx
+    state: started
+EOF
+Why service and not systemd? The containers have no systemd. PID 1 is sshd. The generic service module detects this and falls back to the SysV init script /etc/init.d/nginx, which works in containers and on VMs alike.
+Step 3.5: Template (student exercise)
+Specification for location /api/info:
+• If the request header X-Api-Token does not equal webapp_api_token, return HTTP 401 with body {"error":"unauthorized"}.
+• Otherwise return HTTP 200 with JSON containing host (the inventory hostname), version and env. Set env to the variable webapp_env, defaulting to "lab".
+• Both responses use application/json.
+Hint: nginx exposes request headers as $http_<name_lowercase_with_underscores>.
+Starter:
+cat <<'EOF' > roles/webapp/templates/webapp.conf.j2
+# {{ ansible_managed }}
+server {
+    listen {{ webapp_port }} default_server;
+    server_name _;
+location = /health {
+        default_type application/json;
+        return 200 '{"status":"ok","host":"{{ inventory_hostname }}","version":"{{ webapp_version }}"}';
+    }
+location = /api/info {
+        default_type application/json;
+        # TODO: return 401 {"error":"unauthorized"} unless $http_x_api_token matches webapp_api_token
+        # TODO: return 200 with host, version and env (webapp_env, default "lab")
+    }
+}
+EOF
+Reference solution:
+cat <<'EOF' > roles/webapp/templates/webapp.conf.j2
+# {{ ansible_managed }}
+server {
+    listen {{ webapp_port }} default_server;
+    server_name _;
+location = /health {
+        default_type application/json;
+        return 200 '{"status":"ok","host":"{{ inventory_hostname }}","version":"{{ webapp_version }}"}';
+    }
+location = /api/info {
+        default_type application/json;
+        if ($http_x_api_token != "{{ webapp_api_token }}") {
+            return 401 '{"error":"unauthorized"}';
+        }
+        return 200 '{"host":"{{ inventory_hostname }}","version":"{{ webapp_version }}","env":"{{ webapp_env | default("lab") }}"}';
+    }
+}
+EOF
+Step 3.6: Write the README
+cat <<'EOF' > roles/webapp/README.md
+# aiops.webapp
+Deploys nginx serving `/health` (public) and `/api/info` (requires `X-Api-Token`) on `webapp_port`.
+| Variable | Default | Notes |
+|---|---|---|
+| webapp_port | 8080 | Listen port |
+| webapp_version | 1.0.0 | Reported in JSON |
+| webapp_api_token | placeholder | MUST come from Vault |
+| webapp_allow_placeholder_token | false | true only in tests |
+EOF
+Verification
+ansible-galaxy role list -p roles 2>/dev/null | grep webapp
+ansible-playbook --syntax-check /dev/stdin <<'EOF'
+- name: Syntax probe
+  hosts: role_web
+  roles:
+    - webapp
+EOF
+grep -c 'http_x_api_token' roles/webapp/templates/webapp.conf.j2
+- webapp, (unknown version)
+playbook: /dev/stdin
+1
+
+Task 4: Secrets with Ansible Vault and the Site Playbook
+Step 4.1: Create a vault password file outside the repository
+mkdir -p ~/.ansible && chmod 700 ~/.ansible
+openssl rand -base64 32 > ~/.ansible/vault_pass_aiops
+chmod 600 ~/.ansible/vault_pass_aiops
+ls -l ~/.ansible/vault_pass_aiops
+-rw------- 1 <user> <user> 45 ... /home/<user>/.ansible/vault_pass_aiops
+Step 4.2: Apply the vars/vault indirection pattern for the web group
+In this pattern, vars.yml stays readable and greppable and points at vault_* variables. The secret values live only in the encrypted vault.yml.
+mkdir -p inventory/group_vars/role_web
+cat <<'EOF' > inventory/group_vars/role_web/vars.yml
+---
+webapp_version: "1.4.2"
+webapp_env: "prod"
+webapp_api_token: "{{ vault_webapp_api_token }}"
+EOF
+TOKEN=$(openssl rand -hex 16)
+cat <<EOF > inventory/group_vars/role_web/vault.yml
+---
+vault_webapp_api_token: "${TOKEN}"
+EOF
+unset TOKEN
+ansible-vault encrypt inventory/group_vars/role_web/vault.yml
+head -1 inventory/group_vars/role_web/vault.yml
+Encryption successful
+$ANSIBLE_VAULT;1.1;AES256
+Step 4.3: Encrypt a single value inline for the db group
+mkdir -p inventory/group_vars/role_db
+echo "---" > inventory/group_vars/role_db/vars.yml
+echo "db_admin_user: dbadmin" >> inventory/group_vars/role_db/vars.yml
+ansible-vault encrypt_string 'S3cr3t-Db-Pass-2024' --name 'db_admin_password' \
+  >> inventory/group_vars/role_db/vars.yml
+cat inventory/group_vars/role_db/vars.yml | head -5
+Encryption successful
+---
+db_admin_user: dbadmin
+db_admin_password: !vault |
+          $ANSIBLE_VAULT;1.1;AES256
+          3836...
+Step 4.4: Write the site playbook
+cat <<'EOF' > playbooks/site.yml
+---
+- name: Baseline for all managed hosts
+  hosts: all
+  become: true
+  tasks:
+    - name: Deploy message of the day
+      ansible.builtin.copy:
+        content: "Managed by Ansible - AIOps platform team. Manual changes will be overwritten.\n"
+        dest: /etc/motd
+        owner: root
+        group: root
+        mode: "0644"
+- name: Deploy the web application
+  hosts: role_web
+  become: true
+  roles:
+    - role: webapp
+EOF
+Step 4.5: Run the playbook, then run it again to prove idempotence
+ansible-playbook playbooks/site.yml
+Key lines of the expected output:
+TASK [webapp : Install web packages] *******************************************
+changed: [web1]
+changed: [web2]
+...
+RUNNING HANDLER [webapp : Reload nginx] ****************************************
+changed: [web1]
+changed: [web2]
+PLAY RECAP *********************************************************************
+db1   : ok=2  changed=1  unreachable=0 failed=0 ...
+web1  : ok=10 changed=6  unreachable=0 failed=0 ...
+web2  : ok=10 changed=6  unreachable=0 failed=0 ...
+ansible-playbook playbooks/site.yml | tail -5
+PLAY RECAP *********************************************************************
+db1   : ok=2  changed=0  unreachable=0 failed=0 ...
+web1  : ok=9  changed=0  unreachable=0 failed=0 ...
+web2  : ok=9  changed=0  unreachable=0 failed=0 ...
+Step 4.6: Troubleshooting exercise for Vault
+Simulate a teammate who does not have the vault password:
+ANSIBLE_VAULT_PASSWORD_FILE= ansible-playbook playbooks/site.yml --limit web1 \
+  -e ansible_config_dummy=1 2>&1 | grep -m1 -i vault || true
+ansible-playbook playbooks/site.yml --limit web1 --vault-password-file /dev/null 2>&1 | grep -m1 -i "decrypt" || true
+ERROR! Decryption failed (no vault secrets were found that could decrypt) on .../role_web/vault.yml
+Now look at what the assertion protects against. Override the token with a weak value and watch the role refuse it:
+ansible-playbook playbooks/site.yml --limit web1 -e webapp_api_token=short 2>&1 | grep -E "FAILED|censored" | head -2
+fatal: [web1]: FAILED! => {"censored": "the output has been hidden due to the fact that 'no_log: true' was specified for this result"}
+Verification
+TOKEN=$(ansible-vault view inventory/group_vars/role_web/vault.yml | awk -F'"' '/vault_webapp_api_token/{print $2}')
+curl -s http://127.0.0.1:8081/health; echo
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8082/api/info
+curl -s -H "X-Api-Token: ${TOKEN}" http://127.0.0.1:8082/api/info; echo
+ansible db1 -m debug -a 'var=db_admin_password'
+ansible web1 -b -m stat -a 'path=/etc/nginx/sites-available/webapp.conf' | grep -E '"mode"'
+git add -A && git commit -qm "webapp role, vault, site playbook"
+git show HEAD:inventory/group_vars/role_web/vault.yml | head -1
+{"status":"ok","host":"web1","version":"1.4.2"}
+401
+{"host":"web2","version":"1.4.2","env":"prod"}
+db1 | SUCCESS => {
+    "db_admin_password": "S3cr3t-Db-Pass-2024"
+}
+        "mode": "0640",
+$ANSIBLE_VAULT;1.1;AES256
+The last line proves that git only contains ciphertext.
+
+Task 5: Code Quality with ansible-lint
+A colleague left a "legacy" maintenance playbook. Before it can be merged, it has to pass the production profile.
+Step 5.1: Configure ansible-lint
+cat <<'EOF' > .ansible-lint
+---
+profile: production
+exclude_paths:
+  - .cache/
+  - inventory/group_vars/role_web/vault.yml
+  - rulebooks/
+  - eda/
+EOF
+Step 5.2: Add the legacy playbook as found
+cat <<'EOF' > playbooks/legacy.yml
+- hosts: role_web
+  become: yes
+  tasks:
+    - shell: echo "maintenance window" > /tmp/maint.txt
+    - copy:
+        content: "AIOps managed\n"
+        dest: /etc/issue.net
+    - apt: name=curl state=latest
+    - command: service nginx reload
+EOF
+ansible-lint playbooks/legacy.yml
+Expected key lines. Exact counts and wording can vary slightly by version:
+name[play]: All plays should be named.
+yaml[truthy]: Truthy value should be one of [false, true]
+name[missing]: All tasks should be named.
+fqcn[action-core]: Use FQCN for builtin module actions (shell).
+no-changed-when: Commands should not change things if nothing needs doing.
+risky-file-permissions: File permissions unset or incorrect.
+package-latest: Package installs should not use latest.
+command-instead-of-module: service used in place of service module
+yaml[document-start]: Missing document start "---"
+...
+Failed: N failure(s), 0 warning(s) on 1 files.
+Step 5.3: Fix the playbook (student exercise)
+Specification. Keep the intent of every task: write the maintenance marker, set /etc/issue.net, make sure curl is installed, and reload nginx. Then satisfy these rules:
+• Add a document start marker and name every play and task.
+• Use FQCN modules and true instead of yes.
+• Replace shell with a module that writes the file idempotently.
+• Set explicit file modes.
+• Use state: present and the service module in place of the commands.
+Write your version first, then compare it with the reference solution:
+cat <<'EOF' > playbooks/legacy.yml
+---
+- name: Maintenance window preparation for web nodes
+  hosts: role_web
+  become: true
+  tasks:
+    - name: Write maintenance marker
+      ansible.builtin.copy:
+        content: "maintenance window\n"
+        dest: /tmp/maint.txt
+        owner: root
+        group: root
+        mode: "0644"
+- name: Set SSH pre-login banner
+      ansible.builtin.copy:
+        content: "AIOps managed\n"
+        dest: /etc/issue.net
+        owner: root
+        group: root
+        mode: "0644"
+- name: Ensure curl is installed
+      ansible.builtin.apt:
+        name: curl
+        state: present
+- name: Reload nginx
+      ansible.builtin.service:
+        name: nginx
+        state: reloaded
+EOF
+Step 5.4: Lint the whole project
+ansible-lint playbooks/ roles/
+Passed: 0 failure(s), 0 warning(s) on N files. Last profile that met the validation criteria was 'production'.
+If your own changes trigger new findings, read the rule ID and run ansible-lint -L | grep <rule> or look at the rule's documentation URL printed in the output, then fix the finding. Use # noqa only with a written justification.
+Verification
+ansible-lint playbooks/ roles/ >/dev/null 2>&1 && echo "LINT OK"
+ansible-playbook playbooks/legacy.yml | tail -4
+git add -A && git commit -qm "Lint config, fixed legacy playbook"
+LINT OK
+PLAY RECAP *********************************************************************
+web1 : ok=5 changed=2 unreachable=0 failed=0 ...
+web2 : ok=5 changed=2 unreachable=0 failed=0 ...
+The reload task reports a change on every run. That is expected behaviour for state: reloaded.
+
+Task 6: Test the Role with Molecule (Docker Driver)
+Molecule creates a throwaway container, converges the role, checks idempotence, verifies behaviour and destroys the container. It does not touch the real fleet.
+Step 6.1: Create the scenario
+mkdir -p ~/aiops-ansible2/roles/webapp/molecule/default
+cd ~/aiops-ansible2/roles/webapp
+cat <<'EOF' > molecule/default/molecule.yml
+---
+driver:
+  name: docker
+platforms:
+  - name: instance
+    image: ubuntu:22.04
+    pre_build_image: false
+    command: sleep infinity
+provisioner:
+  name: ansible
+  inventory:
+    host_vars:
+      instance:
+        ansible_python_interpreter: /usr/bin/python3
+verifier:
+  name: ansible
+scenario:
+  test_sequence:
+    - destroy
+    - syntax
+    - create
+    - converge
+    - idempotence
+    - verify
+    - destroy
+EOF
+cat <<'EOF' > molecule/default/converge.yml
+---
+- name: Converge
+  hosts: all
+  become: true
+  vars:
+    webapp_allow_placeholder_token: true
+    webapp_version: "9.9.9-test"
+  tasks:
+    - name: Apply the role under test
+      ansible.builtin.include_role:
+        name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') | basename }}"
+EOF
+With pre_build_image: false, Molecule builds a small image from ubuntu:22.04 with Python and sudo added. The first build takes a few minutes.
+Step 6.2: Write the verifier (student exercise)
+Specification. Inside the test instance, the verify playbook must check that:
+1. GET http://127.0.0.1:8080/health returns 200 with json.status == "ok" and json.version == "9.9.9-test".
+2. GET /api/info without a header returns 401.
+3. GET /api/info with header X-Api-Token: change-me-in-vault returns 200 with json.host == "instance".
+4. /etc/nginx/sites-available/webapp.conf has mode 0640.
+Starter:
+cat <<'EOF' > molecule/default/verify.yml
+---
+- name: Verify
+  hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Query health endpoint
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/health
+        return_content: true
+      register: health
+# TODO: assert health.json.status and health.json.version
+# TODO: uri /api/info without header, expect status_code 401
+# TODO: uri /api/info with X-Api-Token header, assert json.host == "instance"
+# TODO: stat the config file and assert mode == "0640"
+EOF
+Reference solution:
+cat <<'EOF' > molecule/default/verify.yml
+---
+- name: Verify
+  hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Query health endpoint
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/health
+        return_content: true
+      register: health
+- name: Assert health payload
+      ansible.builtin.assert:
+        that:
+          - health.json.status == "ok"
+          - health.json.version == "9.9.9-test"
+- name: API rejects missing token
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/api/info
+        status_code: 401
+- name: API accepts valid token
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/api/info
+        headers:
+          X-Api-Token: change-me-in-vault
+        return_content: true
+      register: info
+- name: Assert API payload
+      ansible.builtin.assert:
+        that:
+          - info.json.host == "instance"
+- name: Stat site configuration
+      ansible.builtin.stat:
+        path: /etc/nginx/sites-available/webapp.conf
+      register: conf
+- name: Assert restrictive permissions on secret-bearing config
+      ansible.builtin.assert:
+        that:
+          - conf.stat.mode == "0640"
+EOF
+Step 6.3: Develop iteratively, then run the full test
+cd ~/aiops-ansible2/roles/webapp
+molecule create
+molecule converge
+molecule list
+  Instance Name   Driver Name   Provisioner Name   Scenario Name   Created   Converged
+ ─────────────────────────────────────────────────────────────────────────────────────
+  instance        docker        ansible            default         true      true
+
+Inspect the instance the way you would during debugging:
+molecule login --host instance <<'EOF'
+curl -s localhost:8080/health; echo
+exit
+EOF
+{"status":"ok","host":"instance","version":"9.9.9-test"}
+Run the complete sequence:
+molecule test 2>&1 | tee /tmp/molecule.out | grep -E "INFO.*(Running|Idempotence|Verifier)|PLAY RECAP|instance *:" 
+Key lines:
+INFO     Running default > converge
+instance : ok=9  changed=6 ...
+INFO     Running default > idempotence
+INFO     Idempotence completed successfully.
+INFO     Running default > verify
+instance : ok=7  changed=0 ...
+INFO     Verifier completed successfully.
+INFO     Running default > destroy
+Step 6.4: Troubleshooting exercise (break it on purpose)
+Introduce a non-idempotent task and watch Molecule catch it:
+cp tasks/main.yml /tmp/main.yml.bak
+cat <<'EOF' >> tasks/main.yml
+- name: Record deploy time (BAD - not idempotent)
+  ansible.builtin.shell: date > /etc/aiops-deployed
+EOF
+molecule converge >/dev/null 2>&1; molecule idempotence 2>&1 | grep -E "Idempotence test failed|changed:" | head -3
+cp /tmp/main.yml.bak tasks/main.yml
+molecule destroy >/dev/null
+CRITICAL Idempotence test failed because of the following tasks:
+*  => webapp : Record deploy time (BAD - not idempotent)
+Verification
+grep -q "Idempotence completed successfully" /tmp/molecule.out && echo "IDEMPOTENCE OK"
+grep -q "Verifier completed successfully" /tmp/molecule.out && echo "VERIFY OK"
+docker ps -a --filter name=instance --format '{{.Names}}' | wc -l
+cd ~/aiops-ansible2 && ansible-lint roles/ >/dev/null 2>&1 && echo "LINT OK"
+git add -A && git commit -qm "Molecule scenario for webapp"
+IDEMPOTENCE OK
+VERIFY OK
+0
+LINT OK
+
+Task 7: Event-Driven Remediation with Alertmanager and ansible-rulebook
+Here you close the AIOps loop: a probe detects that a web node is down, Alertmanager routes the alert to a webhook, and ansible-rulebook matches the alert and runs a remediation playbook against only the affected host.
+Step 7.1: Start Alertmanager
+cd ~/aiops-ansible2
+cat <<'EOF' > eda/alertmanager.yml
+route:
+  receiver: eda
+  group_by: ["alertname", "instance"]
+  group_wait: 5s
+  group_interval: 10s
+  repeat_interval: 1h
+receivers:
+  - name: eda
+    webhook_configs:
+      - url: http://host.docker.internal:5000/endpoint
+        send_resolved: true
+EOF
+cat <<'EOF' > eda/compose.yml
+name: aiops-eda
+services:
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: alertmanager
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+EOF
+docker compose -f eda/compose.yml up -d
+sleep 5
+curl -s http://127.0.0.1:9093/api/v2/status | jq -r '.cluster.status, .versionInfo.version'
+ready
+0.27.0
+Step 7.2: Write the remediation playbook
+cat <<'EOF' > playbooks/remediate.yml
+---
+- name: Remediate webapp outage
+  hosts: "{{ ansible_eda.event.alert.labels.instance | default('role_web') }}"
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Show triggering alert
+      ansible.builtin.debug:
+        msg: >-
+          Remediating {{ inventory_hostname }} for alert
+          {{ ansible_eda.event.alert.labels.alertname | default('manual-run') }}
+- name: Validate nginx configuration before restart
+      ansible.builtin.command: nginx -t
+      changed_when: false
+- name: Ensure nginx is started
+      ansible.builtin.service:
+        name: nginx
+        state: started
+- name: Wait until health endpoint answers
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/health
+        status_code: 200
+      register: health
+      retries: 5
+      delay: 2
+      until: health.status == 200
+- name: Record remediation in local audit file
+      ansible.builtin.lineinfile:
+        path: /var/log/aiops-remediation.log
+        line: "{{ now(utc=true).isoformat() }} nginx remediated by EDA"
+        create: true
+        owner: root
+        group: root
+        mode: "0644"
+EOF
+ansible-lint playbooks/remediate.yml && ansible-playbook playbooks/remediate.yml --limit web2 | tail -3
+Passed: 0 failure(s), 0 warning(s) on 1 files. ...
+PLAY RECAP *********************************************************************
+web2 : ok=5 changed=1 unreachable=0 failed=0 ...
+Step 7.3: Write the rulebook (student exercise)
+Specification:
+• Source: ansible.eda.alertmanager listening on 0.0.0.0:5000. Each alert in a webhook becomes one event under event.alert.
+• Rule 1: when alertname is WebappDown and the status is firing, run playbooks/remediate.yml.
+• Rule 2: when the status is resolved, print a debug message naming the instance.
+Starter:
+cat <<'EOF' > rulebooks/webapp-remediation.yml
+---
+- name: Webapp self-healing from Alertmanager
+  hosts: all
+  sources:
+    - ansible.eda.alertmanager:
+        host: 0.0.0.0
+        port: 5000
+        data_alerts_path: alerts
+        data_host_path: labels.instance
+  rules:
+    - name: Restart webapp when WebappDown fires
+      condition: # TODO
+      action:
+        run_playbook:
+          name: # TODO
+- name: Log resolved alerts
+      condition: # TODO
+      action:
+        debug:
+          msg: # TODO
+EOF
+Reference solution:
+cat <<'EOF' > rulebooks/webapp-remediation.yml
+---
+- name: Webapp self-healing from Alertmanager
+  hosts: all
+  sources:
+    - ansible.eda.alertmanager:
+        host: 0.0.0.0
+        port: 5000
+        data_alerts_path: alerts
+        data_host_path: labels.instance
+  rules:
+    - name: Restart webapp when WebappDown fires
+      condition: event.alert.labels.alertname == "WebappDown" and event.alert.status == "firing"
+      action:
+        run_playbook:
+          name: playbooks/remediate.yml
+- name: Log resolved alerts
+      condition: event.alert.status == "resolved"
+      action:
+        debug:
+          msg: "RESOLVED {{ event.alert.labels.alertname }} on {{ event.alert.labels.instance }}"
+EOF
+Step 7.4: Start ansible-rulebook in the background
+ANSIBLE_CONFIG is exported because ansible-rulebook runs the playbook through ansible-runner in a temporary directory. Without the variable, ansible.cfg and the vault password setting would not be found.
+cd ~/aiops-ansible2
+export ANSIBLE_CONFIG=$HOME/aiops-ansible2/ansible.cfg
+nohup ansible-rulebook --rulebook rulebooks/webapp-remediation.yml \
+  -i "$HOME/aiops-ansible2/inventory" --verbose > eda.log 2>&1 &
+echo $! > eda.pid
+sleep 15
+ss -ltnp | grep ':5000'
+tail -3 eda.log
+LISTEN 0  128  0.0.0.0:5000  0.0.0.0:*  users:(("ansible-rulebook",pid=NNNN,...))
+... Starting sources
+... Waiting for events
+Step 7.5: Write the health probe
+cat <<'EOF' > eda/probe.sh
+#!/usr/bin/env bash
+# Minimal synthetic monitor: checks each web node and raises WebappDown in Alertmanager.
+set -u
+AM="http://127.0.0.1:9093/api/v2/alerts"
+declare -A TARGETS=( [web1]=8081 [web2]=8082 )
+for host in "${!TARGETS[@]}"; do
+  port=${TARGETS[$host]}
+  if curl -fsS -m 3 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+    echo "$(date -u +%FT%TZ) ${host} OK"
+  else
+    echo "$(date -u +%FT%TZ) ${host} DOWN - raising WebappDown"
+    curl -fsS -X POST "$AM" -H 'Content-Type: application/json' -d "[{
+      \"labels\": {\"alertname\": \"WebappDown\", \"instance\": \"${host}\", \"severity\": \"critical\", \"service\": \"webapp\"},
+      \"annotations\": {\"summary\": \"Health check failed on ${host}:${port}\"},
+      \"generatorURL\": \"http://probe.local/${host}\"
+    }]"
+  fi
+done
+EOF
+chmod +x eda/probe.sh
+./eda/probe.sh
+2024-..Z web1 OK
+2024-..Z web2 OK
+The two lines can appear in either order.
+Step 7.6: Cause an incident and watch the self-healing
+docker exec web1 service nginx stop
+curl -s -o /dev/null -w 'web1 health HTTP %{http_code}\n' http://127.0.0.1:8081/health
+./eda/probe.sh
+curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname) \(.labels.instance) \(.status.state)"'
+ * Stopping nginx nginx                [ OK ]
+web1 health HTTP 000
+... web1 DOWN - raising WebappDown
+... web2 OK
+WebappDown web1 active
+Wait about 20 seconds (group_wait plus playbook runtime), then inspect the result:
+sleep 25
+grep -E "Remediating|PLAY RECAP|web1 *:" eda.log | tail -4
+curl -s http://127.0.0.1:8081/health; echo
+    "msg": "Remediating web1 for alert WebappDown"
+PLAY RECAP *********************************************************************
+web1                       : ok=5    changed=2    unreachable=0    failed=0 ...
+{"status":"ok","host":"web1","version":"1.4.2"}
+Only web1 appears in the recap, because the playbook targets the host taken from the alert label.
+Step 7.7: Resolve the alert
+Set endsAt to now. Alertmanager then sends a resolved notification:
+NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+curl -fsS -X POST http://127.0.0.1:9093/api/v2/alerts -H 'Content-Type: application/json' -d "[{
+  \"labels\": {\"alertname\": \"WebappDown\", \"instance\": \"web1\", \"severity\": \"critical\", \"service\": \"webapp\"},
+  \"endsAt\": \"${NOW}\"
+}]"
+sleep 20
+grep RESOLVED eda.log | tail -1
+RESOLVED WebappDown on web1
+Verification
+docker exec web1 cat /var/log/aiops-remediation.log
+curl -s http://127.0.0.1:8081/health | jq -r .status
+grep -c "PLAY RECAP" eda.log
+git add -A && git commit -qm "EDA rulebook, remediation, probe"
+2024-...T...+00:00 nginx remediated by EDA
+ok
+1
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your user is not yet in the docker group in this session	Log out and back in, or run newgrp docker. Check with id -nG.
+ansible-inventory --graph shows only @ungrouped or nothing	Inventory file name does not end with docker.yml, the collection is missing, or the filter expression is wrong	Rename to *.docker.yml, run ansible-galaxy collection list, then ansible-inventory --list -vvv to see plugin errors.
+Hosts appear but have no role_* group	verbose_output is false, so docker_config is undefined, and strict: false silently drops the group	Set verbose_output: true. Temporarily set strict: true to surface the error.
+UNREACHABLE ... Permission denied (publickey)	Wrong key or user, or authorized_keys permissions in the image	Check ansible_ssh_private_key_file, then rebuild with docker compose up -d --build. Test with manual ssh -v -p 2221.
+Host key verification failed after rebuilding containers	Old host keys cached	The lab uses UserKnownHostsFile=/dev/null. If you removed it, run ssh-keygen -R "[127.0.0.1]:2221".
+Decryption failed (no vault secrets were found)	vault_password_file not found, or the wrong ansible.cfg is used	Run ansible --version and check config file =. Check ls -l ~/.ansible/vault_pass_aiops. For EDA, export ANSIBLE_CONFIG.
+nginx: [emerg] unknown directive or the handler fails	Typo in the template (missing ; or a quote)	Run ansible web1 -b -m command -a 'nginx -t' and fix the template. The role's "Validate" task catches this before restart.
+ansible-lint reports syntax-check[specific] on vault files	The linter cannot decrypt the vault	Keep the vault file in exclude_paths, or make sure vault_password_file resolves.
+molecule test fails at create with Error while fetching server API version	Docker SDK missing in the venv, or no socket access	Run pip show docker in the venv and check docker ps works without sudo.
+Molecule converge fails with the role 'webapp' was not found	Molecule was not run from the role directory	cd roles/webapp before running molecule ....
+Molecule idempotence fails on apt	Cache refreshed again because cache_valid_time is missing	Keep cache_valid_time: 3600 on the apt task.
+ansible-rulebook exits with JVM or JAVA_HOME errors	Java 17 is missing or JAVA_HOME is unset	Run sudo apt-get install -y openjdk-17-jdk-headless and export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64.
+Alert is firing but nothing appears in eda.log	Alertmanager cannot reach the host on port 5000	Run docker exec alertmanager wget -qO- --post-data='{}' http://host.docker.internal:5000/endpoint and check ss -ltnp | grep 5000. Allow it with sudo ufw allow from 172.16.0.0/12 to any port 5000 if ufw is active.
+Rulebook runs the playbook but reports skipping: no hosts matched	The instance label does not match an inventory hostname	The label must be exactly web1 or web2, with no port. Check ansible-inventory --graph.
+Second WebappDown for the same host does not trigger	Alertmanager deduplicates active alerts until repeat_interval passes	Resolve the alert first (Step 7.7), or wait for repeat. This is intended behaviour.
+role_web hosts unreachable after a server reboot, or nginx is down	Containers restart, but nginx is not supervised inside them	Run ./eda/probe.sh and let EDA heal it, or re-run site.yml.
+Challenge Extension
+Multi-environment vault IDs, key rotation and alert storm protection.
+1. Introduce two vault IDs, dev and prod, each with its own password file (~/.ansible/vault_pass_dev, ~/.ansible/vault_pass_prod). Re-encrypt role_web/vault.yml with --encrypt-vault-id prod. Configure vault_identity_list = dev@~/.ansible/vault_pass_dev, prod@~/.ansible/vault_pass_prod in ansible.cfg. Confirm that the file header now reads $ANSIBLE_VAULT;1.2;AES256;prod.
+2. Rotate the prod password with ansible-vault rekey without changing the secret value, and prove that site.yml remains idempotent with changed=0.
+3. Add a throttle block to the remediation rule so that at most one remediation runs per host per 5 minutes:
+throttle:
+  once_within: 5 minutes
+  group_by_attributes:
+    - event.alert.labels.instance
+
+Send three distinct WebappDown alerts for web1 within a minute. Use a different severity label each time so that Alertmanager does not deduplicate them. Show that eda.log contains exactly one new PLAY RECAP for web1.
+4. Add a second Molecule scenario, molecule/recovery, whose verify step stops nginx, re-applies the role with include_role, and asserts that /health returns 200 again.
+Validation Checklist
+Save and run this script from the project root. Every line should print PASS.
+cat <<'EOF' > ~/aiops-ansible2/validate.sh
+#!/usr/bin/env bash
+cd ~/aiops-ansible2 || exit 1
+export ANSIBLE_CONFIG=$PWD/ansible.cfg
+pass=0; fail=0
+check() { if eval "$2" >/dev/null 2>&1; then echo "PASS  $1"; pass=$((pass+1)); else echo "FAIL  $1"; fail=$((fail+1)); fi; }
+check "T1 fleet containers running"        "[ \$(docker ps --filter label=com.aiops.lab=ansible2 -q | wc -l) -eq 3 ]"
+check "T1 ssh to web1 works"               "ssh -i ~/.ssh/aiops_lab -p 2221 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR ansible@127.0.0.1 true"
+check "T2 dynamic inventory role_web=2"    "[ \$(ansible-inventory --graph role_web | grep -c -- '--web') -eq 2 ]"
+check "T2 dynamic inventory role_db"       "ansible-inventory --graph role_db | grep -q db1"
+check "T2 ansible ping all"                "ansible all -m ping -o"
+check "T3 role structure present"          "test -f roles/webapp/tasks/main.yml -a -f roles/webapp/templates/webapp.conf.j2 -a -f roles/webapp/handlers/main.yml"
+check "T4 vault file encrypted"            "head -1 inventory/group_vars/role_web/vault.yml | grep -q '^\\\$ANSIBLE_VAULT'"
+check "T4 inline vault string present"     "grep -q '!vault' inventory/group_vars/role_db/vars.yml"
+check "T4 health endpoint web1"            "curl -fs http://127.0.0.1:8081/health | grep -q '\"status\":\"ok\"'"
+check "T4 api rejects missing token"       "[ \$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8082/api/info) = 401 ]"
+check "T4 api accepts vault token"         "curl -fs -H \"X-Api-Token: \$(ansible-vault view inventory/group_vars/role_web/vault.yml | awk -F'\"' '/vault_webapp/{print \$2}')\" http://127.0.0.1:8082/api/info | grep -q prod"
+check "T4 site.yml idempotent"             "ansible-playbook playbooks/site.yml | grep -E '^(web|db)' | grep -qv 'changed=[1-9]'"
+check "T5 ansible-lint production passes"  "ansible-lint playbooks/ roles/"
+check "T6 molecule scenario files"         "test -f roles/webapp/molecule/default/molecule.yml -a -f roles/webapp/molecule/default/verify.yml"
+check "T6 molecule test passed earlier"    "grep -q 'Verifier completed successfully' /tmp/molecule.out"
+check "T7 alertmanager ready"              "curl -fs http://127.0.0.1:9093/api/v2/status | grep -q ready"
+check "T7 rulebook listening on 5000"      "ss -ltn | grep -q ':5000 '"
+check "T7 remediation recorded on web1"    "docker exec web1 grep -q 'remediated by EDA' /var/log/aiops-remediation.log"
+check "T7 git history has no plaintext"    "! git log -p | grep -q 'vault_webapp_api_token: \"[0-9a-f]\\{32\\}\"'"
+echo "-----"; echo "Passed: $pass  Failed: $fail"
+EOF
+chmod +x ~/aiops-ansible2/validate.sh
+~/aiops-ansible2/validate.sh
+PASS  T1 fleet containers running
+PASS  T1 ssh to web1 works
+...
+PASS  T7 git history has no plaintext
+-----
+Passed: 19  Failed: 0
+Cleanup
+cd ~/aiops-ansible2
+# Stop the rulebook
+kill "$(cat eda.pid)" 2>/dev/null; rm -f eda.pid
+# Stop Alertmanager and the fleet
+docker compose -f eda/compose.yml down
+docker compose -f hosts/compose.yml down --rmi local
+# Remove any leftover Molecule instance and images
+(cd roles/webapp && molecule destroy) 2>/dev/null
+docker image ls --format '{{.Repository}}:{{.Tag}}' | grep -E '^molecule_local/' | xargs -r docker image rm
+docker image rm prom/alertmanager:v0.27.0 ubuntu:22.04 hello-world 2>/dev/null
+docker system prune -f
+Optionally remove all lab artefacts. Keep the project directory if you want to reuse it for the next unit.
+rm -rf ~/aiops-ansible2 ~/venvs/ansible2 ~/.ansible/vault_pass_aiops ~/.ssh/aiops_lab ~/.ssh/aiops_lab.pub
+sed -i '/# --- AIOps Ansible II lab ---/,+2d' ~/.bashrc
+Summary and Key Takeaways
+• Containers can stand in for a fleet. Images with sshd let you practise real SSH-based Ansible, including keys, become and pipelining, with no cloud account.
+• Dynamic inventory removes drift between reality and the inventory. community.docker.docker_containers with keyed_groups and filters builds groups from labels, which is the same pattern you use with cloud tags or CMDB attributes in production.
+• Roles are the unit of reuse and testing. Prefixed variables, defaults, handlers, metadata and input assertions such as the placeholder-token guard make a role safe to hand to other teams.
+• Vault plus indirection keeps secrets out of git without hiding structure. vars.yml refers to vault_* variables in an encrypted vault.yml. encrypt_string suits single values, and no_log stops secrets leaking into output.
+• ansible-lint turns style guidance into an enforceable gate. The production profile catches non-idempotent shell and command usage, missing FQCNs, unsafe permissions and state: latest.
+• Molecule proves behaviour, not just syntax. Its converge, idempotence and verify stages run in disposable containers and catch regressions such as non-idempotent tasks before they reach real hosts.
+• Event-Driven Ansible closes the AIOps loop. Alertmanager routes an alert, a rulebook condition matches it, and a targeted, validated, logged remediation playbook runs against only the affected host. Throttling and deduplication keep the automation safe during alert storms.
+
+ 
