@@ -1,0 +1,1355 @@
+Building a Robust, Tested Bash Automation Script: Log Rotation and System Health Reporter
+Overview
+Scenario. You are a junior DevOps engineer at a small company that runs several in-house services on plain Ubuntu servers. Application logs fill up the disks, and nobody notices a full filesystem or a failed service until users complain. Over the years the team has collected a handful of fragile one-liners in crontabs. Your lead wants them replaced by one well-engineered Bash tool that meets these requirements:
+• It rotates application logs. Old *.log files are compressed, only the newest N archives are kept per log, and empty stale logs are removed. File names containing spaces must be handled safely.
+• It produces a machine-readable JSON health report covering disk, memory, load, failed systemd units, the top memory consumers and an optional HTTP endpoint check.
+• It signals threshold breaches through a documented exit code and through syslog.
+• It is safe to schedule. It uses strict mode, traps, cleanup of temporary files, a lock against concurrent runs, and signal handling.
+• It is linted (shellcheck, shfmt), unit-tested (bats-core) and protected by a git pre-commit quality gate.
+• It is deployed to /opt, configured through /etc and scheduled with a systemd timer. A cron job is set up for comparison.
+What you will build. You will build a git repository called healthrep with this structure:
+healthrep-lab/
+  bin/healthrep            main CLI (getopts, config, traps, lock)
+  lib/common.sh            logging, errors, helpers
+  lib/rotate.sh            log rotation (find, xargs, awk, gzip)
+  lib/health.sh            health metrics and JSON report (awk, jq, curl)
+  scripts/make-sample-logs.sh
+  scripts/check.sh         lint + format + test gate
+  githooks/pre-commit
+  test/*.bats              bats-core test suites
+  deploy/healthrep.service, deploy/healthrep.timer, deploy/healthrep.conf
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Write Bash in strict mode (set -Eeuo pipefail) and explain its classic pitfalls: ((i++)), local x=$(cmd), SIGPIPE under pipefail, and errexit being suppressed inside || contexts.
+2. Build a professional CLI with getopts, a usage message, input validation, documented exit codes and a safe (non-sourced) configuration file parser.
+3. Process files robustly with find -print0, xargs -0, while read -d '', awk and gzip, including file names with spaces.
+4. Collect system metrics with df, /proc, ps, systemctl and curl, and emit and evaluate JSON with jq.
+5. Make scripts operationally safe with trap (EXIT, ERR, INT, TERM), mktemp, flock and logger.
+6. Lint and format with shellcheck and shfmt, test with bats-core, and enforce quality with a git hook.
+7. Deploy and schedule a script with a systemd service and timer and with cron, and troubleshoot both through journalctl and syslog.
+Prerequisites
+• Comfortable with the Linux shell: navigation, permissions, pipes, redirection, sudo.
+• Basic Bash scripting: variables, if, for, case, functions.
+• Basic git usage: add, commit, log.
+• An Ubuntu 22.04 server reached over SSH, with a sudo-capable non-root user and internet access.
+Lab Environment Setup
+1. Update the package index and install the tools from the Ubuntu repositories.
+sudo apt-get update
+sudo apt-get install -y shellcheck shfmt jq curl git cron gzip python3 bsdutils util-linux
+sudo systemctl enable --now cron
+2. Install bats-core pinned to v1.11.0 into ~/.local. The Ubuntu package is too old for the features this lab uses, such as BATS_TEST_TMPDIR.
+rm -rf /tmp/bats-core
+git clone --depth 1 --branch v1.11.0 https://github.com/bats-core/bats-core.git /tmp/bats-core
+/tmp/bats-core/install.sh "$HOME/.local"
+grep -q 'HOME/.local/bin' ~/.bashrc || echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+export PATH="$HOME/.local/bin:$PATH"
+Installed Bats to /home/<you>/.local/bin/bats
+3. Check the tool versions.
+bash --version | head -n1
+shellcheck --version | grep '^version'
+shfmt --version
+bats --version
+jq --version
+flock --version
+GNU bash, version 5.1.16(1)-release (x86_64-pc-linux-gnu)
+version: 0.8.0
+v3.4.3
+Bats 1.11.0
+jq-1.6
+flock from util-linux 2.37.2
+The exact patch versions of shfmt and util-linux may differ slightly. Any shellcheck 0.8.x, shfmt 3.4.x and jq 1.6 will work.
+4. Configure a git identity if you have not done so already.
+git config --global user.name  >/dev/null || git config --global user.name  "Lab Student"
+git config --global user.email >/dev/null || git config --global user.email "student@example.com"
+Task 1: Project Scaffold, Strict Mode, Sample Data and Linting Basics
+You will create the repository, generate a reproducible set of demo logs, write the shared helper library, and see how shellcheck finds real bugs.
+Steps
+1. Create the project and the git repository.
+mkdir -p ~/healthrep-lab/{bin,lib,scripts,test,deploy,githooks,sandbox}
+cd ~/healthrep-lab
+git init -b main
+cat <<'EOF' > .gitignore
+sandbox/
+reports/
+EOF
+2. Create the sample log generator. It produces logs with controlled ages so that rotation results are predictable:
+File	Age	Purpose
+app.log	now	must NOT be rotated
+nginx-access.log	10 days	must be compressed
+payment service.log	9 days	must be compressed (contains a space)
+empty.log	30 days, 0 bytes	must be deleted
+notes.txt	40 days	not a log, must stay
+app.log.2024010[1-7].gz	26 to 20 days	retention test: keep the newest 5
+cat <<'EOF' > scripts/make-sample-logs.sh
+#!/usr/bin/env bash
+# make-sample-logs.sh DIR - create a reproducible set of demo log files.
+set -euo pipefail
+dir=${1:?usage: make-sample-logs.sh DIR}
+mkdir -p -- "$dir"
+find "$dir" -mindepth 1 -maxdepth 1 -delete
+gen_lines() {
+  awk -v n="$1" -v app="$2" 'BEGIN {
+    for (i = 1; i <= n; i++) {
+      status = (i % 17 == 0) ? 500 : 200
+      printf "2024-05-01T10:%02d:%02d %s request id=%d status=%d\n", int(i / 60) % 60, i % 60, app, i, status
+    }
+  }'
+}
+gen_lines 2000 app >"$dir/app.log"
+gen_lines 500 nginx >"$dir/nginx-access.log"
+touch -d '10 days ago' "$dir/nginx-access.log"
+gen_lines 300 payment >"$dir/payment service.log"
+touch -d '9 days ago' "$dir/payment service.log"
+: >"$dir/empty.log"
+touch -d '30 days ago' "$dir/empty.log"
+echo "not a log" >"$dir/notes.txt"
+touch -d '40 days ago' "$dir/notes.txt"
+for i in 1 2 3 4 5 6 7; do
+  gen_lines 100 app | gzip >"$dir/app.log.2024010${i}.gz"
+  touch -d "$((27 - i)) days ago" "$dir/app.log.2024010${i}.gz"
+done
+echo "Sample logs created in $dir:"
+ls -l --time-style=+%F "$dir"
+EOF
+chmod +x scripts/make-sample-logs.sh
+scripts/make-sample-logs.sh sandbox/logs
+Sample logs created in sandbox/logs:
+total 120
+-rw-rw-r-- 1 you you 95783 2025-06-10 app.log
+-rw-rw-r-- 1 you you   ... 2025-05-15 app.log.20240101.gz
+...
+-rw-rw-r-- 1 you you   ... 2025-05-21 app.log.20240107.gz
+-rw-rw-r-- 1 you you     0 2025-05-11 empty.log
+-rw-rw-r-- 1 you you 23...  2025-05-31 nginx-access.log
+-rw-rw-r-- 1 you you    10 2025-05-01 notes.txt
+-rw-rw-r-- 1 you you 14...  2025-06-01 payment service.log
+The dates are relative to today, so yours will differ.
+3. Explore the data with grep, sed and awk. These are the same tools the script will use.
+sed -n '1,2p' sandbox/logs/app.log
+grep -c 'status=500' sandbox/logs/app.log
+awk '{ split($NF, kv, "="); count[kv[2]]++ } END { for (s in count) print s, count[s] }' sandbox/logs/app.log | sort
+2024-05-01T10:00:01 app request id=1 status=200
+2024-05-01T10:00:02 app request id=2 status=200
+117
+200 1883
+500 117
+4. Create the shared helper library. Library files carry no shebang and are not executable. The # shellcheck shell=bash directive tells the linter which dialect they use.
+cat <<'EOF' > lib/common.sh
+# shellcheck shell=bash
+# common.sh - shared helpers for healthrep (sourced, never executed).
+: "${HR_VERBOSE:=0}"
+: "${HR_SYSLOG:=1}"
+: "${HR_TAG:=healthrep}"
+# log LEVEL MESSAGE... -> stderr, plus syslog via logger unless HR_SYSLOG=0
+log() {
+  local level=$1 prio
+  shift
+  case $level in
+    DEBUG)
+      [[ $HR_VERBOSE -eq 1 ]] || return 0
+      prio=debug
+      ;;
+    INFO) prio=info ;;
+    WARN) prio=warning ;;
+    ERROR) prio=err ;;
+    *) prio=notice ;;
+  esac
+  printf '%s [%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$level" "$*" >&2
+  if [[ $HR_SYSLOG -eq 1 ]] && command -v logger >/dev/null 2>&1; then
+    logger -t "$HR_TAG" -p "user.$prio" -- "$level: $*" || true
+  fi
+}
+# die MESSAGE [EXIT_CODE]
+die() {
+  local code=${2:-1}
+  log ERROR "$1"
+  exit "$code"
+}
+# require_cmd CMD... -> exit 3 if any command is missing
+require_cmd() {
+  local c
+  for c in "$@"; do
+    command -v "$c" >/dev/null 2>&1 || die "required command not found: $c" 3
+  done
+}
+# is_uint VALUE -> true if VALUE is a non-negative integer
+is_uint() {
+  [[ $1 =~ ^[0-9]+$ ]]
+}
+EOF
+5. See what shellcheck catches. Create a deliberately bad script in the sandbox. Every line of it is a real bug you will meet in old cron scripts.
+cat <<'EOF' > sandbox/bad.sh
+#!/bin/bash
+dir=$1
+cd $dir
+for f in $(ls *.log); do
+  size=`du -k $f | cut -f1`
+  if [ $size -gt 50 ]; then
+    echo Large file: $f
+  fi
+done
+EOF
+shellcheck sandbox/bad.sh | grep -E '^In|SC[0-9]+' | head -n 20
+In sandbox/bad.sh line 3:
+cd $dir
+^-----^ SC2164 (warning): Use 'cd ... || exit' or 'cd ... || return' in case cd fails.
+   ^--^ SC2086 (info): Double quote to prevent globbing and word splitting.
+In sandbox/bad.sh line 4:
+for f in $(ls *.log); do
+         ^---------^ SC2045 (error): Iterating over ls output is fragile. Use globs.
+In sandbox/bad.sh line 5:
+  size=`du -k $f | cut -f1`
+       ^------------------^ SC2006 (style): Use $(...) notation instead of legacy backticks `...`.
+...
+6. Write sandbox/good.sh yourself. It must do the same job with no shellcheck findings, and it must work for payment service.log.
+cat <<'EOF' > sandbox/good.sh
+#!/usr/bin/env bash
+set -euo pipefail
+dir=${1:?usage: good.sh DIR}
+# TODO: cd into "$dir" safely (fail with a message if it does not exist)
+# TODO: loop over *.log with a glob (not ls), quoting every expansion
+# TODO: use $(...) to get the size in KiB and print "Large file: NAME" if > 50
+EOF
+Expected result: shellcheck sandbox/good.sh prints nothing, and bash sandbox/good.sh sandbox/logs prints:
+Large file: app.log
+Reference solution
+cat <<'EOF' > sandbox/good.sh
+#!/usr/bin/env bash
+set -euo pipefail
+dir=${1:?usage: good.sh DIR}
+cd -- "$dir" || { echo "cannot cd to $dir" >&2; exit 1; }
+shopt -s nullglob
+for f in *.log; do
+  size=$(du -k -- "$f" | cut -f1)
+  if [ "$size" -gt 50 ]; then
+    echo "Large file: $f"
+  fi
+done
+EOF
+7. Commit your work.
+shfmt -i 2 -ci -w lib/common.sh scripts/make-sample-logs.sh
+git add .
+git commit -m "Task 1: scaffold, sample log generator, common library"
+Verification
+cd ~/healthrep-lab
+shellcheck -x lib/common.sh scripts/make-sample-logs.sh sandbox/good.sh && echo "lint OK"
+bash -c 'export HR_SYSLOG=1; source lib/common.sh; log INFO "hello from task 1"; HR_VERBOSE=1 log DEBUG "debug visible"; is_uint 42 && echo uint-ok; is_uint -1 || echo not-uint'
+sudo journalctl -t healthrep -n 1 --no-pager
+ls sandbox/logs | wc -l
+lint OK
+2025-06-10T10:00:00+0000 [INFO] hello from task 1
+2025-06-10T10:00:00+0000 [DEBUG] debug visible
+uint-ok
+not-uint
+Jun 10 10:00:00 server healthrep[2345]: INFO: hello from task 1
+12
+Task 2: A Professional CLI with getopts, a Safe Config File and Exit Codes
+Next you will write the main program. The rotation and health functions are stubs for now. Tasks 3 and 4 replace them.
+Steps
+1. Create stub libraries so that the CLI can run.
+cat <<'EOF' > lib/rotate.sh
+# shellcheck shell=bash
+# rotate.sh - stub, implemented in Task 3.
+rotate_logs() {
+  log WARN "rotate_logs not implemented yet (dir=$1 days=$2 keep=$3 dry=$4)"
+}
+EOF
+cat <<'EOF' > lib/health.sh
+# shellcheck shell=bash
+# health.sh - stub, implemented in Task 4.
+build_report() {
+  printf '{"stub":true,"mount":"%s"}\n' "$1"
+}
+evaluate_report() {
+  log WARN "evaluate_report not implemented yet"
+}
+EOF
+2. Create bin/healthrep. Read it carefully, because Task 5 exercises every one of its safety features. Pay attention to these design decisions:
+• Precedence: built-in defaults are overridden by the config file, which is overridden by command-line options. To get this, a silent first getopts pass finds only -c, and OPTIND is then reset for the real pass.
+• The config file is parsed, never sourced. Only allow-listed keys are accepted and assigned with printf -v. Sourcing a config file would execute any code in it as root.
+• Exit codes: 0 ok, 1 error, 2 usage, 3 missing dependency, 4 already running, 10 threshold breach.
+• main ends with exit "$rc", not return. A non-zero return from the last command would trip set -e and the ERR trap.
+cat <<'SCRIPT' > bin/healthrep
+#!/usr/bin/env bash
+# healthrep - rotate application logs and produce a JSON system health report.
+set -Eeuo pipefail
+readonly VERSION="1.0.0"
+SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
+SCRIPT_DIR=$(dirname "$SCRIPT_PATH")
+LIB_DIR=${HEALTHREP_LIB:-$SCRIPT_DIR/../lib}
+# shellcheck source=lib/common.sh
+source "$LIB_DIR/common.sh"
+# shellcheck source=lib/rotate.sh
+source "$LIB_DIR/rotate.sh"
+# shellcheck source=lib/health.sh
+source "$LIB_DIR/health.sh"
+readonly OPTSTRING=":c:l:d:k:m:u:D:M:o:RHnqvVh"
+# Defaults: overridden by the config file, which is overridden by options.
+LOG_DIR=/var/log/healthrep-demo
+DAYS=7
+KEEP=5
+MOUNT=/
+URL=""
+DISK_MAX=90
+MEM_MAX=90
+REPORT_DIR=""
+DRY_RUN=0
+DO_ROTATE=1
+DO_HEALTH=1
+CONFIG=""
+LOCK_FILE=${HEALTHREP_LOCK:-/tmp/healthrep-$(id -u).lock}
+TMP_DIR=""
+usage() {
+  cat <<EOF
+Usage: ${0##*/} [options]
+  -c FILE   config file with KEY=VALUE lines
+  -l DIR    log directory to rotate (default: $LOG_DIR)
+  -d DAYS   compress *.log files older than DAYS days (default: $DAYS)
+  -k N      keep N archives per log (default: $KEEP)
+  -m MOUNT  filesystem to check (default: $MOUNT)
+  -u URL    HTTP endpoint to check (optional)
+  -D PCT    disk usage threshold in percent (default: $DISK_MAX)
+  -M PCT    memory usage threshold in percent (default: $MEM_MAX)
+  -o DIR    also write the JSON report into DIR
+  -R        skip log rotation
+  -H        skip health report
+  -n        dry run (change nothing)
+  -q        quiet: do not send messages to syslog
+  -v        verbose (debug messages)
+  -V        print version
+  -h        show this help
+Exit codes: 0 ok, 1 error, 2 usage, 3 missing dependency,
+            4 already running, 10 threshold breach
+EOF
+}
+cleanup() {
+  local rc=$?
+  if [[ -n $TMP_DIR && -d $TMP_DIR ]]; then
+    rm -rf -- "$TMP_DIR"
+  fi
+  log DEBUG "exiting with code $rc"
+  exit "$rc"
+}
+on_err() {
+  local rc=$? line=$1 cmd=$2
+  log ERROR "command failed (exit $rc) at line $line: $cmd"
+}
+acquire_lock() {
+  exec 9>"$LOCK_FILE" || die "cannot open lock file $LOCK_FILE" 1
+  flock -n 9 || die "another instance is running (lock: $LOCK_FILE)" 4
+}
+load_config() {
+  local file=$1 key value
+  [[ -r $file ]] || die "cannot read config file: $file" 2
+  while IFS='=' read -r key value || [[ -n $key ]]; do
+    key=${key//[[:space:]]/}
+    if [[ -z $key || $key == \#* ]]; then
+      continue
+    fi
+    value=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' <<<"$value")
+    case $key in
+      LOG_DIR | DAYS | KEEP | MOUNT | URL | DISK_MAX | MEM_MAX | REPORT_DIR)
+        printf -v "$key" '%s' "$value"
+        ;;
+      *) log WARN "ignoring unknown config key: $key" ;;
+    esac
+  done <"$file"
+}
+preparse_config() {
+  local opt
+  OPTIND=1
+  while getopts "$OPTSTRING" opt; do
+    if [[ $opt == c ]]; then
+      CONFIG=$OPTARG
+    fi
+  done
+  return 0
+}
+parse_args() {
+  local opt
+  OPTIND=1
+  while getopts "$OPTSTRING" opt; do
+    case $opt in
+      c) ;; # already handled by preparse_config
+      l) LOG_DIR=$OPTARG ;;
+      d) DAYS=$OPTARG ;;
+      k) KEEP=$OPTARG ;;
+      m) MOUNT=$OPTARG ;;
+      u) URL=$OPTARG ;;
+      D) DISK_MAX=$OPTARG ;;
+      M) MEM_MAX=$OPTARG ;;
+      o) REPORT_DIR=$OPTARG ;;
+      R) DO_ROTATE=0 ;;
+      H) DO_HEALTH=0 ;;
+      n) DRY_RUN=1 ;;
+      q) HR_SYSLOG=0 ;;
+      v) HR_VERBOSE=1 ;;
+      V)
+        echo "healthrep $VERSION"
+        exit 0
+        ;;
+      h)
+        usage
+        exit 0
+        ;;
+      :)
+        usage >&2
+        die "option -$OPTARG requires an argument" 2
+        ;;
+      \?)
+        usage >&2
+        die "unknown option: -$OPTARG" 2
+        ;;
+    esac
+  done
+  shift $((OPTIND - 1))
+  (($# == 0)) || die "unexpected argument(s): $*" 2
+}
+validate() {
+  local v
+  for v in DAYS KEEP DISK_MAX MEM_MAX; do
+    is_uint "${!v}" || die "$v must be a non-negative integer (got '${!v}')" 2
+  done
+  ((DISK_MAX <= 100 && MEM_MAX <= 100)) || die "thresholds must be between 0 and 100" 2
+  ((KEEP >= 1)) || die "KEEP must be at least 1" 2
+}
+main() {
+  trap cleanup EXIT
+  trap 'on_err "$LINENO" "$BASH_COMMAND"' ERR
+  trap 'log WARN "interrupted (SIGINT)"; exit 130' INT
+  trap 'log WARN "terminated (SIGTERM)"; exit 143' TERM
+preparse_config "$@"
+  if [[ -n $CONFIG ]]; then
+    load_config "$CONFIG"
+  fi
+  parse_args "$@"
+  validate
+  require_cmd find gzip awk jq curl flock df ps
+  acquire_lock
+TMP_DIR=$(mktemp -d -t healthrep.XXXXXX)
+  log INFO "healthrep $VERSION starting (dry_run=$DRY_RUN rotate=$DO_ROTATE health=$DO_HEALTH)"
+local rc=0 report out
+  if ((DO_ROTATE)); then
+    rotate_logs "$LOG_DIR" "$DAYS" "$KEEP" "$DRY_RUN"
+  fi
+  if ((DO_HEALTH)); then
+    report=$(build_report "$MOUNT" "$URL")
+    printf '%s\n' "$report" >"$TMP_DIR/report.json"
+    if [[ -n $REPORT_DIR ]]; then
+      mkdir -p -- "$REPORT_DIR"
+      out="$REPORT_DIR/health-$(date +%Y%m%d-%H%M%S).json"
+      cp -- "$TMP_DIR/report.json" "$out.tmp"
+      mv -- "$out.tmp" "$out"
+      log INFO "report written to $out"
+    fi
+    printf '%s\n' "$report"
+    evaluate_report "$report" "$DISK_MAX" "$MEM_MAX" || rc=$?
+  fi
+  log INFO "finished (exit code $rc)"
+  exit "$rc"
+}
+main "$@"
+SCRIPT
+chmod +x bin/healthrep
+The file uses SCRIPT as its outer heredoc delimiter because it contains its own <<EOF heredoc (the usage text). With EOF as the outer delimiter, the file would be cut short.
+3. Exercise the CLI.
+bin/healthrep -V
+bin/healthrep -h | head -n 3
+bin/healthrep -Z; echo "exit=$?"
+bin/healthrep -d; echo "exit=$?"
+bin/healthrep -q -d abc; echo "exit=$?"
+bin/healthrep -q extra-arg; echo "exit=$?"
+healthrep 1.0.0
+Usage: healthrep [options]
+  -c FILE   config file with KEY=VALUE lines
+  -l DIR    log directory to rotate (default: /var/log/healthrep-demo)
+(usage text on stderr)
+... [ERROR] unknown option: -Z
+exit=2
+... [ERROR] option -d requires an argument
+exit=2
+... [ERROR] DAYS must be a non-negative integer (got 'abc')
+exit=2
+... [ERROR] unexpected argument(s): extra-arg
+exit=2
+4. Test config precedence and the safe parser. The config file below contains a command-injection attempt and an unknown key.
+cat <<'EOF' > sandbox/test.conf
+# demo configuration
+LOG_DIR = "sandbox/logs"
+KEEP=3
+EVIL=$(touch /tmp/pwned)
+EOF
+bin/healthrep -q -v -n -c sandbox/test.conf -k 4
+ls /tmp/pwned 2>&1
+... [WARN] ignoring unknown config key: EVIL
+... [INFO] healthrep 1.0.0 starting (dry_run=1 rotate=1 health=1)
+... [WARN] rotate_logs not implemented yet (dir=sandbox/logs days=7 keep=4 dry=1)
+{"stub":true,"mount":"/"}
+... [WARN] evaluate_report not implemented yet
+... [INFO] finished (exit code 0)
+... [DEBUG] exiting with code 0
+ls: cannot access '/tmp/pwned': No such file or directory
+The output shows three things. LOG_DIR came from the config file, with spaces and quotes stripped. keep=4 came from the CLI, overriding KEEP=3. The injection attempt was ignored.
+5. Lint, format and commit.
+shfmt -i 2 -ci -w bin/healthrep lib/*.sh
+shellcheck -x bin/healthrep lib/*.sh
+git add . && git commit -m "Task 2: CLI with getopts, safe config parser, exit codes"
+Verification
+cd ~/healthrep-lab
+shellcheck -x bin/healthrep lib/*.sh && echo "lint OK"
+for args in "-h" "-Z" "-q -d x" "-q -D 101" "-q -k 0"; do
+  # shellcheck disable=SC2086
+  bin/healthrep $args >/dev/null 2>&1; echo "healthrep $args -> $?"
+done
+lint OK
+healthrep -h -> 0
+healthrep -Z -> 2
+healthrep -q -d x -> 2
+healthrep -q -D 101 -> 2
+healthrep -q -k 0 -> 2
+Task 3: Robust Log Rotation with find, xargs, awk and gzip
+Steps
+1. First see why naive pipelines break on file names that contain spaces.
+find sandbox/logs -name '*.log' | xargs ls -l 2>&1 | grep -i 'cannot'
+find sandbox/logs -name '*.log' -print0 | xargs -0 ls -l | grep payment
+ls: cannot access 'sandbox/logs/payment': No such file or directory
+ls: cannot access 'service.log': No such file or directory
+-rw-rw-r-- 1 you you 14... ... sandbox/logs/payment service.log
+NUL-delimited streams (-print0, xargs -0, read -d '') are the only safe way to pass arbitrary file names between commands.
+2. Understand how find measures age. -mtime +7 means "more than 7 whole days", which in practice is 8 or more days, a common off-by-one surprise. The script uses -mmin +$((DAYS*1440)), which means "older than exactly DAYS x 24 hours".
+find sandbox/logs -name '*.log' -mtime +9 -printf '%f\n'
+find sandbox/logs -name '*.log' -mmin +$((9*1440)) -printf '%f\n' | sort
+nginx-access.log
+empty.log
+empty.log
+nginx-access.log
+The payment service.log file is 9 days old, so neither test matches it. The two test result lists differ in order, but only find order differs here. Try +8 with both tests to see the difference between them.
+3. Write lib/rotate.sh. The specification for rotate_logs DIR DAYS KEEP DRYRUN is:
+• It returns 1 with an ERROR message if DIR does not exist or DAYS/KEEP are not integers.
+• Compress: every non-empty *.log file directly in DIR that is older than DAYS x 24h becomes NAME.log.YYYYMMDD.gz, where the date is the file's mtime. The archive keeps the original mtime, and the original file is removed.
+• Retain: for each base log name, keep the newest KEEP archives (NAME.log.<digits>.gz) by mtime and delete the rest.
+• Purge: delete empty *.log files older than DAYS x 24h, using find -print0 | xargs -0.
+• Dry run (DRYRUN=1): log what would happen and change nothing.
+• It logs one summary line: rotation done dir=... compressed=N deleted=M dry_run=D.
+The starter below is complete except for the awk program in the retention step.
+cat <<'EOF' > lib/rotate.sh
+# shellcheck shell=bash
+# rotate.sh - log rotation for healthrep (sourced).
+# rotate_logs DIR DAYS KEEP [DRYRUN]
+rotate_logs() {
+  local dir=$1 days=$2 keep=$3 dry=${4:-0}
+  local f dest compressed=0 deleted=0 minutes
+  local -a victims=()
+if [[ ! -d $dir ]]; then
+    log ERROR "log directory not found: $dir"
+    return 1
+  fi
+  if ! is_uint "$days" || ! is_uint "$keep"; then
+    log ERROR "days and keep must be non-negative integers"
+    return 1
+  fi
+  minutes=$((days * 1440))
+# 1. Compress old, non-empty *.log files (NUL-safe loop).
+  while IFS= read -r -d '' f; do
+    dest="$f.$(date -r "$f" +%Y%m%d).gz"
+    if [[ -e $dest ]]; then
+      dest="$f.$(date -r "$f" +%Y%m%d%H%M%S).gz"
+    fi
+    if [[ $dry -eq 1 ]]; then
+      log INFO "DRY-RUN would compress: $f -> $dest"
+    else
+      gzip -c -- "$f" >"$dest"
+      touch -r "$f" -- "$dest"
+      rm -f -- "$f"
+      log DEBUG "compressed: $f"
+    fi
+    compressed=$((compressed + 1))
+  done < <(find "$dir" -maxdepth 1 -type f -name '*.log' ! -empty -mmin +"$minutes" -print0)
+# 2. Retention: keep the newest $keep archives per base log name.
+  #    Input lines look like: "1716800000.1234567890 sandbox/logs/app.log.20240101.gz"
+  mapfile -t victims < <(
+    find "$dir" -maxdepth 1 -type f -name '*.log.*.gz' -printf '%T@ %p\n' |
+      sort -rn |
+      awk -v keep="$keep" '{
+        path = substr($0, index($0, " ") + 1)
+        # TODO 1: copy path into "base" and strip the ".<digits>.gz" suffix with sub()
+        # TODO 2: count archives per base in an array; print path once the count exceeds keep
+      }'
+  )
+  for f in "${victims[@]}"; do
+    if [[ $dry -eq 1 ]]; then
+      log INFO "DRY-RUN would delete: $f"
+    else
+      rm -f -- "$f"
+      log DEBUG "deleted: $f"
+    fi
+    deleted=$((deleted + 1))
+  done
+# 3. Purge empty stale logs (classic find | xargs, NUL-delimited).
+  if [[ $dry -eq 0 ]]; then
+    find "$dir" -maxdepth 1 -type f -name '*.log' -empty -mmin +"$minutes" -print0 |
+      xargs -0 -r rm -f --
+  fi
+log INFO "rotation done dir=$dir compressed=$compressed deleted=$deleted dry_run=$dry"
+}
+EOF
+4. Complete the two TODOs. Expected result: the next step reports compressed=2 deleted=2. Only names of files without newlines are supported by the retention step. That limitation is acceptable for log files and is documented in the Troubleshooting section.
+Reference solution for the awk program
+      awk -v keep="$keep" '{
+        path = substr($0, index($0, " ") + 1)
+        base = path
+        sub(/\.[0-9]+\.gz$/, "", base)
+        if (++seen[base] > keep) print path
+      }'
+5. Run a dry run first, then the real rotation.
+scripts/make-sample-logs.sh sandbox/logs >/dev/null
+bin/healthrep -q -H -n -l sandbox/logs
+bin/healthrep -q -v -H -l sandbox/logs
+ls -1 sandbox/logs
+... [INFO] DRY-RUN would compress: sandbox/logs/nginx-access.log -> sandbox/logs/nginx-access.log.20250531.gz
+... [INFO] DRY-RUN would compress: sandbox/logs/payment service.log -> sandbox/logs/payment service.log.20250601.gz
+... [INFO] DRY-RUN would delete: sandbox/logs/app.log.20240102.gz
+... [INFO] DRY-RUN would delete: sandbox/logs/app.log.20240101.gz
+... [INFO] rotation done dir=sandbox/logs compressed=2 deleted=2 dry_run=1
+...
+... [DEBUG] compressed: sandbox/logs/nginx-access.log
+... [DEBUG] compressed: sandbox/logs/payment service.log
+... [DEBUG] deleted: sandbox/logs/app.log.20240102.gz
+... [DEBUG] deleted: sandbox/logs/app.log.20240101.gz
+... [INFO] rotation done dir=sandbox/logs compressed=2 deleted=2 dry_run=0
+app.log
+app.log.20240103.gz
+app.log.20240104.gz
+app.log.20240105.gz
+app.log.20240106.gz
+app.log.20240107.gz
+nginx-access.log.20250531.gz
+notes.txt
+payment service.log.20250601.gz
+The line order may vary, and your dates will differ. Note that empty.log is gone and notes.txt is untouched.
+6. Check that rotation is idempotent and that the data is intact.
+bin/healthrep -q -H -l sandbox/logs 2>&1 | grep 'rotation done'
+zcat sandbox/logs/nginx-access.log.*.gz | wc -l
+... [INFO] rotation done dir=sandbox/logs compressed=0 deleted=0 dry_run=0
+500
+7. Commit.
+shfmt -i 2 -ci -w lib/rotate.sh && shellcheck -x bin/healthrep lib/*.sh
+git add . && git commit -m "Task 3: NUL-safe log rotation with retention"
+Verification
+cd ~/healthrep-lab
+scripts/make-sample-logs.sh sandbox/logs >/dev/null
+bin/healthrep -q -H -l sandbox/logs -k 3 2>/dev/null
+echo "app archives: $(compgen -G 'sandbox/logs/app.log.*.gz' | wc -l)"
+compgen -G 'sandbox/logs/payment service.log.*.gz' >/dev/null && echo "space-safe OK"
+[ -f sandbox/logs/app.log ] && [ ! -e sandbox/logs/empty.log ] && echo "recent kept, empty purged"
+app archives: 3
+space-safe OK
+recent kept, empty purged
+Task 4: System Health Report with awk, /proc, curl and jq
+Steps
+1. Explore the raw data sources.
+df -P / | awk 'NR==2 { print "disk used:", $5 }'
+awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END { printf "mem used: %d%%\n", (t-a)*100/t }' /proc/meminfo
+cut -d' ' -f1 /proc/loadavg
+systemctl list-units --state=failed --no-legend --plain | awk '{print $1}'
+ps -eo pid=,comm=,%mem= --sort=-%mem | awk 'NR<=3'
+disk used: 23%
+mem used: 18%
+0.04
+(usually empty)
+    812 python3          1.1
+    530 snapd            0.9
+    ...
+df -P forces POSIX one-line-per-filesystem output, so NR==2 is reliable even for long device names. Memory use is computed from MemAvailable, not MemFree, because the kernel can reclaim cache.
+2. Start a local HTTP endpoint for the URL check, standing in for a real web service.
+mkdir -p sandbox/www && echo ok > sandbox/www/index.html
+(cd sandbox/www && nohup python3 -m http.server 8080 --bind 127.0.0.1 >/dev/null 2>&1 &)
+sleep 1
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/missing
+curl -s -o /dev/null -m 3 -w '%{http_code}\n' http://127.0.0.1:9/ ; echo "curl exit=$?"
+200
+404
+000
+curl exit=7
+curl prints 000 and exits non-zero when it cannot connect. Under set -e the script must therefore tolerate that exit status deliberately.
+3. Write lib/health.sh. Two points matter here:
+• In top_procs, awk 'NR<=n' replaces head -n. With pipefail, ps | head can fail with status 141 (SIGPIPE) when head exits before ps finishes writing. Task 5 demonstrates this.
+• build_report must write nothing to stderr, because the tests compare its output as pure JSON.
+The function evaluate_report REPORT_JSON DISK_MAX MEM_MAX is yours to finish. Its specification:
+• It logs WARN threshold breach: <text> for each breach and returns 10 if there was at least one breach.
+• Otherwise it logs INFO all health checks passed and returns 0.
+• The breach texts are, exactly:
+• disk <mount> at <N>% (max <D>%)
+• memory at <N>% (max <M>%)
+• <N> failed systemd unit(s), when failed_units > 0
+• http <url> returned <code>, when http is not null and the status is not 200
+cat <<'EOF' > lib/health.sh
+# shellcheck shell=bash
+# health.sh - health metrics and JSON report for healthrep (sourced).
+disk_usage_pct() {
+  df -P -- "${1:-/}" | awk 'NR == 2 { gsub(/%/, "", $5); print $5 }'
+}
+mem_used_pct() {
+  awk '/^MemTotal:/ {t = $2} /^MemAvailable:/ {a = $2}
+       END { if (t > 0) printf "%d\n", (t - a) * 100 / t }' /proc/meminfo
+}
+load_1m() {
+  cut -d' ' -f1 /proc/loadavg
+}
+failed_units() {
+  systemctl list-units --state=failed --no-legend --plain 2>/dev/null |
+    awk '{print $1}' | grep -c . || true
+}
+# http_check URL -> prints the HTTP status code (000 if unreachable)
+http_check() {
+  curl -s -o /dev/null -m 5 -w '%{http_code}' -- "$1" || true
+}
+# top_procs N -> JSON array of the N biggest memory consumers
+top_procs() {
+  ps -eo pid=,comm=,%mem= --sort=-%mem |
+    awk -v n="${1:-5}" 'NR <= n { printf "%s\t%s\t%s\n", $1, $2, $3 }' |
+    jq -R -n '[inputs | split("\t") | {pid: (.[0] | tonumber), comm: .[1], mem_pct: (.[2] | tonumber)}]'
+}
+# build_report MOUNT URL -> JSON document on stdout
+build_report() {
+  local mount=$1 url=$2 disk mem load cpus failed http="0" procs
+  disk=$(disk_usage_pct "$mount")
+  mem=$(mem_used_pct)
+  load=$(load_1m)
+  cpus=$(nproc)
+  failed=$(failed_units)
+  procs=$(top_procs 5)
+  if [[ -n $url ]]; then
+    http=$(http_check "$url")
+  fi
+  jq -n \
+    --arg host "$(uname -n)" \
+    --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg mount "$mount" \
+    --argjson disk "$disk" \
+    --argjson mem "$mem" \
+    --argjson load "$load" \
+    --argjson cpus "$cpus" \
+    --argjson failed "$failed" \
+    --arg url "$url" \
+    --arg http "$http" \
+    --argjson procs "$procs" \
+    '{
+      host: $host,
+      timestamp: $ts,
+      disk: {mount: $mount, used_pct: $disk},
+      memory: {used_pct: $mem},
+      load: {one_min: $load, cpus: $cpus},
+      failed_units: $failed,
+      http: (if $url == "" then null else {url: $url, status: ($http | tonumber)} end),
+      top_mem_procs: $procs
+    }'
+}
+# evaluate_report REPORT_JSON DISK_MAX MEM_MAX -> returns 10 on any breach
+evaluate_report() {
+  local report=$1 disk_max=$2 mem_max=$3 breaches line
+  breaches=$(jq -r --argjson d "$disk_max" --argjson m "$mem_max" '
+    [
+      (if .disk.used_pct > $d then "disk \(.disk.mount) at \(.disk.used_pct)% (max \($d)%)" else empty end)
+      # TODO 1: memory breach  -> "memory at N% (max M%)"
+      # TODO 2: failed units   -> "N failed systemd unit(s)"   (when .failed_units > 0)
+      # TODO 3: http breach    -> "http URL returned CODE"      (when .http != null and .http.status != 200)
+    ] | .[]' <<<"$report")
+  if [[ -n $breaches ]]; then
+    while IFS= read -r line; do
+      log WARN "threshold breach: $line"
+    done <<<"$breaches"
+    return 10
+  fi
+  log INFO "all health checks passed"
+}
+EOF
+Reference solution for the jq array
+    [
+      (if .disk.used_pct > $d then "disk \(.disk.mount) at \(.disk.used_pct)% (max \($d)%)" else empty end),
+      (if .memory.used_pct > $m then "memory at \(.memory.used_pct)% (max \($m)%)" else empty end),
+      (if .failed_units > 0 then "\(.failed_units) failed systemd unit(s)" else empty end),
+      (if .http != null and .http.status != 200 then "http \(.http.url) returned \(.http.status)" else empty end)
+    ] | .[]
+4. Run the report in its different modes.
+bin/healthrep -q -R -u http://127.0.0.1:8080/ 2>/dev/null | jq '{disk, memory, load, http}'
+bin/healthrep -q -R -u http://127.0.0.1:8080/missing >/dev/null; echo "exit=$?"
+bin/healthrep -q -R -D 0 >/dev/null; echo "exit=$?"
+bin/healthrep -q -R -o reports >/dev/null 2>&1; ls reports/
+{
+  "disk": { "mount": "/", "used_pct": 23 },
+  "memory": { "used_pct": 18 },
+  "load": { "one_min": 0.04, "cpus": 2 },
+  "http": { "url": "http://127.0.0.1:8080/", "status": 200 }
+}
+... [WARN] threshold breach: http http://127.0.0.1:8080/missing returned 404
+exit=10
+... [WARN] threshold breach: disk / at 23% (max 0%)
+exit=10
+health-20250610-101500.json
+jq may print the output across more lines. Your values will differ. If your VM happens to have failed systemd units, you will also see that breach and exit 10. That is the tool working correctly, and systemctl --failed shows which units they are.
+5. Commit.
+shfmt -i 2 -ci -w lib/health.sh && shellcheck -x bin/healthrep lib/*.sh
+git add . && git commit -m "Task 4: JSON health report with thresholds"
+Verification
+cd ~/healthrep-lab
+bin/healthrep -q -R 2>/dev/null | jq -e '(.disk.used_pct|type=="number") and (.top_mem_procs|length>0) and .http==null' 
+echo '{"disk":{"mount":"/","used_pct":95},"memory":{"used_pct":97},"failed_units":1,"http":{"url":"u","status":500}}' > sandbox/bad.json
+bash -c 'export HR_SYSLOG=0; source lib/common.sh; source lib/health.sh; evaluate_report "$(cat sandbox/bad.json)" 90 90; echo "rc=$?"' 2>&1 | sed 's/^[^[]*//'
+true
+[WARN] threshold breach: disk / at 95% (max 90%)
+[WARN] threshold breach: memory at 97% (max 90%)
+[WARN] threshold breach: 1 failed systemd unit(s)
+[WARN] threshold breach: http u returned 500
+rc=10
+Task 5: Error Handling, Traps, Locking and Syslog: Break It on Purpose
+Strict mode helps, but it is not magic. In this task you will reproduce the four most common strict-mode pitfalls and then prove that every safety mechanism in healthrep works.
+Steps
+1. Pitfall A: an arithmetic command returning 0 kills the script. ((expr)) exits with status 1 when the expression evaluates to 0. Post-increment returns the old value, so the first ((i++)) evaluates to 0 and fails.
+bash -c 'set -e; i=0; ((i++)); echo "reached, i=$i"'; echo "exit=$?"
+bash -c 'set -e; i=0; i=$((i + 1)); echo "reached, i=$i"'; echo "exit=$?"
+exit=1
+reached, i=1
+exit=0
+2. Pitfall B: local masks the exit status. The exit status you see belongs to local, not to the command substitution. shellcheck flags this as SC2155.
+bash -c 'f() { local out=$(false); echo "status: $?"; }; f'
+bash -c 'f() { local out; out=$(false); echo "status: $?"; }; f'
+status: 0
+status: 1
+3. Pitfall C: SIGPIPE under pipefail.
+bash -c 'set -o pipefail; seq 1 200000 | head -n 1 >/dev/null; echo "status: ${PIPESTATUS[*]} -> $?"'
+bash -c 'set -o pipefail; seq 1 200000 | awk "NR<=1" >/dev/null; echo "status: $?"'
+status: 141 0 -> 141
+status: 0
+The first command reports status 141 (128 + SIGPIPE): head closed the pipe early, so the writer seq was killed. This is why top_procs uses awk 'NR<=n', which reads its entire input.
+4. Pitfall D: errexit is silently disabled in ||, &&, if and while contexts.
+bash -c 'set -e; f() { false; echo "still running inside f"; }; f || echo "f failed"; echo end'
+still running inside f
+end
+The failing false was ignored because f was called on the left side of ||. This is why main calls only evaluate_report, which returns 10 by design, with || rc=$?. If the whole main were run as main "$@" || ..., errexit would be switched off for the entire program.
+5. Prove that the ERR trap works. Point the script at a missing directory.
+bin/healthrep -q -H -l /nonexistent; echo "exit=$?"
+... [ERROR] log directory not found: /nonexistent
+... [ERROR] command failed (exit 1) at line 179: rotate_logs "$LOG_DIR" "$DAYS" "$KEEP" "$DRY_RUN"
+exit=1
+The line number depends on your file. Without the ERR trap, a scheduled job would fail with no context at all.
+6. Prove that the lock works. Hold the lock from your own shell, then start a second instance.
+exec 8>"/tmp/healthrep-$(id -u).lock"
+flock -n 8 && echo "lock held by this shell"
+bin/healthrep -q -R -H; echo "exit=$?"
+exec 8>&-
+bin/healthrep -q -R -H; echo "exit=$?"
+lock held by this shell
+... [ERROR] another instance is running (lock: /tmp/healthrep-1000.lock)
+exit=4
+exit=0
+flock locks are released automatically when the process holding them exits, even after kill -9. A stale lock file is therefore harmless, unlike "PID file" schemes.
+7. Prove that signal handling and temporary-directory cleanup work. Use a non-routable address so that curl hangs for up to 5 seconds, then send SIGTERM.
+ls -d /tmp/healthrep.* 2>/dev/null | wc -l
+bin/healthrep -q -R -u http://10.255.255.1/ & pid=$!
+sleep 1; ls -d /tmp/healthrep.* 2>/dev/null | wc -l
+kill -TERM "$pid"; wait "$pid"; echo "exit=$?"
+ls -d /tmp/healthrep.* 2>/dev/null | wc -l
+0
+1
+... [WARN] terminated (SIGTERM)
+exit=143
+0
+The SIGTERM is handled only after the running curl finishes, which takes up to 5 seconds. Bash runs traps between commands, not in the middle of a foreground child. That is one reason every network call in the script has a timeout (-m 5).
+8. Check the syslog integration. Ubuntu 22.04 runs both journald and rsyslog.
+bin/healthrep -R -D 0 >/dev/null 2>&1
+sudo journalctl -t healthrep -n 4 --no-pager
+grep 'healthrep' /var/log/syslog | tail -n 2
+Jun 10 10:30:01 server healthrep[4101]: INFO: healthrep 1.0.0 starting (dry_run=0 rotate=0 health=1)
+Jun 10 10:30:01 server healthrep[4120]: WARN: threshold breach: disk / at 23% (max 0%)
+Jun 10 10:30:01 server healthrep[4121]: INFO: finished (exit code 10)
+...
+9. Save your findings as documentation and commit.
+cat <<'EOF' > PITFALLS.md
+# Strict-mode pitfalls verified in this project
+- ((i++)) returns 1 when the old value is 0 -> use i=$((i + 1))
+- local x=$(cmd) hides cmd's exit status -> declare, then assign
+- cmd | head under pipefail can return 141 (SIGPIPE) -> use awk 'NR<=n'
+- set -e is ignored inside functions called from ||, &&, if, while
+- traps run between commands: always put timeouts on network calls
+EOF
+git add . && git commit -m "Task 5: verify traps, locking, signals, syslog; document pitfalls"
+Verification
+cd ~/healthrep-lab
+exec 8>"/tmp/healthrep-$(id -u).lock"; flock -n 8
+bin/healthrep -q -R -H >/dev/null 2>&1; echo "locked run exit=$? (expect 4)"
+exec 8>&-
+bin/healthrep -q -H -l /nonexistent >/dev/null 2>&1; echo "bad dir exit=$? (expect 1)"
+ls -d /tmp/healthrep.* 2>/dev/null | wc -l
+sudo journalctl -t healthrep --since "-15min" -q | grep -c . 
+locked run exit=4 (expect 4)
+bad dir exit=1 (expect 1)
+0
+(a number greater than 0)
+Task 6: Automated Tests with bats-core and a Git Quality Gate
+Steps
+1. Write the rotation tests. Each test runs against a fresh copy of the sample data in BATS_TEST_TMPDIR, a per-test temporary directory that bats deletes afterwards.
+cat <<'EOF' > test/rotate.bats
+#!/usr/bin/env bats
+setup() {
+  PROJECT_ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
+  export HR_SYSLOG=0
+  source "$PROJECT_ROOT/lib/common.sh"
+  source "$PROJECT_ROOT/lib/rotate.sh"
+  LOGDIR="$BATS_TEST_TMPDIR/logs"
+  "$PROJECT_ROOT/scripts/make-sample-logs.sh" "$LOGDIR" >/dev/null
+}
+@test "old logs are compressed and recent logs are untouched" {
+  run rotate_logs "$LOGDIR" 7 5 0
+  [ "$status" -eq 0 ]
+  [ -f "$LOGDIR/app.log" ]
+  [ ! -e "$LOGDIR/nginx-access.log" ]
+  compgen -G "$LOGDIR/nginx-access.log.*.gz"
+}
+@test "file names with spaces are rotated" {
+  run rotate_logs "$LOGDIR" 7 5 0
+  [ ! -e "$LOGDIR/payment service.log" ]
+  compgen -G "$LOGDIR/payment service.log.*.gz"
+}
+@test "retention keeps only the newest KEEP archives" {
+  run rotate_logs "$LOGDIR" 7 5 0
+  [ "$(compgen -G "$LOGDIR/app.log.*.gz" | wc -l)" -eq 5 ]
+  [ ! -e "$LOGDIR/app.log.20240101.gz" ]
+  [ ! -e "$LOGDIR/app.log.20240102.gz" ]
+  [ -e "$LOGDIR/app.log.20240107.gz" ]
+}
+@test "compressed archive keeps all data" {
+  rotate_logs "$LOGDIR" 7 5 0 2>/dev/null
+  [ "$(zcat "$LOGDIR"/nginx-access.log.*.gz | wc -l)" -eq 500 ]
+}
+@test "empty stale logs are purged, non-log files kept" {
+  rotate_logs "$LOGDIR" 7 5 0 2>/dev/null
+  [ ! -e "$LOGDIR/empty.log" ]
+  [ -f "$LOGDIR/notes.txt" ]
+}
+@test "dry run changes nothing" {
+  before=$(find "$LOGDIR" -printf '%P|%s|%T@\n' | sort)
+  run rotate_logs "$LOGDIR" 7 5 1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"compressed=2 deleted=2 dry_run=1"* ]]
+  after=$(find "$LOGDIR" -printf '%P|%s|%T@\n' | sort)
+  [ "$before" = "$after" ]
+}
+@test "invalid arguments are rejected" {
+  run rotate_logs "$LOGDIR" abc 5 0
+  [ "$status" -eq 1 ]
+  run rotate_logs "$BATS_TEST_TMPDIR/missing" 7 5 0
+  [ "$status" -eq 1 ]
+}
+EOF
+2. Write the health tests. They feed synthetic JSON to evaluate_report, which makes them deterministic on any machine.
+cat <<'EOF' > test/health.bats
+#!/usr/bin/env bats
+setup() {
+  PROJECT_ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
+  export HR_SYSLOG=0
+  source "$PROJECT_ROOT/lib/common.sh"
+  source "$PROJECT_ROOT/lib/health.sh"
+}
+@test "disk_usage_pct returns an integer between 0 and 100" {
+  run disk_usage_pct /
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ ^[0-9]+$ ]]
+  [ "$output" -le 100 ]
+}
+@test "mem_used_pct returns an integer" {
+  run mem_used_pct
+  [[ "$output" =~ ^[0-9]+$ ]]
+}
+@test "http_check reports 000 for a closed port" {
+  run http_check http://127.0.0.1:9/
+  [ "$status" -eq 0 ]
+  [ "$output" = "000" ]
+}
+@test "build_report emits valid JSON with the required keys" {
+  run build_report / ""
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '(.host|length>0) and (.disk.used_pct|type=="number") and (.memory.used_pct|type=="number") and (.top_mem_procs|type=="array") and .http==null'
+}
+@test "evaluate_report passes a healthy report" {
+  r='{"disk":{"mount":"/","used_pct":40},"memory":{"used_pct":30},"failed_units":0,"http":null}'
+  run evaluate_report "$r" 90 90
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"all health checks passed"* ]]
+}
+@test "evaluate_report flags every breach and returns 10" {
+  r='{"disk":{"mount":"/","used_pct":95},"memory":{"used_pct":97},"failed_units":2,"http":{"url":"http://x/","status":503}}'
+  run evaluate_report "$r" 90 90
+  [ "$status" -eq 10 ]
+  [[ "$output" == *"disk / at 95% (max 90%)"* ]]
+  [[ "$output" == *"memory at 97% (max 90%)"* ]]
+  [[ "$output" == *"2 failed systemd unit(s)"* ]]
+  [[ "$output" == *"http http://x/ returned 503"* ]]
+}
+EOF
+3. Write the end-to-end CLI tests. The test file contains an inner EOF heredoc, so the outer delimiter is BATS.
+cat <<'BATS' > test/cli.bats
+#!/usr/bin/env bats
+setup() {
+  PROJECT_ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
+  BIN="$PROJECT_ROOT/bin/healthrep"
+  export HEALTHREP_LOCK="$BATS_TEST_TMPDIR/healthrep.lock"
+  LOGDIR="$BATS_TEST_TMPDIR/logs"
+  "$PROJECT_ROOT/scripts/make-sample-logs.sh" "$LOGDIR" >/dev/null
+}
+@test "-h prints usage and exits 0" {
+  run "$BIN" -h
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Usage:"* ]]
+}
+@test "unknown option exits 2" {
+  run "$BIN" -q -Z
+  [ "$status" -eq 2 ]
+}
+@test "missing option argument exits 2" {
+  run "$BIN" -q -d
+  [ "$status" -eq 2 ]
+}
+@test "non-numeric days exits 2" {
+  run "$BIN" -q -d abc
+  [ "$status" -eq 2 ]
+}
+@test "config file is applied and the CLI overrides it" {
+  cat >"$BATS_TEST_TMPDIR/t.conf" <<EOF
+LOG_DIR=$LOGDIR
+KEEP=3
+EOF
+  run "$BIN" -q -H -c "$BATS_TEST_TMPDIR/t.conf" -k 2
+  [ "$status" -eq 0 ]
+  [ "$(compgen -G "$LOGDIR/app.log.*.gz" | wc -l)" -eq 2 ]
+}
+@test "dry run with zero disk threshold exits 10 and keeps files" {
+  run "$BIN" -q -n -l "$LOGDIR" -D 0
+  [ "$status" -eq 10 ]
+  [ -f "$LOGDIR/nginx-access.log" ]
+}
+@test "report is written to the report directory" {
+  run "$BIN" -q -R -D 100 -M 100 -o "$BATS_TEST_TMPDIR/reports"
+  [[ "$status" -eq 0 || "$status" -eq 10 ]]
+  f=$(compgen -G "$BATS_TEST_TMPDIR/reports/health-*.json")
+  jq -e '.disk.used_pct | type == "number"' "$f"
+}
+@test "second instance exits 4 while the lock is held" {
+  exec 8>"$HEALTHREP_LOCK"
+  flock -n 8
+  run "$BIN" -q -R -H
+  exec 8>&-
+  [ "$status" -eq 4 ]
+}
+BATS
+4. Run the suite.
+bats test/
+cli.bats
+ ✓ -h prints usage and exits 0
+ ✓ unknown option exits 2
+ ...
+rotate.bats
+ ✓ old logs are compressed and recent logs are untouched
+ ...
+ ✓ invalid arguments are rejected
+21 tests, 0 failures
+Useful options are bats --filter retention test/ to run matching tests, bats --tap test/ for CI-friendly output, and bats --print-output-on-failure test/ (the default in 1.11).
+5. Prove that the tests catch regressions. Break retention on purpose, run the tests, then restore the file.
+sed -i 's/> keep) print path/>= keep) print path/' lib/rotate.sh
+bats test/rotate.bats | tail -n 3
+git checkout -- lib/rotate.sh
+bats test/rotate.bats | tail -n 1
+...
+7 tests, 1 failure
+7 tests, 0 failures
+If your awk differs from the reference, write an equivalent off-by-one change by hand. The goal is to see a red test.
+6. Create the quality-gate script and a version-controlled pre-commit hook.
+cat <<'EOF' > scripts/check.sh
+#!/usr/bin/env bash
+# check.sh - lint, format check and tests. Exit non-zero on any problem.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."
+files=(bin/healthrep lib/*.sh scripts/*.sh)
+echo "==> shellcheck"
+shellcheck -x "${files[@]}"
+echo "==> shfmt"
+shfmt -i 2 -ci -d "${files[@]}"
+echo "==> bats"
+bats test/
+echo "All checks passed."
+EOF
+chmod +x scripts/check.sh
+cat <<'EOF' > githooks/pre-commit
+#!/usr/bin/env bash
+# Run the project quality gate before every commit.
+export PATH="$HOME/.local/bin:$PATH"
+exec "$(git rev-parse --show-toplevel)/scripts/check.sh"
+EOF
+chmod +x githooks/pre-commit
+git config core.hooksPath githooks
+shfmt -i 2 -ci -w scripts/*.sh
+7. Confirm that the hook blocks bad code, then commit the good code.
+printf 'bad_fn() { echo $1; }\n' >> lib/common.sh
+git add lib/common.sh && git commit -m "should be blocked"; echo "commit exit=$?"
+git checkout -- lib/common.sh 2>/dev/null; git reset -q HEAD lib/common.sh; git checkout -- lib/common.sh
+git add . && git commit -m "Task 6: bats test suites and pre-commit quality gate"
+==> shellcheck
+In lib/common.sh line 50:
+bad_fn() { echo $1; }
+                ^-- SC2086 (info): Double quote to prevent globbing and word splitting.
+commit exit=1
+...
+21 tests, 0 failures
+All checks passed.
+[main 1a2b3c4] Task 6: bats test suites and pre-commit quality gate
+Verification
+cd ~/healthrep-lab
+scripts/check.sh | tail -n 2
+git config core.hooksPath
+git log --oneline | head -n 3
+21 tests, 0 failures
+All checks passed.
+githooks
+1a2b3c4 Task 6: bats test suites and pre-commit quality gate
+...
+Task 7: Deploy and Schedule with systemd Timers and cron
+Steps
+1. Create the deployment files in the repository.
+cat <<'EOF' > deploy/healthrep.conf
+# /etc/healthrep/healthrep.conf - KEY=VALUE, no shell code is executed
+LOG_DIR=/var/log/healthrep-demo
+DAYS=7
+KEEP=5
+MOUNT=/
+URL=
+DISK_MAX=90
+MEM_MAX=90
+REPORT_DIR=/var/lib/healthrep/reports
+EOF
+cat <<'EOF' > deploy/healthrep.service
+[Unit]
+Description=healthrep log rotation and health report
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+Environment=HEALTHREP_LOCK=/run/healthrep.lock
+# stderr goes to the journal under systemd, so -q avoids duplicate logger lines
+ExecStart=/usr/local/bin/healthrep -q -c /etc/healthrep/healthrep.conf
+SyslogIdentifier=healthrep
+# exit 10 = threshold breach: report it in the journal, but do not mark the unit failed
+SuccessExitStatus=10
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=full
+PrivateTmp=true
+NoNewPrivileges=true
+EOF
+cat <<'EOF' > deploy/healthrep.timer
+[Unit]
+Description=Run healthrep every 5 minutes
+[Timer]
+OnCalendar=*:0/5
+RandomizedDelaySec=20
+Persistent=true
+Unit=healthrep.service
+[Install]
+WantedBy=timers.target
+EOF
+Without SuccessExitStatus=10, every breach would mark healthrep.service as failed. The next run would then count that failed unit as a breach of its own, creating a feedback loop.
+2. Install the tool under /opt with a symlink in /usr/local/bin. The readlink -f in the script resolves the symlink, so lib/ is found.
+sudo install -d -m 0755 /opt/healthrep/bin /opt/healthrep/lib /etc/healthrep /var/lib/healthrep/reports
+sudo install -m 0755 bin/healthrep /opt/healthrep/bin/healthrep
+sudo install -m 0644 lib/*.sh /opt/healthrep/lib/
+sudo ln -sfn /opt/healthrep/bin/healthrep /usr/local/bin/healthrep
+sudo install -m 0644 deploy/healthrep.conf /etc/healthrep/healthrep.conf
+sudo scripts/make-sample-logs.sh /var/log/healthrep-demo >/dev/null
+healthrep -V
+healthrep 1.0.0
+3. Install, validate and start the units.
+sudo install -m 0644 deploy/healthrep.service deploy/healthrep.timer /etc/systemd/system/
+sudo systemd-analyze verify /etc/systemd/system/healthrep.service /etc/systemd/system/healthrep.timer && echo "units OK"
+systemd-analyze calendar '*:0/5' | grep -E 'Normalized|Next'
+sudo systemctl daemon-reload
+sudo systemctl start healthrep.service
+systemctl show -p Result -p ExecMainStatus healthrep.service
+sudo systemctl enable --now healthrep.timer
+systemctl list-timers healthrep.timer --no-pager
+units OK
+  Normalized form: *-*-* *:00/5:00
+    Next elapse: Tue 2025-06-10 10:45:00 UTC
+Result=success
+ExecMainStatus=0
+NEXT                        LEFT     LAST PASSED UNIT            ACTIVATES
+Tue 2025-06-10 10:45:07 UTC 3min ... -    -      healthrep.timer healthrep.service
+ExecMainStatus may be 10 if a threshold is breached. Result is still success.
+4. Inspect the run in the journal and on disk.
+sudo journalctl -u healthrep.service -n 8 --no-pager -o cat
+ls /var/log/healthrep-demo
+sudo ls /var/lib/healthrep/reports
+Starting healthrep log rotation and health report...
+2025-06-10T10:41:02+0000 [INFO] healthrep 1.0.0 starting (dry_run=0 rotate=1 health=1)
+2025-06-10T10:41:02+0000 [INFO] rotation done dir=/var/log/healthrep-demo compressed=2 deleted=2 dry_run=0
+2025-06-10T10:41:02+0000 [INFO] report written to /var/lib/healthrep/reports/health-20250610-104102.json
+{"host":"server",...}
+2025-06-10T10:41:02+0000 [INFO] all health checks passed
+2025-06-10T10:41:02+0000 [INFO] finished (exit code 0)
+Finished healthrep log rotation and health report.
+app.log  app.log.20240103.gz ... nginx-access.log.20250531.gz  notes.txt  payment service.log.20250601.gz
+health-20250610-104102.json
+5. Simulate a breach in production. Lower the disk threshold in the config file, run the service, then restore the threshold.
+sudo sed -i 's/^DISK_MAX=.*/DISK_MAX=1/' /etc/healthrep/healthrep.conf
+sudo systemctl start healthrep.service
+sudo journalctl -u healthrep.service -n 20 --no-pager -o cat | grep -E 'breach|exit code'
+systemctl show -p Result -p ExecMainStatus healthrep.service
+sudo sed -i 's/^DISK_MAX=.*/DISK_MAX=90/' /etc/healthrep/healthrep.conf
+2025-06-10T10:43:10+0000 [WARN] threshold breach: disk / at 23% (max 1%)
+2025-06-10T10:43:10+0000 [INFO] finished (exit code 10)
+Result=success
+ExecMainStatus=10
+6. For comparison, schedule a user cron job. Cron runs with a minimal PATH=/usr/bin:/bin and no login environment, so you must use absolute paths and redirect output.
+mkdir -p ~/healthrep-lab/reports
+( crontab -l 2>/dev/null | grep -v healthrep
+  echo "*/2 * * * * /usr/local/bin/healthrep -R -D 100 -M 100 -o $HOME/healthrep-lab/reports >>$HOME/healthrep-lab/reports/cron.log 2>&1"
+) | crontab -
+crontab -l | grep healthrep
+*/2 * * * * /usr/local/bin/healthrep -R -D 100 -M 100 -o /home/you/healthrep-lab/reports >>/home/you/healthrep-lab/reports/cron.log 2>&1
+Wait about 2 minutes, then check the results.
+sleep 130
+grep CRON /var/log/syslog | grep healthrep | tail -n 1
+tail -n 2 ~/healthrep-lab/reports/cron.log
+Jun 10 10:46:01 server CRON[5012]: (you) CMD (/usr/local/bin/healthrep -R -D 100 -M 100 -o ...)
+2025-06-10T10:46:01+0000 [INFO] report written to /home/you/healthrep-lab/reports/health-20250610-104601.json
+2025-06-10T10:46:01+0000 [INFO] finished (exit code 0)
+7. Commit the deployment files. The pre-commit gate runs automatically.
+git add . && git commit -m "Task 7: systemd service/timer, config and cron deployment"
+Verification
+systemctl is-enabled healthrep.timer; systemctl is-active healthrep.timer
+systemctl show -p Result --value healthrep.service
+sudo journalctl -u healthrep.service --since "-30min" -o cat | grep -c 'finished (exit code'
+crontab -l | grep -c healthrep
+sudo ls /var/lib/healthrep/reports | wc -l
+enabled
+active
+success
+(1 or more)
+1
+(1 or more)
+Troubleshooting
+Symptom	Cause	Fix
+bats: command not found	~/.local/bin is not in PATH in the current shell	Run export PATH="$HOME/.local/bin:$PATH" or open a new SSH session
+SC1091: Not following: lib/common.sh	shellcheck was run without -x or from another directory	Run cd ~/healthrep-lab && shellcheck -x bin/healthrep lib/*.sh
+shfmt -d shows a diff and check.sh fails	The code is not formatted with the project style	Run shfmt -i 2 -ci -w bin/healthrep lib/*.sh scripts/*.sh
+Script exits silently with status 1 after an arithmetic line	((i++)) evaluated to 0 under set -e	Use i=$((i + 1))
+Pipeline fails with status 141	SIGPIPE: head, grep -q and similar close the pipe early under pipefail	Use awk 'NR<=n', or read all of the input
+A function keeps running after a failed command	It was called from if, `	
+rotation done ... compressed=0 but old files exist	The files are not old enough for -mmin +DAYS*1440, or they do not end in .log	Run find DIR -name '*.log' -printf '%TY-%Tm-%Td %p\n' and adjust -d
+gzip: ... already exists or a duplicate archive name	Two runs on the same day	The script falls back to a full timestamp, so check that [[ -e $dest ]] is present
+Retention deletes the wrong files	Archive names do not match NAME.log.<digits>.gz, or file names contain newlines	Keep the naming scheme. Newline-containing names are not supported by the awk retention step
+another instance is running but nothing runs	Another shell or process still holds the lock fd (for example exec 8> left open)	Run exec 8>&- in that shell, or use sudo fuser /tmp/healthrep-$(id -u).lock to find the holder
+cannot open lock file under systemd	/run is not writable for a non-root unit, or ProtectSystem was tightened	Keep HEALTHREP_LOCK=/run/healthrep.lock with a root unit, or use RuntimeDirectory=healthrep
+systemd unit marked failed on every breach	Exit code 10 is not declared as success	Add SuccessExitStatus=10
+Duplicate lines in the journal	Both stderr (captured by journald) and logger write the same message	Use -q in ExecStart. Keep logger for cron and interactive runs
+Cron job never produces output	Cron's PATH does not include /usr/local/bin, or the redirect directory is missing	Use absolute paths, create the log directory first, and check with grep CRON /var/log/syslog
+http status 0 breach	The endpoint is unreachable (curl 000), for example because the Python server stopped	Restart it with (cd sandbox/www && nohup python3 -m http.server 8080 --bind 127.0.0.1 >/dev/null 2>&1 &)
+jq: error ... --argjson	A metric command returned an empty string (for example a wrong mount for df)	Run the function by hand (source lib/common.sh lib/health.sh in a subshell) and fix the input, such as -m /
+Challenge Extension
+Size-based rotation and report pruning. Production logs can grow to gigabytes in a single day. Extend the tool as follows:
+1. Add -s MB (config key MAX_SIZE_MB, default 0 = disabled). Any *.log file larger than MB megabytes is rotated regardless of its age. Use find -size +<N>M or stat -c %s. A size-rotated file must not collide with an age-rotated archive from the same day, so always use the full timestamp for size-triggered rotations.
+2. Add -P N (config key REPORT_KEEP, default 0 = keep all). After writing a report, keep only the newest N health-*.json files in REPORT_DIR. Reuse the sort-and-awk retention technique.
+3. Add bats tests: a 2 MB log created with head -c 2M /dev/zero > big.log and rotated with -s 1, a recent small log that is not rotated, and report pruning that leaves exactly N files.
+4. scripts/check.sh must pass, and the commit must succeed through the hook.
+Expected result:
+scripts/make-sample-logs.sh sandbox/logs >/dev/null
+head -c 2M /dev/zero > sandbox/logs/big.log
+bin/healthrep -q -H -l sandbox/logs -s 1 2>&1 | grep 'rotation done'
+compgen -G 'sandbox/logs/big.log.*.gz'
+... [INFO] rotation done dir=sandbox/logs compressed=3 deleted=2 dry_run=0
+sandbox/logs/big.log.20250610104455.gz
+Validation Checklist
+Save and run this script to check all tasks at once.
+cat <<'EOF' > ~/validate-healthrep.sh
+#!/usr/bin/env bash
+set -uo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+cd "$HOME/healthrep-lab" || { echo "project directory missing"; exit 1; }
+pass=0 fail=0
+check() {
+  local desc=$1
+  shift
+  if "$@" >/dev/null 2>&1; then
+    printf 'PASS  %s\n' "$desc"; pass=$((pass + 1))
+  else
+    printf 'FAIL  %s\n' "$desc"; fail=$((fail + 1))
+  fi
+}
+check "Setup: tools installed" bash -c 'command -v shellcheck && command -v shfmt && command -v bats && command -v jq && command -v flock'
+check "T1: project files present" bash -c 'test -x bin/healthrep && test -f lib/common.sh && test -f lib/rotate.sh && test -f lib/health.sh && test -x scripts/make-sample-logs.sh'
+check "T1: git history >= 6 commits" bash -c '[ "$(git rev-list --count HEAD)" -ge 6 ]'
+check "T1-T6: shellcheck clean" shellcheck -x bin/healthrep lib/*.sh scripts/*.sh
+check "T1-T6: shfmt clean" shfmt -i 2 -ci -d bin/healthrep lib/*.sh scripts/*.sh
+check "T2: usage error exits 2" bash -c 'bin/healthrep -q -Z; [ $? -eq 2 ]'
+check "T2: bad value exits 2" bash -c 'bin/healthrep -q -D 150; [ $? -eq 2 ]'
+check "T3: rotation result correct" bash -c '
+  d=$(mktemp -d); scripts/make-sample-logs.sh "$d" >/dev/null
+  HEALTHREP_LOCK=$d/l bin/healthrep -q -H -l "$d" || exit 1
+  [ "$(compgen -G "$d/app.log.*.gz" | wc -l)" -eq 5 ] &&
+  compgen -G "$d/payment service.log.*.gz" && [ ! -e "$d/empty.log" ] && [ -f "$d/app.log" ]
+  r=$?; rm -rf "$d"; exit $r'
+check "T4: valid JSON report" bash -c 'bin/healthrep -q -R 2>/dev/null | jq -e ".disk.used_pct|type==\"number\""'
+check "T4: breach exits 10" bash -c 'bin/healthrep -q -R -D 0; [ $? -eq 10 ]'
+check "T5: lock prevents second run" bash -c 'l=$(mktemp); exec 8>"$l"; flock -n 8; HEALTHREP_LOCK=$l bin/healthrep -q -R -H; r=$?; rm -f "$l"; [ $r -eq 4 ]'
+check "T5: no leftover temp dirs" bash -c '! compgen -G "/tmp/healthrep.*"'
+check "T6: bats suite passes" bats test/
+check "T6: hooks path configured" bash -c '[ "$(git config core.hooksPath)" = githooks ] && test -x githooks/pre-commit'
+check "T7: installed binary" bash -c '[ "$(healthrep -V)" = "healthrep 1.0.0" ]'
+check "T7: timer enabled and active" bash -c 'systemctl is-enabled healthrep.timer && systemctl is-active healthrep.timer'
+check "T7: last service run succeeded" bash -c '[ "$(systemctl show -p Result --value healthrep.service)" = success ]'
+check "T7: journal has healthrep output" bash -c 'sudo journalctl -u healthrep.service -q | grep -q "finished (exit code"'
+check "T7: cron entry present" bash -c 'crontab -l | grep -q /usr/local/bin/healthrep'
+echo "--------------------------------"
+echo "PASSED: $pass  FAILED: $fail"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x ~/validate-healthrep.sh
+~/validate-healthrep.sh
+PASS  Setup: tools installed
+PASS  T1: project files present
+...
+PASS  T7: cron entry present
+--------------------------------
+PASSED: 19  FAILED: 0
+Cleanup
+Run the commands below to remove everything the lab created on the system. The project repository is kept unless you delete it explicitly.
+# stop scheduling
+sudo systemctl disable --now healthrep.timer
+sudo rm -f /etc/systemd/system/healthrep.service /etc/systemd/system/healthrep.timer
+sudo systemctl daemon-reload
+sudo systemctl reset-failed healthrep.service 2>/dev/null || true
+crontab -l 2>/dev/null | grep -v healthrep | crontab -
+# remove installed files and demo data
+sudo rm -f /usr/local/bin/healthrep
+sudo rm -rf /opt/healthrep /etc/healthrep /var/lib/healthrep /var/log/healthrep-demo /run/healthrep.lock
+rm -f /tmp/healthrep-"$(id -u)".lock
+# stop the demo web server
+pkill -f 'http.server 8080' || true
+# optional: remove the project and bats
+# rm -rf ~/healthrep-lab ~/validate-healthrep.sh /tmp/bats-core
+# rm -rf ~/.local/bin/bats ~/.local/libexec/bats-core ~/.local/lib/bats-core ~/.local/share/man/man1/bats.1 ~/.local/share/man/man7/bats.7
+Confirm that the cleanup worked:
+systemctl list-timers --all --no-pager | grep -c healthrep
+command -v healthrep || echo "healthrep removed"
+0
+healthrep removed
+Summary and Key Takeaways
+• Strict mode is a baseline, not a guarantee. set -Eeuo pipefail catches many errors. You must still know its blind spots: ((i++)), local x=$(...), SIGPIPE status 141, and errexit being suppressed in ||, &&, if and while contexts. Use shellcheck to find most of them automatically.
+• Design the CLI like a product. Use getopts with a silent optstring, a clear usage message, validated inputs and documented exit codes, and the precedence defaults < config < options. Parse configuration files against an allow-list and never source them.
+• Treat file names as hostile data. Use find -print0, xargs -0, while IFS= read -r -d '' and quote every expansion. Measure age with -mmin to avoid the -mtime rounding surprise. Support a dry run before any destructive action.
+• Emit structured output. jq -n --arg/--argjson builds valid JSON safely, and the same tool evaluates thresholds. An exit code such as 10 lets schedulers and monitoring react without parsing text.
+• Make scripts safe to schedule. A trap on EXIT handles cleanup, a trap on ERR gives context on failure, traps on INT and TERM give clean signal exits, mktemp -d provides scratch space, flock -n provides mutual exclusion, and logger provides syslog visibility. Put timeouts on everything that touches the network, because traps run only between commands.
+• Test and gate. bats-core turns the specification into executable checks. A tracked pre-commit hook (core.hooksPath) running shellcheck, shfmt -d and bats keeps regressions out of the repository.
+• Choose the right scheduler. systemd timers give you journald logging, Persistent= catch-up, randomised delays, sandboxing options and SuccessExitStatus. Cron is simpler but needs absolute paths, explicit output redirection and its own locking.
+
+ 
