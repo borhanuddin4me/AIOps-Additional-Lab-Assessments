@@ -1,0 +1,1158 @@
+Designing and Reviewing a Segmented Zero-Trust Reference Architecture with PKI, Centralized IAM and Policy-as-Code
+Overview
+Scenario. You are the security architect for Northwind Community Clinic. The clinic is replacing a flat, single-VLAN deployment of its patient records API. Every service in the old design could reach every other service, accounts were local to each application, and TLS used self-signed certificates.
+The CISO has asked you to design a zero-trust reference architecture, build it as a working proof of concept, and produce evidence that a review board can assess against ISSAP practice. The design must meet these requirements:
+• Every request is authenticated and authorized at a policy decision point. The network location of the caller confers no trust.
+• Workloads are split into zones: edge, application, identity, and management. The only ingress is through a hardened TLS gateway.
+• An internal two-tier PKI issues every certificate. The administrative zone requires mutual TLS.
+• Identity is centralized in an OIDC identity provider with role-based access.
+• Authorization and deployment guardrails are written as code and unit-tested.
+• Logs are forwarded to a central collector, and the host is hardened and scanned against a benchmark.
+What you will build.
+                          Internet / admin workstation (curl)
+                                        |
+                              TCP 8443 (TLS 1.2/1.3, mTLS on /admin)
+                                        |
+ +--------------------------- host: nftables default-deny input -----------------------+
+ |  zt_edge (bridge)        +---------------------+                                    |
+ |                          |  gateway (nginx)    |  PEP: TLS termination, mTLS,       |
+ |                          +---------------------+  routing, syslog                   |
+ |            zt_app (internal)   |     |  zt_iam (internal)    | zt_mgmt (internal)   |
+ |   +-------------+   +-------+  |     |  +---------------+    |  +---------------+   |
+ |   | records-api |-->|  OPA  |--+-----+->|   Keycloak    |    +->| logsrv rsyslog|   |
+ |   +-------------+   +-------+  (PDP)    | (OIDC IdP)    |       +---------------+   |
+ |          |                              +---------------+              ^            |
+ |          +-------------------- syslog ---------------------------------+            |
+ |  step-ca (127.0.0.1:9000)  root CA -> intermediate CA -> leaf certs                 |
+ +-------------------------------------------------------------------------------------+
+Estimated time: 2.5 to 3 hours. Image pulls and the OpenSCAP scan account for about 20 minutes of that.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Build a threat model as code (pytm) and use its findings to justify architectural controls.
+2. Operate a two-tier private PKI with step-ca, issue server and client certificates, and validate certificate chains with openssl.
+3. Implement network segmentation with Docker internal networks, and enforce host and egress controls with nftables and iptables (DOCKER-USER).
+4. Centralize identity in Keycloak using only the kcadm.sh CLI: realms, confidential clients, audience mappers, realm roles, password policy and brute-force protection.
+5. Externalize authorization to Open Policy Agent, which validates JWTs against the IdP's JWKS, and unit-test the policy.
+6. Enforce architecture guardrails on deployment descriptors with conftest.
+7. Validate the security posture with nmap, testssl.sh, trivy, lynis and OpenSCAP, and assemble a review evidence pack mapped to ISSAP domains.
+Prerequisites
+• Comfort with the Linux shell, sudo, editing files, and basic networking (TCP ports, subnets, NAT).
+• Basic understanding of TLS, X.509, OAuth2/OIDC tokens and JSON.
+• An Ubuntu 22.04 server with passwordless sudo and internet access.
+• About 6 GB of free disk space for images and scan databases.
+Lab Environment Setup
+Step 1: Install base packages
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq git nmap nftables iptables \
+  openssl python3-venv python3-pip graphviz lynis unzip dnsutils bsdextrautils
+Step 2: Install Docker Engine and the compose plugin from Docker's repository
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu jammy stable" | \
+  sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Log out of SSH and log back in so that your user's docker group membership takes effect. Then confirm Docker works:
+docker version --format '{{.Server.Version}}'
+docker compose version
+27.x.x
+Docker Compose version v2.x.x
+Step 3: Create the lab workspace and hostname
+mkdir -p ~/zt-lab/{threatmodel,pki,gateway,app,policies/authz,policies/compose,logsrv,reports,tools}
+cd ~/zt-lab
+echo "127.0.0.1 gateway.zt.lab" | sudo tee -a /etc/hosts
+getent hosts gateway.zt.lab
+127.0.0.1       gateway.zt.lab
+Step 4: Pre-pull pinned images
+Pre-pulling the images now saves waiting later.
+for i in smallstep/step-ca:0.27.2 nginx:1.27-alpine python:3.12-slim \
+         openpolicyagent/opa:0.68.0 openpolicyagent/conftest:v0.55.0 \
+         quay.io/keycloak/keycloak:24.0.5 nicolaka/netshoot:v0.13 \
+         curlimages/curl:8.9.1 aquasec/trivy:0.54.1 ubuntu:22.04 ubuntu:24.04; do
+  docker pull -q "$i"
+done
+All work from here on happens in ~/zt-lab unless a step says otherwise.
+
+Task 1: Threat Model the Target Architecture as Code (pytm)
+An ISSAP architect starts from risk, not from tools. You will describe the target architecture as code, generate threats automatically, and keep the model in version control next to the infrastructure.
+Step 1.1: Install pytm in a virtual environment
+cd ~/zt-lab/threatmodel
+python3 -m venv .venv
+. .venv/bin/activate
+pip install --quiet pytm==1.3.1
+python -c "import pytm; print('pytm ok')"
+pytm ok
+Step 1.2: Write the model
+The model describes trust boundaries that match the four zones of the target architecture.
+cat <<'EOF' > tm.py
+#!/usr/bin/env python3
+from pytm import TM, Actor, Boundary, Dataflow, Datastore, Process, Server
+tm = TM("Northwind Clinic Zero-Trust Records Platform")
+tm.description = ("Reference architecture: TLS gateway (PEP), records API, OPA (PDP), "
+                  "Keycloak (OIDC IdP), central syslog, internal two-tier PKI.")
+tm.isOrdered = True
+internet = Boundary("Internet")
+edge     = Boundary("Edge zone")
+appzone  = Boundary("Application zone")
+iamzone  = Boundary("Identity zone")
+mgmt     = Boundary("Management zone")
+clinician = Actor("Clinician")
+clinician.inBoundary = internet
+opsadmin = Actor("Ops administrator")
+opsadmin.inBoundary = internet
+gateway = Server("TLS gateway (nginx)")
+gateway.inBoundary = edge
+api = Process("Records API")
+api.inBoundary = appzone
+opa = Process("OPA policy decision point")
+opa.inBoundary = appzone
+idp = Server("Keycloak IdP")
+idp.inBoundary = iamzone
+records = Datastore("Patient records store")
+records.inBoundary = appzone
+logs = Datastore("Central log store")
+logs.inBoundary = mgmt
+def flow(src, dst, name, proto, port):
+    f = Dataflow(src, dst, name)
+    f.protocol = proto
+    f.dstPort = port
+    return f
+flow(clinician, gateway, "Login and API calls", "HTTPS", 8443)
+flow(opsadmin, gateway, "Admin zone access (mTLS)", "HTTPS", 8443)
+flow(gateway, idp, "OIDC token requests", "HTTP", 8080)
+flow(gateway, api, "Proxied API request with bearer token", "HTTP", 8000)
+flow(api, opa, "Authorization query", "HTTP", 8181)
+flow(opa, idp, "JWKS retrieval", "HTTP", 8080)
+flow(api, records, "Read patient records", "local", 0)
+flow(gateway, logs, "Access logs", "syslog", 514)
+flow(api, logs, "Decision logs", "syslog", 514)
+tm.process()
+EOF
+Step 1.3: Create a report template and generate the DFD and findings
+cat <<'EOF' > template.md
+# Threat Model: {tm.name}
+{tm.description}
+## Findings
+{findings:repeat:
+### {{item.threat_id}} | {{item.target}}
+- Description: {{item.description}}
+- Severity: {{item.severity}}
+- Mitigations: {{item.mitigations}}
+}
+EOF
+python3 tm.py --dfd > ../reports/dfd.dot
+dot -Tsvg ../reports/dfd.dot -o ../reports/dfd.svg
+python3 tm.py --report template.md > ../reports/threatmodel.md
+deactivate
+grep -c '^### ' ../reports/threatmodel.md
+grep '^### ' ../reports/threatmodel.md | awk '{print $2}' | sort | uniq -c | sort -rn | head
+<a number, typically 40-120>
+     12 INP02
+      9 DO01
+      ...
+The exact counts depend on the pytm version. What matters is that findings are generated per element and per data flow.
+Step 1.4: Map findings to architectural controls
+Create the control traceability file. You will extend it in Task 8.
+cat <<'EOF' > ../reports/control-map.md
+# Threat -> Control traceability (Northwind ZT reference architecture)
+| Threat theme (pytm)                         | Architectural control                          | Task |
+|---------------------------------------------|------------------------------------------------|------|
+| Sniffing / data in transit (e.g. DE01)      | TLS 1.2/1.3 at gateway, internal PKI           | 2, 7 |
+| Spoofing of identity (e.g. AC/AU threats)   | Central OIDC IdP, signed JWTs, mTLS for admins | 2, 4 |
+| Elevation / authorization bypass            | OPA PDP with default deny, unit tested         | 5    |
+| Lateral movement / exposure of services     | Internal networks, single ingress, nftables    | 3, 6 |
+| Repudiation / missing audit trail           | Central rsyslog for gateway and decisions      | 3    |
+| Vulnerable components / misconfiguration    | conftest guardrails, trivy, lynis, OpenSCAP    | 5, 8 |
+EOF
+Verification
+cd ~/zt-lab
+test -s reports/dfd.svg && head -c 200 reports/dfd.svg | grep -q '<svg' && echo "DFD OK"
+grep -q 'Northwind Clinic Zero-Trust' reports/threatmodel.md && echo "REPORT OK"
+grep -c 'cluster' reports/dfd.dot
+DFD OK
+REPORT OK
+5
+The value 5 is the number of trust boundaries rendered as DOT clusters.
+
+Task 2: Build a Two-Tier Internal PKI with step-ca
+Step 2.1: Start the CA
+On first start, the container initializes a root CA and an intermediate CA, and creates a JWK provisioner named admin with a random password.
+cd ~/zt-lab
+docker volume create zt-stepca
+docker run -d --name zt-stepca --restart unless-stopped \
+  -p 127.0.0.1:9000:9000 \
+  -v zt-stepca:/home/step \
+  -e DOCKER_STEPCA_INIT_NAME="Northwind ZT Lab CA" \
+  -e DOCKER_STEPCA_INIT_DNS_NAMES="localhost,stepca" \
+  smallstep/step-ca:0.27.2
+sleep 8
+docker logs zt-stepca 2>&1 | grep -E "Root fingerprint|Serving HTTPS"
+2024/.. ..:.. Root fingerprint: 3f0c...e91a
+2024/.. ..:.. Serving HTTPS on :9000 ...
+The CA listens on loopback only. It is a management-plane service and must never be exposed to the edge.
+Step 2.2: Check CA health and the chain hierarchy
+curl -s --cacert <(docker exec zt-stepca cat /home/step/certs/root_ca.crt) https://localhost:9000/health
+docker cp zt-stepca:/home/step/certs/root_ca.crt pki/
+docker cp zt-stepca:/home/step/certs/intermediate_ca.crt pki/
+openssl x509 -in pki/root_ca.crt -noout -subject -issuer -ext basicConstraints
+openssl x509 -in pki/intermediate_ca.crt -noout -subject -issuer -ext basicConstraints
+{"status":"ok"}
+subject=O = Northwind ZT Lab CA, CN = Northwind ZT Lab CA Root CA
+issuer=O = Northwind ZT Lab CA, CN = Northwind ZT Lab CA Root CA
+X509v3 Basic Constraints: critical
+    CA:TRUE, pathlen:1
+subject=O = Northwind ZT Lab CA, CN = Northwind ZT Lab CA Intermediate CA
+issuer=O = Northwind ZT Lab CA, CN = Northwind ZT Lab CA Root CA
+X509v3 Basic Constraints: critical
+    CA:TRUE, pathlen:0
+Architecture note. In production, the root key is generated offline and the root CA is kept powered off. Only the intermediate CA signs leaf certificates. The pathlen constraints stop the intermediate CA from creating further subordinate CAs.
+Step 2.3: Issue the gateway server certificate and an administrator client certificate
+PW=/home/step/secrets/password
+docker exec zt-stepca step ca certificate gateway.zt.lab \
+  /home/step/gateway.crt /home/step/gateway.key \
+  --san gateway.zt.lab --san localhost \
+  --provisioner admin --provisioner-password-file $PW --not-after 24h --force
+docker exec zt-stepca step ca certificate ops-admin \
+  /home/step/ops-admin.crt /home/step/ops-admin.key \
+  --provisioner admin --provisioner-password-file $PW --not-after 24h --force
+for f in gateway.crt gateway.key ops-admin.crt ops-admin.key; do docker cp zt-stepca:/home/step/$f pki/; done
+chmod 600 pki/*.key
+cat pki/root_ca.crt pki/intermediate_ca.crt > pki/ca-bundle.crt
+ls -l pki
+✔ CA: https://localhost:9000
+✔ Certificate: /home/step/gateway.crt
+✔ Private Key: /home/step/gateway.key
+...
+-rw-r--r-- 1 student student 1283 ... ca-bundle.crt
+-rw-r--r-- 1 student student 1309 ... gateway.crt
+-rw------- 1 student student  227 ... gateway.key
+...
+The issued .crt files contain the leaf certificate followed by the intermediate. This chain is exactly what nginx needs to serve.
+Step 2.4: Inspect the leaf certificate profile
+openssl x509 -in pki/gateway.crt -noout -subject -issuer -dates \
+  -ext subjectAltName,extendedKeyUsage,keyUsage
+openssl x509 -in pki/gateway.crt -noout -text | grep -A1 "Public Key Algorithm"
+subject=CN = gateway.zt.lab
+issuer=O = Northwind ZT Lab CA, CN = Northwind ZT Lab CA Intermediate CA
+notBefore=...
+notAfter=...   (24 hours later)
+X509v3 Subject Alternative Name:
+    DNS:gateway.zt.lab, DNS:localhost
+X509v3 Extended Key Usage:
+    TLS Web Server Authentication, TLS Web Client Authentication
+X509v3 Key Usage: critical
+    Digital Signature
+        Public Key Algorithm: id-ecPublicKey
+Short-lived certificates (24 hours) are the step-ca default. They reduce dependence on revocation, which suits zero-trust designs. The cost is that you need automated renewal. Task 7 and the Troubleshooting section cover re-issuing.
+Verification
+openssl verify -CAfile pki/root_ca.crt -untrusted pki/intermediate_ca.crt pki/gateway.crt
+openssl verify -CAfile pki/root_ca.crt -untrusted pki/intermediate_ca.crt pki/ops-admin.crt
+openssl x509 -in pki/root_ca.crt -noout -fingerprint -sha256
+pki/gateway.crt: OK
+pki/ops-admin.crt: OK
+sha256 Fingerprint=3F:0C:...
+The SHA-256 fingerprint must match the "Root fingerprint" in the CA log, written there without colons.
+
+Task 3: Deploy the Segmented Platform (Gateway, Zones and Central Logging)
+Step 3.1: Create the central log collector (rsyslog)
+cat <<'EOF' > logsrv/rsyslog.conf
+module(load="imudp")
+template(name="Central" type="string"
+         string="%timegenerated:::date-rfc3339% %fromhost-ip% %syslogtag%%msg%\n")
+ruleset(name="remote") {
+  action(type="omfile" file="/var/log/remote/central.log" template="Central")
+}
+input(type="imudp" port="514" ruleset="remote")
+EOF
+cat <<'EOF' > logsrv/Dockerfile
+FROM ubuntu:22.04
+RUN apt-get update && apt-get install -y --no-install-recommends rsyslog \
+    && rm -rf /var/lib/apt/lists/* && mkdir -p /var/log/remote
+COPY rsyslog.conf /etc/rsyslog.conf
+CMD ["rsyslogd", "-n", "-f", "/etc/rsyslog.conf"]
+EOF
+Step 3.2: Create the records API
+The API is a policy enforcement point. It never decides access itself. For every request it asks OPA and enforces the answer.
+cat <<'EOF' > app/app.py
+import json, os, logging, logging.handlers, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+OPA_URL = os.environ.get("OPA_URL", "http://opa:8181/v1/data/httpapi/authz/decision")
+log = logging.getLogger("records-api")
+log.setLevel(logging.INFO)
+h = logging.handlers.SysLogHandler(address=(os.environ.get("SYSLOG_HOST", "logsrv"), 514))
+h.setFormatter(logging.Formatter("records-api: %(message)s"))
+log.addHandler(h)
+log.addHandler(logging.StreamHandler())
+DATA = {
+    "records": [{"id": 1, "patient": "P-1001", "note": "BP normal"},
+                {"id": 2, "patient": "P-1002", "note": "Follow-up in 2 weeks"}],
+    "audit":   [{"event": "login", "user": "alice"}, {"event": "read", "object": "P-1001"}],
+}
+class Handler(BaseHTTPRequestHandler):
+    server_version = "records-api"
+    sys_version = ""
+def reply(self, code, body):
+        raw = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+def handle_any(self, method):
+        path = [p for p in self.path.split("?")[0].split("/") if p]
+        if path == ["api", "health"]:
+            return self.reply(200, {"status": "ok"})
+        auth = self.headers.get("Authorization", "")
+        token = auth[7:] if auth.startswith("Bearer ") else ""
+        body = {"input": {"method": method, "path": path, "token": token,
+                          "client_verify": self.headers.get("X-Client-Verify", "NONE")}}
+        try:
+            req = urllib.request.Request(OPA_URL, data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            result = json.load(urllib.request.urlopen(req, timeout=5)).get("result", {})
+        except Exception as exc:
+            log.error("opa_error=%s", exc)
+            result = {}
+        allow = result.get("allow", False) is True
+        user = result.get("user", "unknown")
+        log.info("decision method=%s path=/%s user=%s allow=%s", method, "/".join(path), user, allow)
+        if not allow:
+            return self.reply(403, {"error": "forbidden", "user": user})
+        key = path[1] if len(path) > 1 else ""
+        return self.reply(200, {"user": user, "data": DATA.get(key, [])})
+def do_GET(self):  self.handle_any("GET")
+    def do_POST(self): self.handle_any("POST")
+    def log_message(self, *args): pass
+ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+EOF
+Step 3.3: Create a default-deny stub policy
+You will replace this stub with the real policy in Task 5.
+cat <<'EOF' > policies/authz/authz.rego
+package httpapi.authz
+import rego.v1
+# Stub: deny everything until the real policy is written (Task 5).
+default allow := false
+decision := {"allow": allow, "user": "unknown"}
+EOF
+Step 3.4: Create the gateway configuration
+The configuration enforces TLS 1.2 and 1.3 only, optional client certificates (required on /admin/), blocks the IdP master realm, adds security headers, and logs to syslog.
+cat <<'EOF' > gateway/nginx.conf
+worker_processes 1;
+pid /var/run/nginx.pid;
+events { worker_connections 256; }
+http {
+  server_tokens off;
+  client_body_temp_path /var/cache/nginx/client_temp;
+  proxy_temp_path       /var/cache/nginx/proxy_temp;
+log_format zt '$remote_addr "$request" $status tls=$ssl_protocol '
+                'client_verify=$ssl_client_verify upstream=$upstream_addr';
+  access_log syslog:server=logsrv:514,tag=nginx_gw zt;
+  access_log /dev/stdout zt;
+server {
+    listen 8443 ssl;
+    server_name gateway.zt.lab;
+ssl_certificate     /etc/nginx/pki/gateway.crt;
+    ssl_certificate_key /etc/nginx/pki/gateway.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384;
+    ssl_prefer_server_ciphers off;
+    ssl_session_tickets off;
+ssl_client_certificate /etc/nginx/pki/ca-bundle.crt;
+    ssl_verify_client optional;
+    ssl_verify_depth 2;
+add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+location = /healthz { default_type text/plain; return 200 "ok\n"; }
+# Never expose the IdP administrative realm through the edge
+    location /realms/master/ { return 403; }
+location /realms/ {
+      proxy_pass http://keycloak:8080;
+      proxy_set_header Host $host:$server_port;
+      proxy_set_header X-Forwarded-Proto https;
+      proxy_set_header X-Forwarded-Port 8443;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+# Administrative zone: mutual TLS is mandatory
+    location /admin/ {
+      if ($ssl_client_verify != SUCCESS) { return 403; }
+      default_type text/plain;
+      return 200 "admin zone: $ssl_client_s_dn\n";
+    }
+location /api/ {
+      proxy_pass http://app:8000;
+      proxy_set_header X-Client-Verify $ssl_client_verify;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+location / { return 404; }
+  }
+}
+EOF
+Step 3.5: Write the compose file that defines the zones
+cat <<'EOF' > docker-compose.yml
+name: zt
+services:
+  gateway:
+    image: nginx:1.27-alpine
+    ports:
+      - "8443:8443"
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./pki:/etc/nginx/pki:ro
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+    security_opt:
+      - no-new-privileges:true
+    networks: [edge, app, iam, mgmt]
+    depends_on: [app, keycloak, logsrv]
+    restart: unless-stopped
+app:
+    image: python:3.12-slim
+    command: ["python", "-u", "/app/app.py"]
+    user: "10001:10001"
+    read_only: true
+    environment:
+      OPA_URL: http://opa:8181/v1/data/httpapi/authz/decision
+      SYSLOG_HOST: logsrv
+    volumes:
+      - ./app/app.py:/app/app.py:ro
+    security_opt:
+      - no-new-privileges:true
+    networks: [app, mgmt]
+    depends_on: [opa, logsrv]
+    restart: unless-stopped
+opa:
+    image: openpolicyagent/opa:0.68.0
+    command: ["run", "--server", "--addr=0.0.0.0:8181", "--watch",
+              "--set=decision_logs.console=true", "/policies"]
+    volumes:
+      - ./policies/authz:/policies:ro
+    security_opt:
+      - no-new-privileges:true
+    networks: [app, iam]
+    restart: unless-stopped
+keycloak:
+    image: quay.io/keycloak/keycloak:24.0.5
+    command: ["start-dev"]
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: "Lab-Admin-Pass-2024!"
+      KC_HTTP_ENABLED: "true"
+      KC_HOSTNAME_STRICT: "false"
+      KC_PROXY_HEADERS: xforwarded
+    security_opt:
+      - no-new-privileges:true
+    networks: [iam]
+    restart: unless-stopped
+logsrv:
+    build: ./logsrv
+    image: zt-logsrv:1.0
+    volumes:
+      - zt-logs:/var/log/remote
+    networks: [mgmt]
+    restart: unless-stopped
+networks:
+  edge: {}
+  app:
+    internal: true
+  iam:
+    internal: true
+  mgmt:
+    internal: true
+volumes:
+  zt-logs: {}
+EOF
+Step 3.6: Bring the platform up
+docker compose up -d --build
+docker compose ps --format 'table {{.Service}}\t{{.State}}\t{{.Ports}}'
+SERVICE    STATE     PORTS
+app        running
+gateway    running   0.0.0.0:8443->8443/tcp, :::8443->8443/tcp
+keycloak   running   8080/tcp, 8443/tcp
+logsrv     running
+opa        running   8181/tcp
+Only the gateway publishes a port. Keycloak takes 30 to 60 seconds to finish starting:
+until docker compose logs keycloak 2>&1 | grep -q "Listening on"; do sleep 5; done; echo "keycloak ready"
+Step 3.7: Test the default-deny behaviour
+curl -s --cacert pki/root_ca.crt https://gateway.zt.lab:8443/healthz
+curl -s --cacert pki/root_ca.crt https://gateway.zt.lab:8443/api/health
+curl -s -o /dev/null -w '%{http_code}\n' --cacert pki/root_ca.crt https://gateway.zt.lab:8443/api/records
+curl -s -o /dev/null -w '%{http_code}\n' --cacert pki/root_ca.crt https://gateway.zt.lab:8443/realms/master/
+ok
+{"status": "ok"}
+403
+403
+Verification
+for n in edge app iam mgmt; do printf "%-5s internal=%s\n" $n "$(docker network inspect zt_$n -f '{{.Internal}}')"; done
+docker exec zt-logsrv-1 tail -n 3 /var/log/remote/central.log
+edge  internal=false
+app   internal=true
+iam   internal=true
+mgmt  internal=true
+2024-..T.. 172.2x.0.x nginx_gw: 172.18.0.1 "GET /realms/master/ HTTP/1.1" 403 tls=TLSv1.3 client_verify=NONE upstream=-
+2024-..T.. 172.2x.0.x records-api: decision method=GET path=/api/records user=unknown allow=False
+...
+The gateway access logs and the API decision logs now both arrive at the central collector, which provides the audit trail identified in the threat model.
+
+Task 4: Centralize Identity in Keycloak Using kcadm.sh Only
+There is no admin console in this lab. The CLI is the only way to configure Keycloak, and it is also the reproducible, reviewable approach.
+Step 4.1: Authenticate the admin CLI
+kc() { docker exec zt-keycloak-1 /opt/keycloak/bin/kcadm.sh "$@" --config /tmp/kcadm.config; }
+until kc config credentials --server http://localhost:8080 --realm master \
+      --user admin --password 'Lab-Admin-Pass-2024!' >/dev/null 2>&1; do sleep 5; done
+kc get serverinfo --fields systemInfo | jq -r '.systemInfo.version'
+24.0.5
+kc is a shell function, so you must re-define it in any new shell.
+Step 4.2: Create the realm with security baselines
+kc create realms -s realm=zt -s enabled=true \
+  -s 'passwordPolicy="length(12) and digits(1) and upperCase(1) and specialChars(1) and notUsername(undefined)"' \
+  -s bruteForceProtected=true -s failureFactor=5 -s accessTokenLifespan=300 -s sslRequired=external
+kc get realms/zt --fields realm,bruteForceProtected,accessTokenLifespan,passwordPolicy
+Created new realm with id 'zt'
+{
+  "realm" : "zt",
+  "accessTokenLifespan" : 300,
+  "bruteForceProtected" : true,
+  "passwordPolicy" : "length(12) and digits(1) and upperCase(1) and specialChars(1) and notUsername(undefined)"
+}
+Step 4.3: Create roles, a confidential client and an audience mapper
+kc create roles -r zt -s name=clinician -s 'description=Read patient records'
+kc create roles -r zt -s name=auditor   -s 'description=Read audit trail'
+kc create clients -r zt -s clientId=portal -s enabled=true -s publicClient=false \
+  -s secret=portal-secret-123 -s directAccessGrantsEnabled=true \
+  -s standardFlowEnabled=false -s serviceAccountsEnabled=false
+CID=$(kc get clients -r zt -q clientId=portal --fields id --format csv --noquotes | tr -d '\r')
+echo "client uuid: $CID"
+kc create clients/$CID/protocol-mappers/models -r zt \
+  -s name=aud-portal -s protocol=openid-connect -s protocolMapper=oidc-audience-mapper \
+  -s 'config."included.client.audience"=portal' \
+  -s 'config."access.token.claim"=true' -s 'config."id.token.claim"=false'
+Created new role with id 'clinician'
+Created new role with id 'auditor'
+Created new client with id '7c1e...'
+client uuid: 7c1e...
+Created new model with id '...'
+Design note. The audience mapper puts portal into the aud claim. The policy decision point in Task 5 rejects tokens that were not minted for this audience, which prevents token replay across applications.
+The password grant is used here only because the lab has no browser. In production you would use the authorization code flow with PKCE.
+Step 4.4: Create users and assign roles
+Your task is to create a second user, bob, with the role auditor. Bob's password must satisfy the realm policy. The commands for alice are given in full; copy that pattern for bob.
+kc create users -r zt -s username=alice -s enabled=true -s firstName=Alice -s lastName=Doe \
+  -s email=alice@northwind.lab -s emailVerified=true
+kc set-password -r zt --username alice --new-password 'Clinic-Alice-2024!'
+kc add-roles -r zt --uusername alice --rolename clinician
+# TODO: create user "bob" (firstName Bob, lastName Smith, email bob@northwind.lab, emailVerified true)
+# TODO: set bob's password to 'Audit-Bob-2024!!'
+# TODO: give bob the realm role "auditor"
+First, prove that the password policy is enforced. This command should fail:
+kc set-password -r zt --username alice --new-password 'short1'
+Invalid password: minimum length 12.
+Step 4.5: Obtain a token through the gateway and inspect it
+cat <<'EOF' > ~/zt-lab/tools/zt-env.sh
+CA=~/zt-lab/pki/root_ca.crt
+GW=https://gateway.zt.lab:8443
+token() {
+  curl -s --cacert "$CA" "$GW/realms/zt/protocol/openid-connect/token" \
+    -d grant_type=password -d client_id=portal -d client_secret=portal-secret-123 \
+    -d username="$1" --data-urlencode password="$2" | jq -r '.access_token'
+}
+jwtd() {
+  local p; p=$(cut -d. -f2 <<<"$1" | tr '_-' '/+')
+  while [ $(( ${#p} % 4 )) -ne 0 ]; do p="$p="; done
+  base64 -d <<<"$p" | jq '{iss, aud, azp, preferred_username, roles: .realm_access.roles, exp}'
+}
+EOF
+. ~/zt-lab/tools/zt-env.sh
+ALICE=$(token alice 'Clinic-Alice-2024!')
+jwtd "$ALICE"
+{
+  "iss": "https://gateway.zt.lab:8443/realms/zt",
+  "aud": [
+    "portal",
+    "account"
+  ],
+  "azp": "portal",
+  "preferred_username": "alice",
+  "roles": [
+    "default-roles-zt",
+    "offline_access",
+    "uma_authorization",
+    "clinician"
+  ],
+  "exp": 17...
+}
+The issuer reflects the public gateway URL. This happens because Keycloak trusts the X-Forwarded-* headers that the gateway sets (KC_PROXY_HEADERS=xforwarded).
+Verification
+. ~/zt-lab/tools/zt-env.sh
+BOB=$(token bob 'Audit-Bob-2024!!'); jwtd "$BOB" | jq -c '{preferred_username, roles}'
+curl -s --cacert "$CA" "$GW/realms/zt/protocol/openid-connect/token" -d grant_type=password \
+  -d client_id=portal -d client_secret=portal-secret-123 -d username=alice -d password=wrong | jq -c .
+curl -s --cacert "$CA" "$GW/realms/zt/.well-known/openid-configuration" | jq -r .jwks_uri
+{"preferred_username":"bob","roles":["default-roles-zt","offline_access","uma_authorization","auditor"]}
+{"error":"invalid_grant","error_description":"Invalid user credentials"}
+https://gateway.zt.lab:8443/realms/zt/protocol/openid-connect/certs
+If bob's token is null, revisit the TODO lines in Step 4.4. The likely causes are a missing emailVerified, or a password that does not satisfy the policy.
+
+Task 5: Policy-as-Code: OPA Authorization and conftest Guardrails
+Step 5.1: Write the authorization policy
+Specification:
+• Fetch the JWKS from http://keycloak:8080/realms/zt/protocol/openid-connect/certs. This is the internal address on the iam network. Cache it.
+• A token is valid only if its signature verifies against the JWKS, it is not expired, its aud includes portal, and its iss ends with /realms/zt.
+• Default deny.
+• GET /api/records is allowed for role clinician.
+• GET /api/audit is allowed for role auditor. You write this rule.
+• GET /api/audit additionally requires the caller to present a valid client certificate (input.client_verify == "SUCCESS"), or the user must hold the role auditor. Keep it simple: implement the role rule only. The mTLS variant is part of the Challenge Extension.
+• decision returns {"allow": <bool>, "user": <preferred_username or "anonymous">}.
+cat <<'EOF' > policies/authz/authz.rego
+package httpapi.authz
+import rego.v1
+jwks_url := "http://keycloak:8080/realms/zt/protocol/openid-connect/certs"
+jwks := resp.raw_body if {
+    resp := http.send({
+        "method": "GET",
+        "url": jwks_url,
+        "force_cache": true,
+        "force_cache_duration_seconds": 300,
+        "raise_error": false,
+    })
+    resp.status_code == 200
+}
+claims := payload if {
+    [valid, _, payload] := io.jwt.decode_verify(input.token, {"cert": jwks, "aud": "portal"})
+    valid
+    endswith(payload.iss, "/realms/zt")
+}
+roles := claims.realm_access.roles
+default allow := false
+allow if {
+    input.method == "GET"
+    input.path == ["api", "records"]
+    "clinician" in roles
+}
+# TODO: allow GET /api/audit for users holding the realm role "auditor"
+default user := "anonymous"
+user := claims.preferred_username
+decision := {"allow": allow, "user": user}
+EOF
+Step 5.2: Write unit tests
+The tests mock the claims rule, so the decision logic is tested without a live IdP.
+cat <<'EOF' > policies/authz/authz_test.rego
+package httpapi.authz_test
+import rego.v1
+import data.httpapi.authz
+clinician := {"preferred_username": "alice", "iss": "x/realms/zt", "realm_access": {"roles": ["clinician"]}}
+auditor := {"preferred_username": "bob", "iss": "x/realms/zt", "realm_access": {"roles": ["auditor"]}}
+records := {"method": "GET", "path": ["api", "records"], "token": "t"}
+audit := {"method": "GET", "path": ["api", "audit"], "token": "t"}
+test_clinician_reads_records if {
+    authz.allow with input as records with data.httpapi.authz.claims as clinician
+}
+test_clinician_denied_audit if {
+    not authz.allow with input as audit with data.httpapi.authz.claims as clinician
+}
+test_auditor_reads_audit if {
+    authz.allow with input as audit with data.httpapi.authz.claims as auditor
+}
+test_auditor_denied_records if {
+    not authz.allow with input as records with data.httpapi.authz.claims as auditor
+}
+test_post_denied if {
+    not authz.allow with input as {"method": "POST", "path": ["api", "records"], "token": "t"}
+        with data.httpapi.authz.claims as clinician
+}
+test_anonymous_denied if {
+    not authz.allow with input as {"method": "GET", "path": ["api", "records"], "token": ""}
+        with data.httpapi.authz.jwks as "{}"
+}
+test_decision_reports_user if {
+    d := authz.decision with input as records with data.httpapi.authz.claims as clinician
+    d.user == "alice"
+    d.allow == true
+}
+EOF
+docker run --rm -v "$PWD/policies/authz:/p:ro" openpolicyagent/opa:0.68.0 test /p -v
+Before you complete the TODO, expect one failure:
+FAIL: 1/7
+...
+data.httpapi.authz_test.test_auditor_reads_audit: FAIL
+Reference solution for the TODO (try first)
+allow if {
+    input.method == "GET"
+    input.path == ["api", "audit"]
+    "auditor" in roles
+}
+After you add the rule:
+PASS: 7/7
+OPA runs with --watch, so the running PDP reloads the file automatically:
+docker compose logs opa --since 2m 2>&1 | grep -i -E "reload|error" | tail -n 2
+Step 5.3: End-to-end authorization through the gateway
+. ~/zt-lab/tools/zt-env.sh
+ALICE=$(token alice 'Clinic-Alice-2024!'); BOB=$(token bob 'Audit-Bob-2024!!')
+call() { curl -s -o /tmp/body -w '%{http_code}' --cacert "$CA" -H "Authorization: Bearer $2" "$GW$1"; echo " $(cat /tmp/body)"; }
+call /api/records "$ALICE"
+call /api/audit   "$ALICE"
+call /api/audit   "$BOB"
+call /api/records ""
+call /api/records "${ALICE%.*}.tamperedsignature"
+200 {"user": "alice", "data": [{"id": 1, "patient": "P-1001", "note": "BP normal"}, {"id": 2, ...}]}
+403 {"error": "forbidden", "user": "alice"}
+200 {"user": "bob", "data": [{"event": "login", "user": "alice"}, ...]}
+403 {"error": "forbidden", "user": "anonymous"}
+403 {"error": "forbidden", "user": "anonymous"}
+The tampered token fails signature verification, so claims is undefined and the user is reported as anonymous.
+Step 5.4: Write deployment guardrails with conftest
+The guardrails turn architecture decisions into checks that run against docker-compose.yml before deployment.
+Specification (namespace main):
+1. deny any service with privileged: true.
+2. deny any service other than gateway that publishes ports. This enforces the single-ingress principle.
+3. deny any service whose image has no tag or uses :latest. (TODO)
+4. deny any network other than edge that is not internal: true. (TODO)
+5. warn for services without read_only: true.
+cat <<'EOF' > policies/compose/compose.rego
+package main
+import rego.v1
+services := input.services
+deny contains msg if {
+    some name, svc in services
+    svc.privileged == true
+    msg := sprintf("service '%s' must not run privileged", [name])
+}
+deny contains msg if {
+    some name, svc in services
+    svc.ports
+    name != "gateway"
+    msg := sprintf("service '%s' publishes ports; only the gateway may be an ingress point", [name])
+}
+# TODO (rule 3): deny when svc.image has no ":" OR ends with ":latest".
+#   message: "service '<name>' image '<image>' must be pinned to an explicit tag"
+# TODO (rule 4): deny when a network other than "edge" is not internal.
+#   iterate: some name, net in input.networks
+#   message: "network '<name>' must be internal (only 'edge' may route externally)"
+warn contains msg if {
+    some name, svc in services
+    not svc.read_only
+    msg := sprintf("service '%s' does not use a read-only root filesystem", [name])
+}
+EOF
+Reference solution for the TODOs
+deny contains msg if {
+    some name, svc in services
+    img := svc.image
+    not contains(img, ":")
+    msg := sprintf("service '%s' image '%s' must be pinned to an explicit tag", [name, img])
+}
+deny contains msg if {
+    some name, svc in services
+    img := svc.image
+    endswith(img, ":latest")
+    msg := sprintf("service '%s' image '%s' must be pinned to an explicit tag", [name, img])
+}
+deny contains msg if {
+    some name, net in input.networks
+    name != "edge"
+    not net.internal == true
+    msg := sprintf("network '%s' must be internal (only 'edge' may route externally)", [name])
+}
+Run conftest against the real compose file:
+docker run --rm -v "$PWD:/project" -w /project openpolicyagent/conftest:v0.55.0 \
+  test --policy policies/compose docker-compose.yml
+WARN - docker-compose.yml - main - service 'keycloak' does not use a read-only root filesystem
+WARN - docker-compose.yml - main - service 'logsrv' does not use a read-only root filesystem
+WARN - docker-compose.yml - main - service 'opa' does not use a read-only root filesystem
+... tests, ... passed, 3 warnings, 0 failures, 0 exceptions
+Step 5.5: Prove the guardrails catch a bad change
+The following change looks harmless, but it would break the architecture:
+sed -e '/^  app:/,/^  opa:/ s|    image: python:3.12-slim|    image: python:latest\n    privileged: true\n    ports:\n      - "8000:8000"|' \
+    -e '/^  mgmt:/,/^volumes:/ s|    internal: true|    internal: false|' \
+    docker-compose.yml > /tmp/docker-compose.bad.yml
+docker run --rm -v /tmp:/project -v "$PWD/policies:/policies:ro" -w /project \
+  openpolicyagent/conftest:v0.55.0 test --policy /policies/compose docker-compose.bad.yml | grep FAIL
+FAIL - docker-compose.bad.yml - main - network 'mgmt' must be internal (only 'edge' may route externally)
+FAIL - docker-compose.bad.yml - main - service 'app' image 'python:latest' must be pinned to an explicit tag
+FAIL - docker-compose.bad.yml - main - service 'app' must not run privileged
+FAIL - docker-compose.bad.yml - main - service 'app' publishes ports; only the gateway may be an ingress point
+Verification
+docker run --rm -v "$PWD/policies/authz:/p:ro" openpolicyagent/opa:0.68.0 test /p | tail -n1
+docker run --rm -v "$PWD:/project" -w /project openpolicyagent/conftest:v0.55.0 \
+  test --policy policies/compose docker-compose.yml >/dev/null && echo "conftest: compliant"
+docker run --rm -v /tmp:/project -v "$PWD/policies:/policies:ro" -w /project \
+  openpolicyagent/conftest:v0.55.0 test --policy /policies/compose docker-compose.bad.yml | grep -c FAIL
+PASS: 7/7
+conftest: compliant
+4
+
+Task 6: Enforce and Verify Network Controls (nftables, iptables and nmap)
+The Docker networks give you east-west segmentation. You now add host-level north-south controls and an egress control, and then verify all three by scanning.
+Step 6.1: Confirm your SSH port before applying a default-deny policy
+sudo ss -tlnp | grep -E 'sshd' | awk '{print $4}'
+sudo ufw status 2>/dev/null | head -n1
+0.0.0.0:22
+[::]:22
+Status: inactive
+If SSH listens on a port other than 22, replace 22 in the next file with that port.
+Step 6.2: Write the host input policy
+cat <<'EOF' > ~/zt-lab/tools/zt-host.nft
+table inet zt_host {
+  chain input {
+    type filter hook input priority 0; policy drop;
+    ct state established,related accept
+    ct state invalid drop
+    iif "lo" accept
+    ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded } accept
+    ip6 nexthdr ipv6-icmp accept
+    tcp dport 22 ct state new limit rate 30/minute accept
+    tcp dport 8443 accept
+    limit rate 5/minute log prefix "zt-host-drop: " level info
+    counter drop
+  }
+}
+EOF
+sudo nft -c -f ~/zt-lab/tools/zt-host.nft && echo "syntax OK"
+syntax OK
+Step 6.3: Apply the policy with an automatic rollback safety net
+The timer below removes the table after 3 minutes unless you cancel it. If the new policy were to cut off SSH, you would regain access when the timer fires.
+sudo systemd-run --unit=zt-nft-rollback --on-active=180 /usr/sbin/nft delete table inet zt_host
+sudo nft -f ~/zt-lab/tools/zt-host.nft
+sudo nft list chain inet zt_host input | head -n 6
+Open a second SSH session now. If it connects, the policy works, and you can cancel the rollback:
+sudo systemctl stop zt-nft-rollback.timer
+systemctl list-timers --all | grep -c zt-nft-rollback || true
+0
+Why the platform still works. Published container ports are DNAT-ed in prerouting and then traverse the forward hook, not input. Docker manages those rules in its own chains. The rules you just added protect the host's own services.
+Step 6.4: Add an egress control with iptables DOCKER-USER
+A common cloud attack is stealing credentials from the instance metadata service at 169.254.169.254. Docker evaluates the DOCKER-USER chain before its own forwarding rules, so this is where you block that address for all containers:
+sudo iptables -I DOCKER-USER -d 169.254.169.254/32 -j REJECT --reject-with icmp-port-unreachable
+sudo iptables -I DOCKER-USER -d 169.254.169.254/32 -j LOG --log-prefix "zt-egress-block: "
+docker run --rm --network zt_edge curlimages/curl:8.9.1 -s -m 5 http://169.254.169.254/ ; echo "exit=$?"
+sudo iptables -L DOCKER-USER -n -v | grep 169.254
+exit=7
+    1    60 LOG        0    --  *      *       0.0.0.0/0            169.254.169.254      LOG flags 0 level 4 prefix "zt-egress-block: "
+    1    60 REJECT     0    --  *      *       0.0.0.0/0            169.254.169.254      reject-with icmp-port-unreachable
+Exit code 7 means curl could not connect, and the counters prove the rule was hit. On Ubuntu 22.04, the iptables command is the nft backend, so you can see the same rule with sudo nft list chain ip filter DOCKER-USER.
+Step 6.5: Scan from outside (the host perspective)
+HOSTIP=$(hostname -I | awk '{print $1}')
+nmap -sT -Pn -p 22,514,8000,8080,8181,8443,9000 "$HOSTIP"
+nmap -sT -Pn -p 9000 127.0.0.1 | grep 9000
+PORT     STATE  SERVICE
+22/tcp   open   ssh
+514/tcp  closed shell
+8000/tcp closed http-alt
+8080/tcp closed http-proxy
+8181/tcp closed intermediate
+8443/tcp open   https-alt
+9000/tcp closed cslistener
+9000/tcp open  cslistener
+The CA is reachable only on loopback. Only SSH and the gateway are exposed.
+Step 6.6: Scan east-west, which proves segmentation
+ip_of() { docker inspect -f "{{(index .NetworkSettings.Networks \"zt_$2\").IPAddress}}" "zt-$1-1"; }
+APP_IP=$(ip_of app app); OPA_IP=$(ip_of opa app); KC_IP=$(ip_of keycloak iam); LOG_IP=$(ip_of logsrv mgmt)
+echo "app=$APP_IP opa=$OPA_IP keycloak=$KC_IP logsrv=$LOG_IP"
+# Probe 1: an attacker foothold in the EDGE zone
+docker run --rm --network zt_edge nicolaka/netshoot:v0.13 \
+  nmap -sT -Pn -n --max-retries 1 --host-timeout 20s -p 8000,8080,8181 $APP_IP $KC_IP $OPA_IP | grep -E "Nmap scan|/tcp"
+# Probe 2: a foothold in the APP zone
+docker run --rm --network zt_app nicolaka/netshoot:v0.13 sh -c \
+  "nmap -sT -Pn -p 8181 opa | grep 8181; nmap -sT -Pn -p 8080 keycloak 2>&1 | grep -E 'Failed|8080'"
+app=172.2x.0.x opa=172.2x.0.x keycloak=172.2x.0.x logsrv=172.2x.0.x
+Nmap scan report for 172.2x.0.x
+8000/tcp filtered http-alt
+...
+8080/tcp filtered http-proxy
+...
+8181/tcp open  intermediate
+Failed to resolve "keycloak".
+From the edge zone, nothing behind the gateway is reachable. From the app zone, the PDP is reachable, but the IdP is not even resolvable because it lives in another zone. Only the gateway and OPA bridge zones, each for a single documented purpose.
+Verification
+sudo nft list table inet zt_host | grep -c "policy drop"
+sudo iptables -C DOCKER-USER -d 169.254.169.254/32 -j REJECT --reject-with icmp-port-unreachable && echo "egress rule present"
+docker exec zt-app-1 python -c "import urllib.request;urllib.request.urlopen('https://pypi.org',timeout=5)" 2>&1 | tail -n1
+1
+egress rule present
+urllib.error.URLError: <urlopen error [Errno -3] Temporary failure in name resolution>
+The application zone has no internet egress at all. That property comes from internal: true.
+
+Task 7: Review the TLS and mTLS Posture (testssl.sh and openssl)
+Step 7.1: Install testssl.sh from the stable branch
+cd ~/zt-lab/tools
+git clone --depth 1 --branch 3.2 https://github.com/testssl/testssl.sh.git
+cd testssl.sh && ./testssl.sh --version | grep -m1 -i "testssl.sh"
+Step 7.2: Scan the gateway
+./testssl.sh --quiet --color 0 --warnings off --add-ca ~/zt-lab/pki/root_ca.crt \
+  --ip 127.0.0.1 -p -S -h --jsonfile ~/zt-lab/reports/testssl.json \
+  https://gateway.zt.lab:8443 | tee ~/zt-lab/reports/testssl.txt | \
+  grep -E "SSLv2|SSLv3|TLS 1 |TLS 1.1|TLS 1.2|TLS 1.3|Chain of trust|Strict Transport|Server banner"
+cd ~/zt-lab
+ SSLv2      not offered (OK)
+ SSLv3      not offered (OK)
+ TLS 1      not offered
+ TLS 1.1    not offered
+ TLS 1.2    offered (OK)
+ TLS 1.3    offered (OK): final
+ Chain of trust               Ok
+ Strict Transport Security    365 days=31536000 s, includeSubDomains
+ Server banner                nginx
+Note that server_tokens off hides the version number but not the product name.
+Step 7.3: Check the chain from a client's point of view
+openssl s_client -connect 127.0.0.1:8443 -servername gateway.zt.lab \
+  -CAfile pki/root_ca.crt </dev/null 2>/dev/null | grep -E "^ *[0-9] s:|Verify return code|Protocol"
+ 0 s:CN = gateway.zt.lab
+ 1 s:O = Northwind ZT Lab CA, CN = Northwind ZT Lab CA Intermediate CA
+    Protocol  : TLSv1.3
+    Verify return code: 0 (ok)
+The server sends the leaf and the intermediate but not the root. Clients must already trust the root, which is correct practice.
+Step 7.4: Enforce mTLS on the admin zone with three test cases
+# 1. No client certificate
+curl -s -w ' [%{http_code}]\n' --cacert pki/root_ca.crt https://gateway.zt.lab:8443/admin/ -o /dev/null
+# 2. Certificate issued by the internal PKI
+curl -s --cacert pki/root_ca.crt --cert pki/ops-admin.crt --key pki/ops-admin.key https://gateway.zt.lab:8443/admin/
+# 3. Rogue self-signed certificate with the same CN
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+  -subj "/CN=ops-admin" -keyout /tmp/rogue.key -out /tmp/rogue.crt 2>/dev/null
+curl -s -w ' [%{http_code}]\n' --cacert pki/root_ca.crt --cert /tmp/rogue.crt --key /tmp/rogue.key \
+  https://gateway.zt.lab:8443/admin/ | grep -o -E "SSL certificate error|\[[0-9]+\]"
+ [403]
+admin zone: CN=ops-admin
+SSL certificate error
+[400]
+Identity is proven by the CA chain, not by a name. The rogue certificate carries an identical CN, yet it is rejected.
+Step 7.5: Find the evidence in the central log
+docker exec zt-logsrv-1 grep "/admin/" /var/log/remote/central.log | tail -n 3
+... nginx_gw: 172.x.x.x "GET /admin/ HTTP/1.1" 403 tls=TLSv1.3 client_verify=NONE upstream=-
+... nginx_gw: 172.x.x.x "GET /admin/ HTTP/1.1" 200 tls=TLSv1.3 client_verify=SUCCESS upstream=-
+... nginx_gw: 172.x.x.x "GET /admin/ HTTP/1.1" 400 tls=TLSv1.3 client_verify=FAILED:... upstream=-
+Verification
+jq -r '.[] | select(.id|test("^(SSLv2|SSLv3|TLS1|TLS1_1)$")) | "\(.id) \(.finding)"' reports/testssl.json
+jq -r '.[] | select(.id=="TLS1_3") | .finding' reports/testssl.json
+curl -s -o /dev/null -w '%{http_code}\n' --cacert pki/root_ca.crt --cert pki/ops-admin.crt --key pki/ops-admin.key https://gateway.zt.lab:8443/admin/
+SSLv2 not offered
+SSLv3 not offered
+TLS1 not offered
+TLS1_1 not offered
+offered with final
+200
+
+Task 8: Hardening Validation and the Architecture Review Evidence Pack
+Step 8.1: Scan container images for vulnerabilities (trivy)
+docker volume create trivy-cache >/dev/null
+TRIVY="docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache aquasec/trivy:0.54.1"
+for img in nginx:1.27-alpine python:3.12-slim zt-logsrv:1.0; do
+  echo "== $img"
+  $TRIVY image --quiet --severity HIGH,CRITICAL --ignore-unfixed --format json "$img" | \
+    jq '[.Results[]?.Vulnerabilities[]?] | group_by(.Severity) | map({(.[0].Severity): length}) | add // {}'
+done | tee reports/trivy-images.txt
+== nginx:1.27-alpine
+{}
+== python:3.12-slim
+{"HIGH": 1}
+== zt-logsrv:1.0
+{}
+Your numbers will differ because they change daily as new CVEs are published. Record them as point-in-time evidence.
+Step 8.2: Scan the Dockerfile for misconfiguration (trivy config)
+docker run --rm -v "$PWD/logsrv:/src:ro" -v trivy-cache:/root/.cache aquasec/trivy:0.54.1 \
+  config --quiet /src | tee reports/trivy-config.txt | grep -E "^(DS|AVD)|Failures"
+Failures: 2 (UNKNOWN: 0, LOW: 1, MEDIUM: 0, HIGH: 1, CRITICAL: 0)
+AVD-DS-0002 (HIGH): Specify at least 1 USER command in Dockerfile with non-root user as argument
+AVD-DS-0026 (LOW): Add HEALTHCHECK instruction in your Dockerfile
+This is a genuine review finding. rsyslog binds UDP/514, a privileged port, so the container runs as root. You will record a risk decision for it in Step 8.5.
+Step 8.3: Audit the host baseline (lynis)
+sudo lynis audit system --quick --no-colors > reports/lynis.txt 2>&1
+grep -E "Hardening index|Tests performed" reports/lynis.txt
+sudo grep -E "^warning\[\]" /var/log/lynis-report.dat | head -n 5
+sudo grep -c "^suggestion\[\]" /var/log/lynis-report.dat
+  Hardening index : 6x [############        ]
+  Tests performed : 2xx
+warning[]=...
+...
+4x
+Step 8.4: Run a CIS benchmark evaluation with OpenSCAP
+Ubuntu 22.04 ships an old OpenSCAP (1.2.x) that does not process current SCAP 1.3 content reliably. You will run OpenSCAP 1.3 from an Ubuntu 24.04 container and point its probes at the host's read-only root filesystem using OSCAP_PROBE_ROOT.
+cd ~/zt-lab/tools
+curl -sSL -o ssg.zip https://github.com/ComplianceAsCode/content/releases/download/v0.1.74/scap-security-guide-0.1.74.zip
+unzip -q -j -o ssg.zip 'scap-security-guide-0.1.74/ssg-ubuntu2204-ds.xml'
+cat <<'EOF' > Dockerfile.oscap
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends openscap-scanner \
+    && rm -rf /var/lib/apt/lists/*
+ENTRYPOINT ["oscap"]
+EOF
+docker build -q -t zt-oscap:1.0 -f Dockerfile.oscap .
+docker run --rm -v "$PWD:/c:ro" zt-oscap:1.0 info --profiles /c/ssg-ubuntu2204-ds.xml | grep -i cis
+xccdf_org.ssgproject.content_profile_cis_level1_server:CIS Ubuntu 22.04 Level 1 Server Benchmark
+xccdf_org.ssgproject.content_profile_cis_level1_workstation:...
+xccdf_org.ssgproject.content_profile_cis_level2_server:...
+Run the scan. It takes 5 to 15 minutes:
+docker run --rm -e OSCAP_PROBE_ROOT=/host -v /:/host:ro -v "$PWD:/c:ro" \
+  -v "$HOME/zt-lab/reports:/out" zt-oscap:1.0 \
+  xccdf eval --profile xccdf_org.ssgproject.content_profile_cis_level1_server \
+  --results /out/oscap-results.xml --report /out/oscap-report.html \
+  /c/ssg-ubuntu2204-ds.xml > ~/zt-lab/reports/oscap-console.txt 2>&1; echo "oscap exit=$?"
+cd ~/zt-lab
+grep -o '<result>[a-z]*</result>' reports/oscap-results.xml | sort | uniq -c
+grep -B3 -E '^Result\s+fail' reports/oscap-console.txt | grep '^Title' | head -n 8
+oscap exit=2
+    1xx <result>fail</result>
+     xx <result>notapplicable</result>
+     xx <result>notchecked</result>
+    1xx <result>pass</result>
+Title   Ensure /tmp Located On Separate Partition
+Title   Ensure auditd Service Is Enabled
+...
+Exit code 2 means "at least one rule failed", which is normal for a fresh server. Some rules return notchecked or error in offline mode, for example rules that need to query running processes or systemd over D-Bus. Note this as a limitation of the evidence.
+Step 8.5: Write the review evidence pack
+Specification. Complete every TODO using real values from your reports. A reviewer must be able to trace each claim to an evidence file.
+cat <<'EOF' > reports/architecture-review.md
+# Architecture Review: Northwind Zero-Trust Records Platform
+## 1. Scope and assumptions
+Single-host proof of concept; containers represent zones; IdP and PKI are internal.
+## 2. ISSAP domain mapping
+| ISSAP domain                                   | Design element / evidence                                  |
+|------------------------------------------------|------------------------------------------------------------|
+| Architect for Governance, Compliance and Risk  | threatmodel.md, control-map.md, oscap-results.xml          |
+| Security Architecture Modeling                 | dfd.svg (5 trust boundaries), docker-compose.yml           |
+| Infrastructure Security Architecture           | internal networks, zt-host.nft, DOCKER-USER, nmap results  |
+| Identity and Access Management Architecture    | Keycloak realm zt, roles, audience mapper, mTLS admin zone |
+| Architect for Application Security             | OPA PDP + 7 unit tests, conftest guardrails, trivy         |
+| Security Operations Architecture               | central rsyslog (central.log), lynis, OpenSCAP             |
+## 3. Key measurements
+- pytm findings generated: TODO
+- Ports exposed on host IP: TODO (expected: 22, 8443)
+- Protocols offered by gateway: TODO
+- OPA policy tests: TODO
+- conftest result on docker-compose.yml: TODO
+- Lynis hardening index: TODO
+- OpenSCAP CIS L1 pass/fail counts: TODO
+- trivy HIGH/CRITICAL (fixed) per image: TODO
+## 4. Findings and risk decisions
+| ID  | Finding                                         | Risk   | Decision (fix / accept / transfer) and owner |
+|-----|-------------------------------------------------|--------|----------------------------------------------|
+| F1  | logsrv runs as root (AVD-DS-0002)               | Medium | TODO                                         |
+| F2  | Keycloak admin password in compose file         | High   | TODO                                         |
+| F3  | Gateway bridges all zones (single PEP)          | Medium | TODO                                         |
+| F4  | Syslog transport is UDP/plaintext               | Medium | TODO                                         |
+| F5  | TODO: top OpenSCAP failure you consider critical| TODO   | TODO                                         |
+## 5. Residual risk statement
+TODO (3-5 sentences)
+EOF
+A helper script fills in the measurable values for you. Paste its output into section 3:
+echo "pytm findings: $(grep -c '^### ' reports/threatmodel.md)"
+echo "lynis: $(grep -o 'Hardening index : [0-9]*' reports/lynis.txt)"
+echo "oscap: $(grep -o '<result>pass</result>' reports/oscap-results.xml | wc -l) pass / $(grep -o '<result>fail</result>' reports/oscap-results.xml | wc -l) fail"
+echo "protocols: $(jq -r '[.[] | select(.id|test("^TLS1_[23]$")) | .id] | join(",")' reports/testssl.json)"
+Verification
+ls -1 reports/
+grep -c TODO reports/architecture-review.md
+architecture-review.md
+control-map.md
+dfd.dot
+dfd.svg
+lynis.txt
+oscap-console.txt
+oscap-report.html
+oscap-results.xml
+testssl.json
+testssl.txt
+threatmodel.md
+trivy-config.txt
+trivy-images.txt
+0
+The count must be 0. Every TODO has to be replaced with an evidenced statement.
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Group membership not active in your session	Log out and back in, or run newgrp docker
+curl: (60) SSL certificate problem	--cacert missing, or a certificate re-issued with a different CA	Use --cacert ~/zt-lab/pki/root_ca.crt; check openssl verify output
+Gateway was fine yesterday, now certificate has expired	step-ca leaf certificates last 24 hours	Re-run Step 2.3, then docker compose restart gateway
+nginx: [emerg] host not found in upstream "keycloak" or "logsrv"	Dependency container not running when nginx started	docker compose up -d, then docker compose restart gateway
+Token request returns {"error":"invalid_grant","error_description":"Account is not fully set up"}	User is missing firstName, lastName, email or emailVerified (Keycloak 24 user profile)	kc update users/<id> -r zt -s firstName=.. -s lastName=.. -s email=.. -s emailVerified=true
+Token is null with unauthorized_client	directAccessGrantsEnabled is false or the secret is wrong	kc update clients/$CID -r zt -s directAccessGrantsEnabled=true -s secret=portal-secret-123
+Valid token still gets 403	aud lacks portal (mapper missing), JWKS not reachable, or the role is not assigned	jwtd "$TOKEN"; docker compose logs opa | grep -i error; kc get-roles -r zt --uusername alice
+iss shows http://keycloak:8080/...	Gateway headers or KC_PROXY_HEADERS missing	Check the /realms/ location headers and the compose environment, then recreate keycloak
+opa test shows rego_parse_error	Old-style syntax mixed with import rego.v1	Use if and contains on every rule, as in the examples
+conftest fails with rego_unsafe_var_error	A variable is used in sprintf without being bound	Bind with img := svc.image before using it
+SSH dropped after nft -f	SSH listens on a non-22 port	Wait for the 3-minute rollback timer, fix the port in zt-host.nft, and re-apply
+Published port 8443 stops working after editing nftables	A custom forward chain with policy drop was added	Keep host rules in input only; let Docker manage forward
+Edge probe shows 8000/tcp open	app was attached to the edge network, or the network is not internal	Run conftest; fix docker-compose.yml; docker compose up -d
+central.log is empty	logsrv started after the senders, or the UDP datagrams were lost	docker compose restart logsrv gateway app; generate traffic again
+testssl prints Chain of trust NOT ok	--add-ca points to the wrong file	Pass the root CA file, not the leaf or the bundle
+OpenSCAP shows many error or notchecked results	Offline probing cannot query live systemd or processes	Expected; document it as an evidence limitation
+Keycloak OOM or restarts repeatedly	Low memory on a 4 GB VM	Stop other workloads; add JAVA_OPTS_KC_HEAP: "-XX:MaxRAMPercentage=50" to its environment
+Challenge Extension
+Step-up authorization with device identity, and certificate revocation.
+1. Change the OPA policy so that GET /api/audit requires both the auditor role and input.client_verify == "SUCCESS". Add two unit tests: an auditor without mTLS is denied, and an auditor with mTLS is allowed. Prove it end to end with curl --cert pki/ops-admin.crt --key pki/ops-admin.key -H "Authorization: Bearer $BOB" .../api/audit, which should return 200. The same request without the certificate should return 403.
+2. Revoke ops-admin using step-ca passive revocation:
+SERIAL=$(openssl x509 -in pki/ops-admin.crt -noout -serial | cut -d= -f2)
+docker exec zt-stepca step ca revoke $((16#$SERIAL)) ...
+
+Then explain in writing why nginx still accepts the certificate. Passive revocation only blocks renewal; nginx has no CRL or OCSP check configured. Propose and, if you can, implement a fix. One option is to enable the CRL in the step-ca ca.json ("crl": {"enabled": true}), download https://localhost:9000/1.0/crl, convert it to PEM, configure ssl_crl in nginx, and show that the request then returns 400.
+3. Add a conftest rule that fails if any environment value matches (?i)password and is not a reference such as ${...}. Then move the Keycloak admin password to an .env file that is excluded from version control.
+Validation Checklist
+Save and run this script to check every task at once.
+cat <<'EOF' > ~/zt-lab/tools/validate.sh
+#!/usr/bin/env bash
+cd ~/zt-lab || exit 1
+CA=pki/root_ca.crt; GW=https://gateway.zt.lab:8443
+pass=0; fail=0
+check() { if eval "$2" >/dev/null 2>&1; then echo "PASS  $1"; pass=$((pass+1)); else echo "FAIL  $1"; fail=$((fail+1)); fi; }
+tok() { curl -s --cacert $CA $GW/realms/zt/protocol/openid-connect/token -d grant_type=password \
+  -d client_id=portal -d client_secret=portal-secret-123 -d username="$1" --data-urlencode password="$2" | jq -r .access_token; }
+code() { curl -s -o /dev/null -w '%{http_code}' --cacert $CA "$@"; }
+check "T1 threat model report"            "grep -q '^### ' reports/threatmodel.md"
+check "T1 DFD rendered"                   "grep -q '<svg' reports/dfd.svg"
+check "T2 gateway cert chains to root"    "openssl verify -CAfile $CA -untrusted pki/intermediate_ca.crt pki/gateway.crt"
+check "T2 client cert chains to root"     "openssl verify -CAfile $CA -untrusted pki/intermediate_ca.crt pki/ops-admin.crt"
+check "T2 gateway cert not expired"       "openssl x509 -in pki/gateway.crt -noout -checkend 0"
+check "T3 five services running"          "[ \$(docker compose ps --status running -q | wc -l) -eq 5 ]"
+check "T3 app/iam/mgmt internal"          "[ \"\$(for n in app iam mgmt; do docker network inspect zt_\$n -f '{{.Internal}}'; done | sort -u)\" = true ]"
+check "T3 central log receiving"          "docker exec zt-logsrv-1 grep -q nginx_gw /var/log/remote/central.log"
+ALICE=$(tok alice 'Clinic-Alice-2024!'); BOB=$(tok bob 'Audit-Bob-2024!!')
+check "T4 alice token issued"             "[ -n \"$ALICE\" ] && [ \"$ALICE\" != null ]"
+check "T4 bob token issued"               "[ -n \"$BOB\" ] && [ \"$BOB\" != null ]"
+check "T4 master realm blocked at edge"   "[ \$(code $GW/realms/master/) = 403 ]"
+check "T5 opa unit tests pass"            "docker run --rm -v \$PWD/policies/authz:/p:ro openpolicyagent/opa:0.68.0 test /p"
+check "T5 conftest compliant"             "docker run --rm -v \$PWD:/project -w /project openpolicyagent/conftest:v0.55.0 test --policy policies/compose docker-compose.yml"
+check "T5 alice -> records 200"           "[ \$(code -H 'Authorization: Bearer $ALICE' $GW/api/records) = 200 ]"
+check "T5 alice -> audit 403"             "[ \$(code -H 'Authorization: Bearer $ALICE' $GW/api/audit) = 403 ]"
+check "T5 bob -> audit 200"               "[ \$(code -H 'Authorization: Bearer $BOB' $GW/api/audit) = 200 ]"
+check "T5 anonymous -> 403"               "[ \$(code $GW/api/records) = 403 ]"
+check "T6 nft host table policy drop"     "sudo nft list table inet zt_host | grep -q 'policy drop'"
+check "T6 metadata egress blocked"        "sudo iptables -C DOCKER-USER -d 169.254.169.254/32 -j REJECT --reject-with icmp-port-unreachable"
+check "T6 only 22/8443 open on host IP"   "[ \"\$(nmap -sT -Pn -p 22,8000,8080,8181,8443,9000 \$(hostname -I | awk '{print \$1}') | grep -c ' open ')\" = 2 ]"
+check "T7 TLS1.0/1.1 not offered"         "[ \$(jq '[.[] | select((.id==\"TLS1\" or .id==\"TLS1_1\") and (.finding|test(\"not offered\")))] | length' reports/testssl.json) = 2 ]"
+check "T7 mTLS admin no cert -> 403"      "[ \$(code $GW/admin/) = 403 ]"
+check "T7 mTLS admin with cert -> 200"    "[ \$(code --cert pki/ops-admin.crt --key pki/ops-admin.key $GW/admin/) = 200 ]"
+check "T8 trivy, lynis, oscap evidence"   "test -s reports/trivy-images.txt -a -s reports/lynis.txt -a -s reports/oscap-results.xml"
+check "T8 review pack complete"           "! grep -q TODO reports/architecture-review.md"
+echo "----"; echo "PASSED: $pass  FAILED: $fail"
+EOF
+chmod +x ~/zt-lab/tools/validate.sh
+~/zt-lab/tools/validate.sh
+PASS  T1 threat model report
+PASS  T1 DFD rendered
+...
+PASS  T8 review pack complete
+----
+PASSED: 25  FAILED: 0
+Cleanup
+cd ~/zt-lab
+docker compose down -v
+docker rm -f zt-stepca && docker volume rm zt-stepca trivy-cache
+docker rmi zt-logsrv:1.0 zt-oscap:1.0 2>/dev/null
+sudo nft delete table inet zt_host 2>/dev/null
+sudo iptables -D DOCKER-USER -d 169.254.169.254/32 -j LOG --log-prefix "zt-egress-block: " 2>/dev/null
+sudo iptables -D DOCKER-USER -d 169.254.169.254/32 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null
+sudo sed -i '/gateway\.zt\.lab/d' /etc/hosts
+# Optional: remove the workspace once you have copied reports/ elsewhere
+# rm -rf ~/zt-lab
+The nftables table and the iptables rules were never made persistent, so a reboot also removes them.
+Summary and Key Takeaways
+• Start from risk. A threat model written as code (pytm) produces traceable findings. Each control in the architecture should map back to a threat. control-map.md is the bridge between design and the review board.
+• Trust comes from cryptographic identity, not network location. A two-tier PKI with short-lived certificates provides server authentication and device or administrator identity (mTLS). A rogue certificate with an identical name is rejected because trust follows the chain.
+• Segment, then verify. Docker internal networks, a single ingress point, a default-deny host policy and an egress block on the metadata service enforce zone boundaries. nmap probes from inside each zone are the evidence that the boundaries actually hold.
+• Centralize identity and externalize authorization. Keycloak issues audience-scoped, signed tokens under password and brute-force policies. OPA decides every request with default deny, and its decision logic is unit-tested like any other code.
+• Guardrails belong in the pipeline. conftest rejects deployments that would break the architecture (published ports, privileged containers, unpinned images, routable internal networks) before they ship.
+• Assurance is continuous and evidence-based. testssl.sh, trivy, lynis and OpenSCAP turn "we believe it is secure" into measurable findings. Residual risks such as a root logging container, plaintext syslog or a single PEP are recorded with explicit decisions rather than ignored.
+
+
