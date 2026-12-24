@@ -1,0 +1,1823 @@
+
+Multi-Standard Cloud Security Review: Benchmarking Host, Container, Kubernetes and IaC Configurations Against CIS, NIST and CSA CCM Controls
+Overview
+Scenario. You are a cloud security engineer at Acme Payments. The company is moving its payments platform to a cloud-native stack and must show auditors evidence of a multi-standard configuration review. The review covers:
+Layer	Standard benchmark	Tooling
+Host OS (Ubuntu 22.04)	CIS Ubuntu 22.04 Benchmark (Level 1 Server)	OpenSCAP + SCAP Security Guide, Lynis
+Container runtime and images	CIS Docker Benchmark	docker-bench-security, Trivy
+Kubernetes	CIS Kubernetes Benchmark, NSA/CISA Hardening Guide, Pod Security Standards	kind, kube-bench, kubescape, Conftest
+Infrastructure as Code (AWS Terraform)	CIS AWS Foundations, vendor best practice	Terraform (validate/plan only), Checkov, Trivy, KICS, Conftest/OPA
+Governance	NIST SP 800-53 Rev. 5, CSA Cloud Controls Matrix (CCM) v4	Python control-mapping script, git
+You will work through each layer the way a real review runs. First you establish a baseline. Then you remediate selected findings, rescan to prove the fix, and document any accepted risk. Finally, you merge every tool's output into one control matrix that maps the technical findings to CIS, NIST 800-53 and CCM. That matrix is the artefact an auditor would actually read.
+What you will build
+• A hardened host, with before and after OpenSCAP and Lynis evidence.
+• A hardened Docker daemon and a hardened container image, with before and after docker-bench evidence.
+• A local Kubernetes cluster (kind), benchmarked with kube-bench and kubescape. It will run a Pod Security Admission-protected namespace.
+• An intentionally insecure AWS Terraform stack. You will scan it with three IaC scanners, gate it with custom OPA policies, remediate it, and record exceptions.
+• build_report.py, which normalises roughly 9 evidence files into a CSV plus a Markdown control matrix.
+• A git evidence repository.
+Estimated time: 2.5 to 3 hours. This includes about 15 minutes of downloads and scan run-time.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Run CIS-profile scans with OpenSCAP and Lynis, interpret the results, and remediate and re-verify individual rules.
+2. Benchmark a Docker host against the CIS Docker Benchmark. You will harden daemon.json and justify a compensating control where a CIS item conflicts with an operational need.
+3. Run kube-bench and kubescape against a live cluster and against manifests. You will enforce the Pod Security Standards with Pod Security Admission.
+4. Scan Terraform with Checkov, Trivy and KICS, then compare their coverage and false-positive behaviour. You will produce a credential-free terraform plan for policy evaluation.
+5. Write and unit-test Rego policies with Conftest that encode organisation-specific controls tagged with NIST and CCM identifiers.
+6. Record risk acceptances as in-code suppressions with justification.
+7. Map heterogeneous tool findings to CIS, NIST SP 800-53 Rev. 5 and CSA CCM v4 control themes, and produce an auditable control matrix.
+Prerequisites
+• Comfortable with the Linux shell, sudo, editing files, and basic systemctl.
+• Basic understanding of containers, Kubernetes objects (Namespace, Deployment, Pod), and Terraform syntax.
+• Familiarity with the idea of CIS Benchmarks and control frameworks (NIST 800-53 families, CSA CCM domains).
+• Basic Python 3 (functions, dicts, loops) and JSON.
+• An Ubuntu 22.04 server reachable over SSH as a non-root user with passwordless sudo.
+	Safety note: This lab changes the SSH daemon configuration (it disables root login and lowers MaxAuthTries). It does not touch password or key authentication for your own user. Keep your current SSH session open until you have verified you can open a second session.
+Lab Environment Setup
+Step 1: Base packages
+sudo apt-get update
+sudo apt-get install -y curl wget unzip git jq tree python3-venv python3-pip \
+  ca-certificates gnupg lsb-release libopenscap8 lynis
+Check that OpenSCAP and Lynis are installed:
+oscap --version | head -1
+lynis --version
+OpenSCAP command line tool (oscap) 1.2.17
+3.0.7
+Step 2: Working directory and environment variable
+mkdir -p ~/cloudsec-review/{tools,scripts,docker,k8s,iac/terraform,policy/terraform,policy/k8s,evidence/{host,docker,k8s,iac,report}}
+grep -q 'export LAB=' ~/.bashrc || echo 'export LAB=$HOME/cloudsec-review' >> ~/.bashrc
+export LAB=$HOME/cloudsec-review
+cd $LAB && tree -d -L 2
+.
+├── docker
+├── evidence
+│   ├── docker
+│   ├── host
+│   ├── iac
+│   ├── k8s
+│   └── report
+├── iac
+│   └── terraform
+├── k8s
+├── policy
+│   ├── k8s
+│   └── terraform
+├── scripts
+└── tools
+
+Step 3: Docker Engine (official repository)
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker $USER
+Log out of SSH and reconnect so your new docker group membership applies. Then run:
+export LAB=$HOME/cloudsec-review
+docker run --rm hello-world | grep "Hello from Docker"
+Hello from Docker!
+Step 4: Kubernetes and IaC binaries (pinned versions)
+cd /tmp
+# kind v0.23.0
+curl -fsSLo kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+sudo install -m 0755 kind /usr/local/bin/kind
+# kubectl v1.29.4 (matches the kind node image used later)
+curl -fsSLO https://dl.k8s.io/release/v1.29.4/bin/linux/amd64/kubectl
+sudo install -m 0755 kubectl /usr/local/bin/kubectl
+# Terraform 1.7.5
+curl -fsSLO https://releases.hashicorp.com/terraform/1.7.5/terraform_1.7.5_linux_amd64.zip
+unzip -o -q terraform_1.7.5_linux_amd64.zip terraform
+sudo install -m 0755 terraform /usr/local/bin/terraform
+# Conftest 0.50.0
+curl -fsSLO https://github.com/open-policy-agent/conftest/releases/download/v0.50.0/conftest_0.50.0_Linux_x86_64.tar.gz
+tar -xzf conftest_0.50.0_Linux_x86_64.tar.gz conftest
+sudo install -m 0755 conftest /usr/local/bin/conftest
+# Trivy v0.50.1
+curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin v0.50.1
+# kubescape v3.0.8
+curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash -s -- -v v3.0.8
+if [ -x "$HOME/.kubescape/bin/kubescape" ]; then sudo install -m 0755 "$HOME/.kubescape/bin/kubescape" /usr/local/bin/kubescape; fi
+# KICS (container image)
+docker pull checkmarx/kics:v1.7.13
+Step 5: Python virtual environment for Checkov
+python3 -m venv ~/cloudsec-venv
+source ~/cloudsec-venv/bin/activate
+pip install --upgrade pip
+pip install 'checkov==3.2.*'
+grep -q cloudsec-venv ~/.bashrc || echo 'source ~/cloudsec-venv/bin/activate' >> ~/.bashrc
+Step 6: Version check
+kind version; kubectl version --client | head -1; terraform version | head -1
+conftest --version | head -1; trivy --version | head -1; kubescape version 2>&1 | tail -1
+checkov --version; docker version --format 'Docker {{.Server.Version}}'
+kind v0.23.0 go1.21.10 linux/amd64
+Client Version: v1.29.4
+Terraform v1.7.5
+Conftest: 0.50.0
+Version: 0.50.1
+Your current version is: v3.0.8
+3.2.x
+Docker 2x.x.x
+Exact patch versions of Checkov and Docker may differ. The other versions should match.
+
+Task 1: Host Baseline: CIS Ubuntu 22.04 Level 1 with OpenSCAP and Lynis
+Goal: Produce a baseline CIS Level 1 Server assessment of the host. Remediate SSH and kernel-network findings, prove each fix at rule level, and capture before and after evidence.
+Standards context:
+• CIS Ubuntu 22.04 sections 3.x (network parameters) and 5.2.x (SSH).
+• NIST 800-53 CM-6 (Configuration Settings), AC-17 (Remote Access) and SC-7.
+• CCM IVS-04 (OS Hardening and Base Controls).
+Step 1.1: Download SCAP Security Guide content
+cd $LAB/tools
+wget -q https://github.com/ComplianceAsCode/content/releases/download/v0.1.72/scap-security-guide-0.1.72.zip
+unzip -q -o scap-security-guide-0.1.72.zip
+export DS=$LAB/tools/scap-security-guide-0.1.72/ssg-ubuntu2204-ds.xml
+echo "export DS=$DS" >> ~/.bashrc
+ls -lh $DS
+Step 1.2: Inspect the data stream and find the CIS profile
+oscap info $DS | grep -A1 -E "Title: CIS"
+                Title: CIS Ubuntu 22.04 Level 1 Server Benchmark
+                        Id: xccdf_org.ssgproject.content_profile_cis_level1_server
+                Title: CIS Ubuntu 22.04 Level 1 Workstation Benchmark
+                        Id: xccdf_org.ssgproject.content_profile_cis_level1_workstation
+                ...
+Step 1.3: Baseline scan
+The scan takes 2 to 6 minutes. The oscap command exits with code 2 when at least one rule fails. That is normal and does not mean the scan itself failed.
+cd $LAB
+PROFILE=xccdf_org.ssgproject.content_profile_cis_level1_server
+sudo oscap xccdf eval --profile $PROFILE \
+  --results evidence/host/oscap-before.xml \
+  --report  evidence/host/oscap-before.html \
+  $DS > evidence/host/oscap-before.txt 2>&1; echo "oscap exit code: $?"
+sudo chown $USER: evidence/host/oscap-before.*
+oscap exit code: 2
+Summarise the results:
+grep -oE 'result>(pass|fail|notapplicable|notchecked|error|informational)<' evidence/host/oscap-before.xml \
+  | sort | uniq -c
+     12 result>error<
+     87 result>fail<
+     40 result>notapplicable<
+      9 result>notchecked<
+    120 result>pass<
+Your counts will differ. A fresh cloud image typically shows 60 to 120 failures.
+Look at the SSH and redirect rules you will remediate:
+grep -E 'Rule:|Result:' evidence/host/oscap-before.txt | paste - - \
+  | grep -E 'sshd_disable_root_login|sshd_set_max_auth_tries|send_redirects|accept_redirects' 
+Rule	xccdf_org.ssgproject.content_rule_sshd_set_max_auth_tries	Result	fail
+Rule	xccdf_org.ssgproject.content_rule_sshd_disable_root_login	Result	fail
+Rule	xccdf_org.ssgproject.content_rule_sysctl_net_ipv4_conf_all_send_redirects	Result	fail
+Rule	xccdf_org.ssgproject.content_rule_sysctl_net_ipv4_conf_all_accept_redirects	Result	fail
+If one of these already shows pass, your image is pre-hardened for that item. Keep going anyway.
+Step 1.4: Lynis baseline
+sudo lynis audit system --quick --no-colors > evidence/host/lynis-before.txt 2>&1
+sudo cp /var/log/lynis-report.dat evidence/host/lynis-before.dat
+sudo chown $USER: evidence/host/lynis-before.dat
+grep -E '^hardening_index=' evidence/host/lynis-before.dat
+grep -c '^warning\[\]=' evidence/host/lynis-before.dat
+grep -c '^suggestion\[\]=' evidence/host/lynis-before.dat
+hardening_index=62
+2
+48
+Step 1.5: Remediate SSH (CIS 5.2.x)
+Ubuntu's sshd_config contains commented defaults. The following commands replace those defaults with explicit secure values. Your own login method stays unchanged.
+sudo cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak.$(date +%F)
+sudo sed -i -E 's/^#?PermitRootLogin.*/PermitRootLogin no/'  /etc/ssh/sshd_config
+sudo sed -i -E 's/^#?MaxAuthTries.*/MaxAuthTries 4/'         /etc/ssh/sshd_config
+sudo sshd -t && echo "sshd config syntax OK"
+sudo systemctl reload ssh
+sudo sshd -T | grep -E '^(permitrootlogin|maxauthtries)'
+sshd config syntax OK
+permitrootlogin no
+maxauthtries 4
+	Open a second SSH session now to confirm you can still log in before continuing.
+Step 1.6: Remediate network kernel parameters (CIS 3.2/3.3)
+cat <<'EOF' | sudo tee /etc/sysctl.d/60-cis-network.conf
+# CIS Ubuntu 22.04 3.2.x / 3.3.x - Acme Payments host baseline
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+net.ipv4.conf.all.log_martians = 1
+net.ipv4.conf.default.log_martians = 1
+EOF
+sudo sysctl --system | grep -E 'redirects|martians' | head -4
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+	ip_forward is deliberately not disabled. Docker and Kubernetes need IPv4 forwarding. This is your first documented deviation. CIS 3.2.2 "Ensure IP forwarding is disabled" will stay failed on a container host. The justification is that the host is a container node and forwarding is required by design.
+Step 1.7: Rule-level re-verification
+oscap 1.2.17 accepts one --rule per invocation, so loop over the rules:
+for r in sshd_disable_root_login sshd_set_max_auth_tries \
+         sysctl_net_ipv4_conf_all_send_redirects sysctl_net_ipv4_conf_all_accept_redirects; do
+  sudo oscap xccdf eval --profile $PROFILE --rule xccdf_org.ssgproject.content_rule_$r $DS 2>/dev/null \
+    | grep -E '^Result' | sed "s/^/$r: /"
+done
+sshd_disable_root_login: Result	pass
+sshd_set_max_auth_tries: Result	pass
+sysctl_net_ipv4_conf_all_send_redirects: Result	pass
+sysctl_net_ipv4_conf_all_accept_redirects: Result	pass
+Step 1.8: Post-remediation full scan and Lynis
+sudo oscap xccdf eval --profile $PROFILE \
+  --results evidence/host/oscap-after.xml --report evidence/host/oscap-after.html \
+  $DS > evidence/host/oscap-after.txt 2>&1; echo "exit: $?"
+sudo lynis audit system --quick --no-colors > evidence/host/lynis-after.txt 2>&1
+sudo cp /var/log/lynis-report.dat evidence/host/lynis-after.dat
+sudo chown $USER: evidence/host/*
+for f in before after; do
+  echo "$f: oscap fail=$(grep -c 'result>fail<' evidence/host/oscap-$f.xml) lynis $(grep '^hardening_index' evidence/host/lynis-$f.dat)"
+done
+exit: 2
+before: oscap fail=87 lynis hardening_index=62
+after: oscap fail=83 lynis hardening_index=64
+Verification
+sudo sshd -T | grep -E '^permitrootlogin no$' && echo "PASS ssh root login disabled"
+sysctl -n net.ipv4.conf.all.send_redirects | grep -qx 0 && echo "PASS send_redirects=0"
+B=$(grep -c 'result>fail<' $LAB/evidence/host/oscap-before.xml); A=$(grep -c 'result>fail<' $LAB/evidence/host/oscap-after.xml)
+[ "$A" -lt "$B" ] && echo "PASS oscap failures reduced ($B -> $A)"
+ls $LAB/evidence/host/
+PASS ssh root login disabled
+PASS send_redirects=0
+PASS oscap failures reduced (87 -> 83)
+lynis-after.dat  lynis-after.txt  lynis-before.dat  lynis-before.txt  oscap-after.html  oscap-after.txt  oscap-after.xml  oscap-before.html  oscap-before.txt  oscap-before.xml
+
+Task 2: Container Runtime and Image Review: CIS Docker Benchmark and Trivy
+Goal: Benchmark the Docker host while it runs an insecure "legacy" container. Scan the images and Dockerfiles, harden daemon.json, replace the container with a hardened one, and rescan.
+Standards context:
+• CIS Docker Benchmark sections 2 (daemon), 4 (images) and 5 (runtime).
+• NIST CM-7 (Least Functionality), AC-6 and RA-5.
+• CCM IVS-04 and TVM-07.
+Step 2.1: Create insecure and hardened Dockerfiles
+cd $LAB/docker
+cat <<'EOF' > index.html
+<h1>Acme Payments - status OK</h1>
+EOF
+cat <<'EOF' > Dockerfile.legacy
+FROM nginx:latest
+RUN apt-get update && apt-get install -y curl
+COPY index.html /usr/share/nginx/html/index.html
+EXPOSE 22 80
+EOF
+cat <<'EOF' > Dockerfile.hardened
+FROM nginxinc/nginx-unprivileged:1.27-alpine
+COPY --chown=101:101 index.html /usr/share/nginx/html/index.html
+USER 101
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=3s CMD wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1
+EOF
+Step 2.2: Run the legacy container (this simulates what operations deployed)
+docker run -d --name legacy-app --privileged -p 8080:80 -v /etc:/host-etc nginx:1.21
+docker ps --format '{{.Names}} {{.Image}} {{.Status}}'
+legacy-app nginx:1.21 Up 3 seconds
+Step 2.3: docker-bench-security baseline
+cd $LAB/tools
+git clone --depth 1 https://github.com/docker/docker-bench-security.git
+git -C docker-bench-security rev-parse --short HEAD > $LAB/evidence/docker/docker-bench-commit.txt
+cd docker-bench-security
+sudo sh docker-bench-security.sh -l $LAB/evidence/docker/bench-before.log > /dev/null 2>&1
+sudo chown $USER: $LAB/evidence/docker/bench-before.log*
+cd $LAB
+jq -r '[.tests[].results[].result] | group_by(.) | map("\(.[0]): \(length)") | .[]' evidence/docker/bench-before.log.json
+INFO: 38
+NOTE: 9
+PASS: 40
+WARN: 31
+Look at the daemon and runtime findings you will address:
+jq -r '.tests[].results[] | select(.result=="WARN") | "\(.id)\t\(.desc)"' evidence/docker/bench-before.log.json \
+  | grep -Ei 'bridge|live restore|userland|new privileges|privileged|sensitive host|memory|read only|health'
+2.2	Ensure network traffic is restricted between containers on the default bridge (Scored)
+2.15	Ensure live restore is enabled (Scored)
+2.16	Ensure Userland Proxy is Disabled (Scored)
+2.18	Ensure containers are restricted from acquiring new privileges (Scored)
+5.4	Ensure that privileged containers are not used (Automated)
+5.5	Ensure sensitive host system directories are not mounted on containers (Automated)
+5.10	Ensure that the memory usage for containers is limited (Automated)
+5.12	Ensure that the container's root filesystem is mounted as read only (Automated)
+...
+Check numbers depend on the docker-bench commit and the CIS version it implements. Always match findings on the description text, not the ID.
+Step 2.4: Image and Dockerfile scanning with Trivy
+trivy image --quiet --severity HIGH,CRITICAL --format json -o evidence/docker/trivy-nginx-1.21.json nginx:1.21
+docker pull -q nginxinc/nginx-unprivileged:1.27-alpine
+trivy image --quiet --severity HIGH,CRITICAL --format json -o evidence/docker/trivy-nginx-unpriv.json nginxinc/nginx-unprivileged:1.27-alpine
+for f in trivy-nginx-1.21 trivy-nginx-unpriv; do
+  echo "$f: $(jq '[.Results[]?.Vulnerabilities[]?] | length' evidence/docker/$f.json) HIGH/CRITICAL"
+done
+trivy config --quiet --format json -o evidence/docker/trivy-dockerfiles.json docker/
+jq -r '.Results[] | .Target as $t | .Misconfigurations[]? | select(.Status=="FAIL") | "\($t)\t\(.ID)\t\(.Severity)\t\(.Title)"' evidence/docker/trivy-dockerfiles.json
+trivy-nginx-1.21: 150 HIGH/CRITICAL
+trivy-nginx-unpriv: 2 HIGH/CRITICAL
+Dockerfile.legacy	AVD-DS-0001	MEDIUM	':latest' tag used
+Dockerfile.legacy	AVD-DS-0002	HIGH	Image user should not be 'root'
+Dockerfile.legacy	AVD-DS-0004	MEDIUM	Port 22 exposed
+Dockerfile.legacy	AVD-DS-0026	LOW	No HEALTHCHECK defined
+Dockerfile.legacy	AVD-DS-0029	HIGH	'apt-get' missing '--no-install-recommends'
+Dockerfile.hardened should not appear in the list. Vulnerability counts change daily as new CVEs are published.
+Step 2.5: Harden the Docker daemon (CIS Docker section 2)
+	Design decision: CIS 2.18 recommends "no-new-privileges": true daemon-wide. Applying that globally interferes with kind's privileged systemd node containers, which you need in Task 3. Instead, you enforce no-new-privileges per container. That is a compensating control, and you will record it in the report.
+cat <<'EOF' | sudo tee /etc/docker/daemon.json
+{
+  "icc": false,
+  "live-restore": true,
+  "userland-proxy": false,
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "10m", "max-file": "3" }
+}
+EOF
+sudo systemctl restart docker
+docker info --format 'LiveRestore={{.LiveRestoreEnabled}} LoggingDriver={{.LoggingDriver}}'
+LiveRestore=true LoggingDriver=json-file
+Step 2.6: Replace the legacy container with a hardened one
+docker rm -f legacy-app
+docker build -q -t acme/payments-web:1.0 -f docker/Dockerfile.hardened docker/
+docker run -d --name app-hardened \
+  --read-only --tmpfs /tmp --tmpfs /var/cache/nginx \
+  --cap-drop ALL --security-opt no-new-privileges:true \
+  --memory 256m --cpus 0.5 --pids-limit 100 \
+  --restart on-failure:5 \
+  -p 127.0.0.1:8081:8080 acme/payments-web:1.0
+sleep 35
+docker ps --format '{{.Names}}\t{{.Status}}'
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8081/
+app-hardened	Up 36 seconds (healthy)
+200
+Step 2.7: Rescan
+cd $LAB/tools/docker-bench-security
+sudo sh docker-bench-security.sh -l $LAB/evidence/docker/bench-after.log > /dev/null 2>&1
+sudo chown $USER: $LAB/evidence/docker/bench-after.log*
+cd $LAB
+for f in before after; do
+  echo "$f: $(jq -r '[.tests[].results[].result] | group_by(.) | map("\(.[0])=\(length)") | join(" ")' evidence/docker/bench-$f.log.json)"
+done
+jq -r '.tests[].results[] | select(.desc|test("default bridge|live restore|Userland|privileged containers are not used";"i")) | "\(.result)\t\(.desc)"' evidence/docker/bench-after.log.json
+before: INFO=38 NOTE=9 PASS=40 WARN=31
+after: INFO=37 NOTE=9 PASS=48 WARN=22
+PASS	Ensure network traffic is restricted between containers on the default bridge (Scored)
+PASS	Ensure live restore is enabled (Scored)
+PASS	Ensure Userland Proxy is Disabled (Scored)
+PASS	Ensure that privileged containers are not used (Automated)
+Verification
+jq -e '.icc==false and ."live-restore"==true' /etc/docker/daemon.json >/dev/null && echo "PASS daemon.json hardened"
+docker inspect app-hardened --format '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.Privileged}} {{.HostConfig.SecurityOpt}}'
+W1=$(jq '[.tests[].results[]|select(.result=="WARN")]|length' $LAB/evidence/docker/bench-before.log.json)
+W2=$(jq '[.tests[].results[]|select(.result=="WARN")]|length' $LAB/evidence/docker/bench-after.log.json)
+[ "$W2" -lt "$W1" ] && echo "PASS docker-bench WARN reduced ($W1 -> $W2)"
+PASS daemon.json hardened
+true false [no-new-privileges:true]
+PASS docker-bench WARN reduced (31 -> 22)
+
+Task 3: Kubernetes Baseline: kind Cluster, kube-bench and kubescape
+Goal: Build a local cluster, deploy a deliberately risky legacy workload, and benchmark both the platform (CIS Kubernetes via kube-bench) and the workloads (NSA/CISA framework via kubescape).
+Standards context:
+• CIS Kubernetes Benchmark sections 1 (control plane), 4 (worker) and 5 (policies).
+• NIST AC-6 and AU-12.
+• CCM IVS-04 and IAM-05.
+Step 3.1: Create the cluster
+kind create cluster --name cloudsec --image kindest/node:v1.29.4 --wait 120s
+kubectl get nodes -o wide | awk '{print $1, $2, $5}'
+NAME STATUS VERSION
+cloudsec-control-plane Ready v1.29.4
+Step 3.2: Deploy the legacy workload
+cat <<'EOF' > $LAB/k8s/legacy-app.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: legacy
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: legacy-web
+  namespace: legacy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: legacy-web
+  template:
+    metadata:
+      labels:
+        app: legacy-web
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.21
+          ports:
+            - containerPort: 80
+          env:
+            - name: DB_PASSWORD
+              value: "SuperSecret123!"
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            allowPrivilegeEscalation: true
+          volumeMounts:
+            - name: host-etc
+              mountPath: /host/etc
+      volumes:
+        - name: host-etc
+          hostPath:
+            path: /etc
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: legacy-admin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - kind: ServiceAccount
+    name: default
+    namespace: legacy
+EOF
+kubectl apply -f $LAB/k8s/legacy-app.yaml
+kubectl -n legacy rollout status deploy/legacy-web --timeout=180s
+namespace/legacy created
+deployment.apps/legacy-web created
+clusterrolebinding.rbac.authorization.k8s.io/legacy-admin created
+deployment "legacy-web" successfully rolled out
+Step 3.3: Run kube-bench as a Job inside the cluster
+kube-bench must see the node's processes and configuration files, so the Job uses hostPID and hostPath mounts. On kind, the "host" for these mounts is the node container. That is exactly where the control-plane files live.
+cat <<'EOF' > $LAB/k8s/kube-bench-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kube-bench
+  namespace: default
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      hostPID: true
+      restartPolicy: Never
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: kube-bench
+          image: docker.io/aquasec/kube-bench:v0.8.0
+          command: ["kube-bench", "run", "--benchmark", "cis-1.8", "--json"]
+          volumeMounts:
+            - { name: var-lib-etcd, mountPath: /var/lib/etcd, readOnly: true }
+            - { name: var-lib-kubelet, mountPath: /var/lib/kubelet, readOnly: true }
+            - { name: etc-systemd, mountPath: /etc/systemd, readOnly: true }
+            - { name: lib-systemd, mountPath: /lib/systemd/, readOnly: true }
+            - { name: etc-kubernetes, mountPath: /etc/kubernetes, readOnly: true }
+            - { name: usr-bin, mountPath: /usr/local/mount-from-host/bin, readOnly: true }
+            - { name: etc-cni-netd, mountPath: /etc/cni/net.d/, readOnly: true }
+            - { name: opt-cni-bin, mountPath: /opt/cni/bin/, readOnly: true }
+      volumes:
+        - { name: var-lib-etcd, hostPath: { path: /var/lib/etcd } }
+        - { name: var-lib-kubelet, hostPath: { path: /var/lib/kubelet } }
+        - { name: etc-systemd, hostPath: { path: /etc/systemd } }
+        - { name: lib-systemd, hostPath: { path: /lib/systemd } }
+        - { name: etc-kubernetes, hostPath: { path: /etc/kubernetes } }
+        - { name: usr-bin, hostPath: { path: /usr/bin } }
+        - { name: etc-cni-netd, hostPath: { path: /etc/cni/net.d/ } }
+        - { name: opt-cni-bin, hostPath: { path: /opt/cni/bin/ } }
+EOF
+kubectl apply -f $LAB/k8s/kube-bench-job.yaml
+kubectl wait --for=condition=complete job/kube-bench --timeout=300s
+kubectl logs job/kube-bench | sed -n '/^{/,$p' > $LAB/evidence/k8s/kube-bench.json
+jq '.Totals' $LAB/evidence/k8s/kube-bench.json
+job.batch/kube-bench created
+job.batch/kube-bench condition met
+{
+  "total_pass": 72,
+  "total_fail": 11,
+  "total_warn": 45,
+  "total_info": 0
+}
+The sed command removes any log lines that appear before the JSON document.
+List the failures:
+jq -r '.Controls[].tests[].results[] | select(.status=="FAIL") | "\(.test_number)\t\(.test_desc)"' $LAB/evidence/k8s/kube-bench.json
+1.1.12	Ensure that the etcd data directory ownership is set to etcd:etcd (Automated)
+1.2.16	Ensure that the --audit-log-path argument is set (Automated)
+1.2.17	Ensure that the --audit-log-maxage argument is set to 30 or as appropriate (Automated)
+1.2.18	Ensure that the --audit-log-maxbackup argument is set to 10 or as appropriate (Automated)
+1.2.19	Ensure that the --audit-log-maxsize argument is set to 100 or as appropriate (Automated)
+1.3.2	Ensure that the --profiling argument is set to false (Automated)
+1.4.1	Ensure that the --profiling argument is set to false (Automated)
+4.2.6	Ensure that the --protect-kernel-defaults argument is set to true (Automated)
+...
+Analysis question: Which of these are inherent to kind's development defaults, and which would also apply to a managed service such as EKS or AKS? Hint: on managed services, section 1 belongs to the provider under the shared responsibility model.
+Step 3.4: kubescape live-cluster scan (NSA/CISA framework)
+kubescape scan framework nsa --format json --output $LAB/evidence/k8s/kubescape-cluster-nsa.json > /dev/null 2>&1
+jq '.summaryDetails.complianceScore' $LAB/evidence/k8s/kubescape-cluster-nsa.json
+jq -r '.summaryDetails.controls | to_entries[] | .value | select(.status=="failed") | "\(.controlID)\t\(.name)"' \
+  $LAB/evidence/k8s/kubescape-cluster-nsa.json | head -15
+54.3
+C-0057	Privileged container
+C-0048	HostPath mount
+C-0013	Non-root containers
+C-0016	Allow privilege escalation
+C-0017	Immutable container filesystem
+C-0030	Ingress and Egress blocked
+C-0035	Administrative Roles
+C-0055	Linux hardening
+...
+Step 3.5: kubescape manifest scan (shift-left)
+kubescape scan framework nsa $LAB/k8s/legacy-app.yaml --format json --output $LAB/evidence/k8s/kubescape-legacy-manifest.json > /dev/null 2>&1
+jq '.summaryDetails.complianceScore' $LAB/evidence/k8s/kubescape-legacy-manifest.json
+25.8
+Verification
+kubectl get nodes --no-headers | grep -q ' Ready' && echo "PASS cluster ready"
+jq -e '.Totals.total_pass > 0' $LAB/evidence/k8s/kube-bench.json >/dev/null && echo "PASS kube-bench JSON valid"
+jq -e '.summaryDetails.complianceScore' $LAB/evidence/k8s/kubescape-cluster-nsa.json >/dev/null && echo "PASS kubescape cluster report"
+jq -r '.summaryDetails.controls[] | select(.controlID=="C-0057") | .status' $LAB/evidence/k8s/kubescape-legacy-manifest.json
+PASS cluster ready
+PASS kube-bench JSON valid
+PASS kubescape cluster report
+failed
+
+Task 4: Kubernetes Hardening: Pod Security Admission and a Hardened Workload
+Goal: Build a payments namespace that enforces the Pod Security Standards "restricted" profile. Deploy a workload that complies with it, prove that admission control blocks a non-compliant pod, and compare kubescape scores.
+Standards context:
+• CIS Kubernetes 5.2.x (Pod Security Standards), 5.1.6 (service account tokens) and 5.3.2 (network policies).
+• NIST AC-6, CM-7 and SC-7.
+• CCM IVS-04 and IAM-05.
+Step 4.1: Write the hardened manifest
+cat <<'EOF' > $LAB/k8s/payments-app.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: payments
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: payments-web
+  namespace: payments
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments-web
+  namespace: payments
+  labels:
+    app: payments-web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: payments-web
+  template:
+    metadata:
+      labels:
+        app: payments-web
+    spec:
+      serviceAccountName: payments-web
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: nginxinc/nginx-unprivileged:1.27-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 8080
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: cache
+              mountPath: /var/cache/nginx
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: cache
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: payments-web
+  namespace: payments
+spec:
+  selector:
+    app: payments-web
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: payments
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-web-ingress
+  namespace: payments
+spec:
+  podSelector:
+    matchLabels:
+      app: payments-web
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: 8080
+          protocol: TCP
+EOF
+kubectl apply -f $LAB/k8s/payments-app.yaml
+kubectl -n payments rollout status deploy/payments-web --timeout=180s
+namespace/payments created
+serviceaccount/payments-web created
+deployment.apps/payments-web created
+service/payments-web created
+networkpolicy.networking.k8s.io/default-deny-all created
+networkpolicy.networking.k8s.io/allow-web-ingress created
+deployment "payments-web" successfully rolled out
+	kind's default CNI may not enforce NetworkPolicy. The objects are still evidence of intent, and scanners such as kubescape C-0260 evaluate their presence. In a production CNI (Calico, Cilium) they are enforced.
+Step 4.2: Functional test through port-forward
+kubectl -n payments port-forward deploy/payments-web 18080:8080 > /dev/null 2>&1 &
+PF=$!; sleep 3
+curl -s http://127.0.0.1:18080/ | grep -o '<title>.*</title>'
+kill $PF
+<title>Welcome to nginx!</title>
+Step 4.3: Prove that admission control blocks a privileged pod
+cat <<'EOF' > $LAB/k8s/psa-probe.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: psa-probe
+  namespace: payments
+spec:
+  containers:
+    - name: probe
+      image: nginx:1.27
+      securityContext:
+        privileged: true
+EOF
+kubectl apply -f $LAB/k8s/psa-probe.yaml 2>&1 | tee $LAB/evidence/k8s/psa-denied.txt
+Error from server (Forbidden): error when creating "/home/<user>/cloudsec-review/k8s/psa-probe.yaml": pods "psa-probe" is forbidden: violates PodSecurity "restricted:latest": privileged (container "probe" must not set securityContext.privileged=true), allowPrivilegeEscalation != false (container "probe" must set securityContext.allowPrivilegeEscalation=false), unrestricted capabilities (container "probe" must set securityContext.capabilities.drop=["ALL"]), runAsNonRoot != true (pod or container "probe" must set securityContext.runAsNonRoot=true), seccompProfile (pod or container "probe" must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")
+Step 4.4: Independent work: audit the legacy namespace without breaking it
+Pod Security Admission has three modes: enforce, audit and warn. Label the legacy namespace so that it warns and audits against restricted but does not enforce. Then use a server-side dry run to list the violations. Changing these labels does not evict running pods, so this is a safe change.
+Commands (try first, then check)
+kubectl label ns legacy pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted --overwrite
+kubectl label --dry-run=server --overwrite ns legacy pod-security.kubernetes.io/enforce=restricted 2>&1 | tee $LAB/evidence/k8s/psa-legacy-dryrun.txt
+Warning: existing pods in namespace "legacy" violate the new PodSecurity enforce level "restricted:latest"
+Warning: legacy-web-xxxxx: privileged, allowPrivilegeEscalation != false, unrestricted capabilities, restricted volume types, runAsNonRoot != true, runAsUser=0, seccompProfile
+namespace/legacy labeled (server dry run)
+Step 4.5: Compare manifest compliance scores
+kubescape scan framework nsa $LAB/k8s/payments-app.yaml --format json --output $LAB/evidence/k8s/kubescape-payments-manifest.json > /dev/null 2>&1
+for f in legacy payments; do
+  echo "$f: $(jq '.summaryDetails.complianceScore' $LAB/evidence/k8s/kubescape-$f-manifest.json)"
+done
+legacy: 25.8
+payments: 92.4
+Verification
+kubectl get ns payments -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}{"\n"}'
+kubectl -n payments get deploy payments-web -o jsonpath='{.status.readyReplicas}{"\n"}'
+grep -q 'violates PodSecurity' $LAB/evidence/k8s/psa-denied.txt && echo "PASS PSA denial captured"
+L=$(jq '.summaryDetails.complianceScore' $LAB/evidence/k8s/kubescape-legacy-manifest.json)
+P=$(jq '.summaryDetails.complianceScore' $LAB/evidence/k8s/kubescape-payments-manifest.json)
+python3 -c "import sys; sys.exit(0 if $P > $L else 1)" && echo "PASS hardened manifest scores higher ($L -> $P)"
+restricted
+2
+PASS PSA denial captured
+PASS hardened manifest scores higher (25.8 -> 92.4)
+
+Task 5: IaC Review: Terraform Plan Without Credentials and a Three-Scanner Comparison
+Goal: Write the platform team's current AWS Terraform, which contains intentional flaws. Validate it and produce a plan without real AWS credentials. Then scan it with Checkov, Trivy and KICS and compare what each tool catches.
+Standards context:
+• CIS AWS Foundations: 1.16 (no full-admin policies), 2.1.x (S3), 2.2.1 (EBS encryption), 2.3.x (RDS) and 5.2 (no 0.0.0.0/0 to admin ports).
+• NIST SC-28, SC-7 and AC-6.
+• CCM CEK-03, IVS-03 and IAM-05.
+Step 5.1: Insecure Terraform
+cat <<'EOF' > $LAB/iac/terraform/main.tf
+terraform {
+  required_version = ">= 1.5.0"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.40"
+    }
+  }
+}
+# Offline provider configuration: no AWS account is contacted during plan.
+provider "aws" {
+  region                      = "eu-west-1"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+  skip_region_validation      = true
+}
+variable "db_password" {
+  type      = string
+  default   = "ChangeMe123!"
+  sensitive = true
+}
+resource "aws_s3_bucket" "logs" {
+  bucket = "acme-payments-logs-lab"
+}
+resource "aws_s3_bucket_acl" "logs" {
+  bucket = aws_s3_bucket.logs.id
+  acl    = "public-read"
+}
+resource "aws_security_group" "web" {
+  name        = "payments-web-sg"
+  description = "payments web"
+ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+resource "aws_db_instance" "payments" {
+  identifier              = "payments-db"
+  engine                  = "postgres"
+  instance_class          = "db.t3.micro"
+  allocated_storage       = 20
+  username                = "dbadmin"
+  password                = var.db_password
+  publicly_accessible     = true
+  storage_encrypted       = false
+  backup_retention_period = 0
+  skip_final_snapshot     = true
+  tags = {
+    owner = "payments-team"
+  }
+}
+resource "aws_ebs_volume" "data" {
+  availability_zone = "eu-west-1a"
+  size              = 20
+  encrypted         = false
+}
+resource "aws_iam_policy" "app" {
+  name = "payments-app"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = "*"
+      Resource = "*"
+    }]
+  })
+}
+EOF
+Step 5.2: Validate and plan offline
+TF_DATA_DIR keeps the roughly 500 MB provider download out of the scanned folder. The mock keys satisfy the provider's credential chain, and nothing is sent to AWS.
+cd $LAB
+export TF_DATA_DIR=$LAB/.tfdata
+export AWS_ACCESS_KEY_ID=mock AWS_SECRET_ACCESS_KEY=mock
+terraform -chdir=iac/terraform init -input=false > /dev/null && echo "init OK"
+terraform -chdir=iac/terraform fmt -check && echo "fmt OK"
+terraform -chdir=iac/terraform validate
+terraform -chdir=iac/terraform plan -input=false -out=$LAB/evidence/iac/tfplan-before.binary | tail -1
+terraform -chdir=iac/terraform show -json $LAB/evidence/iac/tfplan-before.binary > evidence/iac/tfplan-before.json
+jq -r '.resource_changes[] | "\(.change.actions[0])\t\(.address)"' evidence/iac/tfplan-before.json
+init OK
+fmt OK
+Success! The configuration is valid.
+Plan: 6 to add, 0 to change, 0 to destroy.
+create	aws_db_instance.payments
+create	aws_ebs_volume.data
+create	aws_iam_policy.app
+create	aws_s3_bucket.logs
+create	aws_s3_bucket_acl.logs
+create	aws_security_group.web
+Step 5.3: Scan with Checkov
+Checkov exits with code 1 when checks fail.
+checkov -d iac/terraform --framework terraform --quiet --compact -o json > evidence/iac/checkov-before.json; echo "exit: $?"
+jq '.summary | {passed, failed, skipped}' evidence/iac/checkov-before.json
+jq -r '.results.failed_checks[] | "\(.check_id)\t\(.resource)\t\(.check_name)"' evidence/iac/checkov-before.json \
+  | grep -E 'CKV_AWS_(24|16|17|3|62|63)\b|CKV2_AWS_6\b'
+exit: 1
+{
+  "passed": 14,
+  "failed": 38,
+  "skipped": 0
+}
+CKV2_AWS_6	aws_s3_bucket.logs	Ensure that S3 bucket has a Public Access block
+CKV_AWS_16	aws_db_instance.payments	Ensure all data stored in the RDS is securely encrypted at rest
+CKV_AWS_17	aws_db_instance.payments	Ensure all data stored in RDS is not publicly accessible
+CKV_AWS_24	aws_security_group.web	Ensure no security groups allow ingress from 0.0.0.0:0 to port 22
+CKV_AWS_3	aws_ebs_volume.data	Ensure all data stored in the EBS is securely encrypted
+CKV_AWS_62	aws_iam_policy.app	Ensure IAM policies that allow full "*-*" administrative privileges are not created
+CKV_AWS_63	aws_iam_policy.app	Ensure no IAM policies documents allow "*" as a statement's actions
+Step 5.4: Scan with Trivy
+trivy config --quiet --format json -o evidence/iac/trivy-config-before.json iac/terraform
+jq -r '[.Results[]?.Misconfigurations[]? | select(.Status=="FAIL") | .Severity] | group_by(.) | map("\(.[0])=\(length)") | join(" ")' evidence/iac/trivy-config-before.json
+jq -r '.Results[]?.Misconfigurations[]? | select(.Status=="FAIL" and (.Severity=="CRITICAL" or .Severity=="HIGH")) | "\(.ID)\t\(.Title)"' evidence/iac/trivy-config-before.json | sort -u
+CRITICAL=2 HIGH=10 LOW=4 MEDIUM=5
+AVD-AWS-0057	IAM policy should avoid use of wildcards and instead apply the principle of least privilege
+AVD-AWS-0080	RDS encryption has not been enabled at a DB Instance level.
+AVD-AWS-0082	A database resource is marked as publicly accessible.
+AVD-AWS-0086	S3 Access block should block public ACL
+AVD-AWS-0107	An ingress security group rule allows traffic from /0.
+...
+Step 5.5: Scan with KICS (container)
+KICS exits non-zero (for example 50) when it finds HIGH-severity issues.
+docker run --rm -u $(id -u):$(id -g) -v $LAB:/work checkmarx/kics:v1.7.13 \
+  scan -p /work/iac/terraform -o /work/evidence/iac --output-name kics-before \
+  --report-formats json --no-progress > /dev/null 2>&1; echo "exit: $?"
+jq '.severity_counters' evidence/iac/kics-before.json
+jq -r '.queries[] | select(.severity=="HIGH") | .query_name' evidence/iac/kics-before.json | sort -u
+exit: 50
+{
+  "CRITICAL": 0,
+  "HIGH": 9,
+  "INFO": 6,
+  "LOW": 3,
+  "MEDIUM": 8,
+  "TRACE": 0
+}
+DB Instance Storage Not Encrypted
+EBS Volume Encryption Disabled
+IAM Policies With Full Privileges
+Passwords And Secrets - Generic Password
+RDS DB Instance Publicly Accessible
+S3 Bucket ACL Allows Read Or Write to All Users
+Security Group With Unrestricted Access To SSH
+...
+Step 5.6: Independent work: coverage comparison
+Fill in this table in evidence/iac/scanner-comparison.md. Find each issue in each tool's JSON with jq or grep -i. Note that only some tools flag the hard-coded default password.
+cat <<'EOF' > $LAB/evidence/iac/scanner-comparison.md
+# IaC scanner coverage comparison (insecure baseline)
+| Issue | Checkov ID | Trivy ID | KICS query | CIS AWS | NIST 800-53 | CCM v4 |
+|---|---|---|---|---|---|---|
+| SSH open to 0.0.0.0/0 | CKV_AWS_24 | AVD-AWS-0107 | Security Group With Unrestricted Access To SSH | 5.2 | SC-7 | IVS-03 |
+| RDS unencrypted | CKV_AWS_16 | AVD-AWS-0080 | DB Instance Storage Not Encrypted | 2.3.1 | SC-28 | CEK-03 |
+| RDS public | TODO | TODO | TODO | 2.3.3 | SC-7 | IVS-03 |
+| EBS unencrypted | TODO | TODO | TODO | 2.2.1 | SC-28 | CEK-03 |
+| IAM "*" policy | TODO | TODO | TODO | 1.16 | AC-6 | IAM-05 |
+| Hard-coded DB password | TODO | TODO | TODO | n/a | IA-5 | IAM-14 |
+Observations (3-5 bullet points): TODO
+EOF
+Expected values for the TODO cells: RDS public is CKV_AWS_17 / AVD-AWS-0082. EBS is CKV_AWS_3 / AVD-AWS-0026. IAM is CKV_AWS_62 and CKV_AWS_63 / AVD-AWS-0057. For the password, KICS reports "Passwords And Secrets", Checkov may report a CKV_SECRET_* check (the secrets framework is not enabled by --framework terraform, so it may be absent), and Trivy config shows nothing.
+Verification
+cd $LAB
+for f in tfplan-before.json checkov-before.json trivy-config-before.json kics-before.json; do
+  jq -e . evidence/iac/$f > /dev/null && echo "PASS $f is valid JSON"
+done
+jq -r '.results.failed_checks[].check_id' evidence/iac/checkov-before.json | grep -qx CKV_AWS_24 && echo "PASS Checkov found SSH exposure"
+PASS tfplan-before.json is valid JSON
+PASS checkov-before.json is valid JSON
+PASS trivy-config-before.json is valid JSON
+PASS kics-before.json is valid JSON
+PASS Checkov found SSH exposure
+
+Task 6: Policy-as-Code: Organisation Controls in Rego with Conftest
+Goal: Generic scanners do not know Acme's own rules. Two examples are the mandatory owner and data_classification tags (needed for CCM DSP-04 data classification) and wildcard IAM actions. You will encode these rules as Rego, tag each message with NIST and CCM IDs, unit-test the policies, and evaluate both the Terraform plan and the Kubernetes manifests.
+Step 6.1: Terraform plan policy (starter with one TODO rule)
+cat <<'EOF' > $LAB/policy/terraform/org.rego
+package main
+# Resource types that must carry Acme's mandatory tags (CCM DSP-04, NIST CM-8)
+taggable := {"aws_s3_bucket", "aws_db_instance", "aws_ebs_volume", "aws_security_group"}
+required_tags := {"owner", "data_classification"}
+deny[msg] {
+  rc := input.resource_changes[_]
+  rc.type == "aws_security_group"
+  ing := rc.change.after.ingress[_]
+  ing.from_port <= 22
+  ing.to_port >= 22
+  ing.cidr_blocks[_] == "0.0.0.0/0"
+  msg := sprintf("[CCM IVS-03][NIST SC-7][CIS AWS 5.2] %s allows SSH from 0.0.0.0/0", [rc.address])
+}
+deny[msg] {
+  rc := input.resource_changes[_]
+  rc.type == "aws_db_instance"
+  rc.change.after.storage_encrypted == false
+  msg := sprintf("[CCM CEK-03][NIST SC-28][CIS AWS 2.3.1] %s storage is not encrypted", [rc.address])
+}
+deny[msg] {
+  rc := input.resource_changes[_]
+  rc.type == "aws_db_instance"
+  rc.change.after.publicly_accessible == true
+  msg := sprintf("[CCM IVS-03][NIST SC-7][CIS AWS 2.3.3] %s is publicly accessible", [rc.address])
+}
+deny[msg] {
+  rc := input.resource_changes[_]
+  taggable[rc.type]
+  tag := required_tags[_]
+  not rc.change.after.tags[tag]
+  msg := sprintf("[CCM DSP-04][NIST CM-8] %s is missing mandatory tag '%s'", [rc.address, tag])
+}
+# TODO: Write a deny rule for aws_iam_policy resources whose policy document
+#       contains a statement with Effect "Allow" and Action "*" (either the
+#       string "*" or a list that contains "*").
+#  - The policy document is a JSON *string* at rc.change.after.policy.
+#    Use json.unmarshal() to turn it into an object.
+#  - Statements are in doc.Statement (an array).
+#  - Message format (exactly):
+#    [CCM IAM-05][NIST AC-6][CIS AWS 1.16] <address> grants wildcard action "*"
+#  - Hint: write a helper  action_is_wildcard(a)  with two definitions
+#    (one for a string, one for an array).
+EOF
+Step 6.2: Unit tests
+cat <<'EOF' > $LAB/policy/terraform/org_test.rego
+package main
+good_tags := {"owner": "payments-team", "data_classification": "confidential"}
+test_ssh_open_is_denied {
+  deny["[CCM IVS-03][NIST SC-7][CIS AWS 5.2] aws_security_group.x allows SSH from 0.0.0.0/0"] with input as {"resource_changes": [{
+    "address": "aws_security_group.x", "type": "aws_security_group",
+    "change": {"after": {"tags": good_tags, "ingress": [{"from_port": 22, "to_port": 22, "cidr_blocks": ["0.0.0.0/0"]}]}}
+  }]}
+}
+test_https_internal_is_allowed {
+  count(deny) == 0 with input as {"resource_changes": [{
+    "address": "aws_security_group.x", "type": "aws_security_group",
+    "change": {"after": {"tags": good_tags, "ingress": [{"from_port": 443, "to_port": 443, "cidr_blocks": ["10.0.0.0/16"]}]}}
+  }]}
+}
+test_missing_tag_is_denied {
+  deny["[CCM DSP-04][NIST CM-8] aws_ebs_volume.d is missing mandatory tag 'data_classification'"] with input as {"resource_changes": [{
+    "address": "aws_ebs_volume.d", "type": "aws_ebs_volume",
+    "change": {"after": {"encrypted": true, "tags": {"owner": "x"}}}
+  }]}
+}
+test_iam_wildcard_string_is_denied {
+  deny["[CCM IAM-05][NIST AC-6][CIS AWS 1.16] aws_iam_policy.p grants wildcard action \"*\""] with input as {"resource_changes": [{
+    "address": "aws_iam_policy.p", "type": "aws_iam_policy",
+    "change": {"after": {"policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"*\",\"Resource\":\"*\"}]}"}}
+  }]}
+}
+test_iam_wildcard_list_is_denied {
+  deny["[CCM IAM-05][NIST AC-6][CIS AWS 1.16] aws_iam_policy.p grants wildcard action \"*\""] with input as {"resource_changes": [{
+    "address": "aws_iam_policy.p", "type": "aws_iam_policy",
+    "change": {"after": {"policy": "{\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"*\"],\"Resource\":\"*\"}]}"}}
+  }]}
+}
+test_iam_scoped_is_allowed {
+  count(deny) == 0 with input as {"resource_changes": [{
+    "address": "aws_iam_policy.p", "type": "aws_iam_policy",
+    "change": {"after": {"policy": "{\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::b/*\"}]}"}}
+  }]}
+}
+EOF
+cd $LAB && conftest verify --policy policy/terraform
+Before you complete the TODO, two tests fail:
+FAIL - policy/terraform/org_test.rego - main - data.main.test_iam_wildcard_string_is_denied
+FAIL - policy/terraform/org_test.rego - main - data.main.test_iam_wildcard_list_is_denied
+6 tests, 4 passed, 0 warnings, 2 failures, 0 exceptions
+Complete the TODO, then re-run conftest verify. The expected result is:
+6 tests, 6 passed, 0 warnings, 0 failures, 0 exceptions
+Reference solution (append to org.rego only after attempting)
+cat <<'EOF' >> $LAB/policy/terraform/org.rego
+deny[msg] {
+  rc := input.resource_changes[_]
+  rc.type == "aws_iam_policy"
+  doc := json.unmarshal(rc.change.after.policy)
+  st := doc.Statement[_]
+  st.Effect == "Allow"
+  action_is_wildcard(st.Action)
+  msg := sprintf("[CCM IAM-05][NIST AC-6][CIS AWS 1.16] %s grants wildcard action \"*\"", [rc.address])
+}
+action_is_wildcard(a) {
+  a == "*"
+}
+action_is_wildcard(a) {
+  a[_] == "*"
+}
+EOF
+Step 6.3: Evaluate the baseline plan
+conftest test evidence/iac/tfplan-before.json --policy policy/terraform --no-color
+conftest test evidence/iac/tfplan-before.json --policy policy/terraform -o json > evidence/iac/conftest-before.json || true
+FAIL - evidence/iac/tfplan-before.json - main - [CCM CEK-03][NIST SC-28][CIS AWS 2.3.1] aws_db_instance.payments storage is not encrypted
+FAIL - evidence/iac/tfplan-before.json - main - [CCM DSP-04][NIST CM-8] aws_db_instance.payments is missing mandatory tag 'data_classification'
+FAIL - evidence/iac/tfplan-before.json - main - [CCM DSP-04][NIST CM-8] aws_ebs_volume.data is missing mandatory tag 'data_classification'
+FAIL - evidence/iac/tfplan-before.json - main - [CCM DSP-04][NIST CM-8] aws_ebs_volume.data is missing mandatory tag 'owner'
+FAIL - evidence/iac/tfplan-before.json - main - [CCM IAM-05][NIST AC-6][CIS AWS 1.16] aws_iam_policy.app grants wildcard action "*"
+FAIL - evidence/iac/tfplan-before.json - main - [CCM IVS-03][NIST SC-7][CIS AWS 2.3.3] aws_db_instance.payments is publicly accessible
+FAIL - evidence/iac/tfplan-before.json - main - [CCM IVS-03][NIST SC-7][CIS AWS 5.2] aws_security_group.web allows SSH from 0.0.0.0/0
+...
+11 tests, 0 passed, 0 warnings, 11 failures, 0 exceptions
+Step 6.4: Kubernetes manifest policy
+cat <<'EOF' > $LAB/policy/k8s/workload.rego
+package main
+workload_kinds := {"Deployment", "StatefulSet", "DaemonSet"}
+deny[msg] {
+  workload_kinds[input.kind]
+  c := input.spec.template.spec.containers[_]
+  c.securityContext.privileged == true
+  msg := sprintf("[CIS K8s 5.2.2][NIST AC-6][CCM IVS-04] %s/%s container %s is privileged", [input.kind, input.metadata.name, c.name])
+}
+deny[msg] {
+  workload_kinds[input.kind]
+  c := input.spec.template.spec.containers[_]
+  not c.resources.limits.memory
+  msg := sprintf("[NIST SC-6][CCM IVS-04] %s/%s container %s has no memory limit", [input.kind, input.metadata.name, c.name])
+}
+deny[msg] {
+  workload_kinds[input.kind]
+  v := input.spec.template.spec.volumes[_]
+  v.hostPath
+  msg := sprintf("[CIS K8s 5.2.12][NIST AC-6][CCM IVS-04] %s/%s mounts hostPath %s", [input.kind, input.metadata.name, v.hostPath.path])
+}
+deny[msg] {
+  workload_kinds[input.kind]
+  c := input.spec.template.spec.containers[_]
+  e := c.env[_]
+  regex.match("(?i)(password|secret|token)", e.name)
+  e.value
+  msg := sprintf("[CIS K8s 5.4.1][NIST IA-5][CCM IAM-14] %s/%s has literal secret in env %s", [input.kind, input.metadata.name, e.name])
+}
+deny[msg] {
+  input.kind == "ClusterRoleBinding"
+  input.roleRef.name == "cluster-admin"
+  s := input.subjects[_]
+  s.kind == "ServiceAccount"
+  msg := sprintf("[CIS K8s 5.1.1][NIST AC-6][CCM IAM-05] cluster-admin bound to ServiceAccount %s/%s", [s.namespace, s.name])
+}
+EOF
+conftest test k8s/legacy-app.yaml k8s/payments-app.yaml --policy policy/k8s --no-color
+conftest test k8s/legacy-app.yaml k8s/payments-app.yaml --policy policy/k8s -o json > evidence/k8s/conftest-k8s.json || true
+FAIL - k8s/legacy-app.yaml - main - [CIS K8s 5.1.1][NIST AC-6][CCM IAM-05] cluster-admin bound to ServiceAccount legacy/default
+FAIL - k8s/legacy-app.yaml - main - [CIS K8s 5.2.12][NIST AC-6][CCM IVS-04] Deployment/legacy-web mounts hostPath /etc
+FAIL - k8s/legacy-app.yaml - main - [CIS K8s 5.2.2][NIST AC-6][CCM IVS-04] Deployment/legacy-web container web is privileged
+FAIL - k8s/legacy-app.yaml - main - [CIS K8s 5.4.1][NIST IA-5][CCM IAM-14] Deployment/legacy-web has literal secret in env DB_PASSWORD
+FAIL - k8s/legacy-app.yaml - main - [NIST SC-6][CCM IVS-04] Deployment/legacy-web container web has no memory limit
+16 tests, 11 passed, 0 warnings, 5 failures, 0 exceptions
+payments-app.yaml produces no failures.
+Verification
+cd $LAB
+conftest verify --policy policy/terraform | tail -1
+conftest test evidence/iac/tfplan-before.json -p policy/terraform 2>&1 | grep -c 'grants wildcard action'
+conftest test k8s/payments-app.yaml -p policy/k8s > /dev/null && echo "PASS payments manifest compliant"
+6 tests, 6 passed, 0 warnings, 0 failures, 0 exceptions
+1
+PASS payments manifest compliant
+
+Task 7: IaC Remediation, Risk Acceptance and Re-Scan
+Goal: Fix the Terraform, record residual risk as justified in-code suppressions (this is exception management, CCM CCC-08), and prove the fixes with all four tools.
+Step 7.1: Replace main.tf with the remediated version
+cat <<'EOF' > $LAB/iac/terraform/main.tf
+terraform {
+  required_version = ">= 1.5.0"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.40"
+    }
+  }
+}
+provider "aws" {
+  region                      = "eu-west-1"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+  skip_region_validation      = true
+}
+locals {
+  tags = {
+    owner               = "payments-team"
+    data_classification = "confidential"
+    environment         = "lab"
+  }
+}
+# CEK-03 / SC-12 / SC-28: customer-managed key with rotation
+resource "aws_kms_key" "data" {
+  description             = "Acme payments data key"
+  enable_key_rotation     = true
+  deletion_window_in_days = 30
+  tags                    = local.tags
+}
+resource "aws_s3_bucket" "logs" {
+  #checkov:skip=CKV_AWS_144:Cross-region replication not required for lab log data - RISK-004 accepted by CISO
+  #checkov:skip=CKV2_AWS_62:Event notifications not required for log bucket - RISK-005 accepted by CISO
+  bucket = "acme-payments-logs-lab"
+  tags   = local.tags
+}
+resource "aws_s3_bucket_public_access_block" "logs" {
+  bucket                  = aws_s3_bucket.logs.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+resource "aws_s3_bucket_server_side_encryption_configuration" "logs" {
+  bucket = aws_s3_bucket.logs.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm     = "aws:kms"
+      kms_master_key_id = aws_kms_key.data.arn
+    }
+    bucket_key_enabled = true
+  }
+}
+resource "aws_s3_bucket_versioning" "logs" {
+  bucket = aws_s3_bucket.logs.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+resource "aws_security_group" "web" {
+  name        = "payments-web-sg"
+  description = "Payments web tier - HTTPS from internal network only"
+ingress {
+    description = "HTTPS from VPC"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["10.0.0.0/16"]
+  }
+egress {
+    description = "HTTPS to VPC endpoints"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["10.0.0.0/16"]
+  }
+tags = local.tags
+}
+resource "aws_db_instance" "payments" {
+  identifier                          = "payments-db"
+  engine                              = "postgres"
+  instance_class                      = "db.t3.micro"
+  allocated_storage                   = 20
+  username                            = "dbadmin"
+  manage_master_user_password         = true
+  publicly_accessible                 = false
+  storage_encrypted                   = true
+  kms_key_id                          = aws_kms_key.data.arn
+  backup_retention_period             = 7
+  deletion_protection                 = true
+  multi_az                            = true
+  iam_database_authentication_enabled = true
+  auto_minor_version_upgrade          = true
+  copy_tags_to_snapshot               = true
+  enabled_cloudwatch_logs_exports     = ["postgresql", "upgrade"]
+  vpc_security_group_ids              = [aws_security_group.web.id]
+  skip_final_snapshot                 = false
+  final_snapshot_identifier           = "payments-db-final"
+  tags                                = local.tags
+}
+resource "aws_ebs_volume" "data" {
+  availability_zone = "eu-west-1a"
+  size              = 20
+  encrypted         = true
+  kms_key_id        = aws_kms_key.data.arn
+  tags              = local.tags
+}
+resource "aws_iam_policy" "app" {
+  name = "payments-app"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["s3:GetObject"]
+      Resource = "arn:aws:s3:::acme-payments-logs-lab/*"
+    }]
+  })
+}
+EOF
+Step 7.2: Validate and plan
+cd $LAB
+export TF_DATA_DIR=$LAB/.tfdata AWS_ACCESS_KEY_ID=mock AWS_SECRET_ACCESS_KEY=mock
+terraform -chdir=iac/terraform fmt -check && terraform -chdir=iac/terraform validate
+terraform -chdir=iac/terraform plan -input=false -out=$LAB/evidence/iac/tfplan-after.binary | tail -1
+terraform -chdir=iac/terraform show -json $LAB/evidence/iac/tfplan-after.binary > evidence/iac/tfplan-after.json
+Success! The configuration is valid.
+Plan: 9 to add, 0 to change, 0 to destroy.
+Step 7.3: Re-scan with all four tools
+checkov -d iac/terraform --framework terraform --quiet --compact -o json > evidence/iac/checkov-after.json || true
+trivy config --quiet --format json -o evidence/iac/trivy-config-after.json iac/terraform
+docker run --rm -u $(id -u):$(id -g) -v $LAB:/work checkmarx/kics:v1.7.13 \
+  scan -p /work/iac/terraform -o /work/evidence/iac --output-name kics-after \
+  --report-formats json --no-progress > /dev/null 2>&1 || true
+conftest test evidence/iac/tfplan-after.json --policy policy/terraform -o json > evidence/iac/conftest-after.json; echo "conftest exit: $?"
+printf "%-10s %8s %8s\n" tool before after
+printf "%-10s %8s %8s\n" checkov $(jq .summary.failed evidence/iac/checkov-before.json) $(jq .summary.failed evidence/iac/checkov-after.json)
+for t in before after; do eval "T_$t=$(jq '[.Results[]?.Misconfigurations[]?|select(.Status=="FAIL")]|length' evidence/iac/trivy-config-$t.json)"; done
+printf "%-10s %8s %8s\n" trivy $T_before $T_after
+printf "%-10s %8s %8s\n" kics-high $(jq .severity_counters.HIGH evidence/iac/kics-before.json) $(jq .severity_counters.HIGH evidence/iac/kics-after.json)
+jq '.summary.skipped' evidence/iac/checkov-after.json
+conftest exit: 0
+tool         before    after
+checkov          38       11
+trivy            21        3
+kics-high         9        0
+2
+Step 7.4: Review the residual findings
+jq -r '.results.failed_checks[] | "\(.check_id)\t\(.resource)\t\(.check_name)"' evidence/iac/checkov-after.json
+jq -r '.results.skipped_checks[] | "\(.check_id)\t\(.suppress_comment)"' evidence/iac/checkov-after.json
+CKV_AWS_18	aws_s3_bucket.logs	Ensure the S3 bucket has access logging enabled
+CKV2_AWS_61	aws_s3_bucket.logs	Ensure that an S3 bucket has a lifecycle configuration
+CKV_AWS_118	aws_db_instance.payments	Ensure that enhanced monitoring is enabled for Amazon RDS instances
+CKV_AWS_353	aws_db_instance.payments	Ensure that RDS instances have performance insights enabled
+CKV2_AWS_5	aws_security_group.web	Ensure that Security Groups are attached to another resource
+CKV2_AWS_64	aws_kms_key.data	Ensure KMS key Policy is defined
+...
+CKV_AWS_144	Cross-region replication not required for lab log data - RISK-004 accepted by CISO
+CKV2_AWS_62	Event notifications not required for log bucket - RISK-005 accepted by CISO
+Independent work. CKV2_AWS_5 is a false positive in this context. The security group is attached to the DB instance, but checkov's graph check sometimes misses the reference via vpc_security_group_ids; if it does, it is a false positive. Decide whether to suppress it or fix it, and write a RISK-006 entry. Create evidence/iac/risk-register.md with columns ID, Check, Resource, Justification, Compensating control, Owner and Review date, and add entries for RISK-004, RISK-005 and RISK-006. Include the Docker no-new-privileges deviation from Task 2 as RISK-001 and the host ip_forward deviation from Task 1 as RISK-002.
+Verification
+cd $LAB
+for id in CKV_AWS_24 CKV_AWS_16 CKV_AWS_17 CKV_AWS_3 CKV_AWS_62 CKV2_AWS_6; do
+  if jq -r '.results.failed_checks[].check_id' evidence/iac/checkov-after.json | grep -qx $id; then echo "FAIL $id still failing"; else echo "PASS $id remediated"; fi
+done
+conftest test evidence/iac/tfplan-after.json -p policy/terraform > /dev/null && echo "PASS org policies satisfied"
+test -s evidence/iac/risk-register.md && grep -c '^| RISK-' evidence/iac/risk-register.md
+PASS CKV_AWS_24 remediated
+PASS CKV_AWS_16 remediated
+PASS CKV_AWS_17 remediated
+PASS CKV_AWS_3 remediated
+PASS CKV_AWS_62 remediated
+PASS CKV2_AWS_6 remediated
+PASS org policies satisfied
+5
+
+Task 8: Multi-Standard Control Mapping, Consolidated Report and Evidence Repository
+Goal: Merge the evidence from all layers into one normalised finding list. Classify each finding into a control theme, map every theme to CIS, NIST SP 800-53 Rev. 5 and CSA CCM v4, and generate a control matrix with a status per theme. Commit everything to a git evidence repository.
+Step 8.1: Control mapping file (add one theme yourself)
+The themes are evaluated in order, and the first matching theme wins. The order therefore runs from specific themes to generic ones.
+cat <<'EOF' > $LAB/scripts/mapping.json
+{
+  "frameworks": {
+    "CIS": "CIS Benchmarks (Ubuntu 22.04 v1.0, Docker 1.6, Kubernetes 1.8, AWS Foundations 3.0) - indicative section refs",
+    "NIST": "NIST SP 800-53 Rev. 5",
+    "CCM": "CSA Cloud Controls Matrix v4"
+  },
+  "themes": [
+    {
+      "id": "privileged-access",
+      "name": "Least privilege and privileged access",
+      "patterns": ["\\broot\\b", "privileg", "capabilit", "sudo", "admin", "wildcard", "\"\\*\"", "rbac", "escalat", "runasnonroot", "non-root", "least privilege", "iam_policy", "iam polic"],
+      "cis": ["Ubuntu 5.2.x (SSH root login)", "Docker 5.4/5.5", "Kubernetes 5.1.x, 5.2.x", "AWS 1.16"],
+      "nist": ["AC-2", "AC-6", "AC-6(9)"],
+      "ccm": ["IAM-05", "IAM-09", "IAM-16"]
+    },
+    {
+      "id": "encryption",
+      "name": "Encryption at rest and in transit",
+      "patterns": ["encrypt", "kms", "\\bsse\\b", "cmk", "at rest", "in transit", "https", "tls", "ssl", "cert"],
+      "cis": ["AWS 2.1.1, 2.2.1, 2.3.1", "Kubernetes 1.2.x TLS flags"],
+      "nist": ["SC-8", "SC-12", "SC-28"],
+      "ccm": ["CEK-03", "DSP-17"]
+    },
+    {
+      "id": "network-exposure",
+      "name": "Network segmentation and exposure",
+      "patterns": ["0\\.0\\.0\\.0", "/0", "ingress", "egress", "security group", "public", "host ?network", "hostport", "host port", "network", "\\bicc\\b", "redirect", "bridge", "firewall", "ufw", "userland"],
+      "cis": ["AWS 5.2", "Docker 2.2", "Kubernetes 5.3.x", "Ubuntu 3.x"],
+      "nist": ["SC-7", "AC-4"],
+      "ccm": ["IVS-03"]
+    },
+    {
+      "id": "logging-monitoring",
+      "name": "Logging, audit and monitoring",
+      "patterns": ["\\blog", "audit", "trail", "monitor", "journald", "rsyslog", "insights"],
+      "cis": ["AWS 3.x", "Kubernetes 1.2.16-1.2.19", "Ubuntu 4.x", "Docker 2.x logging"],
+      "nist": ["AU-2", "AU-6", "AU-12"],
+      "ccm": ["LOG-03", "LOG-08"]
+    },
+    {
+      "id": "resilience",
+      "name": "Backup and resilience",
+      "patterns": ["backup", "versioning", "multi.?az", "deletion", "replicat", "live.?restore", "restart", "snapshot", "retention", "lifecycle"],
+      "cis": ["Docker 2.x live-restore", "AWS 2.1.x versioning"],
+      "nist": ["CP-9", "CP-10"],
+      "ccm": ["BCR-08"]
+    },
+    {
+      "id": "vulnerability-mgmt",
+      "name": "Vulnerability and patch management",
+      "patterns": ["cve-", "vulnerab", "version", "update", "upgrade", "patch", "latest", "outdated", "image"],
+      "cis": ["Docker 4.x", "Ubuntu 1.9 (updates)"],
+      "nist": ["RA-5", "SI-2"],
+      "ccm": ["TVM-07", "TVM-03"]
+    },
+    {
+      "id": "secure-configuration",
+      "name": "Secure baseline configuration",
+      "patterns": ["ssh", "sysctl", "profiling", "anonymous", "kubelet", "daemon", "health", "read.?only", "seccomp", "apparmor", "banner", "permission", "owner", "mount", "partition", "kernel", "service", "package", "cron", "limit", "tag"],
+      "cis": ["Ubuntu 1.x-6.x", "Docker 2.x/3.x/5.x", "Kubernetes 1.x/4.x"],
+      "nist": ["CM-6", "CM-7", "CM-8"],
+      "ccm": ["IVS-04", "CCC-06", "CCC-07"]
+    }
+  ]
+}
+EOF
+TODO (mapping): Add a theme with id secrets-management as the first element of themes. The specification is:
+• name: "Secrets and credential management"
+• patterns: "secret", "password", "credential", "token", "key rotation", "serviceaccount", "automount"
+• cis: ["Kubernetes 5.4.1, 5.1.6", "AWS 1.x (credentials)"]
+• nist: ["IA-5", "SC-12"]
+• ccm: ["IAM-14", "CEK-12"]
+You can do this with a text editor or with jq. Here is the jq method:
+cd $LAB/scripts
+jq '.themes = [{"id":"secrets-management","name":"Secrets and credential management",
+  "patterns":["secret","password","credential","token","key rotation","serviceaccount","automount"],
+  "cis":["Kubernetes 5.4.1, 5.1.6","AWS 1.x (credentials)"],"nist":["IA-5","SC-12"],"ccm":["IAM-14","CEK-12"]}] + .themes' \
+  mapping.json > mapping.tmp && mv mapping.tmp mapping.json
+jq -r '.themes[].id' mapping.json
+secrets-management
+privileged-access
+encryption
+network-exposure
+logging-monitoring
+resilience
+vulnerability-mgmt
+secure-configuration
+Step 8.2: Report builder (complete two TODO functions)
+cat <<'EOF' > $LAB/scripts/build_report.py
+#!/usr/bin/env python3
+"""Consolidate multi-tool security evidence and map it to CIS / NIST 800-53 / CSA CCM."""
+import csv
+import json
+import re
+import sys
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+LAB = Path.home() / "cloudsec-review"
+EV = LAB / "evidence"
+OUT = EV / "report"
+XCCDF_NS = "http://checklists.nist.gov/xccdf/1.2"
+def load_json(path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (FileNotFoundError, json.JSONDecodeError) as exc:
+        print(f"[warn] cannot read {path}: {exc}", file=sys.stderr)
+        return None
+def finding(source, layer, fid, title, severity, status):
+    return {
+        "source": source,
+        "layer": layer,
+        "id": str(fid),
+        "title": " ".join(str(title or "").split())[:160],
+        "severity": str(severity or "unknown").lower(),
+        "status": status,
+    }
+# ---------------- parsers (one per tool) ----------------
+def parse_oscap(path):
+    out = []
+    if not path.exists():
+        return out
+    root = ET.parse(path).getroot()
+    titles = {}
+    for rule in root.iter(f"{{{XCCDF_NS}}}Rule"):
+        titles[rule.get("id")] = rule.findtext(f"{{{XCCDF_NS}}}title", default="")
+    for rr in root.iter(f"{{{XCCDF_NS}}}rule-result"):
+        res = rr.findtext(f"{{{XCCDF_NS}}}result")
+        if res in ("pass", "fail"):
+            rid = rr.get("idref")
+            short = rid.replace("xccdf_org.ssgproject.content_rule_", "")
+            out.append(finding("openscap", "host", short, titles.get(rid, short),
+                               rr.get("severity"), "PASS" if res == "pass" else "FAIL"))
+    return out
+def parse_lynis(path):
+    out = []
+    if not path.exists():
+        return out
+    for line in path.read_text(errors="ignore").splitlines():
+        if line.startswith(("warning[]=", "suggestion[]=")):
+            kind, value = line.split("=", 1)
+            parts = value.split("|")
+            sev = "high" if kind.startswith("warning") else "low"
+            out.append(finding("lynis", "host", parts[0], parts[1] if len(parts) > 1 else "", sev, "FAIL"))
+    return out
+def parse_docker_bench(path):
+    data, out = load_json(path), []
+    if not data:
+        return out
+    for section in data.get("tests", []):
+        for r in section.get("results", []):
+            if r.get("result") in ("PASS", "WARN"):
+                out.append(finding("docker-bench", "container", r.get("id"), r.get("desc"),
+                                   "medium", "PASS" if r["result"] == "PASS" else "FAIL"))
+    return out
+def parse_kube_bench(path):
+    data, out = load_json(path), []
+    if not data:
+        return out
+    for ctl in data.get("Controls", []):
+        for grp in ctl.get("tests", []):
+            for r in grp.get("results", []):
+                if r.get("status") in ("PASS", "FAIL"):
+                    out.append(finding("kube-bench", "kubernetes", r.get("test_number"), r.get("test_desc"),
+                                       "medium", r["status"]))
+    return out
+def parse_kubescape(path):
+    data, out = load_json(path), []
+    if not data:
+        return out
+    controls = (data.get("summaryDetails") or {}).get("controls") or {}
+    for cid, c in controls.items():
+        status = (c.get("status") or (c.get("statusInfo") or {}).get("status") or "").lower()
+        if status not in ("passed", "failed"):
+            continue
+        factor = c.get("scoreFactor") or 0
+        sev = "high" if factor >= 7 else "medium" if factor >= 4 else "low"
+        out.append(finding("kubescape", "kubernetes", cid, c.get("name"), sev,
+                           "PASS" if status == "passed" else "FAIL"))
+    return out
+def parse_checkov(path):
+    data, out = load_json(path), []
+    if data is None:
+        return out
+    for rep in data if isinstance(data, list) else [data]:
+        res = rep.get("results", {})
+        for key, status in (("passed_checks", "PASS"), ("failed_checks", "FAIL")):
+            for c in res.get(key, []):
+                out.append(finding("checkov", "iac", c.get("check_id"),
+                                   f'{c.get("check_name")} [{c.get("resource")}]', c.get("severity"), status))
+    return out
+def parse_trivy_config(path):
+    data, out = load_json(path), []
+    if not data:
+        return out
+    for r in data.get("Results") or []:
+        for m in r.get("Misconfigurations") or []:
+            out.append(finding("trivy", "iac", m.get("ID"), f'{m.get("Title")} [{r.get("Target")}]',
+                               m.get("Severity"), "PASS" if m.get("Status") == "PASS" else "FAIL"))
+    return out
+def parse_kics(path):
+    data, out = load_json(path), []
+    if not data:
+        return out
+    for q in data.get("queries") or []:
+        if q.get("severity") in ("INFO", "TRACE"):
+            continue
+        for f in q.get("files") or []:
+            out.append(finding("kics", "iac", q.get("query_id", "")[:8],
+                               f'{q.get("query_name")} [{f.get("resource_type", "")}.{f.get("resource_name", "")}]',
+                               q.get("severity"), "FAIL"))
+    return out
+def parse_conftest(path, layer):
+    data, out = load_json(path), []
+    if not data:
+        return out
+    for r in data:
+        for fl in r.get("failures") or []:
+            out.append(finding("conftest", layer, "org-policy", fl.get("msg"), "high", "FAIL"))
+    return out
+# ---------------- classification and status ----------------
+def classify(f, themes):
+    """Return the id of the FIRST theme whose patterns match the finding.
+TODO:
+      - Build one search string from f["id"] and f["title"] separated by a space.
+      - Walk `themes` in list order; for each theme walk theme["patterns"].
+      - Use re.search(pattern, text, re.IGNORECASE); on the first hit return theme["id"].
+      - If nothing matches, return "unmapped".
+    """
+    raise NotImplementedError("TODO: implement classify()")
+def theme_status(passed, failed):
+    """Return the compliance status string for a theme.
+TODO:
+      - passed == 0 and failed == 0  -> "No evidence"
+      - failed == 0                  -> "Compliant"
+      - passed == 0                  -> "Gap"
+      - otherwise                    -> "Partial"
+    """
+    raise NotImplementedError("TODO: implement theme_status()")
+# ---------------- main ----------------
+def collect():
+    sources = [
+        parse_oscap(EV / "host/oscap-after.xml"),
+        parse_lynis(EV / "host/lynis-after.dat"),
+        parse_docker_bench(EV / "docker/bench-after.log.json"),
+        parse_kube_bench(EV / "k8s/kube-bench.json"),
+        parse_kubescape(EV / "k8s/kubescape-cluster-nsa.json"),
+        parse_checkov(EV / "iac/checkov-after.json"),
+        parse_trivy_config(EV / "iac/trivy-config-after.json"),
+        parse_kics(EV / "iac/kics-after.json"),
+        parse_conftest(EV / "iac/conftest-after.json", "iac"),
+        parse_conftest(EV / "k8s/conftest-k8s.json", "kubernetes"),
+    ]
+    return [f for group in sources for f in group], sum(1 for g in sources if g)
+def main():
+    mapping = json.loads((LAB / "scripts/mapping.json").read_text())
+    themes = mapping["themes"]
+    findings, n_sources = collect()
+    for f in findings:
+        f["theme"] = classify(f, themes)
+OUT.mkdir(parents=True, exist_ok=True)
+    with open(OUT / "findings.csv", "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=["source", "layer", "id", "title", "severity", "status", "theme"])
+        w.writeheader()
+        w.writerows(findings)
+stats = defaultdict(lambda: {"PASS": 0, "FAIL": 0, "layers": defaultdict(int)})
+    for f in findings:
+        s = stats[f["theme"]]
+        s[f["status"]] += 1
+        if f["status"] == "FAIL":
+            s["layers"][f["layer"]] += 1
+summary = {"generated": datetime.now(timezone.utc).isoformat(), "total_findings": len(findings),
+               "evidence_sources": n_sources, "themes": {}}
+    md = ["# Acme Payments - Multi-Standard Control Matrix", "",
+          f"Generated: {summary['generated']}  ", f"Findings analysed: {len(findings)} from {n_sources} evidence files", "",
+          "| Theme | CIS | NIST 800-53 r5 | CSA CCM v4 | Pass | Fail | Fails by layer | Status |",
+          "|---|---|---|---|---|---|---|---|"]
+    print(f"Collected {len(findings)} findings from {n_sources} evidence files\n")
+    print(f"{'theme':<22}{'pass':>6}{'fail':>6}  status")
+    for t in themes + [{"id": "unmapped", "name": "Unmapped", "cis": [], "nist": [], "ccm": []}]:
+        s = stats[t["id"]]
+        st = theme_status(s["PASS"], s["FAIL"])
+        layers = ", ".join(f"{k}:{v}" for k, v in sorted(s["layers"].items())) or "-"
+        summary["themes"][t["id"]] = {"pass": s["PASS"], "fail": s["FAIL"], "status": st}
+        md.append(f"| {t['name']} | {'; '.join(t['cis'])} | {', '.join(t['nist'])} | {', '.join(t['ccm'])} "
+                  f"| {s['PASS']} | {s['FAIL']} | {layers} | {st} |")
+        print(f"{t['id']:<22}{s['PASS']:>6}{s['FAIL']:>6}  {st}")
+high = [f for f in findings if f["status"] == "FAIL" and f["severity"] in ("high", "critical")]
+    md += ["", "## Open high/critical findings (max 25)", "", "| Source | Layer | ID | Title | Theme |", "|---|---|---|---|---|"]
+    md += [f"| {f['source']} | {f['layer']} | {f['id']} | {f['title']} | {f['theme']} |" for f in high[:25]]
+    (OUT / "control-matrix.md").write_text("\n".join(md) + "\n")
+    (OUT / "summary.json").write_text(json.dumps(summary, indent=2))
+    print(f"\nWrote {OUT/'findings.csv'}, {OUT/'control-matrix.md'}, {OUT/'summary.json'}")
+if __name__ == "__main__":
+    main()
+EOF
+chmod +x $LAB/scripts/build_report.py
+Specification check. Before you implement the functions, running the script fails with NotImplementedError: TODO: implement classify(). Implement both functions. They need about 10 lines of code in total.
+Unit-check your implementation:
+cd $LAB/scripts
+python3 - <<'EOF'
+import json, build_report as b
+themes = json.load(open("mapping.json"))["themes"]
+cases = {
+    ("sshd_disable_root_login", "Disable SSH Root Login"): "privileged-access",
+    ("CKV_AWS_16", "Ensure all data stored in the RDS is securely encrypted at rest"): "encryption",
+    ("CKV_AWS_24", "Ensure no security groups allow ingress from 0.0.0.0:0 to port 22"): "network-exposure",
+    ("1.2.16", "Ensure that the --audit-log-path argument is set"): "logging-monitoring",
+    ("org-policy", "has literal secret in env DB_PASSWORD"): "secrets-management",
+    ("X-1", "zzz"): "unmapped",
+}
+ok = True
+for (i, t), want in cases.items():
+    got = b.classify({"id": i, "title": t}, themes)
+    print(f"{'OK ' if got == want else 'BAD'} {i:<26} -> {got}")
+    ok &= got == want
+for args, want in (((0, 0), "No evidence"), ((5, 0), "Compliant"), ((0, 3), "Gap"), ((5, 3), "Partial")):
+    got = b.theme_status(*args); ok &= got == want
+    print(f"{'OK ' if got == want else 'BAD'} theme_status{args} -> {got}")
+print("ALL TESTS PASSED" if ok else "SOME TESTS FAILED")
+EOF
+OK  sshd_disable_root_login    -> privileged-access
+OK  CKV_AWS_16                 -> encryption
+OK  CKV_AWS_24                 -> network-exposure
+OK  1.2.16                     -> logging-monitoring
+OK  org-policy                 -> secrets-management
+OK  X-1                        -> unmapped
+OK  theme_status(0, 0) -> No evidence
+OK  theme_status(5, 0) -> Compliant
+OK  theme_status(0, 3) -> Gap
+OK  theme_status(5, 3) -> Partial
+ALL TESTS PASSED
+Reference implementation (only after attempting)
+def classify(f, themes):
+    text = f"{f['id']} {f['title']}"
+    for theme in themes:
+        for pattern in theme["patterns"]:
+            if re.search(pattern, text, re.IGNORECASE):
+                return theme["id"]
+    return "unmapped"
+def theme_status(passed, failed):
+    if passed == 0 and failed == 0:
+        return "No evidence"
+    if failed == 0:
+        return "Compliant"
+    if passed == 0:
+        return "Gap"
+    return "Partial"
+Step 8.3: Generate the report
+cd $LAB && python3 scripts/build_report.py
+head -12 evidence/report/control-matrix.md
+The following output is illustrative. Your counts will differ.
+Collected 642 findings from 10 evidence files
+theme                   pass  fail  status
+secrets-management        14     9  Partial
+privileged-access         31    12  Partial
+encryption                40     6  Partial
+network-exposure          46    18  Partial
+logging-monitoring        28    41  Partial
+resilience                12     4  Partial
+vulnerability-mgmt         9     7  Partial
+secure-configuration     150    62  Partial
+unmapped                  70    35  Partial
+Wrote /home/<user>/cloudsec-review/evidence/report/findings.csv, ...
+Analysis (write in evidence/report/analysis.md):
+8. Which theme has the highest fail count? Which layer contributes most to it?
+9. Review 10 random unmapped rows with grep ',unmapped$' evidence/report/findings.csv | shuf -n 10. Propose one pattern addition, re-run the script, and record how the unmapped count changes.
+10. Explain why a theme with any pass and any fail is "Partial" rather than "Compliant". Then explain why auditors prefer per-control evidence over a single score such as kubescape's compliance percentage.
+Step 8.4: Commit to the evidence repository
+cd $LAB
+cat <<'EOF' > .gitignore
+tools/
+.tfdata/
+*.binary
+iac/terraform/.terraform.lock.hcl
+EOF
+git init -q -b main 2>/dev/null || git init -q
+git config user.name  "Acme Security Review"
+git config user.email "secreview@acme.example"
+git add -A
+git commit -q -m "Multi-standard cloud security review: evidence, policies, IaC, control matrix"
+git tag -a review-$(date +%Y%m%d) -m "Security review evidence snapshot"
+git log --oneline | head -3; git tag
+3f2a9c1 Multi-standard cloud security review: evidence, policies, IaC, control matrix
+review-20250101
+Verification
+cd $LAB
+grep -c 'NotImplementedError' scripts/build_report.py | grep -qx 0 && echo "PASS TODOs implemented"
+jq -e '.themes | length >= 9' evidence/report/summary.json > /dev/null && echo "PASS 8 themes + unmapped in summary"
+jq -e '.evidence_sources >= 8' evidence/report/summary.json > /dev/null && echo "PASS >= 8 evidence sources parsed"
+head -1 evidence/report/findings.csv
+git ls-files | grep -c '^evidence/'
+PASS TODOs implemented
+PASS 8 themes + unmapped in summary
+PASS >= 8 evidence sources parsed
+source,layer,id,title,severity,status,theme
+45
+
+Troubleshooting
+Symptom	Likely cause	Fix
+oscap reports almost every rule notapplicable	The CPE platform check failed, usually because the wrong data stream was used	Use ssg-ubuntu2204-ds.xml and confirm grep VERSION_ID /etc/os-release shows 22.04
+oscap prints OpenSCAP Error: ... probe or several rules show error	oscap 1.2.17 lacks some newer probes used by SSG 0.1.72	Expected for a minority of rules. Report them as error/notchecked. The pass/fail logic for the remaining rules is unaffected
+oscap exit code 2	At least one rule failed	Normal. Exit code 1 means a real error
+Cannot SSH after Task 1	You were logging in as root, or a stale config	Use your original session: sudo cp /etc/ssh/sshd_config.bak.* /etc/ssh/sshd_config && sudo systemctl reload ssh
+permission denied ... docker.sock	Group membership not applied	Log out and reconnect over SSH, then check id -nG | grep docker
+Docker fails to start after editing daemon.json	JSON syntax error or an unknown key	sudo journalctl -u docker -n 30, then validate with jq . /etc/docker/daemon.json
+docker-bench bench-*.log.json missing	Script not run from its own directory, or run without sudo	cd $LAB/tools/docker-bench-security && sudo sh docker-bench-security.sh -l <absolute path>
+app-hardened restarting, logs show mkdir() "/var/cache/nginx/..." failed (30: Read-only file system) or a pid error	tmpfs mounts missing with --read-only	Add --tmpfs /tmp --tmpfs /var/cache/nginx
+kind create cluster hangs or fails with could not find a log line	Low memory, or no-new-privileges set daemon-wide	Free RAM (docker rm -f unused containers) and make sure daemon.json has no no-new-privileges key
+kube-bench Job ImagePullBackOff	Node cannot reach Docker Hub, or rate limiting	docker pull aquasec/kube-bench:v0.8.0 && kind load docker-image aquasec/kube-bench:v0.8.0 --name cloudsec, then recreate the job
+jq: parse error on kube-bench.json	Log lines mixed into the output	Re-run kubectl logs job/kube-bench | sed -n '/^{/,$p' > .... To rerun the job: kubectl delete job kube-bench then apply again
+kube-bench unable to determine benchmark version	Auto-detection failed	Keep the explicit --benchmark cis-1.8 argument
+kubescape: command not found	Installer placed the binary in ~/.kubescape/bin	sudo install -m 0755 ~/.kubescape/bin/kubescape /usr/local/bin/
+kubescape install fails for v3.0.8	Tag unavailable	Choose another v3.0.x tag from the kubescape releases page; JSON keys are stable across v3
+terraform plan error No valid credential sources found	Mock environment variables not exported in this shell	export AWS_ACCESS_KEY_ID=mock AWS_SECRET_ACCESS_KEY=mock TF_DATA_DIR=$LAB/.tfdata
+terraform plan error Inconsistent dependency lock file	Lock file created under a different TF_DATA_DIR	terraform -chdir=iac/terraform init -upgrade with TF_DATA_DIR set
+Checkov output is a JSON list instead of an object	Multiple frameworks were scanned	Keep --framework terraform. The report parser handles both forms
+KICS reports permission denied writing results	Output directory not writable by your UID	chmod u+w $LAB/evidence/iac, keep -u $(id -u):$(id -g)
+conftest verify error rego_parse_error	Mixed Rego v1 syntax (if, contains) with Conftest 0.50	Use the classic deny[msg] { ... } style shown in this lab
+build_report.py warns cannot read ...	That evidence file was not produced	Re-run the relevant task step. The script continues with the other sources
+Challenge Extension
+Close the kube-bench audit-logging gap (CIS Kubernetes 1.2.16 to 1.2.19, NIST AU-2/AU-12, CCM LOG-08) and prove it.
+kind lets you patch the kubeadm configuration and mount host files into the node. Your task:
+11. Write an audit policy at $LAB/k8s/audit-policy.yaml. Log Metadata for everything, and log RequestResponse for secrets and rolebindings/clusterrolebindings, but never secret bodies. Hint: order the rules so that secrets are logged at Metadata level.
+12. Create $LAB/k8s/kind-audit.yaml with an extraMounts entry and a kubeadmConfigPatches block of the following shape, then recreate the cluster as cloudsec-audit:
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    extraMounts:
+      - hostPath: /home/REPLACE_ME/cloudsec-review/k8s/audit-policy.yaml
+        containerPath: /etc/kubernetes/policies/audit-policy.yaml
+        readOnly: true
+    kubeadmConfigPatches:
+      - |
+        kind: ClusterConfiguration
+        apiServer:
+          extraArgs:
+            audit-policy-file: /etc/kubernetes/policies/audit-policy.yaml
+            audit-log-path: /var/log/kubernetes/audit.log
+            audit-log-maxage: "30"
+            audit-log-maxbackup: "10"
+            audit-log-maxsize: "100"
+            profiling: "false"
+          extraVolumes:
+            - name: audit-policy
+              hostPath: /etc/kubernetes/policies
+              mountPath: /etc/kubernetes/policies
+              readOnly: true
+              pathType: DirectoryOrCreate
+            - name: audit-logs
+              hostPath: /var/log/kubernetes
+              mountPath: /var/log/kubernetes
+              pathType: DirectoryOrCreate
+13. Re-run the kube-bench Job and save the output as evidence/k8s/kube-bench-audit.json. Show that 1.2.16 to 1.2.19 and 1.2.18 (profiling) now PASS:
+jq -r '.Controls[].tests[].results[] | select(.test_number|test("^1\\.2\\.1[6-9]$")) | "\(.test_number) \(.status)"' $LAB/evidence/k8s/kube-bench-audit.json
+docker exec cloudsec-audit-control-plane tail -n 2 /var/log/kubernetes/audit.log | jq -c '{verb, user: .user.username, resource: .objectRef.resource}'
+14. Extend build_report.py with a --compare mode. It should accept two summary.json files and print per-theme fail-count deltas, and exit non-zero if any theme's fail count increased. That makes the script usable as a regression gate in CI.
+Validation Checklist
+Run this script at the end of the lab. Every line should print PASS.
+cat <<'EOF' > $LAB/scripts/validate_lab.sh
+#!/usr/bin/env bash
+LAB=$HOME/cloudsec-review; cd "$LAB" || exit 1
+P=0; F=0
+check() { if eval "$2" >/dev/null 2>&1; then echo "PASS  $1"; P=$((P+1)); else echo "FAIL  $1"; F=$((F+1)); fi; }
+echo "== Task 1: Host =="
+check "oscap before/after results exist" "test -s evidence/host/oscap-before.xml -a -s evidence/host/oscap-after.xml"
+check "sshd PermitRootLogin no" "sudo sshd -T | grep -qx 'permitrootlogin no'"
+check "sysctl send_redirects=0" "test \$(sysctl -n net.ipv4.conf.all.send_redirects) -eq 0"
+check "oscap failures reduced" "test \$(grep -c 'result>fail<' evidence/host/oscap-after.xml) -lt \$(grep -c 'result>fail<' evidence/host/oscap-before.xml)"
+check "lynis index not lower after" "test \$(grep -oP '^hardening_index=\K\d+' evidence/host/lynis-after.dat) -ge \$(grep -oP '^hardening_index=\K\d+' evidence/host/lynis-before.dat)"
+echo "== Task 2: Docker =="
+check "daemon.json icc=false live-restore=true" "jq -e '.icc==false and .\"live-restore\"==true' /etc/docker/daemon.json"
+check "docker-bench before/after JSON" "jq -e .tests evidence/docker/bench-before.log.json && jq -e .tests evidence/docker/bench-after.log.json"
+check "app-hardened read-only, non-privileged" "test \"\$(docker inspect app-hardened --format '{{.HostConfig.ReadonlyRootfs}}{{.HostConfig.Privileged}}')\" = truefalse"
+check "app-hardened responds 200" "test \$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/) = 200"
+check "legacy-app removed" "! docker ps -a --format '{{.Names}}' | grep -qx legacy-app"
+echo "== Task 3/4: Kubernetes =="
+check "kind cluster cloudsec exists" "kind get clusters | grep -qx cloudsec"
+check "kube-bench totals present" "jq -e '.Totals.total_pass>0' evidence/k8s/kube-bench.json"
+check "kubescape cluster report" "jq -e '.summaryDetails.complianceScore' evidence/k8s/kubescape-cluster-nsa.json"
+check "payments enforces restricted PSS" "test \"\$(kubectl get ns payments -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')\" = restricted"
+check "payments-web 2 ready replicas" "test \"\$(kubectl -n payments get deploy payments-web -o jsonpath='{.status.readyReplicas}')\" = 2"
+check "PSA denial captured" "grep -q 'violates PodSecurity' evidence/k8s/psa-denied.txt"
+echo "== Task 5/6/7: IaC and policy =="
+check "terraform validate" "TF_DATA_DIR=$LAB/.tfdata terraform -chdir=iac/terraform validate"
+check "conftest unit tests pass" "conftest verify --policy policy/terraform"
+check "baseline plan violates org policy" "! conftest test evidence/iac/tfplan-before.json -p policy/terraform"
+check "remediated plan satisfies org policy" "conftest test evidence/iac/tfplan-after.json -p policy/terraform"
+for id in CKV_AWS_24 CKV_AWS_16 CKV_AWS_17 CKV_AWS_3 CKV_AWS_62 CKV2_AWS_6; do
+  check "checkov $id remediated" "! jq -r '.results.failed_checks[].check_id' evidence/iac/checkov-after.json | grep -qx $id"
+done
+check "checkov suppressions justified" "test \$(jq '[.results.skipped_checks[]|select(.suppress_comment|test(\"RISK-\"))]|length' evidence/iac/checkov-after.json) -ge 2"
+check "kics after has no HIGH" "test \$(jq '.severity_counters.HIGH' evidence/iac/kics-after.json) -eq 0"
+check "risk register present" "grep -q 'RISK-001' evidence/iac/risk-register.md"
+echo "== Task 8: Report =="
+check "report TODOs implemented" "! grep -q NotImplementedError scripts/build_report.py"
+check "secrets-management theme added" "jq -e '.themes[0].id==\"secrets-management\"' scripts/mapping.json"
+check "control matrix generated" "grep -q 'CSA CCM v4' evidence/report/control-matrix.md"
+check "summary has >=8 sources" "jq -e '.evidence_sources>=8' evidence/report/summary.json"
+check "evidence committed to git" "git -C $LAB log --oneline | grep -q ."
+echo; echo "Result: $P passed, $F failed"
+[ $F -eq 0 ]
+EOF
+chmod +x $LAB/scripts/validate_lab.sh
+$LAB/scripts/validate_lab.sh
+== Task 1: Host ==
+PASS  oscap before/after results exist
+PASS  sshd PermitRootLogin no
+...
+== Task 8: Report ==
+PASS  evidence committed to git
+Result: 31 passed, 0 failed
+Cleanup
+Remove the lab workloads and cluster. The evidence repository stays in ~/cloudsec-review unless you delete it.
+kind delete cluster --name cloudsec
+kind delete cluster --name cloudsec-audit 2>/dev/null || true
+docker rm -f app-hardened legacy-app 2>/dev/null || true
+docker image rm -f acme/payments-web:1.0 nginx:1.21 nginxinc/nginx-unprivileged:1.27-alpine checkmarx/kics:v1.7.13 2>/dev/null || true
+docker system prune -f
+rm -rf $HOME/cloudsec-review/.tfdata
+Optionally revert the host changes. Keeping them is recommended, because they are CIS-aligned.
+# Revert Docker daemon hardening
+sudo rm -f /etc/docker/daemon.json && sudo systemctl restart docker
+# Revert kernel parameters
+sudo rm -f /etc/sysctl.d/60-cis-network.conf && sudo sysctl --system > /dev/null
+# Revert SSH changes (replace the date with your backup file)
+ls /etc/ssh/sshd_config.bak.*
+# sudo cp /etc/ssh/sshd_config.bak.YYYY-MM-DD /etc/ssh/sshd_config && sudo sshd -t && sudo systemctl reload ssh
+To remove everything, including evidence and tools:
+rm -rf ~/cloudsec-review ~/cloudsec-venv ~/.kubescape
+sudo rm -f /usr/local/bin/{kind,kubectl,terraform,conftest,trivy,kubescape}
+Summary and Key Takeaways
+• One review, many standards. CIS Benchmarks give prescriptive technical settings for each technology layer. NIST SP 800-53 and CSA CCM give control objectives. A professional review connects the two: each tool finding becomes evidence for a named control (for example, CKV_AWS_16 maps to CIS AWS 2.3.1, which maps to NIST SC-28, which maps to CCM CEK-03).
+• Layered tooling is necessary. OpenSCAP and Lynis cover the OS, docker-bench and Trivy cover the runtime and images, kube-bench covers the Kubernetes platform, and kubescape and Pod Security Admission cover workloads. Checkov, Trivy and KICS cover IaC. Each tool has blind spots. Running three IaC scanners showed both overlap and unique findings, such as hard-coded secrets.
+• Before, remediate, after. Evidence is credible only when a baseline, a targeted fix and a rule-level re-verification all exist (for example, oscap --rule, and re-running docker-bench and Checkov).
+• Prevention beats detection. Pod Security Admission in enforce mode and Conftest gates on terraform plan stop non-compliant changes before deployment. Detective scans then confirm the state.
+• Organisation-specific controls need policy-as-code. Rego let you express Acme rules (mandatory classification tags, wildcard IAM) that generic scanners do not know. Unit tests make those policies trustworthy, and NIST and CCM tags in the messages make them auditable.
+• Not every CIS item is achievable. IP forwarding on container hosts and daemon-wide no-new-privileges with kind are legitimate deviations. Record them as risk acceptances with justification and compensating controls (CCM CCC-08), never as silent suppressions.
+• Shift-left with credential-free plans. Provider skip flags and mock credentials let you produce a full terraform plan JSON for policy evaluation without touching a cloud account. This is the same pattern CI pipelines use.
+• The deliverable is the control matrix, not the raw scanner output. Normalising, classifying and versioning evidence in git produces an artefact that auditors, engineers and risk owners can all use.
+
+ 
+
