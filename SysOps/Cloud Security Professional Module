@@ -1,0 +1,1464 @@
+Securing a Local Cloud Stack: IAM, Encryption, Secrets Management and Policy-as-Code Compliance with k3d, MinIO, Vault and Checkov
+Overview
+Scenario. You have joined the SysOps team at Acme Payments as a cloud security engineer. Before any workload moves to a public cloud, the CISO wants a working reference stack that proves the team can apply the core cloud security controls end to end:
+• identity and least-privilege access management
+• encryption in transit and at rest
+• centralised secrets management with short-lived credentials
+• policy-as-code checks on infrastructure code
+• admission control and compliance benchmarking on Kubernetes
+You will build this reference stack on a single Ubuntu server, using only open-source components that stand in for their cloud equivalents:
+Cloud concept	Local substitute used in this lab
+Object storage (S3) + bucket IAM	MinIO + mc client
+Identity provider (Cognito / Entra ID / OIDC)	Keycloak
+Secrets manager + KMS	HashiCorp Vault (KV v2, AppRole, Transit)
+PKI / TLS certificates (ACM)	OpenSSL private CA
+Infrastructure as Code + guardrails	Terraform + Checkov + Trivy config scanning
+Managed Kubernetes (EKS/AKS/GKE)	k3d (k3s in Docker)
+Admission control / cloud policy	Kyverno
+CIS benchmarking / image scanning	kube-bench + Trivy
+What you will build. You will build a Docker Compose stack containing MinIO, Vault and Keycloak, all hardened step by step. You will add a hardened k3d Kubernetes cluster with secrets encryption, RBAC and Kyverno guardrails. Finally, you will produce a set of compliance evidence files.
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Apply least-privilege IAM to object storage with JSON policies, users and groups, and prove that both allow and deny decisions work.
+2. Configure an OIDC identity provider with roles, a password policy and brute-force protection, and inspect the claims in a JWT access token.
+3. Build a private PKI with OpenSSL, enable TLS on a service and verify the certificate chain and SANs.
+4. Enable server-side encryption at rest and prove that data on disk is ciphertext.
+5. Store secrets in Vault, apply Vault policies, authenticate machines with AppRole and use Transit for encryption-as-a-service and key rotation.
+6. Scan Terraform with Checkov and Trivy, interpret the findings and remediate them to pass an organisational policy gate.
+7. Harden a Kubernetes cluster with secrets encryption at rest, namespaced RBAC and Kyverno admission policies.
+8. Run a CIS benchmark (kube-bench) and container image vulnerability scans, and collect audit evidence.
+Prerequisites
+• Comfortable with the Linux shell, editing files and reading JSON and YAML.
+• Basic understanding of HTTP, TLS, containers and Kubernetes objects (Pod, Deployment, Namespace).
+• Familiarity with the shared responsibility model and the CIA triad.
+• An Ubuntu 22.04 server with sudo, about 4 to 8 GB RAM, 30 GB disk and Internet access.
+Lab Environment Setup
+Step 1: Install base packages
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq unzip git python3-venv openssl sqlite3
+Step 2: Install Docker Engine and the Compose plugin
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Log out of SSH and log back in so that your docker group membership takes effect. Then check that Docker works without sudo:
+docker run --rm hello-world | grep "Hello from Docker"
+docker compose version
+Hello from Docker!
+Docker Compose version v2.x.x
+Step 3: Install kubectl, k3d, Terraform, the MinIO client and Trivy (pinned versions)
+# kubectl 1.29.4
+curl -fsSLo /tmp/kubectl https://dl.k8s.io/release/v1.29.4/bin/linux/amd64/kubectl
+sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+# k3d 5.6.3
+curl -fsSL https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.6.3 bash
+# Terraform 1.5.7 (last MPL-licensed release)
+curl -fsSLo /tmp/tf.zip https://releases.hashicorp.com/terraform/1.5.7/terraform_1.5.7_linux_amd64.zip
+sudo unzip -o /tmp/tf.zip -d /usr/local/bin terraform
+# MinIO server and client. MinIO is archived upstream and no longer publishes binaries or Docker
+# images, so build both from the tagged source inside a throwaway Go container (about 2 to 8 minutes).
+mkdir -p /tmp/minio-build
+cat <<'EOF' > /tmp/minio-build/Dockerfile
+FROM golang:1.24-bookworm AS build
+ENV CGO_ENABLED=0 GOBIN=/out
+RUN go install github.com/minio/minio@RELEASE.2025-04-22T22-12-26Z
+RUN go install github.com/minio/mc@RELEASE.2025-04-16T18-13-26Z
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/minio /usr/local/bin/minio
+COPY --from=build /out/mc /usr/local/bin/mc
+ENTRYPOINT ["/usr/local/bin/minio"]
+EOF
+docker build -t seclab-minio:2025-04-22 /tmp/minio-build
+docker create --name mc-src seclab-minio:2025-04-22 >/dev/null
+docker cp mc-src:/usr/local/bin/mc /tmp/mc && docker rm mc-src >/dev/null
+sudo install -m 0755 /tmp/mc /usr/local/bin/mc
+# Trivy 0.69.3 (tfsec has been merged into Trivy; we use 'trivy config')
+curl -fsSLo /tmp/trivy.deb https://github.com/aquasecurity/trivy/releases/download/v0.69.3/trivy_0.69.3_Linux-64bit.deb
+sudo dpkg -i /tmp/trivy.deb
+Step 4: Install Checkov in a Python virtual environment
+python3 -m venv ~/venvs/sec
+~/venvs/sec/bin/pip install --upgrade pip
+~/venvs/sec/bin/pip install checkov==3.2.0
+Step 5: Create the lab workspace and a helper file
+The helper file defines shell functions that you will reuse in every task. Source it each time you open a new shell.
+mkdir -p ~/seclab/{pki,iac,k8s,reports}
+cat <<'EOF' > ~/seclab/lab.sh
+# Source this file in every new shell:  source ~/seclab/lab.sh
+cd ~/seclab
+[ -f .env ] && { set -a; . ./.env; set +a; }
+[ -d ~/venvs/sec ] && . ~/venvs/sec/bin/activate
+export TF_PLUGIN_CACHE_DIR="$HOME/.terraform.d/plugin-cache"
+mkdir -p "$TF_PLUGIN_CACHE_DIR"
+# Vault CLI inside the container. Uses $VT as token, defaults to the dev root token.
+v()  { docker exec -i -e VAULT_TOKEN="${VT:-root}" vault vault "$@"; }
+# Keycloak admin CLI inside the container
+kc() { docker exec -i keycloak /opt/keycloak/bin/kcadm.sh "$@"; }
+# Decode the payload (middle part) of a JWT
+jwt_payload() {
+  local p; p=$(printf '%s' "$1" | cut -d. -f2 | tr '_-' '/+')
+  while [ $(( ${#p} % 4 )) -ne 0 ]; do p="${p}="; done
+  printf '%s' "$p" | base64 -d | jq .
+}
+# Get an OIDC access token from the 'acme' realm
+get_token() {
+  curl -s http://127.0.0.1:8080/realms/acme/protocol/openid-connect/token \
+    -d client_id=ops-cli -d grant_type=password \
+    --data-urlencode "username=$1" --data-urlencode "password=$2" | jq -r '.access_token'
+}
+EOF
+source ~/seclab/lab.sh
+Step 6: Verify the toolchain
+kubectl version --client | head -1; k3d version | head -1; terraform version | head -1
+mc --version | head -1; trivy --version | head -1; checkov --version
+Client Version: v1.29.4
+k3d version v5.6.3
+Terraform v1.5.7
+mc version DEVELOPMENT.GOGET (commit-id=DEVELOPMENT.GOGET)
+Version: 0.69.3
+3.2.0
+Task 1: Deploy the Baseline Cloud Stack Securely
+In this task you deploy MinIO (object storage with a built-in KMS key), Vault (dev mode) and Keycloak. Every port is bound to localhost only. Root credentials are random and kept out of the compose file.
+Step 1: Generate random secrets into a protected .env file
+The heredoc below uses an unquoted EOF on purpose, so that the $(...) commands run and their output is written into the file.
+cd ~/seclab
+umask 077
+cat <<EOF > .env
+MINIO_ROOT_USER=minioadmin
+MINIO_ROOT_PASSWORD=$(openssl rand -hex 16)
+MINIO_KMS_SECRET_KEY=minio-kms:$(head -c 32 /dev/urandom | base64)
+KC_ADMIN_PASSWORD=$(openssl rand -hex 12)
+EOF
+umask 022
+ls -l .env
+-rw------- 1 <you> <you> 180 ... .env
+Step 2: Write the Compose file
+cat <<'EOF' > ~/seclab/docker-compose.yml
+services:
+  minio:
+    image: seclab-minio:2025-04-22
+    container_name: minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_KMS_SECRET_KEY: ${MINIO_KMS_SECRET_KEY}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio-data:/data
+    restart: unless-stopped
+vault:
+    image: hashicorp/vault:1.14.8
+    container_name: vault
+    cap_add: ["IPC_LOCK"]
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: root
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+      VAULT_ADDR: http://127.0.0.1:8200
+    ports:
+      - "127.0.0.1:8200:8200"
+    restart: unless-stopped
+keycloak:
+    image: quay.io/keycloak/keycloak:24.0.5
+    container_name: keycloak
+    command: start-dev
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD}
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+volumes:
+  minio-data:
+EOF
+docker compose up -d
+[+] Running 4/4
+ ✔ Volume "seclab_minio-data"  Created
+ ✔ Container vault             Started
+ ✔ Container minio             Started
+ ✔ Container keycloak          Started
+	Security note: Vault runs in dev mode. Dev mode keeps all data in memory, is auto-unsealed and uses a known root token. It is acceptable for learning but never for production. A production Vault uses a storage backend, TLS and an unseal mechanism such as Shamir key shares or auto-unseal through a cloud KMS.
+Step 3: Wait for the services to become healthy
+Keycloak takes about 30 to 90 seconds to start.
+until curl -sf http://127.0.0.1:9000/minio/health/live; do sleep 2; done; echo "minio up"
+curl -s http://127.0.0.1:8200/v1/sys/health | jq '{initialized, sealed, version}'
+until curl -sf http://127.0.0.1:8080/realms/master > /dev/null; do sleep 5; done; echo "keycloak up"
+minio up
+{
+  "initialized": true,
+  "sealed": false,
+  "version": "1.14.8"
+}
+keycloak up
+Step 4: Check the network exposure
+Confirm that no service listens on all interfaces. This is the local equivalent of keeping security groups closed.
+ss -tln | grep -E ':(9000|9001|8200|8080)\s'
+LISTEN 0  4096  127.0.0.1:8080  0.0.0.0:*
+LISTEN 0  4096  127.0.0.1:8200  0.0.0.0:*
+LISTEN 0  4096  127.0.0.1:9000  0.0.0.0:*
+LISTEN 0  4096  127.0.0.1:9001  0.0.0.0:*
+Step 5: Check that no secrets are hard-coded in the compose file
+grep -nE 'PASSWORD|SECRET' docker-compose.yml
+8:      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+9:      MINIO_KMS_SECRET_KEY: ${MINIO_KMS_SECRET_KEY}
+35:      KEYCLOAK_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD}
+Only variable references appear. The values themselves live in the mode-600 .env file.
+Verification
+source ~/seclab/lab.sh
+docker compose ps --format '{{.Name}} {{.State}}'
+ss -tln | grep -cE '0\.0\.0\.0:(9000|9001|8200|8080)\s' || true
+keycloak running
+minio running
+vault running
+0
+Task 2: Least-Privilege IAM for Object Storage
+You will create two buckets, two identities and two policies. You will then prove that permitted actions succeed and everything else is denied (implicit deny), mirroring S3 bucket IAM.
+Step 1: Connect as root, create the buckets and generate application passwords
+source ~/seclab/lab.sh
+mc alias set local http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"
+mc mb local/app-uploads local/finance-reports
+echo "APPSVC_PASSWORD=$(openssl rand -hex 16)"  >> .env
+echo "AUDITOR_PASSWORD=$(openssl rand -hex 16)" >> .env
+source ~/seclab/lab.sh
+Added `local` successfully.
+Bucket created successfully `local/app-uploads`.
+Bucket created successfully `local/finance-reports`.
+Step 2: Create a policy for the application service account
+This policy grants read, write and delete on objects in one bucket, plus list on that bucket only.
+cat <<'EOF' > ~/seclab/app-uploads-rw.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListOwnBucket",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+      "Resource": ["arn:aws:s3:::app-uploads"]
+    },
+    {
+      "Sid": "ObjectRW",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": ["arn:aws:s3:::app-uploads/*"]
+    }
+  ]
+}
+EOF
+mc admin policy create local app-uploads-rw app-uploads-rw.json
+mc admin user add local appsvc "$APPSVC_PASSWORD"
+mc admin policy attach local app-uploads-rw --user appsvc
+mc admin user info local appsvc
+Created policy `app-uploads-rw` successfully.
+Added user `appsvc` successfully.
+Attached Policies: [app-uploads-rw]
+To User: appsvc
+AccessKey: appsvc
+Status: enabled
+PolicyName: app-uploads-rw
+MemberOf: []
+Step 3 (your work): Write the auditor policy and attach it to a group
+Specification for finance-ro.json:
+• Allow s3:ListBucket and s3:GetBucketLocation on arn:aws:s3:::finance-reports.
+• Allow s3:GetObject on arn:aws:s3:::finance-reports/*.
+• Add an explicit Deny for s3:PutObject and s3:DeleteObject on arn:aws:s3:::finance-reports/*. An explicit deny overrides any allow that another policy might grant later.
+• Attach the policy to a group called auditors, not directly to the user. Then add user auditor to that group.
+Starter:
+cat <<'EOF' > ~/seclab/finance-ro.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListFinance",
+      "Effect": "Allow",
+      "Action": ["TODO"],
+      "Resource": ["TODO"]
+    },
+    {
+      "Sid": "ReadFinance",
+      "Effect": "Allow",
+      "Action": ["TODO"],
+      "Resource": ["TODO"]
+    },
+    {
+      "Sid": "NeverWriteFinance",
+      "Effect": "TODO",
+      "Action": ["TODO"],
+      "Resource": ["TODO"]
+    }
+  ]
+}
+EOF
+Once your JSON is complete, run these commands to create the user, the group and the policy attachment:
+mc admin user add local auditor "$AUDITOR_PASSWORD"
+mc admin group add local auditors auditor
+mc admin policy create local finance-ro finance-ro.json
+mc admin policy attach local finance-ro --group auditors
+Reference solution (try it yourself first):
+cat <<'EOF' > ~/seclab/finance-ro.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Sid": "ListFinance", "Effect": "Allow",
+     "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+     "Resource": ["arn:aws:s3:::finance-reports"]},
+    {"Sid": "ReadFinance", "Effect": "Allow",
+     "Action": ["s3:GetObject"],
+     "Resource": ["arn:aws:s3:::finance-reports/*"]},
+    {"Sid": "NeverWriteFinance", "Effect": "Deny",
+     "Action": ["s3:PutObject", "s3:DeleteObject"],
+     "Resource": ["arn:aws:s3:::finance-reports/*"]}
+  ]
+}
+EOF
+Step 4: Seed data as root and test every identity
+echo "account,amount\nACME-001,1500 CONFIDENTIAL" > /tmp/q1.csv
+echo "hello from appsvc PLAINTEXT-MARKER" > /tmp/hello.txt
+mc cp /tmp/q1.csv local/finance-reports/q1.csv
+mc alias set appsvc  http://127.0.0.1:9000 appsvc  "$APPSVC_PASSWORD"
+mc alias set auditor http://127.0.0.1:9000 auditor "$AUDITOR_PASSWORD"
+mc cp /tmp/hello.txt appsvc/app-uploads/hello.txt      # expected: allowed
+mc ls appsvc/finance-reports                           # expected: denied
+mc ls auditor/finance-reports                          # expected: allowed
+mc cp /tmp/hello.txt auditor/finance-reports/x.txt     # expected: denied (explicit deny)
+mc rm auditor/finance-reports/q1.csv                   # expected: denied
+.../hello.txt: 35 B / 35 B ...
+mc: <ERROR> Unable to list folder. Access Denied.
+[2024-..]    41B STANDARD q1.csv
+mc: <ERROR> Failed to copy `/tmp/hello.txt`. Access Denied.
+mc: <ERROR> Failed to remove `auditor/finance-reports/q1.csv`. Access Denied.
+	Troubleshooting exercise: if auditor can still upload, run mc admin policy info local finance-ro. Check whether the Deny statement uses "Effect": "Deny" with the object ARN ending in /*. Bucket-level ARNs do not match object actions.
+Verification
+mc admin user info local appsvc | grep PolicyName
+mc admin group info local auditors
+mc ls appsvc/finance-reports > /dev/null 2>&1 && echo "FAIL: appsvc can read finance" || echo "OK: appsvc denied finance"
+mc ls auditor/finance-reports | grep -q q1.csv && echo "OK: auditor reads finance"
+PolicyName: app-uploads-rw
+Group: auditors
+Status: enabled
+Policy: finance-ro
+Members: auditor
+OK: appsvc denied finance
+OK: auditor reads finance
+Task 3: Identity Federation with an OIDC Provider (Keycloak)
+Human operators should authenticate through a central identity provider, not with local static keys. In this task you create a realm with a strong password policy, brute-force protection and short-lived tokens. You also create roles and inspect the JWT that applications would trust.
+Step 1: Log in to the Keycloak admin CLI and create a hardened realm
+source ~/seclab/lab.sh
+kc config credentials --server http://localhost:8080 --realm master --user admin --password "$KC_ADMIN_PASSWORD"
+kc create realms -s realm=acme -s enabled=true \
+  -s 'passwordPolicy=length(12) and digits(1) and upperCase(1) and specialChars(1) and notUsername' \
+  -s bruteForceProtected=true -s failureFactor=5 -s permanentLockout=false \
+  -s waitIncrementSeconds=60 -s maxFailureWaitSeconds=900 \
+  -s accessTokenLifespan=300 -s sslRequired=external
+kc get realms/acme --fields realm,bruteForceProtected,failureFactor,accessTokenLifespan,passwordPolicy
+Logging into http://localhost:8080 as user admin of realm master
+Created new realm with id 'acme'
+{
+  "realm" : "acme",
+  "accessTokenLifespan" : 300,
+  "bruteForceProtected" : true,
+  "failureFactor" : 5,
+  "passwordPolicy" : "length(12) and digits(1) and upperCase(1) and specialChars(1) and notUsername"
+}
+Step 2: Create roles, a CLI client and the user alice
+kc create roles -r acme -s name=storage-reader -s 'description=Read-only object storage'
+kc create roles -r acme -s name=storage-admin  -s 'description=Full object storage admin'
+kc create clients -r acme -s clientId=ops-cli -s publicClient=true \
+  -s directAccessGrantsEnabled=true -s standardFlowEnabled=false
+kc create users -r acme -s username=alice -s enabled=true -s email=alice@acme.local \
+  -s emailVerified=true -s firstName=Alice -s lastName=Ops
+Created new role with id '...'   (twice)
+Created new client with id '...'
+Created new user with id '...'
+	The password grant (directAccessGrantsEnabled) is used here only because the lab has no browser. In production, prefer the authorization code flow with PKCE, or the device authorization flow for CLIs.
+Step 3: Test the password policy (expected failure), then set a compliant password
+kc set-password -r acme --username alice --new-password 'weak'
+echo "ALICE_PW=Alice%Reader2024" >> .env
+echo "BOB_PW=Bob%StorAdmin2024"  >> .env
+source ~/seclab/lab.sh
+kc set-password -r acme --username alice --new-password "$ALICE_PW"
+kc add-roles -r acme --uusername alice --rolename storage-reader
+Could not change password: invalidPasswordMinLengthMessage   (or similar policy error)
+The second set-password prints nothing on success.
+Step 4: Obtain a token and inspect its claims
+TOKEN=$(get_token alice "$ALICE_PW")
+jwt_payload "$TOKEN" | jq '{iss, preferred_username, roles: .realm_access.roles, lifetime: (.exp - .iat)}'
+{
+  "iss": "http://127.0.0.1:8080/realms/acme",
+  "preferred_username": "alice",
+  "roles": [
+    "default-roles-acme",
+    "offline_access",
+    "storage-reader",
+    "uma_authorization"
+  ],
+  "lifetime": 300
+}
+A relying party (for example MinIO or an API gateway) verifies the token signature against http://127.0.0.1:8080/realms/acme/protocol/openid-connect/certs. It then maps realm_access.roles to permissions.
+curl -s http://127.0.0.1:8080/realms/acme/protocol/openid-connect/certs | jq '.keys[] | {kid, alg, use}'
+Step 5: Trigger and inspect brute-force protection
+for i in 1 2 3 4 5 6; do
+  curl -s http://127.0.0.1:8080/realms/acme/protocol/openid-connect/token \
+    -d client_id=ops-cli -d grant_type=password -d username=alice \
+    --data-urlencode "password=WrongPass%$i" | jq -r .error_description
+done
+get_token alice "$ALICE_PW"        # correct password, but the account is now locked
+ALICE_ID=$(kc get users -r acme -q username=alice --fields id --format csv --noquotes)
+kc get "attack-detection/brute-force/users/$ALICE_ID" -r acme
+Invalid user credentials   (x6)
+null
+{
+  "numFailures" : 5,
+  "disabled" : true,
+  "lastIPFailure" : "172.x.x.x",
+  ...
+}
+The correct password returns null because the account is temporarily locked, and Keycloak deliberately does not reveal this. Unlock alice as an administrator:
+kc delete "attack-detection/brute-force/users/$ALICE_ID" -r acme
+get_token alice "$ALICE_PW" | cut -c1-20
+eyJhbGciOiJSUzI1NiIs
+Step 6 (your work): Create the storage administrator bob
+Specification:
+• Username bob, enabled, email bob@acme.local (verified), first name Bob, last name Admin.
+• Password taken from $BOB_PW.
+• Realm role storage-admin and not storage-reader (no role accumulation).
+Starter:
+# TODO: kc create users ... (bob with email, firstName, lastName, emailVerified)
+# TODO: kc set-password ... "$BOB_PW"
+# TODO: kc add-roles ... --rolename storage-admin
+Expected result:
+jwt_payload "$(get_token bob "$BOB_PW")" | jq -c '.realm_access.roles'
+["default-roles-acme","offline_access","storage-admin","uma_authorization"]
+Verification
+jwt_payload "$(get_token alice "$ALICE_PW")" | jq -e '.realm_access.roles | index("storage-reader")' > /dev/null && echo "OK alice reader"
+jwt_payload "$(get_token bob "$BOB_PW")"     | jq -e '.realm_access.roles | index("storage-admin")'  > /dev/null && echo "OK bob admin"
+kc get realms/acme --fields bruteForceProtected | jq .bruteForceProtected
+OK alice reader
+OK bob admin
+true
+Task 4: Encryption in Transit and at Rest
+Right now MinIO speaks plain HTTP. In this task you build a private CA, issue a server certificate with correct SANs and switch MinIO to TLS. You then enforce SSE-S3 default encryption on the finance bucket and prove what is stored on disk.
+Step 1: Build a private CA and issue a server certificate
+cd ~/seclab/pki
+openssl genrsa -out ca.key 4096
+openssl req -x509 -new -key ca.key -sha256 -days 365 -subj "/O=Acme/CN=Acme SecLab Root CA" -out ca.crt
+openssl genrsa -out minio.key 2048
+openssl req -new -key minio.key -subj "/O=Acme/CN=minio.seclab.local" -out minio.csr
+cat <<'EOF' > minio.ext
+basicConstraints=CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:minio.seclab.local,DNS:localhost,DNS:minio,IP:127.0.0.1
+EOF
+openssl x509 -req -in minio.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -out minio.crt -days 90 -sha256 -extfile minio.ext
+chmod 600 ca.key minio.key
+openssl verify -CAfile ca.crt minio.crt
+openssl x509 -in minio.crt -noout -subject -issuer -enddate -ext subjectAltName
+Certificate request self-signature ok
+subject=O = Acme, CN = minio.seclab.local
+minio.crt: OK
+subject=O = Acme, CN = minio.seclab.local
+issuer=O = Acme, CN = Acme SecLab Root CA
+notAfter=... (90 days from now)
+X509v3 Subject Alternative Name:
+    DNS:minio.seclab.local, DNS:localhost, DNS:minio, IP Address:127.0.0.1
+	Modern clients ignore the CN and validate only the SAN list. A missing IP:127.0.0.1 is the most common cause of certificate is valid for ... not 127.0.0.1 errors.
+Step 2: Mount the certificate into MinIO and enable TLS
+MinIO expects the files to be named public.crt and private.key.
+mkdir -p certs && cp minio.crt certs/public.crt && cp minio.key certs/private.key
+cd ~/seclab
+cat <<'EOF' > ~/seclab/docker-compose.yml
+services:
+  minio:
+    image: seclab-minio:2025-04-22
+    container_name: minio
+    command: server /data --console-address ":9001" --certs-dir /certs
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_KMS_SECRET_KEY: ${MINIO_KMS_SECRET_KEY}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio-data:/data
+      - ./pki/certs:/certs:ro
+    restart: unless-stopped
+vault:
+    image: hashicorp/vault:1.14.8
+    container_name: vault
+    cap_add: ["IPC_LOCK"]
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: root
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+      VAULT_ADDR: http://127.0.0.1:8200
+    ports:
+      - "127.0.0.1:8200:8200"
+    restart: unless-stopped
+keycloak:
+    image: quay.io/keycloak/keycloak:24.0.5
+    container_name: keycloak
+    command: start-dev
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD}
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+volumes:
+  minio-data:
+EOF
+docker compose up -d minio
+sleep 5
+docker logs minio 2>&1 | grep -i "API:" | head -2
+API: https://172.x.x.x:9000  https://127.0.0.1:9000
+Only the minio service is recreated. Vault keeps its in-memory data, because restarting the Vault container would wipe it.
+Step 3: Prove TLS works and plain HTTP does not
+curl -s -o /dev/null -w 'plain http -> %{http_code}\n' http://127.0.0.1:9000/minio/health/live
+curl -s -o /dev/null -w 'https no CA -> %{http_code}\n' https://127.0.0.1:9000/minio/health/live || echo "https without CA trust -> rejected (exit $?)"
+curl -s -o /dev/null -w 'https with CA -> %{http_code}\n' --cacert pki/ca.crt https://127.0.0.1:9000/minio/health/live
+echo | openssl s_client -connect 127.0.0.1:9000 -CAfile pki/ca.crt 2>/dev/null | grep -E 'Protocol|Cipher is|Verify return code'
+plain http -> 400
+https without CA trust -> rejected (exit 60)
+https with CA -> 200
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256   (or TLS_AES_256_GCM_SHA384)
+Verify return code: 0 (ok)
+Step 4: Make mc trust the CA and re-point all aliases to HTTPS
+mkdir -p ~/.mc/certs/CAs && cp pki/ca.crt ~/.mc/certs/CAs/acme-ca.crt
+mc alias set local   https://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"
+mc alias set appsvc  https://127.0.0.1:9000 appsvc  "$APPSVC_PASSWORD"
+mc alias set auditor https://127.0.0.1:9000 auditor "$AUDITOR_PASSWORD"
+mc admin info local | head -3
+Step 5: Enforce default encryption at rest on the finance bucket
+mc encrypt set sse-s3 local/finance-reports
+mc encrypt info local/finance-reports
+mc cp /tmp/q1.csv local/finance-reports/q1.csv
+mc stat local/finance-reports/q1.csv | grep -iA1 encrypt
+mc stat local/app-uploads/hello.txt | grep -i encrypt || echo "hello.txt: not encrypted"
+Auto encryption configuration has been set successfully for local/finance-reports
+Auto encryption 'sse-s3' is enabled
+Encryption: SSE-S3   (or "X-Amz-Server-Side-Encryption : AES256")
+hello.txt: not encrypted
+The upload is repeated so that the object is re-written under the new default. Objects written before the encryption setting existed are not encrypted retroactively. This is a common audit finding.
+Step 6: Prove what is on disk
+Small objects are stored inline in MinIO's xl.meta file. Copy both files out of the container and search them for the plaintext markers.
+docker cp minio:/data/app-uploads/hello.txt/xl.meta /tmp/plain.meta
+docker cp minio:/data/finance-reports/q1.csv/xl.meta /tmp/enc.meta
+echo "app-uploads plaintext hits:     $(grep -a -c PLAINTEXT-MARKER /tmp/plain.meta)"
+echo "finance-reports plaintext hits: $(grep -a -c CONFIDENTIAL /tmp/enc.meta)"
+app-uploads plaintext hits:     1
+finance-reports plaintext hits: 0
+	Design discussion: SSE-S3 here uses a single static key (MINIO_KMS_SECRET_KEY), which is fine for a lab. Production deployments connect MinIO to an external KMS (KES with Vault or a cloud KMS) so that keys can be rotated, revoked and separated from the storage administrators.
+Verification
+curl -s -o /dev/null -w '%{http_code}\n' --cacert pki/ca.crt https://127.0.0.1:9000/minio/health/live
+mc encrypt info local/finance-reports
+mc ls appsvc/app-uploads | grep -c hello.txt
+200
+Auto encryption 'sse-s3' is enabled
+1
+Task 5: Centralised Secrets Management with Vault
+The appsvc password currently sits in .env. In this task you move it into Vault and give the application a narrowly scoped policy and a machine identity (AppRole). You also enable a Vault audit device, use Transit for application-level encryption, and finally automate credential rotation.
+Step 1: Explore Vault and enable an audit device
+source ~/seclab/lab.sh
+v status | grep -E 'Sealed|Version|Storage'
+v secrets list
+v audit enable file file_path=/vault/logs/audit.log
+Sealed          false
+Storage Type    inmem
+Version         1.14.8
+Path          Type         ...
+cubbyhole/    cubbyhole
+identity/     identity
+secret/       kv           (KV v2 in dev mode)
+sys/          system
+Success! Enabled the file audit device at: file/
+Step 2: Store the MinIO application credential
+v kv put secret/minio/appsvc access_key=appsvc secret_key="$APPSVC_PASSWORD" endpoint=https://127.0.0.1:9000
+v kv get -format=json secret/minio/appsvc | jq '.data.metadata.version, (.data.data | keys)'
+1
+[
+  "access_key",
+  "endpoint",
+  "secret_key"
+]
+Step 3: Write a least-privilege Vault policy
+KV v2 uses secret/data/... for reading and writing secret contents, and secret/metadata/... for listing and history.
+v policy write minio-app - <<'EOF'
+# Read only the app's own credential
+path "secret/data/minio/appsvc" {
+  capabilities = ["read"]
+}
+path "secret/metadata/minio/appsvc" {
+  capabilities = ["read"]
+}
+# Encrypt/decrypt with the finance transit key, but never manage the key
+path "transit/encrypt/finance" {
+  capabilities = ["update"]
+}
+path "transit/decrypt/finance" {
+  capabilities = ["update"]
+}
+EOF
+v policy read minio-app | head -3
+Step 4: Give the application a machine identity with AppRole
+v auth enable approle
+v write auth/approle/role/minio-app token_policies=minio-app \
+  token_ttl=15m token_max_ttl=1h secret_id_ttl=24h secret_id_num_uses=5
+ROLE_ID=$(v read -field=role_id auth/approle/role/minio-app/role-id)
+SECRET_ID=$(v write -f -field=secret_id auth/approle/role/minio-app/secret-id)
+APP_TOKEN=$(v write -field=token auth/approle/login role_id="$ROLE_ID" secret_id="$SECRET_ID")
+VT="$APP_TOKEN" v token lookup -format=json | jq '.data | {policies, ttl, renewable}'
+Success! Enabled approle auth method at: approle/
+Success! Data written to: auth/approle/role/minio-app
+{
+  "policies": ["default", "minio-app"],
+  "ttl": 899,
+  "renewable": true
+}
+Step 5: Test the allow and deny decisions with the application token
+VT="$APP_TOKEN" v kv get -field=access_key secret/minio/appsvc
+VT="$APP_TOKEN" v kv put secret/minio/appsvc access_key=hacker 2>&1 | grep -iE 'permission denied|403'
+VT="$APP_TOKEN" v kv get secret/minio/other 2>&1 | grep -iE 'permission denied|403'
+appsvc
+Code: 403. Errors:
+* permission denied
+Code: 403. Errors:
+Inspect the audit trail. Vault HMACs the sensitive values, so the audit log never contains the secret itself.
+docker exec vault tail -n 2 /vault/logs/audit.log | jq -c '{type, path: .request.path, op: .request.operation, err: .error}'
+{"type":"request","path":"secret/data/minio/other","op":"read","err":"permission denied"}
+{"type":"response","path":"secret/data/minio/other","op":"read","err":"1 error occurred:\n\t* permission denied\n\n"}
+Step 6: Use encryption as a service with Transit, including key rotation
+v secrets enable transit
+v write -f transit/keys/finance
+CT1=$(VT="$APP_TOKEN" v write -field=ciphertext transit/encrypt/finance plaintext="$(printf 'IBAN DE89370400440532013000' | base64)")
+echo "$CT1"
+v write -f transit/keys/finance/rotate
+CT2=$(VT="$APP_TOKEN" v write -field=ciphertext transit/encrypt/finance plaintext="$(printf 'IBAN DE89370400440532013000' | base64)")
+echo "$CT2"
+VT="$APP_TOKEN" v write -field=plaintext transit/decrypt/finance ciphertext="$CT1" | base64 -d; echo
+v write -field=ciphertext transit/rewrap/finance ciphertext="$CT1"
+vault:v1:Qm9x...
+vault:v2:7aZp...
+IBAN DE89370400440532013000
+vault:v2:...
+Old ciphertext (v1) still decrypts after rotation. rewrap upgrades it to the newest key version without exposing the plaintext. Setting min_decryption_version later retires the old key versions.
+Step 7 (your work): Automate credential rotation
+Specification for rotate-appsvc.sh:
+1. Generate a new 32-character hex password.
+2. Update the MinIO user appsvc with that password. mc admin user add on an existing user replaces its secret.
+3. Write a new version of secret/minio/appsvc in Vault. Keep access_key and endpoint unchanged.
+4. Rebuild the mc alias appsvc using the value read back from Vault, not the shell variable. This proves Vault is the source of truth.
+5. Prove that access works by listing appsvc/app-uploads.
+Starter:
+cat <<'EOF' > ~/seclab/rotate-appsvc.sh
+#!/usr/bin/env bash
+set -eo pipefail
+source ~/seclab/lab.sh > /dev/null
+NEW_PW=$(openssl rand -hex 16)
+# TODO 1: update MinIO user appsvc with $NEW_PW
+# TODO 2: write a new KV version (access_key=appsvc, secret_key=$NEW_PW, endpoint=https://127.0.0.1:9000)
+# TODO 3: FROM_VAULT=$(...read secret_key field from Vault...)
+#         mc alias set appsvc https://127.0.0.1:9000 appsvc "$FROM_VAULT"
+# TODO 4: mc ls appsvc/app-uploads
+echo "Rotation complete. Vault version: $(v kv metadata get -format=json secret/minio/appsvc | jq .data.current_version)"
+EOF
+chmod +x ~/seclab/rotate-appsvc.sh
+Reference solution for the TODO lines:
+mc admin user add local appsvc "$NEW_PW"
+v kv put secret/minio/appsvc access_key=appsvc secret_key="$NEW_PW" endpoint=https://127.0.0.1:9000 > /dev/null
+FROM_VAULT=$(v kv get -field=secret_key secret/minio/appsvc)
+mc alias set appsvc https://127.0.0.1:9000 appsvc "$FROM_VAULT"
+mc ls appsvc/app-uploads
+Run the script and confirm that the old password is dead:
+~/seclab/rotate-appsvc.sh
+mc alias set oldcred https://127.0.0.1:9000 appsvc "$APPSVC_PASSWORD" 2>&1 | tail -1
+Added `appsvc` successfully.
+[...]    35B STANDARD hello.txt
+Rotation complete. Vault version: 2
+mc: <ERROR> Unable to initialize new alias from the provided credentials. The Access Key Id you provided does not exist in our records.   (or a signature mismatch error)
+Verification
+v kv metadata get -format=json secret/minio/appsvc | jq '.data.current_version'
+v read -format=json transit/keys/finance | jq '.data.latest_version'
+v audit list | grep -c file/
+v read auth/approle/role/minio-app | grep token_policies
+2
+2
+1
+token_policies          [minio-app]
+Task 6: Policy-as-Code for Infrastructure (Terraform, Checkov, Trivy)
+A developer submitted Terraform for the production version of the finance bucket. Your job is to scan it, explain the findings and remediate it until it passes the organisation's mandatory control set. No cloud account is needed, because scanning is static.
+Step 1: Create the insecure Terraform
+mkdir -p ~/seclab/iac/insecure ~/seclab/iac/secure
+cat <<'EOF' > ~/seclab/iac/insecure/main.tf
+terraform {
+  required_version = ">= 1.5.0"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "5.46.0"
+    }
+  }
+}
+provider "aws" {
+  region                      = "eu-west-1"
+  access_key                  = "test"
+  secret_key                  = "test"
+  skip_credentials_validation = true
+  skip_metadata_api_check     = true
+  skip_requesting_account_id  = true
+  s3_use_path_style           = true
+  endpoints {
+    s3  = "http://localhost:4566"
+    kms = "http://localhost:4566"
+    iam = "http://localhost:4566"
+    ec2 = "http://localhost:4566"
+    sts = "http://localhost:4566"
+  }
+}
+resource "aws_s3_bucket" "reports" {
+  bucket = "acme-finance-reports"
+}
+resource "aws_s3_bucket_acl" "reports" {
+  bucket = aws_s3_bucket.reports.id
+  acl    = "public-read"
+}
+resource "aws_security_group" "admin" {
+  name   = "admin-ssh"
+  vpc_id = "vpc-12345678"
+ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+resource "aws_iam_policy" "ops" {
+  name = "ops-everything"
+  policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = "*", Resource = "*" }]
+  })
+}
+EOF
+Step 2: Define the organisation's mandatory control set
+cat <<'EOF' > ~/seclab/iac/.checkov.yaml
+framework:
+  - terraform
+compact: true
+check:
+  - CKV_AWS_21     # S3 versioning enabled
+  - CKV_AWS_145    # S3 default encryption with KMS
+  - CKV2_AWS_6     # S3 public access block
+  - CKV_AWS_24     # No SSH from 0.0.0.0/0
+  - CKV_AWS_23     # Security group rules have descriptions
+  - CKV_AWS_62     # No full "*:*" admin IAM policies
+  - CKV_AWS_63     # No "*" actions in IAM policies
+EOF
+Step 3: Scan the insecure code
+source ~/seclab/lab.sh
+checkov -d iac/insecure --config-file iac/.checkov.yaml; echo "exit code: $?"
+terraform scan results:
+Passed checks: 0, Failed checks: 7, Skipped checks: 0
+Check: CKV_AWS_23: "Ensure every security groups rule has a description"
+        FAILED for resource: aws_security_group.admin
+Check: CKV_AWS_24: "Ensure no security groups allow ingress from 0.0.0.0:0 to port 22"
+        FAILED for resource: aws_security_group.admin
+Check: CKV_AWS_62: "Ensure IAM policies that allow full "*-*" administrative privileges are not created"
+        FAILED for resource: aws_iam_policy.ops
+...
+exit code: 1
+The exact pass and fail counts and the wording can differ slightly between Checkov releases. What matters is that each listed control fails, and that the non-zero exit code would block a CI pipeline.
+Run a second, independent engine. Trivy's misconfiguration scanner (the successor of tfsec) uses AVD IDs:
+trivy config --severity HIGH,CRITICAL iac/insecure
+main.tf (terraform)
+Tests: ... (SUCCESSES: .., FAILURES: ..)
+Failures: .. (HIGH: .., CRITICAL: ..)
+CRITICAL: Security group rule allows ingress from public internet.   (AVD-AWS-0107)
+HIGH: IAM policy document uses wildcarded action '*'                  (AVD-AWS-0057)
+HIGH: Bucket has a public ACL: 'public-read'                         (AVD-AWS-0092)
+HIGH: No public access block so not blocking public acls             (AVD-AWS-0086)
+...
+Step 4 (your work): Write the secure version
+Specification for iac/secure/main.tf:
+• Keep the same terraform and provider blocks.
+• Remove the public ACL entirely.
+• Add a customer-managed KMS key with automatic rotation, and use it for bucket default encryption (aws:kms).
+• Enable versioning.
+• Add a public access block with all four settings set to true.
+• Allow SSH only from the bastion network 10.20.0.0/24. Every ingress and egress rule must have a description. Restrict egress to HTTPS (443).
+• Replace the wildcard IAM policy with one that grants only s3:GetObject, s3:PutObject and s3:ListBucket on this bucket and its objects.
+Starter:
+cat <<'EOF' > ~/seclab/iac/secure/main.tf
+terraform {
+  required_version = ">= 1.5.0"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "5.46.0"
+    }
+  }
+}
+provider "aws" {
+  region                      = "eu-west-1"
+  access_key                  = "test"
+  secret_key                  = "test"
+  skip_credentials_validation = true
+  skip_metadata_api_check     = true
+  skip_requesting_account_id  = true
+  s3_use_path_style           = true
+  endpoints {
+    s3  = "http://localhost:4566"
+    kms = "http://localhost:4566"
+    iam = "http://localhost:4566"
+    ec2 = "http://localhost:4566"
+    sts = "http://localhost:4566"
+  }
+}
+resource "aws_kms_key" "reports" {
+  description             = "CMK for finance reports"
+  deletion_window_in_days = 7
+  # TODO: enable automatic key rotation
+}
+resource "aws_s3_bucket" "reports" {
+  bucket = "acme-finance-reports"
+}
+resource "aws_s3_bucket_versioning" "reports" {
+  bucket = aws_s3_bucket.reports.id
+  versioning_configuration {
+    status = "TODO"
+  }
+}
+resource "aws_s3_bucket_server_side_encryption_configuration" "reports" {
+  bucket = aws_s3_bucket.reports.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm     = "TODO"
+      kms_master_key_id = "TODO"   # reference the KMS key ARN
+    }
+  }
+}
+resource "aws_s3_bucket_public_access_block" "reports" {
+  bucket = aws_s3_bucket.reports.id
+  # TODO: block_public_acls, block_public_policy, ignore_public_acls, restrict_public_buckets
+}
+resource "aws_security_group" "admin" {
+  name        = "admin-ssh"
+  description = "SSH from bastion network only"
+  vpc_id      = "vpc-12345678"
+ingress {
+    description = "TODO"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["TODO"]
+  }
+egress {
+    description = "TODO"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+resource "aws_iam_policy" "ops" {
+  name = "finance-reports-rw"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      # TODO: ListBucket on the bucket ARN; GetObject/PutObject on "<bucket ARN>/*"
+    ]
+  })
+}
+EOF
+Hints:
+• Reference the key ARN with aws_kms_key.reports.arn and the bucket ARN with aws_s3_bucket.reports.arn (no quotes around references).
+• Use "${aws_s3_bucket.reports.arn}/*" for the object ARN.
+Reference solution for the TODO parts:
+enable_key_rotation = true
+status = "Enabled"
+sse_algorithm = "aws:kms"
+kms_master_key_id = aws_kms_key.reports.arn
+block_public_acls = true / block_public_policy = true / ignore_public_acls = true / restrict_public_buckets = true
+ingress description = "SSH from bastion", cidr_blocks = ["10.20.0.0/24"]
+egress description = "HTTPS out for updates"
+Statement = [
+  { Effect = "Allow", Action = ["s3:ListBucket"], Resource = aws_s3_bucket.reports.arn },
+  { Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.reports.arn}/*" }
+]
+Step 5: Validate syntax and pass the gate
+terraform -chdir=iac/secure init -backend=false -input=false > /dev/null && terraform -chdir=iac/secure validate
+checkov -d iac/secure --config-file iac/.checkov.yaml; echo "exit code: $?"
+trivy config --severity HIGH,CRITICAL iac/secure
+Success! The configuration is valid.
+Passed checks: 7, Failed checks: 0, Skipped checks: 0
+exit code: 0
+Failures: 0 (HIGH: 0, CRITICAL: 0)    (some LOW/MEDIUM findings such as access logging may remain)
+Step 6: Handle residual findings with documented suppressions
+Run the full Checkov rule set without the mandatory list. You will see further findings such as access logging (CKV_AWS_18) and cross-region replication (CKV_AWS_144). A risk owner may accept some of them. In that case, the acceptance must be documented next to the resource.
+Add the comment line below as the first line inside the aws_s3_bucket.reports block:
+sed -i 's|^resource "aws_s3_bucket" "reports" {|resource "aws_s3_bucket" "reports" {\n  #checkov:skip=CKV_AWS_144:Single-region data residency requirement, accepted by CISO (RISK-042)|' iac/secure/main.tf
+grep -A2 'resource "aws_s3_bucket" "reports"' iac/secure/main.tf
+checkov -d iac/secure --framework terraform --compact --quiet | grep -E 'Passed checks|CKV_AWS_144'
+resource "aws_s3_bucket" "reports" {
+  #checkov:skip=CKV_AWS_144:Single-region data residency requirement, accepted by CISO (RISK-042)
+  bucket = "acme-finance-reports"
+Passed checks: .., Failed checks: .., Skipped checks: 1
+Verification
+checkov -d iac/insecure --config-file iac/.checkov.yaml > /dev/null; echo "insecure gate exit: $?"
+checkov -d iac/secure   --config-file iac/.checkov.yaml > /dev/null; echo "secure gate exit:   $?"
+checkov -d iac/secure --config-file iac/.checkov.yaml -o json > reports/checkov-secure.json; jq '.summary' reports/checkov-secure.json
+insecure gate exit: 1
+secure gate exit:   0
+{ "passed": 7, "failed": 0, "skipped": 0, ... }
+Task 7: Hardened Kubernetes: Secrets Encryption, RBAC and Admission Control
+You now create the Kubernetes landing zone with encryption of Secrets at rest, namespaced least-privilege RBAC, and Kyverno policies that reject non-compliant workloads at admission time.
+To free memory, stop Keycloak for now. Its data is kept, and you will restart it for the final validation.
+cd ~/seclab && docker compose stop keycloak
+Step 1: Create the cluster with Secrets encryption enabled
+k3d cluster create seclab --servers 1 --agents 1 --image rancher/k3s:v1.29.4-k3s1 \
+  --k3s-arg "--secrets-encryption@server:0" --wait
+kubectl get nodes
+docker exec k3d-seclab-server-0 k3s secrets-encrypt status
+NAME                  STATUS   ROLES                  AGE   VERSION
+k3d-seclab-agent-0    Ready    <none>                 30s   v1.29.4+k3s1
+k3d-seclab-server-0   Ready    control-plane,master   40s   v1.29.4+k3s1
+Encryption Status: Enabled
+Current Rotation Stage: start
+Server Encryption Hashes: All hashes match
+Active  Key Type  Name
+------  --------  ----
+ *      AES-CBC   aescbckey
+Step 2: Prove that Secrets are encrypted in the datastore
+kubectl create namespace payments
+kubectl -n payments create secret generic db-creds --from-literal=password=SuperSecretDbPass
+rm -rf /tmp/k3sdb && docker cp k3d-seclab-server-0:/var/lib/rancher/k3s/server/db /tmp/k3sdb
+sqlite3 /tmp/k3sdb/state.db "SELECT substr(CAST(value AS TEXT),1,26) FROM kine WHERE name='/registry/secrets/payments/db-creds' ORDER BY id DESC LIMIT 1;"
+sqlite3 /tmp/k3sdb/state.db "SELECT instr(value, CAST('SuperSecretDbPass' AS BLOB)) FROM kine WHERE name='/registry/secrets/payments/db-creds' ORDER BY id DESC LIMIT 1;"
+k8s:enc:aescbc:v1:aescbcke
+0
+The stored value starts with the encryption provider prefix, and the plaintext password is not found (instr returns 0). Without --secrets-encryption, Secrets are only base64-encoded in the datastore.
+Step 3: Apply namespaced least-privilege RBAC
+cat <<'EOF' > ~/seclab/k8s/rbac-reporter.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: reporter
+  namespace: payments
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: read-workloads
+  namespace: payments
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "configmaps", "services"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: reporter-read-workloads
+  namespace: payments
+subjects:
+  - kind: ServiceAccount
+    name: reporter
+    namespace: payments
+roleRef:
+  kind: Role
+  name: read-workloads
+  apiGroup: rbac.authorization.k8s.io
+EOF
+kubectl apply -f ~/seclab/k8s/rbac-reporter.yaml
+SA=system:serviceaccount:payments:reporter
+for check in "list pods -n payments" "get secrets -n payments" "list pods -n kube-system" "create deployments -n payments"; do
+  printf '%-32s %s\n' "$check" "$(kubectl auth can-i $check --as=$SA)"
+done
+list pods -n payments            yes
+get secrets -n payments          no
+list pods -n kube-system         no
+create deployments -n payments   no
+Step 4 (your work): Create a CI deployer identity
+Specification for k8s/rbac-deployer.yaml:
+• A ServiceAccount ci-deployer in payments.
+• A Role deploy-apps that allows get, list, create, update and patch on deployments (API group apps) and get and list on pods. It must allow nothing on Secrets.
+• A RoleBinding ci-deployer-deploy-apps that binds the Role to the ServiceAccount.
+Starter:
+cat <<'EOF' > ~/seclab/k8s/rbac-deployer.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-deployer
+  namespace: payments
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: deploy-apps
+  namespace: payments
+rules:
+  - apiGroups: ["TODO"]
+    resources: ["TODO"]
+    verbs: ["TODO"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+# TODO: RoleBinding ci-deployer-deploy-apps (subject: ServiceAccount ci-deployer, roleRef: Role deploy-apps)
+EOF
+Expected result after kubectl apply -f ~/seclab/k8s/rbac-deployer.yaml:
+kubectl auth can-i create deployments -n payments --as=system:serviceaccount:payments:ci-deployer
+kubectl auth can-i get secrets -n payments --as=system:serviceaccount:payments:ci-deployer
+kubectl auth can-i delete deployments -n payments --as=system:serviceaccount:payments:ci-deployer
+yes
+no
+no
+Step 5: Install Kyverno
+kubectl create is required here instead of apply, because the Kyverno CRDs exceed the annotation size limit used by apply.
+kubectl create -f https://github.com/kyverno/kyverno/releases/download/v1.12.5/install.yaml
+kubectl -n kyverno wait --for=condition=Available deployment --all --timeout=300s
+kubectl -n kyverno get pods
+deployment.apps/kyverno-admission-controller condition met
+...
+kyverno-admission-controller-...   1/1   Running
+kyverno-background-controller-...  1/1   Running
+kyverno-cleanup-controller-...     1/1   Running
+kyverno-reports-controller-...     1/1   Running
+Kyverno is used here because policies are plain YAML. OPA Gatekeeper solves the same problem with Rego ConstraintTemplates, and the concepts carry over directly.
+Step 6: Create the guardrail policies
+cat <<'EOF' > ~/seclab/k8s/policies.yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-privileged-containers
+  annotations:
+    policies.kyverno.io/description: "CIS 5.2.1 - minimise admission of privileged containers"
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: privileged-containers
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+      validate:
+        message: "Privileged containers are not allowed."
+        pattern:
+          spec:
+            =(initContainers):
+              - =(securityContext):
+                  =(privileged): "false"
+            containers:
+              - =(securityContext):
+                  =(privileged): "false"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-latest-tag
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: require-image-tag
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+      validate:
+        message: "An explicit image tag is required."
+        pattern:
+          spec:
+            containers:
+              - image: "*:*"
+    - name: validate-image-tag
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+      validate:
+        message: "The mutable ':latest' tag is not allowed."
+        pattern:
+          spec:
+            containers:
+              - image: "!*:latest"
+EOF
+kubectl apply -f ~/seclab/k8s/policies.yaml
+kubectl wait --for=condition=Ready clusterpolicy --all --timeout=120s
+Step 7 (your work): Write a required-label policy
+Specification for k8s/require-team-label.yaml:
+• A ClusterPolicy require-team-label in Enforce mode.
+• It matches Pods. Kyverno auto-generates the matching rules for Deployments, StatefulSets and so on.
+• It requires metadata.labels.team to be present and non-empty (pattern "?*").
+• Message: The label 'team' is required for cost allocation and incident ownership.
+Starter:
+cat <<'EOF' > ~/seclab/k8s/require-team-label.yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-team-label
+spec:
+  validationFailureAction: TODO
+  background: true
+  rules:
+    - name: check-team-label
+      match:
+        any:
+          - resources:
+              kinds: ["TODO"]
+      validate:
+        message: "TODO"
+        pattern:
+          metadata:
+            labels:
+              TODO: "TODO"
+EOF
+Reference values: Enforce, Pod, the message above, and team: "?*". Apply the policy and wait for it:
+kubectl apply -f ~/seclab/k8s/require-team-label.yaml
+kubectl wait --for=condition=Ready clusterpolicy/require-team-label --timeout=60s
+Step 8: Shift left with Checkov, then test admission with bad and good workloads
+First create the insecure workload:
+cat <<'EOF' > ~/seclab/k8s/bad-pod.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad
+  namespace: payments
+  labels:
+    team: payments
+spec:
+  containers:
+    - name: app
+      image: nginx:latest
+      securityContext:
+        privileged: true
+EOF
+Then create the hardened workload:
+cat <<'EOF' > ~/seclab/k8s/web.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: payments
+  labels:
+    app: web
+    team: payments
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+        team: payments
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: nginxinc/nginx-unprivileged:1.25-alpine
+          ports:
+            - containerPort: 8080
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          livenessProbe:
+            httpGet: {path: /, port: 8080}
+          readinessProbe:
+            httpGet: {path: /, port: 8080}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+EOF
+Scan both manifests with Checkov before deploying:
+K8S_CHECKS=CKV_K8S_8,CKV_K8S_9,CKV_K8S_11,CKV_K8S_13,CKV_K8S_14,CKV_K8S_16,CKV_K8S_20,CKV_K8S_22,CKV_K8S_28
+checkov -f k8s/bad-pod.yaml --framework kubernetes --check $K8S_CHECKS --compact --quiet | grep -E 'Passed checks|Check:'
+checkov -f k8s/web.yaml     --framework kubernetes --check $K8S_CHECKS --compact --quiet | grep -E 'Passed checks'
+Passed checks: 0, Failed checks: 9, Skipped checks: 0
+Check: CKV_K8S_16: "Container should not be privileged"
+Check: CKV_K8S_14: "Image Tag should be fixed - not latest or blank"
+...
+Passed checks: 9, Failed checks: 0, Skipped checks: 0
+Now test the admission control. Kyverno is the last line of defence even if the CI checks are bypassed.
+kubectl apply -f k8s/bad-pod.yaml
+kubectl -n payments run nolabel --image=nginx:1.25 --dry-run=server -o name
+kubectl apply -f k8s/web.yaml
+kubectl -n payments rollout status deploy/web --timeout=120s
+kubectl -n payments exec deploy/web -- wget -qO- http://127.0.0.1:8080 | grep -o '<title>.*</title>'
+Error from server: error when creating "k8s/bad-pod.yaml": admission webhook "validate.kyverno.svc-fail" denied the request:
+resource Pod/payments/bad was blocked due to the following policies
+disallow-latest-tag:
+  validate-image-tag: 'validation error: The mutable '':latest'' tag is not allowed. ...'
+disallow-privileged-containers:
+  privileged-containers: 'validation error: Privileged containers are not allowed. ...'
+Error from server: admission webhook "validate.kyverno.svc-fail" denied the request: ... require-team-label ...
+deployment.apps/web created
+deployment "web" successfully rolled out
+<title>Welcome to nginx!</title>
+Verification
+docker exec k3d-seclab-server-0 k3s secrets-encrypt status | grep "Encryption Status"
+kubectl get clusterpolicy
+kubectl apply --dry-run=server -f k8s/bad-pod.yaml > /dev/null 2>&1 && echo "FAIL: bad pod admitted" || echo "OK: bad pod rejected"
+kubectl -n payments get deploy web -o jsonpath='{.status.availableReplicas}{"\n"}'
+Encryption Status: Enabled
+NAME                             ADMISSION   BACKGROUND   READY   AGE   MESSAGE
+disallow-latest-tag              true        true         True    ...   Ready
+disallow-privileged-containers   true        true         True    ...   Ready
+require-team-label               true        true         True    ...   Ready
+OK: bad pod rejected
+1
+Task 8: Compliance Evidence: CIS Benchmark, Image and Secret Scanning
+Auditors want evidence rather than assurances. In this task you run the CIS Kubernetes benchmark for k3s, scan container images and the repository for vulnerabilities and leaked secrets, and collect everything in reports/.
+Step 1: Run kube-bench as a Job on the control-plane node
+The Job needs a team label, otherwise your own Kyverno policy will block it. This is a good example of guardrails applying to the security team as well.
+cat <<'EOF' > ~/seclab/k8s/kube-bench.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kube-bench
+  namespace: default
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: kube-bench
+        team: security
+    spec:
+      hostPID: true
+      restartPolicy: Never
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: "true"
+      containers:
+        - name: kube-bench
+          image: docker.io/aquasec/kube-bench:v0.7.3
+          command: ["kube-bench", "run", "--benchmark", "k3s-cis-1.7", "--targets", "node,policies"]
+          volumeMounts:
+            - {name: var-lib-rancher, mountPath: /var/lib/rancher, readOnly: true}
+            - {name: etc-rancher, mountPath: /etc/rancher, readOnly: true}
+      volumes:
+        - name: var-lib-rancher
+          hostPath: {path: /var/lib/rancher}
+        - name: etc-rancher
+          hostPath: {path: /etc/rancher}
+EOF
+kubectl apply -f k8s/kube-bench.yaml
+kubectl wait --for=condition=complete job/kube-bench --timeout=180s
+kubectl logs job/kube-bench > reports/kube-bench.txt
+grep -E '^\[(FAIL|WARN)\]' reports/kube-bench.txt | head -8
+grep -A4 '== Summary total ==' reports/kube-bench.txt
+[WARN] 5.1.1 Ensure that the cluster-admin role is only used where required (Manual)
+[WARN] 5.1.2 Minimize access to secrets (Manual)
+...
+== Summary total ==
+NN checks PASS
+NN checks FAIL
+NN checks WARN
+0 checks INFO
+The exact numbers depend on the k3s and kube-bench versions. Many policies checks are Manual (WARN) by design, because they require human review.
+Pick two FAIL or WARN items and record, in reports/kube-bench-notes.txt, whether each is already mitigated by something you built (for example 5.2.x and Kyverno, or 5.1.2 and the reporter Role). Start from this template:
+cat <<'EOF' > ~/seclab/reports/kube-bench-notes.txt
+Control ID | Finding | Status (Mitigated / Accepted / To fix) | Evidence
+TODO       | TODO    | TODO                                   | TODO
+TODO       | TODO    | TODO                                   | TODO
+EOF
+Step 2: Scan container images and gate on CRITICAL findings
+trivy image --quiet --severity HIGH,CRITICAL --ignore-unfixed --format json nginx:1.25 \
+  | jq '[.Results[].Vulnerabilities[]?] | group_by(.Severity) | map({(.[0].Severity): length}) | add' | tee reports/trivy-nginx.json
+trivy image --quiet --severity HIGH,CRITICAL --ignore-unfixed --format json nginxinc/nginx-unprivileged:1.25-alpine \
+  | jq '[.Results[].Vulnerabilities[]?] | group_by(.Severity) | map({(.[0].Severity): length}) | add' | tee reports/trivy-web.json
+trivy image --quiet --severity CRITICAL --ignore-unfixed --exit-code 1 nginxinc/nginx-unprivileged:1.25-alpine > /dev/null; echo "gate exit code: $?"
+{ "CRITICAL": n, "HIGH": nn }
+{ "HIGH": n }          (or null if no fixable findings)
+gate exit code: 0 or 1
+Results change daily as new CVEs are published. The Debian-based image typically carries more findings than the Alpine-based one, which illustrates why minimal base images reduce attack surface. Explain your gate result in one sentence: would this image be allowed to ship?
+Step 3: Detect leaked secrets in a repository
+mkdir -p /tmp/leaky-repo
+cat <<'EOF' > /tmp/leaky-repo/deploy.sh
+#!/bin/bash
+export GITHUB_TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8
+curl -H "Authorization: token $GITHUB_TOKEN" https://api.github.com/user
+EOF
+trivy fs --quiet --scanners secret /tmp/leaky-repo
+trivy fs --quiet --scanners secret --exit-code 1 ~/seclab/iac > /dev/null; echo "iac secret scan exit: $?"
+deploy.sh (secrets)
+Total: 1 (... CRITICAL: 1)
+CRITICAL: GitHub (github-pat)
+════════════════════════════════════════
+GitHub Personal Access Token
+────────────────────────────────────────
+ deploy.sh:2 (offset ...)
+   2 [ export GITHUB_TOKEN=****************************************
+iac secret scan exit: 0
+
+The remediation for a real leak is to revoke and rotate the token first, store the new one in Vault (Task 5), and only then clean the git history.
+Step 4: Build an evidence index
+cd ~/seclab
+{
+  echo "Acme SecLab compliance evidence - $(date -u +%FT%TZ)"
+  echo "IAM (MinIO policies):"; mc admin policy list local | grep -E 'app-uploads-rw|finance-ro'
+  echo "Encryption at rest:";   mc encrypt info local/finance-reports
+  echo "K8s secrets encryption:"; docker exec k3d-seclab-server-0 k3s secrets-encrypt status | head -1
+  echo "Admission policies:";   kubectl get clusterpolicy -o name
+  echo "IaC gate:";             jq -c '.summary | {passed, failed}' reports/checkov-secure.json
+  echo "CIS summary:";          grep -A3 '== Summary total ==' reports/kube-bench.txt | tail -3
+} | tee reports/evidence-index.txt
+Verification
+ls -1 reports/
+kubectl get job kube-bench -o jsonpath='{.status.succeeded}{"\n"}'
+checkov-secure.json
+evidence-index.txt
+kube-bench-notes.txt
+kube-bench.txt
+trivy-nginx.json
+trivy-web.json
+1
+Troubleshooting
+Symptom	Likely cause	Fix
+go install fails with a timeout reaching proxy.golang.org while building the MinIO image	Temporary DNS or network problem inside the build container	Re-run the same docker build command; completed layers are cached
+permission denied while trying to connect to the Docker daemon socket	Group membership not active yet	Log out and back in, then run id and check that it shows docker
+Keycloak curl returns connection reset for 1 to 2 minutes	Keycloak is still starting	Watch docker logs -f keycloak until it shows Listening on: http://0.0.0.0:8080
+kcadm.sh returns 401 Unauthorized or Session not active	The admin CLI session expired	Re-run kc config credentials ... from Task 3 Step 1
+get_token prints null; the response shows Account is not fully set up	User profile missing email, firstName or lastName	Run kc update users/<id> -r acme -s firstName=.. -s lastName=.. -s email=..
+get_token prints null with Invalid user credentials and the password is correct	Brute-force lockout	Run kc delete attack-detection/brute-force/users/<id> -r acme
+mc: x509: certificate signed by unknown authority	mc does not trust the CA	Copy pki/ca.crt to ~/.mc/certs/CAs/
+x509: certificate is valid for ... not 127.0.0.1	IP SAN missing in the cert	Re-issue the cert with IP:127.0.0.1 in minio.ext, copy it to pki/certs/, then run docker compose restart minio
+MinIO logs kms: invalid key or does not start	Malformed MINIO_KMS_SECRET_KEY	The format must be name:<base64 of exactly 32 bytes>; regenerate it with head -c 32 /dev/urandom | base64
+All Vault secrets, policies and AppRole are gone	Dev-mode Vault restarted (memory storage)	Re-run Task 5. Never use docker compose down or restart Vault mid-lab
+* permission denied reading KV with a correct-looking policy	Policy uses secret/minio/... instead of secret/data/minio/...	KV v2 needs the data/ and metadata/ path prefixes
+kubectl create -f .../install.yaml errors with AlreadyExists	Kyverno was installed before	Ignore it, or run kubectl replace -f with the same URL
+Kyverno pods Pending or OOMKilled	Not enough RAM	Run docker compose stop keycloak; check usage with docker stats --no-stream
+kube-bench Job pod never created; events show a Kyverno denial	Job template missing the team label	Add team: security under template.metadata.labels, delete the Job and re-apply
+terraform init is very slow or fails with disk errors	The AWS provider download is large	Check free space with df -h ~; TF_PLUGIN_CACHE_DIR avoids repeated downloads
+Checkov reports a different ID than expected	Rule renamed or re-numbered between Checkov versions	Match on the check title; treat the equivalent ID the same way
+sqlite3 query returns nothing	Secret not yet flushed to the copied files	Re-copy the db directory; make sure the -wal file was copied too
+Challenge Extension
+Deploy the secured Terraform to a local AWS emulator and enforce it in a pre-deploy gate.
+1. Start LocalStack community, bound to localhost only:
+docker run -d --name localstack -p 127.0.0.1:4566:4566 localstack/localstack:3.4
+until curl -s http://127.0.0.1:4566/_localstack/health | jq -e '.services.s3' > /dev/null; do sleep 3; done
+2. Remove the aws_security_group resource from a copy of iac/secure in iac/deploy, because there is no real VPC. Then run terraform init and terraform apply -auto-approve against LocalStack.
+3. Write ~/seclab/gate.sh. The script must run Checkov with the mandatory control set, then trivy config --severity HIGH,CRITICAL --exit-code 1, and only then run terraform apply. Any failure must abort with a non-zero exit code.
+4. Prove the controls through the emulated API using only curl, for example curl -s "http://127.0.0.1:4566/acme-finance-reports?versioning" and curl -s "http://127.0.0.1:4566/acme-finance-reports?encryption". The responses must show Enabled and aws:kms.
+5. Stretch goal: store the LocalStack credentials in Vault at secret/localstack. Have gate.sh read them with an AppRole token and export them as AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, instead of the hard-coded test values in the provider block.
+Success criteria: gate.sh against iac/insecure aborts before apply, and gate.sh against iac/deploy applies successfully. The curl output shows that versioning and KMS encryption are active.
+Validation Checklist
+Restart Keycloak first. Then create and run the validation script.
+cd ~/seclab && docker compose start keycloak
+until curl -sf http://127.0.0.1:8080/realms/acme > /dev/null; do sleep 5; done
+cat <<'EOF' > ~/seclab/validate.sh
+#!/usr/bin/env bash
+source ~/seclab/lab.sh > /dev/null 2>&1
+PASS=0; FAIL=0
+check() { if eval "$2" > /dev/null 2>&1; then echo "[PASS] $1"; PASS=$((PASS+1)); else echo "[FAIL] $1"; FAIL=$((FAIL+1)); fi; }
+t1_running()  { [ "$(docker inspect -f '{{.State.Running}}' minio vault keycloak | sort -u)" = "true" ]; }
+t1_local()    { ! ss -tln | grep -qE '0\.0\.0\.0:(9000|9001|8200|8080)\s'; }
+t2_appsvc()   { mc admin user info local appsvc | grep -q app-uploads-rw; }
+t2_deny()     { ! mc ls appsvc/finance-reports; }
+t2_auditor()  { mc ls auditor/finance-reports | grep -q q1.csv && ! mc cp /etc/hostname auditor/finance-reports/x; }
+t3_alice()    { jwt_payload "$(get_token alice "$ALICE_PW")" | jq -e '.realm_access.roles | index("storage-reader")'; }
+t3_bob()      { jwt_payload "$(get_token bob "$BOB_PW")"     | jq -e '.realm_access.roles | index("storage-admin")'; }
+t3_bf()       { curl -s http://127.0.0.1:8080/realms/acme | jq -e '.realm == "acme"'; }
+t4_tls()      { [ "$(curl -s -o /dev/null -w '%{http_code}' --cacert pki/ca.crt https://127.0.0.1:9000/minio/health/live)" = "200" ]; }
+t4_sse()      { mc encrypt info local/finance-reports | grep -qi sse-s3; }
+t4_disk()     { docker cp minio:/data/finance-reports/q1.csv/xl.meta /tmp/v.meta && ! grep -aq CONFIDENTIAL /tmp/v.meta; }
+t5_approle()  { v read auth/approle/role/minio-app | grep -q minio-app; }
+t5_rotated()  { v kv metadata get -format=json secret/minio/appsvc | jq -e '.data.current_version >= 2'; }
+t5_transit()  { v read -format=json transit/keys/finance | jq -e '.data.latest_version >= 2'; }
+t5_audit()    { v audit list | grep -q file/; }
+t6_insecure() { ! checkov -d iac/insecure --config-file iac/.checkov.yaml; }
+t6_secure()   { checkov -d iac/secure --config-file iac/.checkov.yaml; }
+t7_enc()      { docker exec k3d-seclab-server-0 k3s secrets-encrypt status | grep -q 'Encryption Status: Enabled'; }
+t7_rbac()     { [ "$(kubectl auth can-i get secrets -n payments --as=system:serviceaccount:payments:reporter)" = "no" ] && \
+                [ "$(kubectl auth can-i create deployments -n payments --as=system:serviceaccount:payments:ci-deployer)" = "yes" ]; }
+t7_kyverno()  { [ "$(kubectl get clusterpolicy -o name | wc -l)" -ge 3 ] && ! kubectl apply --dry-run=server -f k8s/bad-pod.yaml; }
+t7_web()      { [ "$(kubectl -n payments get deploy web -o jsonpath='{.status.availableReplicas}')" = "1" ]; }
+t8_bench()    { grep -q '== Summary total ==' reports/kube-bench.txt; }
+t8_reports()  { [ -s reports/trivy-web.json ] && [ -s reports/evidence-index.txt ]; }
+check "T1 stack containers running"              t1_running
+check "T1 services bound to localhost only"      t1_local
+check "T2 appsvc has app-uploads-rw policy"      t2_appsvc
+check "T2 appsvc denied on finance-reports"      t2_deny
+check "T2 auditor read-only on finance-reports"  t2_auditor
+check "T3 alice token has storage-reader"        t3_alice
+check "T3 bob token has storage-admin"           t3_bob
+check "T3 acme realm reachable"                  t3_bf
+check "T4 MinIO serves TLS with private CA"      t4_tls
+check "T4 SSE-S3 default on finance-reports"     t4_sse
+check "T4 finance object is ciphertext on disk"  t4_disk
+check "T5 AppRole minio-app configured"          t5_approle
+check "T5 appsvc credential rotated (v>=2)"      t5_rotated
+check "T5 transit key rotated (v>=2)"            t5_transit
+check "T5 Vault audit device enabled"            t5_audit
+check "T6 insecure IaC blocked by gate"          t6_insecure
+check "T6 secure IaC passes gate"                t6_secure
+check "T7 k8s secrets encryption enabled"        t7_enc
+check "T7 RBAC reporter/ci-deployer correct"     t7_rbac
+check "T7 Kyverno rejects bad pod"               t7_kyverno
+check "T7 hardened web deployment available"     t7_web
+check "T8 kube-bench results collected"          t8_bench
+check "T8 scan reports and evidence index"       t8_reports
+echo "----------------------------------------"
+echo "Passed: $PASS  Failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/seclab/validate.sh
+~/seclab/validate.sh
+[PASS] T1 stack containers running
+[PASS] T1 services bound to localhost only
+...
+[PASS] T8 scan reports and evidence index
+----------------------------------------
+Passed: 23  Failed: 0
+Cleanup
+k3d cluster delete seclab
+docker rm -f localstack 2>/dev/null || true
+cd ~/seclab && docker compose down -v
+docker image prune -af
+rm -rf /tmp/k3sdb /tmp/leaky-repo /tmp/*.meta /tmp/q1.csv /tmp/hello.txt
+mc alias remove local; mc alias remove appsvc; mc alias remove auditor
+rm -f ~/.mc/certs/CAs/acme-ca.crt
+# Optional: remove the whole workspace including keys and passwords
+# rm -rf ~/seclab ~/venvs/sec ~/.terraform.d/plugin-cache
+INFO[0000] Deleting cluster 'seclab'
+...
+ ✔ Volume seclab_minio-data  Removed
+Summary and Key Takeaways
+• Identity is the new perimeter. You applied least privilege to storage with explicit allow, implicit deny and explicit deny, and you used groups instead of per-user grants. You also centralised human identity in an OIDC provider with password policy, brute-force protection and 5-minute tokens whose claims carry roles.
+• Encrypt everywhere, and verify it. A private CA with correct SANs gave you TLS in transit. SSE-S3 default encryption and k3s secrets encryption protected data at rest. In both cases you proved the result by inspecting the raw bytes on disk instead of trusting a setting. Existing objects are not encrypted retroactively.
+• Secrets belong in a secrets manager. Vault KV v2 provided versioned secrets. Path-scoped policies, AppRole machine identities with TTLs and use limits, and an HMAC-protected audit trail followed. Transit showed encryption-as-a-service and painless key rotation, and the rotation script made Vault the single source of truth.
+• Policy-as-code shifts security left. Checkov and Trivy found the same classes of misconfiguration from different rule sets. A mandatory control list with a non-zero exit code turns policy into a CI gate. Residual risk is accepted explicitly and traceably with inline, justified suppressions.
+• Defence in depth on Kubernetes. Pre-deploy manifest scanning, namespaced RBAC verified with kubectl auth can-i, and Kyverno admission control work together to stop non-compliant workloads even if earlier controls are bypassed.
+• Compliance needs evidence. kube-bench (CIS), image vulnerability gates, secret scanning and an evidence index turn "we are secure" into artefacts an auditor can check. Manual controls still need human review.
+• Know your shortcuts. Dev-mode Vault, a static MinIO KMS key, the password grant and self-signed CAs were lab conveniences. Each one has a named production counterpart: HA Vault with auto-unseal, KES with an external KMS, authorization code with PKCE, and a managed or enterprise PKI.
+
+ 
