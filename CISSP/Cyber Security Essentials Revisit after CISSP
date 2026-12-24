@@ -1,0 +1,633 @@
+Cyber Security Essentials Revisited: Hardening, Auditing and Defending a Linux Host with Open-Source Tools
+Overview
+You are the newly appointed junior security engineer for a small company called AcmeWidgets. The company runs a single internet-facing Ubuntu 22.04 server that hosts an internal web application in a container. After a CISSP refresh, management wants you to apply the practical controls behind the theory: access control (least privilege), network defence, cryptography, secure configuration (baseline hardening), logging and monitoring, intrusion prevention, and vulnerability management of both the host and its container images.
+In this lab you will:
+• Create least-privilege user and file-access controls.
+• Enforce a host firewall with ufw/nftables.
+• Generate and use TLS material and GPG keys for confidentiality and integrity.
+• Run automated security audits with Lynis and an OpenSCAP profile.
+• Configure auditd for forensic logging and read events with journalctl/ausearch.
+• Deploy fail2ban to defend SSH from brute force (simulated locally).
+• Run a deliberately vulnerable web app container (OWASP Juice Shop) and scan it and the host filesystem with Trivy.
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Apply least-privilege principles with useradd, chmod, umask and POSIX ACLs (setfacl).
+2. Design and verify host firewall rules mapped to a documented policy.
+3. Create, inspect and verify cryptographic artefacts (X.509 certs, GPG signatures).
+4. Run and interpret automated hardening audits (Lynis, OpenSCAP) and prioritise findings.
+5. Configure kernel-level auditing and query the audit trail.
+6. Deploy and tune an intrusion-prevention control (fail2ban).
+7. Perform container image and filesystem vulnerability scanning with Trivy and map results to remediation.
+Prerequisites
+• Ubuntu 22.04 LTS server reachable over SSH as a non-root user with passwordless sudo.
+• Working knowledge of bash, file permissions and basic networking.
+• Internet access for apt, pip, docker pull.
+Confirm your starting point:
+whoami
+lsb_release -d
+sudo -n true && echo "passwordless sudo OK"
+Expected output (your username will differ):
+student
+Description:	Ubuntu 22.04.4 LTS
+passwordless sudo OK
+Lab Environment Setup
+Create a working directory and install the base tooling. Run these once.
+mkdir -p ~/u006-lab/{crypto,audit,reports,web}
+cd ~/u006-lab
+sudo apt-get update
+sudo apt-get install -y \
+  nmap openssl gnupg acl ufw nftables \
+  auditd audispd-plugins fail2ban \
+  lynis libopenscap8 unzip \
+  curl jq git ca-certificates
+Expected (truncated) output:
+...
+Setting up lynis (3.0.7-1) ...
+Setting up auditd (1:3.0.7-1build1) ...
+Setting up fail2ban (0.11.2-6) ...
+...
+Install Docker Engine (official convenience path for Ubuntu 22.04):
+curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
+sudo sh /tmp/get-docker.sh
+sudo usermod -aG docker "$USER"
+newgrp docker <<'EOF'
+docker version --format 'Client {{.Client.Version}} / Server {{.Server.Version}}'
+EOF
+Expected output (versions may vary):
+Client 27.x.x / Server 27.x.x
+	If docker version prints a permission error, log out and back in, then re-run it. The newgrp subshell above usually avoids that.
+Install Trivy (pinned) from the official apt repo:
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://aquasecurity.github.io/trivy-repo/deb/public.key \
+  | sudo gpg --dearmor -o /etc/apt/keyrings/trivy.gpg
+echo "deb [signed-by=/etc/apt/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" \
+  | sudo tee /etc/apt/sources.list.d/trivy.list >/dev/null
+sudo apt-get update
+sudo apt-get install -y trivy
+trivy --version | head -n1
+Expected output:
+Version: 0.5x.x
+Verification
+for t in nmap openssl gpg setfacl ufw nft lynis oscap auditctl fail2ban-client docker trivy; do
+  command -v "$t" >/dev/null && echo "OK  $t" || echo "MISSING $t"
+done
+Expected: every line begins with OK.
+
+Task 1: Least-Privilege Access Control (users, permissions, ACLs)
+Goal: model the CISSP "least privilege" and "need to know" principles on the filesystem.
+AcmeWidgets needs a service account appsvc that owns the web app files, and an auditor auditor who may read those files but never modify them. Normal users must not see them at all.
+Steps
+1. Create a dedicated group and two accounts with no login shell for the service:
+sudo groupadd --system webapp
+sudo useradd --system --shell /usr/sbin/nologin --gid webapp appsvc
+sudo useradd --create-home --shell /bin/bash auditor
+2. Create the application data directory owned by the service account with restrictive permissions:
+sudo mkdir -p /srv/webapp/data
+sudo chown -R appsvc:webapp /srv/webapp
+sudo chmod 0750 /srv/webapp /srv/webapp/data
+echo "secret business data v1" | sudo tee /srv/webapp/data/records.csv >/dev/null
+sudo chown appsvc:webapp /srv/webapp/data/records.csv
+sudo chmod 0640 /srv/webapp/data/records.csv
+3. Grant the auditor read-only access using a POSIX ACL (without adding them to the owning group):
+sudo setfacl -R -m u:auditor:rX /srv/webapp
+sudo setfacl -R -d -m u:auditor:rX /srv/webapp
+4. Inspect the resulting ACL:
+getfacl /srv/webapp/data/records.csv
+Expected output:
+# file: srv/webapp/data/records.csv
+# owner: appsvc
+# group: webapp
+user::rw-
+user:auditor:r--
+group::r--
+mask::r--
+other::---
+5. Set a secure default umask for interactive logins so new files are not world-readable:
+echo "umask 027" | sudo tee /etc/profile.d/99-secure-umask.sh >/dev/null
+sudo chmod 0644 /etc/profile.d/99-secure-umask.sh
+Verification
+Prove the auditor can read but not write, and that other has no access:
+echo "--- auditor read (should succeed) ---"
+sudo -u auditor cat /srv/webapp/data/records.csv
+echo "--- auditor write (should FAIL) ---"
+sudo -u auditor bash -c 'echo tamper >> /srv/webapp/data/records.csv' 2>&1 || echo "WRITE DENIED as expected"
+echo "--- other user access (should FAIL) ---"
+sudo -u nobody cat /srv/webapp/data/records.csv 2>&1 || echo "OTHER DENIED as expected"
+Expected output:
+--- auditor read (should succeed) ---
+secret business data v1
+--- auditor write (should FAIL) ---
+bash: /srv/webapp/data/records.csv: Permission denied
+WRITE DENIED as expected
+--- other user access (should FAIL) ---
+cat: /srv/webapp/data/records.csv: Permission denied
+OTHER DENIED as expected
+
+Task 2: Host Firewall Policy (ufw front-end, nftables back-end)
+Goal: implement a documented default-deny firewall policy and verify it.
+On Ubuntu 22.04 ufw manages nftables under the hood. The policy:
+• Default deny inbound, allow outbound.
+• Allow SSH (22/tcp) but rate-limit it.
+• Allow HTTP on the app port we will use later (3000/tcp) only from localhost loopback (the app is "internal" and reached through SSH port-forward or local curl).
+Steps
+1. Write the policy document (this is your evidence artefact):
+cat <<'EOF' > ~/u006-lab/firewall-policy.md
+# AcmeWidgets host firewall policy
+default-in: deny
+default-out: allow
+rule: allow 22/tcp rate-limited (brute-force mitigation)
+rule: allow 3000/tcp from 127.0.0.1 only (internal web app)
+EOF
+cat ~/u006-lab/firewall-policy.md
+2. Apply the rules. Enabling SSH rate-limiting first protects your own session:
+sudo ufw --force reset
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw limit 22/tcp comment 'ssh rate-limited'
+sudo ufw allow from 127.0.0.1 to any port 3000 proto tcp comment 'internal webapp'
+sudo ufw --force enable
+Expected output (final lines):
+Firewall is active and enabled on system startup
+3. Review the active ruleset:
+sudo ufw status verbose
+Expected output (abbreviated):
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), disabled (routed)
+To                         Action      From
+--                         ------      ----
+22/tcp                     LIMIT IN    Anywhere                   # ssh rate-limited
+3000/tcp                   ALLOW IN    127.0.0.1                  # internal webapp
+22/tcp (v6)                LIMIT IN    Anywhere (v6)
+4. See how ufw translated this into nftables:
+sudo nft list ruleset | grep -A2 -i "tcp dport 22" | head -n 6
+Expected (content may vary slightly):
+        tcp dport 22 ct state new limit rate over 6/minute burst 5 packets ... drop
+        tcp dport 22 ct state new accept
+Verification
+Scan localhost to confirm only the expected ports respond as filtered/open. Port 3000 is not listening yet, so expect it closed, but 22 should be open and arbitrary high ports filtered:
+nmap -sS -p 22,80,3000,9999 127.0.0.1
+sudo ufw status | grep -c ALLOW
+Expected (key lines):
+PORT     STATE  SERVICE
+22/tcp   open   ssh
+80/tcp   filtered http
+3000/tcp closed  ppp
+9999/tcp filtered abyss
+(closed vs filtered depends on whether a service listens; the important control is that non-allowed inbound ports do not accept connections once a service runs.)
+
+Task 3: Cryptography in Practice (TLS material and GPG integrity)
+Goal: demonstrate confidentiality (TLS keypair/cert) and integrity/authenticity (GPG detached signatures), two pillars of the CISSP cryptography domain.
+Steps
+1. Generate a private key and self-signed certificate for the app's TLS endpoint:
+cd ~/u006-lab/crypto
+openssl req -x509 -newkey rsa:3072 -sha256 -days 365 -nodes \
+  -keyout app.key -out app.crt \
+  -subj "/C=GB/O=AcmeWidgets/CN=app.internal.acme" \
+  -addext "subjectAltName=DNS:app.internal.acme,IP:127.0.0.1"
+chmod 600 app.key
+2. Inspect the certificate (subject, validity, SAN, key size):
+openssl x509 -in app.crt -noout -subject -enddate -ext subjectAltName
+openssl x509 -in app.crt -noout -text | grep "Public-Key"
+Expected output:
+subject=C = GB, O = AcmeWidgets, CN = app.internal.acme
+notAfter=...  (one year from today)
+X509v3 Subject Alternative Name:
+    DNS:app.internal.acme, IP Address:127.0.0.1
+        Public-Key: (3072 bit)
+3. Create a non-interactive GPG key for signing release artefacts:
+cat <<'EOF' > genkey.batch
+%no-protection
+Key-Type: RSA
+Key-Length: 3072
+Subject: AcmeWidgets Release Signing
+Name-Real: AcmeWidgets Release
+Name-Email: release@acme.internal
+Expire-Date: 1y
+%commit
+EOF
+gpg --batch --generate-key genkey.batch
+gpg --list-secret-keys --keyid-format long | grep -E "sec|uid"
+Expected (key IDs differ):
+sec   rsa3072/AB12CD34EF56... 2024-xx-xx [SCEA] [expires: ...]
+uid                 [ultimate] AcmeWidgets Release <release@acme.internal>
+4. Sign and then verify an artefact (detached signature = integrity + origin authenticity):
+echo "build-42 artefact payload" > release.txt
+gpg --armor --detach-sign --local-user release@acme.internal release.txt
+gpg --verify release.txt.asc release.txt
+Expected output:
+gpg: Signature made ...
+gpg:                using RSA key AB12CD34EF56...
+gpg: Good signature from "AcmeWidgets Release <release@acme.internal>" [ultimate]
+5. Prove tamper detection: modify the file, re-verify, and expect failure:
+echo "malicious appended line" >> release.txt
+gpg --verify release.txt.asc release.txt 2>&1 || echo "TAMPER DETECTED as expected"
+# restore
+printf 'build-42 artefact payload\n' > release.txt
+Expected output:
+gpg: BAD signature from "AcmeWidgets Release <release@acme.internal>"
+TAMPER DETECTED as expected
+Verification
+openssl verify -CAfile app.crt app.crt
+gpg --verify release.txt.asc release.txt 2>&1 | grep -q "Good signature" && echo "SIGNATURE OK"
+Expected output:
+app.crt: OK
+SIGNATURE OK
+
+Task 4: Automated Hardening Audit with Lynis and OpenSCAP
+Goal: run two independent configuration audits, interpret the hardening index/pass-rate, and extract the top remediation items.
+Steps
+1. Run a full Lynis system audit:
+cd ~/u006-lab/reports
+sudo lynis audit system --quiet --no-colors \
+  --logfile ~/u006-lab/reports/lynis.log \
+  --report-file ~/u006-lab/reports/lynis-report.dat
+Expected (final summary lines):
+  Hardening index : 6x [############        ]
+  Tests performed : 2xx
+...
+  Lynis security scan details:
+2. Extract the hardening index and the suggestions programmatically:
+grep "hardening_index=" ~/u006-lab/reports/lynis-report.dat
+echo "--- Top suggestions ---"
+grep "^suggestion\[\]=" ~/u006-lab/reports/lynis-report.dat | head -n 10
+Expected output (values differ):
+hardening_index=63
+--- Top suggestions ---
+suggestion[]=SSH-7408|Consider hardening SSH configuration|...
+suggestion[]=KRNL-5820|Disable core dumps...
+...
+3. Run an OpenSCAP evaluation. Ubuntu does not package SCAP content, so download the upstream SCAP Security Guide release (about 190 MB), extract only the Ubuntu 22.04 data stream and list its profiles:
+(cd ~/u006-lab && curl -fsSLO --retry 5 --retry-all-errors https://github.com/ComplianceAsCode/content/releases/download/v0.1.72/scap-security-guide-0.1.72.zip \
+  && unzip -q -o scap-security-guide-0.1.72.zip 'scap-security-guide-0.1.72/ssg-ubuntu2204-ds.xml')
+SCAP_DS=$HOME/u006-lab/scap-security-guide-0.1.72/ssg-ubuntu2204-ds.xml
+echo "Using data stream: $SCAP_DS"
+oscap info "$SCAP_DS" | grep -A2 "Profiles:" | head
+Expected output (profile ids differ by content version):
+Using data stream: /home/ubuntu/u006-lab/scap-security-guide-0.1.72/ssg-ubuntu2204-ds.xml
+        Profiles:
+            Title: CIS Ubuntu 22.04 Level 1 Server Benchmark
+                Id: xccdf_org.ssgproject.content_profile_cis_level1_server
+4. Evaluate against the first available profile and generate an HTML+ARF report (we read the HTML with grep, not a browser):
+PROFILE=$(oscap info "$SCAP_DS" | awk '/Id: xccdf/{print $2; exit}')
+echo "Evaluating profile: $PROFILE"
+sudo oscap xccdf eval \
+  --profile "$PROFILE" \
+  --results ~/u006-lab/reports/oscap-results.xml \
+  --report  ~/u006-lab/reports/oscap-report.html \
+  "$SCAP_DS" || true
+	The command exits non-zero when any rule fails (that is normal for a fresh host); || true keeps the lab flowing. The report is still produced.
+5. Summarise pass/fail counts from the results XML:
+echo "PASS:  $(grep -c '<result>pass</result>'  ~/u006-lab/reports/oscap-results.xml)"
+echo "FAIL:  $(grep -c '<result>fail</result>'  ~/u006-lab/reports/oscap-results.xml)"
+Expected output (numbers differ):
+PASS:  18
+FAIL:  11
+Verification
+test -f ~/u006-lab/reports/lynis-report.dat && echo "Lynis report present"
+test -f ~/u006-lab/reports/oscap-report.html && echo "OpenSCAP report present"
+grep -q "hardening_index=" ~/u006-lab/reports/lynis-report.dat && echo "Hardening index captured"
+Expected output:
+Lynis report present
+OpenSCAP report present
+Hardening index captured
+
+Task 5: Act on an Audit Finding - Harden SSH
+Goal: close a real finding (the SSH-7408 family from Lynis) by writing a drop-in hardening config, then re-prove it.
+You will write the config yourself from a specification.
+Specification
+Create /etc/ssh/sshd_config.d/99-hardening.conf that enforces:
+• No root login (PermitRootLogin no)
+• No empty passwords (PermitEmptyPasswords no)
+• Reduced authentication attempts (MaxAuthTries 3)
+• Login grace time 30 seconds
+• Idle session timeout (ClientAliveInterval 300, ClientAliveCountMax 0)
+• Disable X11 forwarding
+Steps
+1. Create the starter file and fill in the TODOs:
+cat <<'EOF' | sudo tee /etc/ssh/sshd_config.d/99-hardening.conf >/dev/null
+# AcmeWidgets SSH hardening drop-in
+PermitRootLogin no
+PermitEmptyPasswords no
+MaxAuthTries 3          # TODO: confirm value
+LoginGraceTime 30       # TODO: confirm value
+ClientAliveInterval 300 # TODO: confirm value
+ClientAliveCountMax 0   # TODO: confirm value
+X11Forwarding no
+EOF
+	The file above already satisfies the spec. Your task is to confirm each value against the specification (remove or keep the TODO notes), then validate.
+2. Validate the sshd config syntax before restarting (critical - a bad config can lock you out):
+sudo sshd -t && echo "sshd config syntax OK"
+Expected output:
+sshd config syntax OK
+3. Reload sshd (reload keeps your current session alive):
+sudo systemctl reload ssh
+sudo sshd -T | grep -E "permitrootlogin|maxauthtries|permitemptypasswords|x11forwarding|clientaliveinterval"
+Expected output:
+permitrootlogin no
+maxauthtries 3
+permitemptypasswords no
+x11forwarding no
+clientaliveinterval 300
+Verification
+Re-run only the SSH tests in Lynis and confirm the SSH-7408 suggestion count drops:
+sudo lynis audit system --tests-from-group "ssh" --quiet --no-colors \
+  --report-file ~/u006-lab/reports/lynis-ssh.dat
+grep -c "SSH-7408" ~/u006-lab/reports/lynis-ssh.dat
+Expected output (0 or a lower number than before - several SSH warnings resolved):
+0
+
+Task 6: Kernel Auditing with auditd and journalctl
+Goal: turn the host into a forensic witness. Create audit rules that record access to sensitive files and privilege escalation, then query the trail.
+Steps
+1. Write an audit rules file:
+cat <<'EOF' | sudo tee /etc/audit/rules.d/acme.rules >/dev/null
+# Watch sensitive credential files for writes/attribute changes
+-w /etc/passwd  -p wa -k identity
+-w /etc/shadow  -p wa -k identity
+-w /etc/sudoers -p wa -k priv_escalation
+# Watch the protected app data directory for reads and writes
+-w /srv/webapp/data -p rwa -k webapp_data
+# Record every use of sudo
+-a always,exit -F arch=b64 -S execve -F path=/usr/bin/sudo -k sudo_exec
+EOF
+2. Load the rules and confirm they are active:
+sudo augenrules --load
+sudo auditctl -l
+Expected output:
+-w /etc/passwd -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/sudoers -p wa -k priv_escalation
+-w /srv/webapp/data -p rwa -k webapp_data
+-a always,exit -F arch=b64 -S execve -F path=/usr/bin/sudo -k sudo_exec
+3. Generate activity that the rules should capture:
+# Read the protected data as auditor (triggers webapp_data read)
+sudo -u auditor cat /srv/webapp/data/records.csv >/dev/null
+# Touch the identity watch (safe, writes a comment then removes it)
+echo "# audit test $(date +%s)" | sudo tee -a /etc/passwd >/dev/null
+sudo sed -i '/# audit test/d' /etc/passwd
+# Trigger sudo_exec
+sudo true
+4. Query the audit log by key:
+sudo ausearch -k webapp_data -i | tail -n 15
+Expected output (abbreviated; a SYSCALL/PATH pair referencing records.csv):
+----
+type=PATH ... name="/srv/webapp/data/records.csv" ...
+type=SYSCALL ... comm="cat" exe="/usr/bin/cat" key="webapp_data" ...
+5. Cross-check via the systemd journal (auditd events also surface here):
+sudo ausearch -k priv_escalation -i | grep -c "key=\"priv_escalation\"" || true
+journalctl _TRANSPORT=audit --since "10 min ago" 2>/dev/null | tail -n 5 || \
+  echo "journal audit transport not populated (use ausearch as above)"
+Verification
+echo "identity events:   $(sudo ausearch -k identity 2>/dev/null | grep -c type=SYSCALL)"
+echo "webapp_data events:$(sudo ausearch -k webapp_data 2>/dev/null | grep -c type=SYSCALL)"
+echo "sudo_exec events:  $(sudo ausearch -k sudo_exec 2>/dev/null | grep -c type=SYSCALL)"
+Expected output (each count >= 1):
+identity events:   2
+webapp_data events:1
+sudo_exec events:  1
+
+Task 7: Intrusion Prevention with fail2ban (SSH brute-force)
+Goal: configure and prove an automated ban on repeated failed SSH logins, without locking yourself out.
+Steps
+1. Create a local jail override (never edit the packaged jail.conf):
+cat <<'EOF' | sudo tee /etc/fail2ban/jail.local >/dev/null
+[DEFAULT]
+# Never ban our own loopback or current admin network
+ignoreip = 127.0.0.1/8 ::1
+bantime  = 10m
+findtime = 2m
+maxretry = 3
+backend  = systemd
+[sshd]
+enabled = true
+EOF
+2. Restart fail2ban and confirm the sshd jail is up:
+sudo systemctl restart fail2ban
+sleep 2
+sudo fail2ban-client status sshd
+Expected output:
+Status for the jail: sshd
+|- Filter
+|  |- Currently failed:	0
+|  |- Total failed:	0
+|  `- File list:	...
+`- Actions
+   |- Currently banned:	0
+   |- Total banned:	0
+   `- Banned IP list:
+3. Simulate failed authentications from a test IP by injecting them through fail2ban's log-less test harness. We feed failures directly to the jail so no external attacker is needed. First, confirm the filter regex matches a real sshd failure line:
+cat <<'EOF' > ~/u006-lab/fake-auth.log
+Jan  1 10:00:01 testhost sshd[1001]: Failed password for invalid user admin from 192.0.2.66 port 2222 ssh2
+Jan  1 10:00:03 testhost sshd[1002]: Failed password for invalid user admin from 192.0.2.66 port 2223 ssh2
+Jan  1 10:00:05 testhost sshd[1003]: Failed password for invalid user admin from 192.0.2.66 port 2224 ssh2
+Jan  1 10:00:07 testhost sshd[1004]: Failed password for invalid user admin from 192.0.2.66 port 2225 ssh2
+EOF
+sudo fail2ban-regex ~/u006-lab/fake-auth.log \
+  /etc/fail2ban/filter.d/sshd.conf | grep -E "Failregex|matches"
+Expected output:
+|- Number of matches
+`- Failregex: 4 total
+...
+4. Now exercise a real ban/unban cycle using the client (the documented manual-control path):
+# Manually ban then confirm the nftables/iptables action fired
+sudo fail2ban-client set sshd banip 192.0.2.66
+sudo fail2ban-client status sshd
+Expected output (key lines):
+   |- Currently banned:	1
+   `- Banned IP list:	192.0.2.66
+5. Confirm the ban reached the firewall layer, then unban:
+sudo iptables -S -t filter 2>/dev/null | grep 192.0.2.66 || \
+  sudo nft list ruleset 2>/dev/null | grep 192.0.2.66 || echo "ban in fail2ban table"
+sudo fail2ban-client set sshd unbanip 192.0.2.66
+Expected output:
+... 192.0.2.66 ... (a DROP/reject rule)   # or "ban in fail2ban table"
+Verification
+sudo fail2ban-client status | grep "Jail list"
+sudo fail2ban-regex ~/u006-lab/fake-auth.log /etc/fail2ban/filter.d/sshd.conf \
+  | grep -q "Failregex: 4 total" && echo "Filter matches brute-force pattern: OK"
+Expected output:
+`- Jail list:	sshd
+Filter matches brute-force pattern: OK
+
+Task 8: Vulnerability Management - Deploy and Scan a Vulnerable App
+Goal: stand up a deliberately vulnerable web app in a container (reachable only on loopback, matching your firewall policy), then scan the image and the host filesystem with Trivy and map findings to action.
+Steps
+1. Pull and run OWASP Juice Shop bound only to localhost:3000:
+docker pull bkimminich/juice-shop:latest
+docker run -d --name juice -p 127.0.0.1:3000:3000 bkimminich/juice-shop:latest
+sleep 15
+docker ps --filter name=juice --format '{{.Names}} {{.Status}} {{.Ports}}'
+Expected output:
+juice Up 15 seconds 127.0.0.1:3000->3000/tcp
+2. Exercise the web app from the terminal (no browser) and confirm it responds:
+curl -s -o /dev/null -w "HTTP %{http_code}\n" http://127.0.0.1:3000/
+curl -s http://127.0.0.1:3000/rest/admin/application-version
+Expected output:
+HTTP 200
+{"version":"1x.x.x"}
+3. Confirm your firewall still blocks the port from a non-loopback perspective (it is bound to 127.0.0.1 and ufw only allows 3000 from loopback). A quick confirmation that it is loopback-only:
+ss -tlnp | grep 3000
+Expected output:
+LISTEN 0 ... 127.0.0.1:3000 ...
+4. Scan the container image for OS and library vulnerabilities, summarising by severity:
+trivy image --scanners vuln --severity HIGH,CRITICAL \
+  --format json -o ~/u006-lab/reports/juice-trivy.json \
+  bkimminich/juice-shop:latest
+jq -r '[.Results[]?.Vulnerabilities[]?.Severity] | group_by(.) | map({sev: .[0], count: length})' \
+  ~/u006-lab/reports/juice-trivy.json
+Expected output (counts will differ):
+[
+  {"sev":"CRITICAL","count":7},
+  {"sev":"HIGH","count":41}
+]
+5. List the 5 most relevant vulnerabilities with fix information for a remediation ticket:
+jq -r '
+  .Results[]?.Vulnerabilities[]?
+  | select(.Severity=="CRITICAL")
+  | [.VulnerabilityID, .PkgName, .InstalledVersion, (.FixedVersion // "no fix")]
+  | @tsv' ~/u006-lab/reports/juice-trivy.json | head -n 5
+Expected output (example):
+CVE-2023-xxxxx   lodash    4.17.x   4.17.21
+CVE-2022-xxxxx   jsonwebtoken ...   ...
+...
+6. Scan the host filesystem configuration/secret surface (Trivy can also audit the local root for misconfigurations and exposed secrets):
+trivy filesystem --scanners secret,vuln --severity HIGH,CRITICAL \
+  --skip-dirs /proc --skip-dirs /sys --skip-dirs /var/lib/docker \
+  --format table ~/u006-lab/crypto | tee ~/u006-lab/reports/fs-trivy.txt | tail -n 20
+Expected output: Trivy should flag the unprotected GPG/TLS directory if any private key is detectably exposed, or report Number of ... 0 if nothing qualifies. Either way a table is produced.
+Verification
+test -s ~/u006-lab/reports/juice-trivy.json && echo "Image scan report present"
+jq -e '.Results | length > 0' ~/u006-lab/reports/juice-trivy.json >/dev/null && echo "Image scan has results"
+curl -s -o /dev/null -w "App reachable: HTTP %{http_code}\n" http://127.0.0.1:3000/
+Expected output:
+Image scan report present
+Image scan has results
+App reachable: HTTP 200
+
+Troubleshooting
+Symptom	Likely cause	Fix
+docker: permission denied ... /var/run/docker.sock	Group membership not yet applied in current shell	Log out/in, or prefix with sudo, or start a newgrp docker subshell
+ufw: command not found or rules not applied	ufw not installed or masked by raw nftables edits	sudo apt-get install -y ufw then sudo ufw --force enable; avoid manual nft edits while ufw manages the ruleset
+Locked out after SSH changes	Restarted sshd with a broken config	Always run sudo sshd -t before reload; use systemctl reload ssh (keeps existing sessions) not restart
+oscap reports "No profiles found" or cannot open the data stream	Download or extraction did not complete, or wrong path	Repeat Task 4 step 3; the file must exist at ~/u006-lab/scap-security-guide-0.1.72/ssg-ubuntu2204-ds.xml; list profiles with oscap info <ds.xml>
+auditctl -l shows "No rules"	Rules not loaded / auditd immutable	Run sudo augenrules --load; if "rule exists" errors appear, sudo auditctl -D then reload
+fail2ban Failed to access socket	Service not started	sudo systemctl restart fail2ban; sleep 2 then retry client commands
+fail2ban jail "sshd" not found	backend = systemd mismatch on minimal logs	Keep backend = systemd on Ubuntu 22.04 (journald); confirm with sudo fail2ban-client status
+Juice Shop curl returns connection refused	Container still booting (Node app startup)	Wait and retry: sleep 10; curl ...; check docker logs juice --tail 20
+Trivy first run very slow	Downloading vulnerability DB	Expected once; subsequent scans reuse the cached DB in ~/.cache/trivy
+
+Challenge Extension (optional, harder)
+Harden the firewall and audit chain into a detect-and-respond loop without external tools:
+1. Create an auditd rule that fires on any connect(2) syscall to TCP port 3000 by a UID other than the juice container's mapped user.
+2. Write a small bash watcher (~/u006-lab/watcher.sh) that tails ausearch -k webapp_data every 30 seconds and, if it sees more than 5 read events from the same executable within the window, calls fail2ban-client set sshd banip <mapped source> (simulate the source with 192.0.2.77).
+3. Prove it end-to-end by looping sudo -u auditor cat /srv/webapp/data/records.csv and showing the IP appear in fail2ban-client status sshd.
+Deliverable: the watcher.sh script plus a terminal transcript showing the ban triggered automatically. Document which CISSP control this maps to (detective + corrective controls, security event monitoring).
+
+Validation Checklist
+Run this single script to check every task. All lines should print PASS.
+cat <<'EOF' > ~/u006-lab/validate.sh
+#!/usr/bin/env bash
+pass(){ echo "PASS - $1"; }
+fail(){ echo "FAIL - $1"; }
+# Task 1
+getfacl /srv/webapp/data/records.csv 2>/dev/null | grep -q "user:auditor:r--" \
+  && pass "T1 auditor ACL read-only" || fail "T1 ACL"
+sudo -u auditor bash -c 'echo x >> /srv/webapp/data/records.csv' 2>/dev/null \
+  && fail "T1 write should be denied" || pass "T1 auditor cannot write"
+# Task 2
+sudo ufw status verbose 2>/dev/null | grep -q "Status: active" \
+  && pass "T2 ufw active" || fail "T2 ufw"
+sudo ufw status | grep -q "22/tcp.*LIMIT" && pass "T2 ssh rate-limited" || fail "T2 ssh limit"
+# Task 3
+openssl x509 -in ~/u006-lab/crypto/app.crt -noout -subject 2>/dev/null | grep -q AcmeWidgets \
+  && pass "T3 TLS cert present" || fail "T3 cert"
+gpg --verify ~/u006-lab/crypto/release.txt.asc ~/u006-lab/crypto/release.txt 2>&1 \
+  | grep -q "Good signature" && pass "T3 GPG signature valid" || fail "T3 gpg"
+# Task 4
+grep -q "hardening_index=" ~/u006-lab/reports/lynis-report.dat 2>/dev/null \
+  && pass "T4 Lynis report" || fail "T4 lynis"
+test -f ~/u006-lab/reports/oscap-results.xml && pass "T4 OpenSCAP results" || fail "T4 oscap"
+# Task 5
+sudo sshd -T 2>/dev/null | grep -q "permitrootlogin no" \
+  && pass "T5 SSH PermitRootLogin no" || fail "T5 sshd hardening"
+sudo sshd -T 2>/dev/null | grep -q "maxauthtries 3" \
+  && pass "T5 MaxAuthTries 3" || fail "T5 maxauthtries"
+# Task 6
+sudo auditctl -l 2>/dev/null | grep -q "webapp_data" \
+  && pass "T6 audit rule loaded" || fail "T6 auditd rule"
+[ "$(sudo ausearch -k webapp_data 2>/dev/null | grep -c type=SYSCALL)" -ge 1 ] \
+  && pass "T6 audit events captured" || fail "T6 audit events"
+# Task 7
+sudo fail2ban-client status sshd >/dev/null 2>&1 \
+  && pass "T7 fail2ban sshd jail up" || fail "T7 fail2ban"
+sudo fail2ban-regex ~/u006-lab/fake-auth.log /etc/fail2ban/filter.d/sshd.conf 2>/dev/null \
+  | grep -q "Failregex: 4 total" && pass "T7 filter matches" || fail "T7 filter"
+# Task 8
+docker ps --filter name=juice --format '{{.Status}}' 2>/dev/null | grep -q Up \
+  && pass "T8 juice container running" || fail "T8 container"
+jq -e '.Results | length > 0' ~/u006-lab/reports/juice-trivy.json >/dev/null 2>&1 \
+  && pass "T8 trivy scan results" || fail "T8 trivy"
+EOF
+chmod +x ~/u006-lab/validate.sh
+~/u006-lab/validate.sh
+Expected output:
+PASS - T1 auditor ACL read-only
+PASS - T1 auditor cannot write
+PASS - T2 ufw active
+PASS - T2 ssh rate-limited
+PASS - T3 TLS cert present
+PASS - T3 GPG signature valid
+PASS - T4 Lynis report
+PASS - T4 OpenSCAP results
+PASS - T5 SSH PermitRootLogin no
+PASS - T5 MaxAuthTries 3
+PASS - T6 audit rule loaded
+PASS - T6 audit events captured
+PASS - T7 fail2ban sshd jail up
+PASS - T7 filter matches
+PASS - T8 juice container running
+PASS - T8 trivy scan results
+
+Cleanup
+Remove lab artefacts and restore the host. Run only if you no longer need the results.
+# Containers
+docker rm -f juice 2>/dev/null
+docker rmi bkimminich/juice-shop:latest 2>/dev/null
+# fail2ban
+sudo rm -f /etc/fail2ban/jail.local
+sudo systemctl restart fail2ban 2>/dev/null
+# auditd
+sudo rm -f /etc/audit/rules.d/acme.rules
+sudo augenrules --load 2>/dev/null
+# SSH hardening (keep this in production; remove only for a clean lab host)
+sudo rm -f /etc/ssh/sshd_config.d/99-hardening.conf
+sudo sshd -t && sudo systemctl reload ssh
+# Firewall
+sudo ufw --force reset
+sudo ufw disable
+# Users, group, data
+sudo userdel -r auditor 2>/dev/null
+sudo userdel appsvc 2>/dev/null
+sudo groupdel webapp 2>/dev/null
+sudo rm -rf /srv/webapp
+# umask drop-in and working dir
+sudo rm -f /etc/profile.d/99-secure-umask.sh
+rm -rf ~/u006-lab
+echo "Cleanup complete"
+Expected output:
+Firewall stopped and disabled on system startup
+Cleanup complete
+
+Summary and Key Takeaways
+• Least privilege is enforced, not assumed. You used dedicated service/auditor accounts, tight chmod, a safe default umask, and POSIX ACLs (setfacl) to grant read-only access to one principal without widening the group - the practical form of "need to know".
+• Default-deny networking with ufw/nftables, plus SSH rate-limiting and binding services to loopback, reduces the attack surface before any application is even scanned.
+• Cryptography maps to concrete artefacts: an X.509 key/cert pair for confidentiality in transit, and GPG detached signatures for integrity and authenticity, with tamper detection proven, not assumed.
+• Automated auditing (Lynis + OpenSCAP) gives you a measurable baseline (hardening index, pass/fail counts) and a prioritised backlog; you closed a real SSH finding and re-measured to prove improvement.
+• auditd turns the host into a forensic witness, recording access to sensitive files and privilege escalation - the detective control that underpins incident response.
+• fail2ban is a corrective/preventive control that automates response to brute-force patterns, validated with the filter regex and a real ban/unban cycle.
+• Vulnerability management closes the loop: Trivy scanned both a vulnerable container image and the host filesystem, producing severity-ranked, fix-mapped findings ready for a remediation ticket.
+Together these tasks exercise the practical core of the CISSP domains - Identity and Access Management, Communication and Network Security, Cryptography, Security Operations, and Security Assessment - on a single, reproducible Linux host.
+
+
