@@ -1,0 +1,2157 @@
+Python Deep Dive: Building and Testing a CLI Log-Analysis Package with Generators, Decorators, Context Managers and OOP
+Overview
+Scenario. You are a junior platform engineer on a small operations team. The web tier writes Apache/Nginx "combined" access logs. Some logs are rotated and gzip-compressed, and a few lines are corrupted. Today the team runs ad-hoc grep | awk pipelines that nobody can test. Your job is to replace them with a proper Python package called logtool. It must:
+• stream arbitrarily large logs (plain or .gz) without loading them into memory,
+• model each log line as a typed, immutable object,
+• produce summaries, "top N" reports and error breakdowns in text or JSON,
+• return meaningful exit codes, so it can run inside cron jobs and CI pipelines,
+• be fully tested, linted, formatted, type-checked, profiled and packaged.
+What you will build.
+~/logtool-lab/
+├── pyproject.toml          packaging, console entry point, tool configuration
+├── scripts/gen_logs.py     deterministic sample-log generator
+├── scripts/bench.py        end-to-end benchmark (Task 8)
+├── src/logtool/
+│   ├── __init__.py  __main__.py
+│   ├── timeparse.py        timestamp parsing (optimised in Task 8)
+│   ├── models.py           LogRecord dataclass + ParseError        (OOP)
+│   ├── utils.py            open_log, Timer, @timed, @deprecated   (context managers, decorators)
+│   ├── reader.py           read_lines / parse_records / filter_records (generators)
+│   ├── analyzer.py         LogAnalyzer                              (OOP, collections)
+│   ├── reporters.py        Reporter ABC, TextReporter, JsonReporter (polymorphism)
+│   └── cli.py              argparse sub-commands and exit codes
+└── tests/                  pytest suite with fixtures, parametrisation, coverage
+
+Estimated time: about 3 hours. Setup takes 10 min, Tasks 1-8 take 20-30 min each, and the optional challenge takes another 45 min.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Create an isolated Python 3.10 environment and package a project with pyproject.toml, a src/ layout, an editable install and a console-script entry point.
+2. Model domain data with @dataclass(frozen=True, slots=True), class methods, properties, dunder methods and custom exception hierarchies.
+3. Write function-based and class-based context managers that release resources reliably, including when exceptions occur and when generators are closed early.
+4. Write signature-preserving decorators and decorator factories with functools.wraps, ParamSpec and warnings.
+5. Build lazy generator pipelines, explain their memory behaviour and avoid the "exhausted generator" pitfall. You will use itertools.islice and itertools.groupby.
+6. Apply OOP design: composition, abstract base classes, polymorphism and a registry/factory.
+7. Build a robust argparse CLI with sub-commands, custom argument types, parent parsers, logging verbosity and documented exit codes.
+8. Test with pytest, using fixtures, tmp_path, capsys, caplog, parametrize, pytest.raises and pytest.warns, and enforce a coverage threshold with pytest-cov.
+9. Enforce code quality with ruff, black and mypy --strict, then profile with cProfile/pstats, measure with timeit/IPython %timeit, and optimise safely behind characterisation tests.
+Prerequisites
+• Comfortable with the Linux shell: navigation, editing files with nano or vim, pipes, exit codes ($?).
+• Python fundamentals: functions, classes, exceptions, modules, list/dict comprehensions.
+• Basic git usage: add, commit, log.
+• Access to the lab VM via SSH as a user with sudo.
+Lab Environment Setup
+Step 1 - Install system packages
+sudo apt-get update
+sudo apt-get install -y python3 python3-venv python3-pip git jq tree vim nano
+python3 --version
+git --version
+Expected output (patch versions may differ slightly):
+Python 3.10.12
+git version 2.34.1
+Step 2 - Create the project directory and virtual environment
+mkdir -p ~/logtool-lab
+cd ~/logtool-lab
+python3 -m venv .venv
+source .venv/bin/activate
+which python
+/home/<you>/logtool-lab/.venv/bin/python
+	Every time you open a new SSH session, run cd ~/logtool-lab && source .venv/bin/activate before continuing. Your prompt shows (.venv) when the environment is active.
+Step 3 - Upgrade the packaging toolchain and install the pinned developer tools
+Ubuntu 22.04's bundled pip (22.0) and setuptools (59) are too old for some modern features. Upgrade them inside the venv only. Never use sudo pip.
+python -m pip install --upgrade pip==24.2 setuptools==75.1.0 wheel==0.44.0
+pip install ipython==8.27.0 pytest==8.3.3 pytest-cov==5.0.0 ruff==0.6.9 black==24.8.0 mypy==1.11.2
+pytest --version
+ruff --version
+black --version | head -n 1
+mypy --version
+ipython --version
+pytest 8.3.3
+ruff 0.6.9
+black, 24.8.0 (compiled: yes)
+mypy 1.11.2 (compiled: yes)
+8.27.0
+
+Task 1 - Project Scaffold, Packaging and Deterministic Sample Data
+You will create a src/-layout package with a console entry point. You will also write a generator script that produces reproducible access logs. The logs are deterministic, so every count in this lab can be checked exactly.
+Step 1.1 - Initialise git and the directory layout
+cd ~/logtool-lab
+git init -b main
+git config user.name "DCCS Student"
+git config user.email "student@example.com"
+mkdir -p src/logtool tests scripts data
+Step 1.2 - Create .gitignore and a short README
+cat <<'EOF' > .gitignore
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+data/
+profile.out
+scratch/
+EOF
+cat <<'EOF' > README.md
+# logtool
+Streaming analysis of Apache/Nginx combined-format access logs (plain or gzip).
+logtool summary data/access.log
+    logtool top data/access.log --by path -n 3
+    logtool errors data/access.log --min-status 500 -f json
+EOF
+	Generated data (data/) is deliberately not committed: it can always be regenerated from the script.
+Step 1.3 - Create pyproject.toml
+cat <<'EOF' > pyproject.toml
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "logtool"
+version = "0.1.0"
+description = "Streaming access-log analysis CLI"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+[project.optional-dependencies]
+dev = [
+    "ipython==8.27.0",
+    "pytest==8.3.3",
+    "pytest-cov==5.0.0",
+    "ruff==0.6.9",
+    "black==24.8.0",
+    "mypy==1.11.2",
+]
+[project.scripts]
+logtool = "logtool.cli:main"
+[tool.setuptools.packages.find]
+where = ["src"]
+[tool.pytest.ini_options]
+addopts = "-ra"
+testpaths = ["tests"]
+[tool.coverage.run]
+source = ["logtool"]
+branch = true
+[tool.coverage.report]
+show_missing = true
+fail_under = 85
+[tool.black]
+line-length = 88
+target-version = ["py310"]
+[tool.ruff]
+line-length = 88
+target-version = "py310"
+src = ["src", "tests"]
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+[tool.mypy]
+python_version = "3.10"
+strict = true
+files = ["src/logtool"]
+EOF
+Key points:
+• [project.scripts] makes pip generate a logtool executable that calls logtool.cli:main(). The integer main() returns becomes the process exit code.
+• The src/ layout means you cannot accidentally import the package from the working directory. Tests always exercise the installed package.
+Step 1.4 - Create the package skeleton with a stub CLI
+cat <<'EOF' > src/logtool/__init__.py
+"""logtool - streaming access-log analysis toolkit."""
+__version__ = "0.1.0"
+__all__ = ["__version__"]
+EOF
+cat <<'EOF' > src/logtool/__main__.py
+"""Allow `python -m logtool ...`."""
+import sys
+from logtool.cli import main
+sys.exit(main())
+EOF
+cat <<'EOF' > src/logtool/cli.py
+"""Command-line interface for logtool (stub - replaced in Task 6)."""
+from __future__ import annotations
+import argparse
+from collections.abc import Sequence
+from logtool import __version__
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="logtool")
+    parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {__version__}"
+    )
+    parser.parse_args(argv)
+    print("logtool is installed - sub-commands arrive in Task 6")
+    return 0
+EOF
+Step 1.5 - Editable install
+pip install -e ".[dev]"
+which logtool
+logtool --version
+python -m logtool --version
+logtool; echo "exit code: $?"
+Successfully installed logtool-0.1.0
+/home/<you>/logtool-lab/.venv/bin/logtool
+logtool 0.1.0
+logtool 0.1.0
+logtool is installed - sub-commands arrive in Task 6
+exit code: 0
+An editable install (-e) links the venv to src/, so code changes take effect immediately with no reinstall needed.
+Step 1.6 - Write the deterministic log generator
+The generator uses modular arithmetic instead of random. Every line i is fully determined, which makes the expected counts in later tasks exact. Every 1000th line (i % 1000 == 999) is corrupted on purpose.
+cat <<'EOF' > scripts/gen_logs.py
+#!/usr/bin/env python3
+"""Generate deterministic Apache combined-format access logs for the lab."""
+import argparse
+import gzip
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+IPS = ["203.0.113.10", "198.51.100.23", "192.0.2.77", "203.0.113.99"]
+IP_PATTERN = [0, 0, 0, 1, 1, 2, 3]  # index: i % 7
+STATUS_PATTERN = [200] * 14 + [301, 304, 404, 404, 500, 503]  # index: i % 20
+# index: i % 8
+PATH_PATTERN = ["/api/v1/items"] * 4 + ["/index.html"] * 2 + ["/login", "/admin"]
+AGENTS = ["curl/7.81.0", "Mozilla/5.0 (X11; Linux x86_64)", "python-requests/2.31.0"]
+def make_line(i: int, start: datetime) -> str:
+    if i % 1000 == 999:
+        return f"### corrupted entry {i} -- disk hiccup ###"
+    ts = (start + timedelta(seconds=i)).strftime("%d/%b/%Y:%H:%M:%S %z")
+    ip = IPS[IP_PATTERN[i % 7]]
+    status = STATUS_PATTERN[i % 20]
+    path = PATH_PATTERN[i % 8]
+    method = "POST" if path == "/login" else "GET"
+    size = "-" if status == 304 else str(500 + (i % 10) * 100)
+    agent = AGENTS[i % 3]
+    return f'{ip} - - [{ts}] "{method} {path} HTTP/1.1" {status} {size} "-" "{agent}"'
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lines", type=int, default=20000)
+    parser.add_argument("--start", default="2024-10-10T00:00:00")
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+start = datetime.fromisoformat(args.start).replace(tzinfo=timezone.utc)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    opener = gzip.open if args.out.suffix == ".gz" else open
+    with opener(args.out, "wt", encoding="utf-8") as fh:
+        for i in range(args.lines):
+            fh.write(make_line(i, start) + "\n")
+    print(f"wrote {args.lines} lines to {args.out}")
+if __name__ == "__main__":
+    main()
+EOF
+chmod +x scripts/gen_logs.py
+Step 1.7 - Generate today's log and a rotated, compressed log
+python scripts/gen_logs.py --out data/access.log
+python scripts/gen_logs.py --lines 2000 --start 2024-10-09T00:00:00 --out data/access.log.1.gz
+head -n 3 data/access.log
+sed -n '1000p' data/access.log
+zcat data/access.log.1.gz | head -n 1
+wrote 20000 lines to data/access.log
+wrote 2000 lines to data/access.log.1.gz
+203.0.113.10 - - [10/Oct/2024:00:00:00 +0000] "GET /api/v1/items HTTP/1.1" 200 500 "-" "curl/7.81.0"
+203.0.113.10 - - [10/Oct/2024:00:00:01 +0000] "GET /api/v1/items HTTP/1.1" 200 600 "-" "Mozilla/5.0 (X11; Linux x86_64)"
+203.0.113.10 - - [10/Oct/2024:00:00:02 +0000] "GET /api/v1/items HTTP/1.1" 200 700 "-" "python-requests/2.31.0"
+### corrupted entry 999 -- disk hiccup ###
+203.0.113.10 - - [09/Oct/2024:00:00:00 +0000] "GET /api/v1/items HTTP/1.1" 200 500 "-" "curl/7.81.0"
+Step 1.8 - Commit
+git add -A
+git commit -m "Task 1: project scaffold, packaging and sample data generator"
+[main (root-commit) 1a2b3c4] Task 1: project scaffold, packaging and sample data generator
+ 7 files changed, ...
+Verification
+find . -type f -not -path './.venv/*' -not -path './.git/*' \
+  -not -path '*egg-info*' -not -path '*__pycache__*' | LC_ALL=C sort
+wc -l data/access.log
+zcat data/access.log.1.gz | wc -l
+grep -c "corrupted entry" data/access.log
+logtool --version
+./.gitignore
+./README.md
+./data/access.log
+./data/access.log.1.gz
+./pyproject.toml
+./scripts/gen_logs.py
+./src/logtool/__init__.py
+./src/logtool/__main__.py
+./src/logtool/cli.py
+20000 data/access.log
+2000
+20
+logtool 0.1.0
+
+Task 2 - Domain Model with OOP: LogRecord, ParseError and Timestamp Parsing
+You will turn raw text lines into typed, immutable LogRecord objects. Timestamp parsing lives in its own module because you will optimise it in Task 8.
+Step 2.1 - Create timeparse.py (first, simple version)
+cat <<'EOF' > src/logtool/timeparse.py
+"""Timestamp parsing for access-log lines."""
+from __future__ import annotations
+from datetime import datetime
+TS_FORMAT = "%d/%b/%Y:%H:%M:%S %z"
+def parse_timestamp(value: str) -> datetime:
+    """Convert '10/Oct/2024:13:55:36 +0000' into a timezone-aware datetime."""
+    return datetime.strptime(value, TS_FORMAT)
+EOF
+Step 2.2 - Create models.py
+cat <<'EOF' > src/logtool/models.py
+"""Domain model: one parsed access-log line."""
+from __future__ import annotations
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from logtool.timeparse import parse_timestamp
+# Apache/Nginx "combined" format. Referrer and user agent are optional, so the
+# shorter "common" format is accepted as well.
+LOG_PATTERN = re.compile(
+    r"(?P<ip>\S+) \S+ \S+ \[(?P<ts>[^\]]+)\] "
+    r'"(?P<method>[A-Z]+) (?P<path>\S+) (?P<protocol>[^"]+)" '
+    r"(?P<status>\d{3}) (?P<size>\d+|-)"
+    r'(?: "(?P<referrer>[^"]*)" "(?P<agent>[^"]*)")?'
+)
+class ParseError(ValueError):
+    """Raised when a line cannot be turned into a LogRecord."""
+def __init__(self, line: str, reason: str = "unrecognised log format") -> None:
+        self.line = line
+        self.reason = reason
+        super().__init__(f"{reason}: {line[:60]!r}")
+@dataclass(frozen=True, slots=True)
+class LogRecord:
+    """One request. Immutable (frozen) and memory-lean (slots)."""
+ip: str
+    timestamp: datetime
+    method: str
+    path: str
+    status: int
+    size: int
+    agent: str = ""
+@classmethod
+    def from_line(cls, line: str) -> LogRecord:
+        """Alternative constructor: build a record from one raw log line."""
+        text = line.strip()
+        match = LOG_PATTERN.match(text)
+        if match is None:
+            raise ParseError(text)
+        try:
+            timestamp = parse_timestamp(match["ts"])
+        except ValueError as exc:
+            raise ParseError(text, "bad timestamp") from exc
+        size = match["size"]
+        return cls(
+            ip=match["ip"],
+            timestamp=timestamp,
+            method=match["method"],
+            path=match["path"],
+            status=int(match["status"]),
+            size=0 if size == "-" else int(size),
+            agent=match["agent"] or "",
+        )
+@property
+    def is_error(self) -> bool:
+        return self.status >= 400
+@property
+    def status_class(self) -> str:
+        return f"{self.status // 100}xx"
+def __str__(self) -> str:
+        return (
+            f"{self.timestamp:%Y-%m-%d %H:%M:%S} {self.ip} "
+            f"{self.method} {self.path} -> {self.status}"
+        )
+EOF
+Design notes:
+• ParseError subclasses ValueError. Callers can catch the specific error, or fall back to the generic ValueError. It also keeps the offending line and the reason as attributes for later diagnostics.
+• from_line is a class method acting as an alternative constructor. It is the idiomatic way to build an object from a different representation.
+• frozen=True gives immutability and a generated __hash__, so records can go into sets or be used as dict keys. slots=True (Python 3.10+) removes the per-instance __dict__ and saves memory across millions of records.
+• raise ... from exc keeps the original exception as __cause__, so tracebacks show the root cause.
+Step 2.3 - Explore the model
+python - <<'EOF'
+from dataclasses import FrozenInstanceError
+from itertools import islice
+from logtool.models import LogRecord, ParseError
+with open("data/access.log", encoding="utf-8") as fh:
+    lines = list(islice(fh, 1000))
+first = LogRecord.from_line(lines[0])
+print(repr(first))
+print(str(first))
+print("is_error:", first.is_error, "| class:", first.status_class)
+twin = LogRecord.from_line(lines[0])
+print("equal:", first == twin, "| distinct in a set:", len({first, twin}))
+try:
+    first.status = 500
+except FrozenInstanceError as exc:
+    print("frozen:", exc)
+bad = 0
+for line in lines:
+    try:
+        LogRecord.from_line(line)
+    except ParseError as exc:
+        bad += 1
+        print("ParseError:", exc)
+print("malformed in first 1000 lines:", bad)
+nginx_400 = '192.0.2.1 - - [10/Oct/2024:13:55:36 +0000] "-" 400 0 "-" "-"'
+try:
+    LogRecord.from_line(nginx_400)
+except ParseError as exc:
+    print("nginx bad request:", exc.reason)
+EOF
+LogRecord(ip='203.0.113.10', timestamp=datetime.datetime(2024, 10, 10, 0, 0, tzinfo=datetime.timezone.utc), method='GET', path='/api/v1/items', status=200, size=500, agent='curl/7.81.0')
+2024-10-10 00:00:00 203.0.113.10 GET /api/v1/items -> 200
+is_error: False | class: 2xx
+equal: True | distinct in a set: 1
+frozen: cannot assign to field 'status'
+ParseError: unrecognised log format: '### corrupted entry 999 -- disk hiccup ###'
+malformed in first 1000 lines: 1
+nginx bad request: unrecognised log format
+	Troubleshooting insight. Real Nginx logs contain "-" as the request line when a client sends garbage (status 400). Our regex treats such lines as malformed. That is a deliberate design decision: they are counted as malformed later instead of crashing the tool. Always decide explicitly how a parser handles "valid but unusual" input.
+Step 2.4 - Interactive exploration with IPython (optional but recommended)
+IPython runs fine in an SSH terminal. Start it with ipython and try the following (type exit to leave):
+In [1]: from logtool.models import LogRecord, LOG_PATTERN
+In [2]: LogRecord.from_line?
+In [3]: line = open("data/access.log").readline()
+In [4]: LOG_PATTERN.match(line).groupdict()
+In [5]: LogRecord.__slots__
+? shows the signature and docstring. groupdict() shows exactly what each named group captured, which is the fastest way to debug a regex.
+Step 2.5 - Commit
+git add -A
+git commit -m "Task 2: LogRecord dataclass, ParseError and timestamp parsing"
+Verification
+python - <<'EOF'
+from logtool.models import LogRecord, ParseError
+rec = LogRecord.from_line(
+    '10.0.0.3 - - [10/Oct/2024:14:01:12 +0200] "GET /x HTTP/1.1" 304 -'
+)
+print(rec.size, rec.status_class, rec.agent == "", rec.timestamp.utcoffset())
+try:
+    LogRecord.from_line('10.0.0.3 - - [10/Foo/2024:14:01:12 +0000] "GET / HTTP/1.1" 200 1')
+except ParseError as exc:
+    print(exc.reason, "| cause:", type(exc.__cause__).__name__)
+EOF
+0 3xx True 2:00:00
+bad timestamp | cause: ValueError
+
+Task 3 - Context Managers and Decorators (utils.py)
+You will build reusable infrastructure:
+• open_log() is a generator-based context manager that transparently handles .gz files.
+• Timer is a class-based context manager.
+• @timed is a decorator that preserves the decorated function's signature.
+• @deprecated(reason) is a decorator factory.
+Step 3.1 - Create the base module (context managers, complete)
+cat <<'EOF' > src/logtool/utils.py
+"""Reusable context managers and decorators."""
+from __future__ import annotations
+import functools
+import gzip
+import logging
+import time
+import warnings
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from types import TracebackType
+from typing import ParamSpec, TextIO, TypeVar
+log = logging.getLogger(__name__)
+P = ParamSpec("P")
+R = TypeVar("R")
+@contextmanager
+def open_log(path: str | Path) -> Iterator[TextIO]:
+    """Open a plain or gzip-compressed log file for reading as text."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"log file not found: {p}")
+    log.debug("opening %s", p)
+    try:
+        if p.suffix == ".gz":
+            with gzip.open(p, "rt", encoding="utf-8", errors="replace") as gz:
+                yield gz
+        else:
+            with open(p, encoding="utf-8", errors="replace") as fh:
+                yield fh
+    finally:
+        log.debug("closed %s", p)
+class Timer:
+    """Class-based context manager that measures the wall time of a block."""
+def __init__(self, label: str = "block") -> None:
+        self.label = label
+        self.elapsed = 0.0
+        self._start = 0.0
+def __enter__(self) -> Timer:
+        self._start = time.perf_counter()
+        return self
+def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        # Runs even when the block raises. Returning None (falsy) means the
+        # exception is NOT suppressed and keeps propagating.
+        self.elapsed = time.perf_counter() - self._start
+        log.info("%s took %.3fs", self.label, self.elapsed)
+EOF
+Points to notice:
+• In open_log, everything before yield is __enter__ and everything after it (here, the finally) is __exit__.
+• The try/finally guarantees cleanup even when the caller's with body raises, or when an enclosing generator is closed early. You will see the second case in Task 4.
+• errors="replace" stops a single bad byte (common in real logs) from aborting a whole run with UnicodeDecodeError.
+Step 3.2 - Your turn: implement the decorators
+Specification
+Name	Behaviour
+timed(func)	Returns a wrapper with the same signature. It measures time.perf_counter() around the call and always logs log.info("%s took %.4fs", func.__qualname__, elapsed), even if func raises. It returns func's result unchanged and re-raises its exceptions unchanged. It must preserve __name__, __doc__ and __wrapped__ (use functools.wraps).
+deprecated(reason)	A decorator factory. The returned decorator wraps func. On each call it emits warnings.warn(f"{func.__name__}() is deprecated: {reason}", DeprecationWarning, stacklevel=2) and then returns func(*args, **kwargs).
+Copy the template below, replace every TODO and raise NotImplementedError with your code, and run it. It appends to utils.py.
+cat <<'EOF' >> src/logtool/utils.py
+def timed(func: Callable[P, R]) -> Callable[P, R]:
+    """Log how long each call to *func* takes (INFO level)."""
+# TODO 1: decorate `wrapper` with functools.wraps(func)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        # TODO 2: start = time.perf_counter(); call func(*args, **kwargs) inside
+        #         try/finally; in finally compute elapsed and log
+        #         log.info("%s took %.4fs", func.__qualname__, elapsed)
+        raise NotImplementedError
+return wrapper
+def deprecated(reason: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """Decorator factory: emit DeprecationWarning whenever func is called."""
+def decorator(func: Callable[P, R]) -> Callable[P, R]:
+        # TODO 3: define a functools.wraps(func) wrapper that calls
+        #         warnings.warn(f"{func.__name__}() is deprecated: {reason}",
+        #                       DeprecationWarning, stacklevel=2)
+        #         and then returns func(*args, **kwargs)
+        raise NotImplementedError
+return decorator
+EOF
+Reference solution (use it if your version fails the check in Step 3.3)
+First restore the base file by re-running the Step 3.1 heredoc. Then append:
+cat <<'EOF' >> src/logtool/utils.py
+def timed(func: Callable[P, R]) -> Callable[P, R]:
+    """Log how long each call to *func* takes (INFO level)."""
+@functools.wraps(func)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        start = time.perf_counter()
+        try:
+            return func(*args, **kwargs)
+        finally:
+            elapsed = time.perf_counter() - start
+            log.info("%s took %.4fs", func.__qualname__, elapsed)
+return wrapper
+def deprecated(reason: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """Decorator factory: emit DeprecationWarning whenever func is called."""
+def decorator(func: Callable[P, R]) -> Callable[P, R]:
+        @functools.wraps(func)
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            warnings.warn(
+                f"{func.__name__}() is deprecated: {reason}",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            return func(*args, **kwargs)
+return wrapper
+return decorator
+EOF
+	The log messages must match the specification exactly: the tests in Task 7 assert on them.
+Step 3.3 - Exercise the module
+python - <<'EOF'
+import logging
+import time
+import warnings
+from logtool.utils import Timer, deprecated, open_log, timed
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+@timed
+def slow_sum(n: int) -> int:
+    """Add up the numbers below n."""
+    return sum(range(n))
+print(slow_sum.__name__, "|", slow_sum.__doc__)
+print("result:", slow_sum(1_000_000))
+with Timer("sleep block") as t:
+    time.sleep(0.2)
+print("elapsed ~0.2:", 0.19 < t.elapsed < 0.5)
+try:
+    with Timer("failing block") as t2:
+        raise RuntimeError("boom")
+except RuntimeError:
+    print("exception propagated, elapsed recorded:", t2.elapsed >= 0)
+@deprecated("use new_api() instead")
+def old_api() -> str:
+    return "still works"
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    print(old_api())
+print(caught[0].category.__name__, "-", caught[0].message)
+with open_log("data/access.log.1.gz") as fh:
+    print("first gz request:", next(fh).split('"')[1])
+print("closed after with:", fh.closed)
+EOF
+Expected output. Timings vary, and log lines go to stderr, interleaved as shown on an interactive terminal:
+slow_sum | Add up the numbers below n.
+INFO logtool.utils: slow_sum took 0.0150s
+result: 499999500000
+INFO logtool.utils: sleep block took 0.200s
+elapsed ~0.2: True
+INFO logtool.utils: failing block took 0.000s
+exception propagated, elapsed recorded: True
+still works
+DeprecationWarning - old_api() is deprecated: use new_api() instead
+first gz request: GET /api/v1/items HTTP/1.1
+closed after with: True
+Step 3.4 - Why functools.wraps matters (troubleshooting demo)
+python - <<'EOF'
+def naive(func):
+    def wrapper(*args, **kwargs):
+        return func(*args, **kwargs)
+    return wrapper
+@naive
+def build_report():
+    """Build the daily report."""
+print(build_report.__name__, build_report.__doc__)
+EOF
+wrapper None
+Without wraps, the decorated function loses its identity. Logs, help(), pytest output and introspection all show the wrong name. Your @timed avoids this problem.
+Step 3.5 - Commit
+git add -A
+git commit -m "Task 3: open_log/Timer context managers, timed/deprecated decorators"
+Verification
+python - <<'EOF'
+import inspect
+import warnings
+from logtool.utils import deprecated, timed
+@timed
+def add(a: int, b: int = 2) -> int:
+    return a + b
+print(add(1), add.__name__, inspect.signature(add), hasattr(add, "__wrapped__"))
+@deprecated("x")
+def legacy() -> int:
+    return 7
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter("always")
+    print(legacy(), issubclass(w[0].category, DeprecationWarning))
+EOF
+3 add (a: int, b: int = 2) -> int True
+7 True
+
+Task 4 - Lazy Generator Pipelines (reader.py)
+You will build a streaming pipeline: read_lines -> parse_records -> filter_records -> consumer. Each stage is a generator that holds one item at a time.
+Step 4.1 - Create the base module
+cat <<'EOF' > src/logtool/reader.py
+"""Lazy, generator-based reading and filtering of log files."""
+from __future__ import annotations
+import logging
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from logtool.models import LogRecord, ParseError
+from logtool.utils import open_log
+log = logging.getLogger(__name__)
+@dataclass
+class ParseStats:
+    """Mutable counters filled in while records are parsed."""
+lines: int = 0
+    malformed: int = 0
+def read_lines(paths: Iterable[str | Path]) -> Iterator[str]:
+    """Yield non-empty lines from each file in turn (gzip aware)."""
+    for path in paths:
+        with open_log(path) as fh:
+            for raw in fh:
+                line = raw.rstrip("\r\n")
+                if line:
+                    yield line
+def parse_records(
+    lines: Iterable[str], stats: ParseStats | None = None
+) -> Iterator[LogRecord]:
+    """Turn lines into LogRecord objects, skipping (and counting) bad lines."""
+    for line in lines:
+        if stats is not None:
+            stats.lines += 1
+        try:
+            yield LogRecord.from_line(line)
+        except ParseError as exc:
+            if stats is not None:
+                stats.malformed += 1
+            log.debug("skipping line: %s", exc)
+EOF
+parse_records accepts any iterable of strings: a file, a list, or another generator. That makes it trivially testable.
+Step 4.2 - Your turn: implement filter_records
+Specification
+• Signature (keyword-only criteria): filter_records(records, *, status=None, min_status=None, path_prefix=None) -> Iterator[LogRecord].
+• Yield a record only if it matches every criterion that is not None:
+• status: exact match.
+• min_status: record.status >= min_status.
+• path_prefix: record.path.startswith(path_prefix).
+• It must be a generator. Do not build a list. With no criteria it yields everything.
+Expected results on data/access.log:
+Call	Count
+status=404	2000
+min_status=500	1980
+path_prefix="/api"	10000
+status=500, path_prefix="/login"	500
+cat <<'EOF' >> src/logtool/reader.py
+def filter_records(
+    records: Iterable[LogRecord],
+    *,
+    status: int | None = None,
+    min_status: int | None = None,
+    path_prefix: str | None = None,
+) -> Iterator[LogRecord]:
+    """Yield only the records matching every criterion that is not None."""
+    # TODO: iterate over `records` lazily, `continue` past records that fail
+    #       any active criterion, and `yield` the rest. No lists!
+    raise NotImplementedError
+EOF
+Reference solution
+Re-run the Step 4.1 heredoc to restore the base file, then append:
+cat <<'EOF' >> src/logtool/reader.py
+def filter_records(
+    records: Iterable[LogRecord],
+    *,
+    status: int | None = None,
+    min_status: int | None = None,
+    path_prefix: str | None = None,
+) -> Iterator[LogRecord]:
+    """Yield only the records matching every criterion that is not None."""
+    for record in records:
+        if status is not None and record.status != status:
+            continue
+        if min_status is not None and record.status < min_status:
+            continue
+        if path_prefix is not None and not record.path.startswith(path_prefix):
+            continue
+        yield record
+EOF
+Step 4.3 - Observe laziness and early cleanup
+python - <<'EOF'
+import logging
+from itertools import islice
+from logtool.reader import parse_records, read_lines
+logging.basicConfig(level=logging.DEBUG, format="%(levelname)s %(name)s: %(message)s")
+lines = read_lines(["data/access.log"])
+records = parse_records(lines)
+print("pipeline built, nothing read yet:", type(records).__name__)
+first_three = list(islice(records, 3))
+print("got", len(first_three), "records; last:", first_three[-1])
+records.close()
+print("parse_records closed")
+lines.close()
+print("read_lines closed")
+EOF
+pipeline built, nothing read yet: generator
+DEBUG logtool.utils: opening data/access.log
+got 3 records; last: 2024-10-10 00:00:02 203.0.113.10 GET /api/v1/items -> 200
+parse_records closed
+DEBUG logtool.utils: closed data/access.log
+read_lines closed
+What happened:
+• Building the pipeline opened nothing; the file was opened only on the first next().
+• lines.close() raised GeneratorExit inside read_lines at its yield. That unwound the with open_log(...) block, and the finally clause closed the file.
+• This is why resource handling belongs in with blocks inside generators.
+Step 4.4 - Memory: list versus stream
+python - <<'EOF'
+import tracemalloc
+from logtool.reader import parse_records, read_lines
+def peak(fn):
+    tracemalloc.start()
+    result = fn()
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    return result, peak_bytes / 1_048_576
+src = ["data/access.log"]
+n_list, mb_list = peak(lambda: len(list(parse_records(read_lines(src)))))
+n_gen, mb_gen = peak(lambda: sum(1 for _ in parse_records(read_lines(src))))
+print(f"list     : {n_list} records, peak {mb_list:6.2f} MiB")
+print(f"generator: {n_gen} records, peak {mb_gen:6.2f} MiB")
+EOF
+Example output (your numbers will differ, but the list should use at least 50x more memory):
+list     : 19980 records, peak   8.40 MiB
+generator: 19980 records, peak   0.05 MiB
+The list's memory grows linearly with file size. The generator stays constant, whether the file is 2 MB or 20 GB.
+Step 4.5 - Pitfall: a generator can be consumed only once
+python - <<'EOF'
+from logtool.reader import parse_records, read_lines
+records = parse_records(read_lines(["data/access.log"]))
+print("first pass :", sum(1 for _ in records))
+print("second pass:", sum(1 for _ in records))
+EOF
+first pass : 19980
+second pass: 0
+No error is raised, just silently empty results: a classic production bug. Fix it by re-creating the pipeline for each pass, or by computing everything in a single pass. LogAnalyzer in Task 5 does the single-pass approach.
+Step 4.6 - itertools.groupby over a time-ordered stream
+python - <<'EOF'
+from itertools import groupby
+from logtool.reader import parse_records, read_lines
+records = parse_records(read_lines(["data/access.log"]))
+for hour, group in groupby(records, key=lambda r: r.timestamp.hour):
+    print(f"{hour:02d}:00 {sum(1 for _ in group)}")
+EOF
+00:00 3597
+01:00 3596
+02:00 3597
+03:00 3596
+04:00 3596
+05:00 1998
+groupby groups only consecutive equal keys. It works here because log lines are already in time order. On unsorted data, sort first, or use a Counter.
+Step 4.7 - Commit
+git add -A
+git commit -m "Task 4: generator pipeline read_lines/parse_records/filter_records"
+Verification
+python - <<'EOF'
+from logtool.reader import ParseStats, filter_records, parse_records, read_lines
+def recs():
+    return parse_records(read_lines(["data/access.log"]))
+print(sum(1 for _ in filter_records(recs(), status=404)))
+print(sum(1 for _ in filter_records(recs(), min_status=500)))
+print(sum(1 for _ in filter_records(recs(), path_prefix="/api")))
+print(sum(1 for _ in filter_records(recs(), status=500, path_prefix="/login")))
+print(sum(r.size for r in recs()))
+stats = ParseStats()
+both = parse_records(read_lines(["data/access.log", "data/access.log.1.gz"]), stats)
+print(sum(1 for _ in both), stats)
+EOF
+2000
+1980
+10000
+500
+17972000
+21978 ParseStats(lines=22000, malformed=22)
+
+Task 5 - Aggregation and Reporting with OOP (analyzer.py, reporters.py)
+You will build a single-pass aggregator class and a polymorphic family of reporters behind an abstract base class.
+Step 5.1 - Create analyzer.py
+cat <<'EOF' > src/logtool/analyzer.py
+"""Aggregate statistics over a stream of LogRecord objects."""
+from __future__ import annotations
+from collections import Counter
+from collections.abc import Iterable
+from datetime import datetime
+from logtool.models import LogRecord
+from logtool.utils import deprecated
+class LogAnalyzer:
+    """Single-pass aggregator: memory depends on distinct keys, not on lines."""
+def __init__(self, records: Iterable[LogRecord] = ()) -> None:
+        self.total = 0
+        self.total_bytes = 0
+        self.status_counts: Counter[int] = Counter()
+        self.ip_counts: Counter[str] = Counter()
+        self.path_counts: Counter[str] = Counter()
+        self.first_seen: datetime | None = None
+        self.last_seen: datetime | None = None
+        self.feed(records)
+def add(self, record: LogRecord) -> None:
+        self.total += 1
+        self.total_bytes += record.size
+        self.status_counts[record.status] += 1
+        self.ip_counts[record.ip] += 1
+        self.path_counts[record.path] += 1
+        if self.first_seen is None or record.timestamp < self.first_seen:
+            self.first_seen = record.timestamp
+        if self.last_seen is None or record.timestamp > self.last_seen:
+            self.last_seen = record.timestamp
+def feed(self, records: Iterable[LogRecord]) -> LogAnalyzer:
+        """Consume an iterable; returns self so calls can be chained."""
+        for record in records:
+            self.add(record)
+        return self
+@property
+    def error_count(self) -> int:
+        return sum(n for status, n in self.status_counts.items() if status >= 400)
+@property
+    def error_rate(self) -> float:
+        return self.error_count / self.total if self.total else 0.0
+def status_classes(self) -> dict[str, int]:
+        classes: Counter[str] = Counter()
+        for status, n in self.status_counts.items():
+            classes[f"{status // 100}xx"] += n
+        return dict(sorted(classes.items()))
+def top(self, field: str, n: int = 5) -> list[tuple[str, int]]:
+        counters: dict[str, Counter[str] | Counter[int]] = {
+            "ip": self.ip_counts,
+            "path": self.path_counts,
+            "status": self.status_counts,
+        }
+        if field not in counters:
+            raise ValueError(f"unknown field {field!r}; use one of {sorted(counters)}")
+        return [(str(key), count) for key, count in counters[field].most_common(n)]
+def summary(self) -> dict[str, object]:
+        return {
+            "records": self.total,
+            "total_bytes": self.total_bytes,
+            "unique_ips": len(self.ip_counts),
+            "first_seen": self.first_seen.isoformat() if self.first_seen else None,
+            "last_seen": self.last_seen.isoformat() if self.last_seen else None,
+            "error_rate": round(self.error_rate, 4),
+            "status_classes": self.status_classes(),
+        }
+def __len__(self) -> int:
+        return self.total
+def __repr__(self) -> str:
+        return (
+            f"{type(self).__name__}(records={self.total}, "
+            f"errors={self.error_count}, unique_ips={len(self.ip_counts)})"
+        )
+@deprecated("use LogAnalyzer(records).error_count instead")
+def count_errors(records: Iterable[LogRecord]) -> int:
+    """Old helper kept for backwards compatibility."""
+    return sum(1 for record in records if record.is_error)
+EOF
+Step 5.2 - Create reporters.py
+cat <<'EOF' > src/logtool/reporters.py
+"""Output formatters - polymorphism through an abstract base class."""
+from __future__ import annotations
+import json
+from abc import ABC, abstractmethod
+from collections.abc import Mapping
+class Reporter(ABC):
+    """Turn a mapping of results into a printable string."""
+name: str = "base"
+@abstractmethod
+    def render(self, data: Mapping[str, object]) -> str:
+        """Return the formatted report."""
+class TextReporter(Reporter):
+    name = "text"
+def render(self, data: Mapping[str, object]) -> str:
+        lines: list[str] = []
+        for key, value in data.items():
+            if isinstance(value, Mapping):
+                lines.append(f"{key}:")
+                lines.extend(f"  {k!s:<16} {v}" for k, v in value.items())
+            elif isinstance(value, list):
+                lines.append(f"{key}:")
+                lines.extend(f"  {item!s:<16} {count}" for item, count in value)
+            elif isinstance(value, float):
+                lines.append(f"{key:<18} {value:.2%}")
+            else:
+                lines.append(f"{key:<18} {value}")
+        return "\n".join(lines)
+class JsonReporter(Reporter):
+    name = "json"
+def render(self, data: Mapping[str, object]) -> str:
+        return json.dumps(data, indent=2)
+REPORTERS: dict[str, type[Reporter]] = {
+    cls.name: cls for cls in (TextReporter, JsonReporter)
+}
+def get_reporter(name: str) -> Reporter:
+    """Factory: look up a reporter class by name and instantiate it."""
+    try:
+        return REPORTERS[name]()
+    except KeyError:
+        raise ValueError(
+            f"unknown format {name!r}; use one of {sorted(REPORTERS)}"
+        ) from None
+EOF
+OOP concepts in play:
+• Composition. LogAnalyzer has Counters; it does not inherit from them.
+• Abstraction. Reporter cannot be instantiated and forces subclasses to implement render.
+• Polymorphism. The CLI calls reporter.render(data) without knowing the concrete class.
+• Registry/factory. REPORTERS maps names to classes, so adding a new format means adding one class.
+• Dunder methods. __len__ and __repr__ make the analyzer behave like a native Python object.
+Step 5.3 - Exercise the classes
+python - <<'EOF'
+from logtool.analyzer import LogAnalyzer
+from logtool.reader import ParseStats, parse_records, read_lines
+from logtool.reporters import REPORTERS, Reporter, get_reporter
+stats = ParseStats()
+analyzer = LogAnalyzer(parse_records(read_lines(["data/access.log"]), stats))
+print(repr(analyzer))
+print("malformed:", stats.malformed, "of", stats.lines, "lines")
+print("top paths:", analyzer.top("path", 4))
+for name in REPORTERS:
+    print(f"--- {name} ---")
+    print(get_reporter(name).render({"status_classes": analyzer.status_classes()}))
+try:
+    Reporter()
+except TypeError as exc:
+    print("TypeError:", exc)
+EOF
+LogAnalyzer(records=19980, errors=3980, unique_ips=4)
+malformed: 20 of 20000 lines
+top paths: [('/api/v1/items', 10000), ('/index.html', 5000), ('/login', 2500), ('/admin', 2480)]
+--- text ---
+status_classes:
+  2xx              14000
+  3xx              2000
+  4xx              2000
+  5xx              1980
+--- json ---
+{
+  "status_classes": {
+    "2xx": 14000,
+    "3xx": 2000,
+    "4xx": 2000,
+    "5xx": 1980
+  }
+}
+TypeError: Can't instantiate abstract class Reporter with abstract method render
+Step 5.4 - See the deprecation warning in action
+python - <<'EOF'
+from logtool.analyzer import count_errors
+from logtool.reader import parse_records, read_lines
+print(count_errors(parse_records(read_lines(["data/access.log"]))))
+EOF
+<stdin>:3: DeprecationWarning: count_errors() is deprecated: use LogAnalyzer(records).error_count instead
+3980
+stacklevel=2 makes the warning point at the caller's line (<stdin>:3) instead of at the decorator internals.
+Step 5.5 - Commit
+git add -A
+git commit -m "Task 5: LogAnalyzer aggregation and Reporter class hierarchy"
+Verification
+python - <<'EOF'
+from logtool.analyzer import LogAnalyzer
+from logtool.reader import parse_records, read_lines
+a = LogAnalyzer(parse_records(read_lines(["data/access.log"])))
+print(len(a), a.error_count, f"{a.error_rate:.2%}", a.top("ip", 2))
+print(a.summary()["first_seen"], a.summary()["last_seen"])
+try:
+    a.top("user")
+except ValueError as exc:
+    print("ValueError:", exc)
+EOF
+19980 3980 19.92% [('203.0.113.10', 8563), ('198.51.100.23', 5708)]
+2024-10-10T00:00:00+00:00 2024-10-10T05:33:18+00:00
+ValueError: unknown field 'user'; use one of ['ip', 'path', 'status']
+
+Task 6 - A Production-Grade CLI with argparse
+You will build sub-commands, a parent parser for shared options, custom argument types, verbosity-controlled logging, and documented exit codes:
+Exit code	Meaning
+0	Success
+1	Input/IO error (e.g. missing file)
+2	Usage error (raised by argparse)
+3	--fail-on-error-rate threshold exceeded (for cron/CI alerting)
+Step 6.1 - Replace the stub cli.py
+cat <<'EOF' > src/logtool/cli.py
+"""Command-line interface: `logtool [-v] COMMAND FILE [FILE ...]`."""
+from __future__ import annotations
+import argparse
+import logging
+import sys
+from collections.abc import Callable, Sequence
+from logtool import __version__
+from logtool.analyzer import LogAnalyzer
+from logtool.reader import ParseStats, filter_records, parse_records, read_lines
+from logtool.reporters import REPORTERS, get_reporter
+from logtool.utils import timed
+Handler = Callable[[argparse.Namespace], int]
+EXIT_OK = 0
+EXIT_IO_ERROR = 1
+EXIT_THRESHOLD = 3
+@timed
+def analyze(
+    paths: Sequence[str], min_status: int | None = None
+) -> tuple[LogAnalyzer, ParseStats]:
+    """Run the full streaming pipeline over *paths*."""
+    stats = ParseStats()
+    records = parse_records(read_lines(paths), stats)
+    if min_status is not None:
+        records = filter_records(records, min_status=min_status)
+    return LogAnalyzer(records), stats
+def emit(args: argparse.Namespace, data: dict[str, object]) -> None:
+    print(get_reporter(args.format).render(data))
+def cmd_summary(args: argparse.Namespace) -> int:
+    analyzer, stats = analyze(args.files)
+    data: dict[str, object] = {
+        "files": len(args.files),
+        "malformed": stats.malformed,
+        **analyzer.summary(),
+    }
+    emit(args, data)
+    threshold = args.fail_on_error_rate
+    if threshold is not None and analyzer.error_rate > threshold:
+        print(
+            f"logtool: error rate {analyzer.error_rate:.2%} exceeds "
+            f"threshold {threshold:.2%}",
+            file=sys.stderr,
+        )
+        return EXIT_THRESHOLD
+    return EXIT_OK
+def cmd_top(args: argparse.Namespace) -> int:
+    analyzer, _ = analyze(args.files)
+    emit(args, {f"top_{args.by}": analyzer.top(args.by, args.n)})
+    return EXIT_OK
+def cmd_errors(args: argparse.Namespace) -> int:
+    analyzer, _ = analyze(args.files, min_status=args.min_status)
+    data: dict[str, object] = {
+        "min_status": args.min_status,
+        "error_records": len(analyzer),
+        "by_status": {str(s): n for s, n in sorted(analyzer.status_counts.items())},
+        "top_error_paths": analyzer.top("path", args.n),
+    }
+    emit(args, data)
+    return EXIT_OK
+def positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {value}")
+    return number
+def ratio(value: str) -> float:
+    number = float(value)
+    if not 0.0 <= number <= 1.0:
+        raise argparse.ArgumentTypeError(f"must be between 0 and 1, got {value}")
+    return number
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="logtool", description="Analyse web server access logs (plain or .gz)."
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {__version__}"
+    )
+    parser.add_argument(
+        "-v", "--verbose", action="count", default=0, help="-v INFO, -vv DEBUG"
+    )
+common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("files", nargs="+", metavar="FILE", help="log file(s)")
+    common.add_argument("-f", "--format", choices=sorted(REPORTERS), default="text")
+sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+p_sum = sub.add_parser("summary", parents=[common], help="overall statistics")
+    p_sum.add_argument(
+        "--fail-on-error-rate",
+        type=ratio,
+        metavar="RATIO",
+        help="exit with code 3 if the error rate is above RATIO (0-1)",
+    )
+    p_sum.set_defaults(func=cmd_summary)
+p_top = sub.add_parser("top", parents=[common], help="most frequent values")
+    p_top.add_argument("--by", choices=["ip", "path", "status"], default="ip")
+    p_top.add_argument("-n", type=positive_int, default=5)
+    p_top.set_defaults(func=cmd_top)
+p_err = sub.add_parser("errors", parents=[common], help="4xx/5xx breakdown")
+    p_err.add_argument("--min-status", type=int, default=400)
+    p_err.add_argument("-n", type=positive_int, default=5)
+    p_err.set_defaults(func=cmd_errors)
+    return parser
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    level = {0: logging.WARNING, 1: logging.INFO}.get(args.verbose, logging.DEBUG)
+    logging.basicConfig(
+        level=level, format="%(levelname)s %(name)s: %(message)s", stream=sys.stderr
+    )
+    try:
+        return args.func(args)
+    except FileNotFoundError as exc:
+        print(f"logtool: error: {exc}", file=sys.stderr)
+        return EXIT_IO_ERROR
+    except KeyboardInterrupt:
+        print("logtool: interrupted", file=sys.stderr)
+        return 130
+EOF
+Design notes:
+• main(argv=None) takes an optional argument list. Tests can then call main([...]) in-process, while the console script passes nothing, so sys.argv is used.
+• set_defaults(func=...) dispatches each sub-command to its handler without an if/elif chain.
+• Reports go to stdout, while diagnostics and log messages go to stderr. That keeps logtool ... -f json | jq working even with -v.
+Step 6.2 - Run the commands
+logtool --help | head -n 1
+logtool summary data/access.log
+usage: logtool [-h] [--version] [-v] COMMAND ...
+files              1
+malformed          20
+records            19980
+total_bytes        17972000
+unique_ips         4
+first_seen         2024-10-10T00:00:00+00:00
+last_seen          2024-10-10T05:33:18+00:00
+error_rate         19.92%
+status_classes:
+  2xx              14000
+  3xx              2000
+  4xx              2000
+  5xx              1980
+logtool summary data/access.log -f json
+{
+  "files": 1,
+  "malformed": 20,
+  "records": 19980,
+  "total_bytes": 17972000,
+  "unique_ips": 4,
+  "first_seen": "2024-10-10T00:00:00+00:00",
+  "last_seen": "2024-10-10T05:33:18+00:00",
+  "error_rate": 0.1992,
+  "status_classes": {
+    "2xx": 14000,
+    "3xx": 2000,
+    "4xx": 2000,
+    "5xx": 1980
+  }
+}
+logtool top data/access.log --by ip -n 4
+logtool top data/access.log --by path -n 3
+top_ip:
+  203.0.113.10     8563
+  198.51.100.23    5708
+  203.0.113.99     2855
+  192.0.2.77       2854
+top_path:
+  /api/v1/items    10000
+  /index.html      5000
+  /login           2500
+logtool errors data/access.log -n 3
+logtool errors data/access.log --min-status 500 -n 3
+min_status         400
+error_records      3980
+by_status:
+  404              2000
+  500              1000
+  503              980
+top_error_paths:
+  /api/v1/items    2000
+  /index.html      1000
+  /login           500
+min_status         500
+error_records      1980
+by_status:
+  500              1000
+  503              980
+top_error_paths:
+  /api/v1/items    1000
+  /login           500
+  /admin           480
+Step 6.3 - Multiple files, JSON piping and verbosity
+logtool summary data/access.log data/access.log.1.gz -f json | jq '{files, records, malformed, first_seen}'
+logtool -v summary data/access.log > /dev/null
+logtool -vv top data/access.log 2>&1 >/dev/null | grep -c "skipping line"
+{
+  "files": 2,
+  "records": 21978,
+  "malformed": 22,
+  "first_seen": "2024-10-09T00:00:00+00:00"
+}
+INFO logtool.utils: analyze took 0.4123s
+20
+Step 6.4 - Exit codes and error handling
+logtool summary data/nope.log; echo "exit=$?"
+logtool top data/access.log --by user; echo "exit=$?"
+logtool top data/access.log -n 0; echo "exit=$?"
+logtool summary data/access.log --fail-on-error-rate 0.15 > /dev/null; echo "exit=$?"
+logtool summary data/access.log --fail-on-error-rate 0.25 > /dev/null; echo "exit=$?"
+Expected key lines (argparse also prints a usage: line before each argparse error):
+logtool: error: log file not found: data/nope.log
+exit=1
+logtool top: error: argument --by: invalid choice: 'user' (choose from 'ip', 'path', 'status')
+exit=2
+logtool top: error: argument -n: must be >= 1, got 0
+exit=2
+logtool: error rate 19.92% exceeds threshold 15.00%
+exit=3
+exit=0
+A cron job or CI step can now alert on exit code 3 without parsing any output:
+logtool summary data/access.log --fail-on-error-rate 0.15 > /dev/null 2>&1 || echo "ALERT: error budget exceeded (code $?)"
+ALERT: error budget exceeded (code 3)
+Step 6.5 - Commit
+git add -A
+git commit -m "Task 6: argparse CLI with sub-commands, formats and exit codes"
+Verification
+logtool summary data/access.log -f json | jq -r '.records, .total_bytes, .status_classes["5xx"]'
+logtool top data/access.log --by status -n 2 -f json | jq -c '.top_status'
+python -m logtool errors data/access.log --min-status 500 -f json | jq -r '.top_error_paths[2][0]'
+19980
+17972000
+1980
+[["200",14000],["404",2000]]
+/admin
+
+Task 7 - Automated Testing with pytest and Coverage
+You will write a test suite that covers every module, then enforce a minimum coverage of 85%.
+Step 7.1 - Shared fixtures (conftest.py)
+The sample data is small and hand-checkable. It contains 5 valid records, 1 garbage line and 1 blank line. Statuses are 200, 401, 500, 304 and 404, and the total size is 3030 bytes.
+cat <<'EOF' > tests/conftest.py
+"""Shared pytest fixtures."""
+import gzip
+from pathlib import Path
+import pytest
+SAMPLE_LINES = [
+    '10.0.0.1 - - [10/Oct/2024:13:55:36 +0000] "GET /index.html HTTP/1.1" '
+    '200 2326 "-" "curl/7.81.0"',
+    '10.0.0.2 - - [10/Oct/2024:13:55:37 +0000] "POST /login HTTP/1.1" '
+    '401 512 "-" "curl/7.81.0"',
+    "this is not a log line",
+    '10.0.0.1 - - [10/Oct/2024:13:56:00 +0000] "GET /api/v1/items HTTP/1.1" '
+    '500 128 "-" "python-requests/2.31.0"',
+    '10.0.0.3 - - [10/Oct/2024:14:01:12 +0000] "GET /index.html HTTP/1.1" '
+    '304 - "-" "Mozilla/5.0"',
+    "",
+    '10.0.0.1 - - [10/Oct/2024:14:05:00 +0000] "GET /api/v1/items HTTP/1.1" '
+    '404 64 "-" "curl/7.81.0"',
+]
+@pytest.fixture
+def sample_lines() -> list[str]:
+    return list(SAMPLE_LINES)
+@pytest.fixture
+def log_file(tmp_path: Path) -> Path:
+    path = tmp_path / "access.log"
+    path.write_text("\n".join(SAMPLE_LINES) + "\n", encoding="utf-8")
+    return path
+@pytest.fixture
+def gz_log_file(tmp_path: Path) -> Path:
+    path = tmp_path / "access.log.1.gz"
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        fh.write("\n".join(SAMPLE_LINES) + "\n")
+    return path
+EOF
+Step 7.2 - Model and utility tests
+cat <<'EOF' > tests/test_models.py
+from dataclasses import FrozenInstanceError
+from datetime import datetime, timezone
+import pytest
+from logtool.models import LogRecord, ParseError
+from logtool.timeparse import parse_timestamp
+VALID = (
+    '10.0.0.1 - - [10/Oct/2024:13:55:36 +0000] "GET /index.html HTTP/1.1" '
+    '200 2326 "-" "curl/7.81.0"'
+)
+def test_from_line_parses_all_fields() -> None:
+    record = LogRecord.from_line(VALID)
+    assert record.ip == "10.0.0.1"
+    assert record.timestamp == datetime(2024, 10, 10, 13, 55, 36, tzinfo=timezone.utc)
+    assert record.method == "GET"
+    assert record.path == "/index.html"
+    assert record.status == 200
+    assert record.size == 2326
+    assert record.agent == "curl/7.81.0"
+def test_dash_size_becomes_zero() -> None:
+    assert LogRecord.from_line(VALID.replace("200 2326", "304 -")).size == 0
+def test_common_log_format_without_agent() -> None:
+    line = '10.0.0.9 - - [10/Oct/2024:13:55:36 +0000] "GET / HTTP/1.0" 200 10'
+    record = LogRecord.from_line(line)
+    assert record.agent == ""
+    assert record.path == "/"
+@pytest.mark.parametrize(
+    "line",
+    [
+        "",
+        "### corrupted entry 999 -- disk hiccup ###",
+        '10.0.0.1 - - [10/Oct/2024:13:55:36 +0000] "get / HTTP/1.1" 200 1',
+        '10.0.0.1 - - [10/Oct/2024:13:55:36 +0000] "GET / HTTP/1.1" 2000 1',
+    ],
+)
+def test_invalid_lines_raise_parse_error(line: str) -> None:
+    with pytest.raises(ParseError):
+        LogRecord.from_line(line)
+def test_bad_timestamp_reason() -> None:
+    line = VALID.replace("10/Oct/2024", "10/Foo/2024")
+    with pytest.raises(ParseError, match="bad timestamp") as excinfo:
+        LogRecord.from_line(line)
+    assert excinfo.value.line == line
+@pytest.mark.parametrize(
+    ("status", "expected_class", "expected_error"),
+    [(200, "2xx", False), (304, "3xx", False), (404, "4xx", True), (503, "5xx", True)],
+)
+def test_status_helpers(status: int, expected_class: str, expected_error: bool) -> None:
+    record = LogRecord.from_line(VALID.replace(" 200 ", f" {status} "))
+    assert record.status_class == expected_class
+    assert record.is_error is expected_error
+def test_str_and_frozen() -> None:
+    record = LogRecord.from_line(VALID)
+    assert str(record) == "2024-10-10 13:55:36 10.0.0.1 GET /index.html -> 200"
+    with pytest.raises(FrozenInstanceError):
+        record.status = 500
+def test_parse_timestamp_handles_offsets() -> None:
+    ts = parse_timestamp("10/Oct/2024:15:55:36 +0200")
+    assert ts == datetime(2024, 10, 10, 13, 55, 36, tzinfo=timezone.utc)
+EOF
+cat <<'EOF' > tests/test_utils.py
+import gzip
+import logging
+import time
+from pathlib import Path
+import pytest
+from logtool.utils import Timer, deprecated, open_log, timed
+def test_open_log_plain_and_gzip(tmp_path: Path) -> None:
+    plain = tmp_path / "a.log"
+    plain.write_text("hello\n", encoding="utf-8")
+    packed = tmp_path / "b.log.gz"
+    with gzip.open(packed, "wt", encoding="utf-8") as fh:
+        fh.write("packed\n")
+    with open_log(plain) as fh:
+        assert fh.read() == "hello\n"
+    with open_log(packed) as fh:
+        assert fh.read() == "packed\n"
+    assert fh.closed
+def test_open_log_missing_file(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="log file not found"), open_log(
+        tmp_path / "nope.log"
+    ):
+        pass
+def test_timer_measures_and_logs(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="logtool.utils")
+    with Timer("nap") as timer:
+        time.sleep(0.05)
+    assert timer.elapsed >= 0.05
+    assert "nap took" in caplog.text
+def test_timer_records_time_even_on_exception() -> None:
+    timer = Timer("boom")
+    with pytest.raises(RuntimeError), timer:
+        time.sleep(0.01)
+        raise RuntimeError("fail")
+    assert timer.elapsed >= 0.01
+def test_timed_preserves_metadata_and_result(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="logtool.utils")
+@timed
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+assert add(2, 3) == 5
+    assert add.__name__ == "add"
+    assert add.__doc__ == "Add two numbers."
+    assert "add took" in caplog.text
+def test_timed_propagates_exceptions() -> None:
+    @timed
+    def explode() -> None:
+        raise KeyError("x")
+with pytest.raises(KeyError):
+        explode()
+def test_deprecated_warns_and_still_returns() -> None:
+    @deprecated("use shiny() instead")
+    def rusty() -> str:
+        return "ok"
+with pytest.warns(DeprecationWarning, match=r"rusty\(\) is deprecated: use shiny"):
+        assert rusty() == "ok"
+EOF
+Step 7.3 - Reader tests (with a TODO for you)
+cat <<'EOF' > tests/test_reader.py
+import types
+from itertools import islice
+from pathlib import Path
+from logtool.reader import ParseStats, filter_records, parse_records, read_lines
+def test_read_lines_skips_blank_lines(log_file: Path) -> None:
+    lines = list(read_lines([log_file]))
+    assert len(lines) == 6
+    assert all(lines)
+def test_read_lines_chains_plain_and_gzip(log_file: Path, gz_log_file: Path) -> None:
+    assert len(list(read_lines([log_file, gz_log_file]))) == 12
+def test_pipeline_is_lazy(log_file: Path) -> None:
+    records = parse_records(read_lines([log_file]))
+    assert isinstance(records, types.GeneratorType)
+    assert next(records).ip == "10.0.0.1"
+def test_parse_records_counts_malformed(log_file: Path) -> None:
+    stats = ParseStats()
+    records = list(parse_records(read_lines([log_file]), stats))
+    assert len(records) == 5
+    assert stats == ParseStats(lines=6, malformed=1)
+def test_generator_is_exhausted_after_one_pass(sample_lines: list[str]) -> None:
+    records = parse_records(sample_lines)
+    assert sum(1 for _ in records) == 5
+    assert sum(1 for _ in records) == 0
+def test_islice_takes_only_what_it_needs(sample_lines: list[str]) -> None:
+    taken = list(islice(parse_records(sample_lines), 2))
+    assert [r.status for r in taken] == [200, 401]
+EOF
+Your turn. Append three tests for filter_records that use the sample_lines fixture:
+1. test_filter_by_exact_status: status=500 yields records whose paths are ["/api/v1/items"].
+2. test_filter_by_min_status_and_prefix: min_status=400, path_prefix="/api" yields statuses [500, 404], in that order.
+3. test_filter_without_criteria_passes_everything: no criteria yields 5 records.
+cat <<'EOF' >> tests/test_reader.py
+def test_filter_by_exact_status(sample_lines: list[str]) -> None:
+    # TODO: filter parse_records(sample_lines) with status=500 and assert paths
+    raise NotImplementedError("TODO")
+def test_filter_by_min_status_and_prefix(sample_lines: list[str]) -> None:
+    # TODO: min_status=400 and path_prefix="/api" -> statuses [500, 404]
+    raise NotImplementedError("TODO")
+def test_filter_without_criteria_passes_everything(sample_lines: list[str]) -> None:
+    # TODO: no criteria -> 5 records
+    raise NotImplementedError("TODO")
+EOF
+Reference solution
+Re-run the first tests/test_reader.py heredoc in this step, then append:
+cat <<'EOF' >> tests/test_reader.py
+def test_filter_by_exact_status(sample_lines: list[str]) -> None:
+    records = filter_records(parse_records(sample_lines), status=500)
+    assert [r.path for r in records] == ["/api/v1/items"]
+def test_filter_by_min_status_and_prefix(sample_lines: list[str]) -> None:
+    records = filter_records(
+        parse_records(sample_lines), min_status=400, path_prefix="/api"
+    )
+    assert [r.status for r in records] == [500, 404]
+def test_filter_without_criteria_passes_everything(sample_lines: list[str]) -> None:
+    assert len(list(filter_records(parse_records(sample_lines)))) == 5
+EOF
+Step 7.4 - Analyzer, reporter and CLI tests
+cat <<'EOF' > tests/test_analyzer.py
+import pytest
+from logtool.analyzer import LogAnalyzer, count_errors
+from logtool.reader import parse_records
+@pytest.fixture
+def analyzer(sample_lines: list[str]) -> LogAnalyzer:
+    return LogAnalyzer(parse_records(sample_lines))
+def test_totals(analyzer: LogAnalyzer) -> None:
+    assert len(analyzer) == 5
+    assert analyzer.total_bytes == 3030
+    assert analyzer.error_count == 3
+    assert analyzer.error_rate == pytest.approx(0.6)
+def test_status_classes_sorted(analyzer: LogAnalyzer) -> None:
+    assert analyzer.status_classes() == {"2xx": 1, "3xx": 1, "4xx": 2, "5xx": 1}
+    assert list(analyzer.status_classes()) == ["2xx", "3xx", "4xx", "5xx"]
+@pytest.mark.parametrize(
+    ("field", "expected"),
+    [
+        ("ip", [("10.0.0.1", 3), ("10.0.0.2", 1)]),
+        ("path", [("/index.html", 2), ("/api/v1/items", 2)]),
+        ("status", [("200", 1), ("401", 1)]),
+    ],
+)
+def test_top(analyzer: LogAnalyzer, field: str, expected: list[tuple[str, int]]) -> None:
+    assert analyzer.top(field, 2) == expected
+def test_unknown_field_raises(analyzer: LogAnalyzer) -> None:
+    with pytest.raises(ValueError, match="unknown field"):
+        analyzer.top("user")
+def test_summary_and_repr(analyzer: LogAnalyzer) -> None:
+    summary = analyzer.summary()
+    assert summary["records"] == 5
+    assert summary["unique_ips"] == 3
+    assert summary["first_seen"] == "2024-10-10T13:55:36+00:00"
+    assert summary["last_seen"] == "2024-10-10T14:05:00+00:00"
+    assert repr(analyzer) == "LogAnalyzer(records=5, errors=3, unique_ips=3)"
+def test_empty_analyzer() -> None:
+    empty = LogAnalyzer()
+    assert empty.error_rate == 0.0
+    assert empty.summary()["first_seen"] is None
+def test_feed_is_incremental_and_chainable(sample_lines: list[str]) -> None:
+    analyzer = LogAnalyzer()
+    analyzer.feed(parse_records(sample_lines[:2])).feed(parse_records(sample_lines[2:]))
+    assert len(analyzer) == 5
+def test_count_errors_is_deprecated(sample_lines: list[str]) -> None:
+    with pytest.warns(DeprecationWarning, match="LogAnalyzer"):
+        assert count_errors(parse_records(sample_lines)) == 3
+EOF
+cat <<'EOF' > tests/test_reporters.py
+import json
+import pytest
+from logtool.reporters import JsonReporter, Reporter, TextReporter, get_reporter
+DATA = {
+    "records": 5,
+    "error_rate": 0.6,
+    "status_classes": {"2xx": 1, "5xx": 4},
+    "top_ip": [("10.0.0.1", 3)],
+}
+def test_text_reporter_layout() -> None:
+    assert TextReporter().render(DATA).splitlines() == [
+        "records".ljust(18) + " 5",
+        "error_rate".ljust(18) + " 60.00%",
+        "status_classes:",
+        "  " + "2xx".ljust(16) + " 1",
+        "  " + "5xx".ljust(16) + " 4",
+        "top_ip:",
+        "  " + "10.0.0.1".ljust(16) + " 3",
+    ]
+def test_json_reporter_round_trips() -> None:
+    parsed = json.loads(JsonReporter().render(DATA))
+    assert parsed["status_classes"]["5xx"] == 4
+    assert parsed["top_ip"] == [["10.0.0.1", 3]]
+@pytest.mark.parametrize("name", ["text", "json"])
+def test_get_reporter_returns_subclass(name: str) -> None:
+    reporter = get_reporter(name)
+    assert isinstance(reporter, Reporter)
+    assert reporter.name == name
+def test_get_reporter_unknown() -> None:
+    with pytest.raises(ValueError, match="unknown format"):
+        get_reporter("xml")
+def test_reporter_is_abstract() -> None:
+    with pytest.raises(TypeError):
+        Reporter()
+EOF
+cat <<'EOF' > tests/test_cli.py
+import json
+import subprocess
+import sys
+from pathlib import Path
+import pytest
+from logtool import __version__
+from logtool.cli import main
+def run_json(capsys: pytest.CaptureFixture[str], argv: list[str]) -> tuple[int, dict]:
+    code = main([*argv, "--format", "json"])
+    return code, json.loads(capsys.readouterr().out)
+def test_summary_json(log_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, data = run_json(capsys, ["summary", str(log_file)])
+    assert code == 0
+    assert data["records"] == 5
+    assert data["malformed"] == 1
+    assert data["status_classes"]["4xx"] == 2
+def test_summary_text_output(log_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["summary", str(log_file)]) == 0
+    out = capsys.readouterr().out
+    assert "records".ljust(18) + " 5" in out
+    assert "error_rate".ljust(18) + " 60.00%" in out
+def test_top_by_path(log_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, data = run_json(capsys, ["top", str(log_file), "--by", "path", "-n", "1"])
+    assert code == 0
+    assert data == {"top_path": [["/index.html", 2]]}
+def test_errors_with_min_status(log_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, data = run_json(capsys, ["errors", str(log_file), "--min-status", "500"])
+    assert code == 0
+    assert data["error_records"] == 1
+    assert data["by_status"] == {"500": 1}
+def test_threshold_exit_code(log_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["summary", str(log_file), "--fail-on-error-rate", "0.5"]) == 3
+    assert "exceeds threshold 50.00%" in capsys.readouterr().err
+def test_threshold_not_exceeded(log_file: Path) -> None:
+    assert main(["summary", str(log_file), "--fail-on-error-rate", "0.9"]) == 0
+def test_missing_file_returns_1(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["summary", str(tmp_path / "missing.log")]) == 1
+    assert "log file not found" in capsys.readouterr().err
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["top", "x.log", "--by", "user"],
+        ["top", "x.log", "-n", "0"],
+        ["summary", "x.log", "--fail-on-error-rate", "1.5"],
+        [],
+    ],
+)
+def test_bad_arguments_exit_2(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(argv)
+    assert excinfo.value.code == 2
+    assert "error:" in capsys.readouterr().err
+def test_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(["--version"])
+    assert excinfo.value.code == 0
+    assert capsys.readouterr().out.strip() == f"logtool {__version__}"
+def test_python_dash_m_entry_point(log_file: Path) -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "logtool", "top", str(log_file), "--by", "ip", "-n", "1"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert "10.0.0.1" in result.stdout
+EOF
+Techniques used:
+• tmp_path provides an isolated temporary directory for each test.
+• capsys captures stdout and stderr.
+• caplog captures log records.
+• parametrize turns one function into many test cases.
+• pytest.raises(SystemExit) catches argparse's sys.exit(2).
+• The subprocess test checks the real python -m entry point.
+Step 7.5 - Run the suite
+pytest -q
+...........................................................              [100%]
+59 passed in 0.9s
+Useful selections:
+pytest -k "cli and not dash" -v | tail -n 3
+pytest --durations=3 -q | tail -n 6
+Step 7.6 - Troubleshooting a failing test (planted regression)
+Simulate a teammate "simplifying" the error check:
+sed -i 's/return self.status >= 400/return self.status >= 500/' src/logtool/models.py
+pytest -q 2>&1 | tail -n 4
+Expected (key lines):
+FAILED tests/test_analyzer.py::test_count_errors_is_deprecated - assert 1 == 3
+FAILED tests/test_models.py::test_status_helpers[404-4xx-True] - assert False is True
+2 failed, 57 passed in 1.0s
+Investigate with pytest --lf -x -vv, which reruns only the last failures and stops at the first one. Then restore the committed version and confirm:
+pytest --lf -x -q 2>&1 | tail -n 2
+git diff --stat
+git restore src/logtool/models.py
+pytest -q | tail -n 1
+ src/logtool/models.py | 2 +-
+59 passed in 0.9s
+Notice which tests caught the bug. LogAnalyzer.error_count uses status codes directly, while count_errors relies on is_error. Two independent tests protect the same rule from different angles.
+Step 7.7 - Coverage
+pytest -q --cov=logtool --cov-report=term-missing --cov-fail-under=85
+Expected (key lines; exact percentages and missing lines may vary slightly):
+---------- coverage: platform linux, python 3.10.12-final-0 ----------
+Name                         Stmts   Miss Branch BrPart  Cover   Missing
+------------------------------------------------------------------------
+src/logtool/__init__.py          2      0      0      0   100%
+src/logtool/__main__.py          3      3      0      0     0%   3-7
+src/logtool/analyzer.py         ...
+src/logtool/cli.py              ...                              ...
+...
+------------------------------------------------------------------------
+TOTAL                          ...                           9x%
+Required test coverage of 85% reached. Total coverage: 9x.xx%
+59 passed in 1.3s
+__main__.py shows 0% because it runs only in the subprocess, which is not measured. That is acceptable. Focus on uncovered branches in your own logic.
+Step 7.8 - Commit
+git add -A
+git commit -m "Task 7: pytest suite with fixtures, parametrisation and coverage gate"
+Verification
+pytest -q --cov=logtool --cov-fail-under=85 > /tmp/pytest.out 2>&1; echo "exit=$?"
+tail -n 1 /tmp/pytest.out
+grep -c "^def test_" tests/test_*.py
+exit=0
+59 passed in 1.3s
+tests/test_analyzer.py:8
+tests/test_cli.py:10
+tests/test_models.py:8
+tests/test_reader.py:9
+tests/test_reporters.py:5
+tests/test_utils.py:7
+
+Task 8 - Code Quality, Profiling, Optimisation and Release
+You will run linting, formatting and type checking. Then you will find the real hotspot with cProfile, protect behaviour with characterisation tests, optimise, measure, package and tag a release.
+Step 8.1 - Linting and formatting: what the tools catch
+Create a throw-away file with typical problems:
+mkdir -p scratch
+cat <<'EOF' > scratch/bad_style.py
+import os, sys
+def is_missing( value ):
+    if value == None:
+        return True
+    else:
+        return False
+EOF
+ruff check scratch/ --output-format concise
+black --diff -q scratch/bad_style.py | head -n 15
+The ruff output includes these rule codes. Exact order and wording may vary.
+scratch/bad_style.py:1:1: E401 [*] Multiple imports on one line
+scratch/bad_style.py:1:8: F401 [*] `os` imported but unused
+scratch/bad_style.py:1:12: F401 [*] `sys` imported but unused
+scratch/bad_style.py:3:14: E711 Comparison to `None` should be `cond is None`
+scratch/bad_style.py:3:5: SIM103 Return the condition directly
+Found ... errors.
+[*] marks violations that ruff --fix can repair safely. The others need a human decision; for example, == None versus is None can change behaviour for custom __eq__. black --diff shows the reformatting it would apply (def is_missing(value): and blank lines). Remove the scratch file:
+rm -rf scratch
+Now apply both tools to the project:
+ruff check --fix .
+black -q .
+ruff check .
+black --check -q . && echo "black: clean"
+All checks passed!
+black: clean
+	ruff check --fix may fix import ordering (I001) in your files, and black may re-wrap some long lines. That is expected; review the changes with git diff.
+Step 8.2 - Static typing with mypy --strict
+mypy
+Expected (the line number may differ):
+src/logtool/cli.py:142: error: Returning Any from function declared to return "int"  [no-any-return]
+Found 1 error in 1 file (checked 9 source files)
+Why? Attributes on argparse.Namespace are typed Any, so args.func(args) returns Any. Strict mode refuses to let that leak out of a function declared to return int. Fix it by binding the handler to the Handler alias already defined in cli.py:
+sed -i 's/^        return args.func(args)$/        handler: Handler = args.func\n        return handler(args)/' src/logtool/cli.py
+grep -n -A1 "handler: Handler" src/logtool/cli.py
+mypy
+142:        handler: Handler = args.func
+143-        return handler(args)
+Success: no issues found in 9 source files
+Step 8.3 - Profile on a bigger input
+python scripts/gen_logs.py --lines 200000 --out data/big.log
+python -m cProfile -o profile.out -m logtool summary data/big.log > /dev/null
+python - <<'EOF'
+import pstats
+stats = pstats.Stats("profile.out")
+stats.sort_stats("cumulative").print_stats(r"logtool|_strptime", 10)
+EOF
+Example (key lines; timings vary):
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+        1    0.000    0.000    5.912    5.912 .../logtool/cli.py:...(analyze)
+   199801    0.402    0.000    5.731    0.000 .../logtool/reader.py:...(parse_records)
+   199800    0.689    0.000    5.010    0.000 .../logtool/models.py:...(from_line)
+   199800    0.101    0.000    3.402    0.000 .../logtool/timeparse.py:...(parse_timestamp)
+   199800    0.240    0.000    3.301    0.000 .../_strptime.py:...(_strptime_datetime)
+   199800    1.910    0.000    3.020    0.000 .../_strptime.py:...(_strptime)
+Interpretation. Read the cumtime column. parse_timestamp → _strptime accounts for well over half of the total run time. datetime.strptime is generic, locale-aware and regex-driven; our format is fixed-width. This is the hotspot worth optimising, not the regex or the counters.
+Step 8.4 - Characterisation tests first
+Before changing an implementation, pin down its current behaviour, including edge cases. These tests must pass before and after the refactor.
+cat <<'EOF' > tests/test_timeparse.py
+from datetime import datetime
+import pytest
+from logtool.timeparse import TS_FORMAT, parse_timestamp
+@pytest.mark.parametrize(
+    "value",
+    [
+        "10/Oct/2024:13:55:36 +0000",
+        "01/Jan/2023:00:00:00 -0530",
+        "29/Feb/2024:23:59:59 +1400",
+    ],
+)
+def test_matches_strptime(value: str) -> None:
+    assert parse_timestamp(value) == datetime.strptime(value, TS_FORMAT)
+    assert parse_timestamp(value).utcoffset() == datetime.strptime(
+        value, TS_FORMAT
+    ).utcoffset()
+@pytest.mark.parametrize(
+    "value",
+    ["10/Oct/2024 13:55:36 +0000", "10/Xyz/2024:13:55:36 +0000", "garbage"],
+)
+def test_rejects_bad_values(value: str) -> None:
+    with pytest.raises(ValueError):
+        parse_timestamp(value)
+EOF
+pytest -q tests/test_timeparse.py
+python -m timeit -s "from logtool.timeparse import parse_timestamp" "parse_timestamp('10/Oct/2024:13:55:36 +0000')"
+......                                                                   [100%]
+6 passed in 0.05s
+50000 loops, best of 5: 7.1 usec per loop
+Note the baseline per-call time on your VM.
+Step 8.5 - Your turn: implement the fast parser
+Specification for parse_timestamp(value: str) -> datetime:
+• The input always has the fixed layout DD/Mon/YYYY:HH:MM:SS +HHMM, which is exactly 26 characters.
+• Raise ValueError("bad timestamp: ...") if any of these hold:
+• the length is not 26,
+• the separators at indexes 2, 6, 11, 14, 17 and 20 are not / / : : : (space),
+• index 21 is not + or -,
+• any numeric field or the month name is invalid.
+• Slice the fields by position. Convert the month with MONTHS. Build the tzinfo with the cached helper _tz(value[21:26]).
+• Do not call strptime.
+cat <<'EOF' > src/logtool/timeparse.py
+"""Timestamp parsing for access-log lines (fast, fixed-width path)."""
+from __future__ import annotations
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+TS_FORMAT = "%d/%b/%Y:%H:%M:%S %z"  # reference format, used by the tests
+_MONTH_NAMES = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+MONTHS = {name: number for number, name in enumerate(_MONTH_NAMES, start=1)}
+_SEPARATORS = "//::: "
+@lru_cache(maxsize=64)
+def _tz(text: str) -> timezone:
+    """'+0200' -> timezone(timedelta(hours=2)). Cached: few offsets ever occur."""
+    offset = timedelta(hours=int(text[1:3]), minutes=int(text[3:5]))
+    return timezone(offset if text[0] == "+" else -offset)
+def parse_timestamp(value: str) -> datetime:
+    """Convert '10/Oct/2024:13:55:36 +0000' into a timezone-aware datetime."""
+    # TODO 1: validate length (26), separators (_SEPARATORS) and sign char
+    # TODO 2: slice year, month (via MONTHS), day, hour, minute, second
+    # TODO 3: return datetime(..., tzinfo=_tz(value[21:26]))
+    # TODO 4: convert KeyError/ValueError into ValueError("bad timestamp: ...")
+    raise NotImplementedError
+EOF
+Reference solution
+cat <<'EOF' > src/logtool/timeparse.py
+"""Timestamp parsing for access-log lines (fast, fixed-width path)."""
+from __future__ import annotations
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+TS_FORMAT = "%d/%b/%Y:%H:%M:%S %z"  # reference format, used by the tests
+_MONTH_NAMES = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+MONTHS = {name: number for number, name in enumerate(_MONTH_NAMES, start=1)}
+_SEPARATORS = "//::: "
+@lru_cache(maxsize=64)
+def _tz(text: str) -> timezone:
+    """'+0200' -> timezone(timedelta(hours=2)). Cached: few offsets ever occur."""
+    offset = timedelta(hours=int(text[1:3]), minutes=int(text[3:5]))
+    return timezone(offset if text[0] == "+" else -offset)
+def parse_timestamp(value: str) -> datetime:
+    """Convert '10/Oct/2024:13:55:36 +0000' into a timezone-aware datetime.
+Slices fixed positions instead of using the generic, locale-aware and
+    regex-driven strptime implementation, which is several times slower.
+    """
+    if (
+        len(value) != 26
+        or value[2] + value[6] + value[11] + value[14] + value[17] + value[20]
+        != _SEPARATORS
+        or value[21] not in "+-"
+    ):
+        raise ValueError(f"bad timestamp: {value!r}")
+    try:
+        return datetime(
+            int(value[7:11]),
+            MONTHS[value[3:6]],
+            int(value[0:2]),
+            int(value[12:14]),
+            int(value[15:17]),
+            int(value[18:20]),
+            tzinfo=_tz(value[21:26]),
+        )
+    except (KeyError, ValueError) as exc:
+        raise ValueError(f"bad timestamp: {value!r}") from exc
+EOF
+Step 8.6 - Prove it is still correct, then measure
+pytest -q | tail -n 1
+python - <<'EOF'
+from datetime import datetime
+from logtool.timeparse import TS_FORMAT, parse_timestamp
+checked = 0
+with open("data/access.log", encoding="utf-8") as fh:
+    for line in fh:
+        if "[" in line:
+            ts = line.split("[", 1)[1].split("]", 1)[0]
+            assert parse_timestamp(ts) == datetime.strptime(ts, TS_FORMAT), ts
+            checked += 1
+print("identical results for", checked, "timestamps")
+EOF
+python -m timeit -s "from logtool.timeparse import parse_timestamp" "parse_timestamp('10/Oct/2024:13:55:36 +0000')"
+ipython -c $'from logtool.timeparse import parse_timestamp\n%timeit parse_timestamp("10/Oct/2024:13:55:36 +0000")'
+Example output (absolute numbers vary; the new time should be several times lower than your Step 8.4 baseline):
+65 passed in 1.1s
+identical results for 19980 timestamps
+200000 loops, best of 5: 1.6 usec per loop
+1.62 us +- 10.3 ns per loop (mean +- std. dev. of 7 runs, 1,000,000 loops each)
+IPython prints the Greek letter mu and a plus-minus sign where this example shows us and +-.
+Now measure the whole pipeline with your Timer context manager:
+cat <<'EOF' > scripts/bench.py
+"""Time the full streaming pipeline with the Timer context manager."""
+import logging
+import sys
+from logtool.analyzer import LogAnalyzer
+from logtool.reader import parse_records, read_lines
+from logtool.utils import Timer
+logging.basicConfig(level=logging.INFO, format="%(message)s")
+paths = sys.argv[1:] or ["data/access.log"]
+with Timer(f"pipeline over {len(paths)} file(s)") as timer:
+    analyzer = LogAnalyzer(parse_records(read_lines(paths)))
+print(analyzer)
+print(f"{analyzer.total / timer.elapsed:,.0f} records/s")
+EOF
+python scripts/bench.py data/big.log
+Example output:
+pipeline over 1 file(s) took 2.105s
+LogAnalyzer(records=199800, errors=39800, unique_ips=4)
+94,917 records/s
+Run git stash and python scripts/bench.py data/big.log if you want the "before" number for comparison, then git stash pop. Expect the end-to-end gain to be smaller than the per-call gain, because regex matching and object creation still cost time (Amdahl's law). Re-run the profiler from Step 8.3 and confirm that _strptime has disappeared from the listing.
+Step 8.7 - Final quality gate, package and release
+ruff check --fix . && black -q . && ruff check . && black --check -q . && mypy && \
+  pytest -q --cov=logtool --cov-fail-under=85 | tail -n 2
+All checks passed!
+Success: no issues found in 9 source files
+Required test coverage of 85% reached. Total coverage: 9x.xx%
+65 passed in 1.4s
+Build a wheel and inspect it:
+pip wheel . --no-deps -w dist -q
+ls dist/
+python -m zipfile -l dist/logtool-0.1.0-py3-none-any.whl | grep -E "logtool/(cli|timeparse)\.py|entry_points"
+python -m zipfile -e dist/logtool-0.1.0-py3-none-any.whl /tmp/whl && cat /tmp/whl/logtool-0.1.0.dist-info/entry_points.txt
+logtool-0.1.0-py3-none-any.whl
+logtool/cli.py                                 ...
+logtool/timeparse.py                           ...
+logtool-0.1.0.dist-info/entry_points.txt       ...
+[console_scripts]
+logtool = logtool.cli:main
+Commit and tag the release:
+git add -A
+git commit -m "Task 8: strict typing fix, fast timestamp parser, bench script"
+git tag -a v0.1.0 -m "logtool 0.1.0"
+git log --oneline --decorate | head -n 3
+git status --short | wc -l
+9f8e7d6 (HEAD -> main, tag: v0.1.0) Task 8: strict typing fix, fast timestamp parser, bench script
+...
+0
+Verification
+mypy && ruff check . && black --check -q . && echo "quality: OK"
+grep -c "strptime(" src/logtool/timeparse.py
+pytest -q | tail -n 1
+git describe --tags
+Success: no issues found in 9 source files
+All checks passed!
+quality: OK
+0
+65 passed in 1.2s
+v0.1.0
+
+Troubleshooting
+Symptom	Likely cause	Fix
+logtool: command not found	venv not active in this SSH session, or package not installed	cd ~/logtool-lab && source .venv/bin/activate; if still missing, pip install -e ".[dev]"
+ModuleNotFoundError: No module named 'logtool' in pytest or Python	Running with system python3 instead of the venv, or the editable install is missing	which python must point into .venv; re-run pip install -e .
+pip install -e . fails mentioning setup.py or "editable mode requires"	Old pip/setuptools (Ubuntu defaults)	python -m pip install --upgrade pip==24.2 setuptools==75.1.0 inside the venv
+NotImplementedError when running a check	A TODO template was appended but not completed	Complete the code, or restore the base heredoc and append the reference solution
+Second loop over records returns 0 or empty results	Generator already exhausted	Re-create the pipeline (parse_records(read_lines(...))) for each pass, or aggregate in one pass
+Decorated function shows name wrapper; caplog assertions fail	functools.wraps missing in your decorator	Add @functools.wraps(func) to the inner wrapper
+gzip.BadGzipFile: Not a gzipped file	A plain-text file was given a .gz name	Regenerate with scripts/gen_logs.py --out ...gz, or rename the file
+Analysis output is all zeros and malformed equals the line count	Log format differs (e.g. custom Nginx format)	Inspect with LOG_PATTERN.match(line).groupdict() in IPython and adapt the regex plus its tests
+pytest reports fixture 'sample_lines' not found	conftest.py missing or not in tests/	Re-create tests/conftest.py exactly as in Step 7.1
+Test fails with SystemExit: 2	argparse rejected the arguments in a test	Wrap in pytest.raises(SystemExit), or fix the argument list
+Coverage failure: total of NN is less than fail-under=85	New code without tests	Run pytest --cov=logtool --cov-report=term-missing and add tests for the listed lines
+ruff reports I001	Import block not sorted	ruff check --fix .
+black --check exits 1	Files not formatted	black ., then review with git diff
+mypy: Returning Any from function declared to return "int"	Value from argparse.Namespace (typed Any) returned directly	Assign it to a typed variable first (handler: Handler = args.func)
+-vv produces no DEBUG lines in tests	pytest installs its own logging handlers, so basicConfig is a no-op	Use caplog.set_level(logging.DEBUG, logger="logtool") in tests
+Timing numbers differ from the guide	Different CPU and VM load	Compare relative before/after numbers on your own machine
+Challenge Extension
+Goal: add an hourly sub-command with time-window filtering, plus a pluggable CSV reporter registered by a class decorator. Do it test-first, keeping mypy --strict, ruff, black and the 85% coverage gate green.
+Requirements
+1. In reader.py, add a generator between(records, *, since=None, until=None) that yields records with since <= timestamp <= until. Bounds are aware datetimes; None means unbounded.
+2. In analyzer.py, add hourly_counts(records) -> list[tuple[str, int]]. Use itertools.groupby keyed on timestamp.strftime("%Y-%m-%d %H:00"). Assume time-ordered input and document that assumption in the docstring.
+3. In cli.py, add logtool hourly FILE... [--since ISO] [--until ISO]. Write a custom argparse type that parses ISO-8601 with datetime.fromisoformat and assumes UTC when no offset is given. Output key: hourly.
+4. In reporters.py, add a class decorator register(cls) that inserts cls into REPORTERS under cls.name and returns cls. Apply it to all reporters, then add CsvReporter (name = "csv", using the csv module and io.StringIO):
+• header key,value,
+• one row per pair for list values, one row per item for mapping values, and name,value for scalars.
+5. Add at least 6 tests, including one for an invalid --since (exit code 2).
+Expected results
+logtool hourly data/access.log
+hourly:
+  2024-10-10 00:00 3597
+  2024-10-10 01:00 3596
+  2024-10-10 02:00 3597
+  2024-10-10 03:00 3596
+  2024-10-10 04:00 3596
+  2024-10-10 05:00 1998
+logtool hourly data/access.log --since 2024-10-10T02:00:00 --until 2024-10-10T03:59:59
+logtool top data/access.log --by ip -n 2 -f csv
+logtool hourly data/access.log --since yesterday; echo "exit=$?"
+hourly:
+  2024-10-10 02:00 3597
+  2024-10-10 03:00 3596
+key,value
+203.0.113.10,8563
+198.51.100.23,5708
+...error: argument --since: ...
+exit=2
+Note that csv.writer uses \r\n line endings by default; decide whether to pass lineterminator="\n" and test accordingly. Commit as v0.2.0 when everything is green.
+Validation Checklist
+Create the validation script outside the repository, so it does not affect git status:
+cat <<'EOF' > ~/validate_lab.sh
+#!/usr/bin/env bash
+# Final validation for the logtool lab.
+set -u
+LAB="$HOME/logtool-lab"
+cd "$LAB" || { echo "FAIL  $LAB does not exist"; exit 1; }
+# shellcheck disable=SC1091
+source .venv/bin/activate
+pass=0
+fail=0
+run() {
+  if "$2" >/dev/null 2>&1; then
+    echo "PASS  $1"; pass=$((pass + 1))
+  else
+    echo "FAIL  $1"; fail=$((fail + 1))
+  fi
+}
+t_python()  { python -c 'import sys; assert sys.version_info[:2] == (3, 10)'; }
+t_tools()   { pytest --version && ruff --version && black --version && mypy --version && ipython --version; }
+t_install() { [ "$(command -v logtool)" = "$LAB/.venv/bin/logtool" ] && [ "$(logtool --version)" = "logtool 0.1.0" ]; }
+t_data()    { [ "$(wc -l < data/access.log)" -eq 20000 ] && [ "$(zcat data/access.log.1.gz | wc -l)" -eq 2000 ]; }
+t_models() {
+python - <<'PY'
+from dataclasses import FrozenInstanceError
+from logtool.models import LogRecord, ParseError
+with open("data/access.log", encoding="utf-8") as fh:
+    r = LogRecord.from_line(fh.readline())
+assert (r.ip, r.status, r.size) == ("203.0.113.10", 200, 500)
+try:
+    LogRecord.from_line("garbage")
+    raise SystemExit(1)
+except ParseError:
+    pass
+try:
+    r.status = 1
+    raise SystemExit(1)
+except FrozenInstanceError:
+    pass
+PY
+}
+t_utils() {
+python - <<'PY'
+import warnings
+from logtool.utils import Timer, deprecated, timed
+@timed
+def f():
+    """doc"""
+    return 42
+assert f() == 42 and f.__name__ == "f" and f.__doc__ == "doc"
+@deprecated("x")
+def g():
+    return 1
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter("always")
+    assert g() == 1
+assert w and issubclass(w[0].category, DeprecationWarning)
+with Timer() as t:
+    pass
+assert t.elapsed >= 0
+PY
+}
+t_reader() {
+python - <<'PY'
+from logtool.reader import ParseStats, filter_records, parse_records, read_lines
+def recs():
+    return parse_records(read_lines(["data/access.log"]))
+assert sum(1 for _ in filter_records(recs(), status=404)) == 2000
+assert sum(1 for _ in filter_records(recs(), min_status=500)) == 1980
+assert sum(1 for _ in filter_records(recs(), path_prefix="/api")) == 10000
+assert sum(1 for _ in filter_records(recs(), status=500, path_prefix="/login")) == 500
+s = ParseStats()
+both = parse_records(read_lines(["data/access.log", "data/access.log.1.gz"]), s)
+assert sum(1 for _ in both) == 21978 and s.malformed == 22
+PY
+}
+t_analyzer() {
+python - <<'PY'
+from logtool.analyzer import LogAnalyzer
+from logtool.reader import parse_records, read_lines
+a = LogAnalyzer(parse_records(read_lines(["data/access.log"])))
+assert repr(a) == "LogAnalyzer(records=19980, errors=3980, unique_ips=4)", repr(a)
+assert a.top("ip", 1) == [("203.0.113.10", 8563)]
+assert a.summary()["last_seen"] == "2024-10-10T05:33:18+00:00"
+PY
+}
+t_cli_json() {
+  local out
+  out=$(logtool summary data/access.log -f json) || return 1
+  [ "$(jq -r '.records' <<<"$out")" = "19980" ] &&
+  [ "$(jq -r '.malformed' <<<"$out")" = "20" ] &&
+  [ "$(jq -r '.total_bytes' <<<"$out")" = "17972000" ] &&
+  [ "$(jq -r '.status_classes["5xx"]' <<<"$out")" = "1980" ]
+}
+t_cli_cmds() {
+  [ "$(logtool top data/access.log --by path -n 1 -f json | jq -r '.top_path[0][0]')" = "/api/v1/items" ] &&
+  [ "$(logtool errors data/access.log --min-status 500 -f json | jq -r '.top_error_paths[2][0]')" = "/admin" ]
+}
+t_exit_codes() {
+  logtool summary data/nope.log; [ $? -eq 1 ] || return 1
+  logtool top data/access.log --by user; [ $? -eq 2 ] || return 1
+  logtool summary data/access.log --fail-on-error-rate 0.15; [ $? -eq 3 ]
+}
+t_tests()     { pytest -q --cov=logtool --cov-fail-under=85; }
+t_ruff()      { ruff check .; }
+t_black()     { black --check -q .; }
+t_mypy()      { mypy; }
+t_fastparse() {
+  ! grep -q "strptime(" src/logtool/timeparse.py &&
+  python -c 'from logtool.timeparse import parse_timestamp as p; assert p("29/Feb/2024:23:59:59 -0530").utcoffset().total_seconds() == -19800'
+}
+t_wheel()     { ls dist/logtool-0.1.0-py3-none-any.whl; }
+t_git()       {
+  git rev-parse -q --verify refs/tags/v0.1.0 &&
+  [ -z "$(git status --porcelain)" ] &&
+  [ "$(git log --oneline | wc -l)" -ge 8 ]
+}
+run "Python 3.10 interpreter"                              t_python
+run "Tooling installed (pytest, ruff, black, mypy, ipython)" t_tools
+run "Task 1: logtool installed (editable), version 0.1.0"  t_install
+run "Task 1: sample data generated"                        t_data
+run "Task 2: LogRecord / ParseError behaviour"             t_models
+run "Task 3: decorators and context managers"              t_utils
+run "Task 4: generator pipeline and filters"               t_reader
+run "Task 5: LogAnalyzer aggregation"                      t_analyzer
+run "Task 6: summary JSON values"                          t_cli_json
+run "Task 6: top and errors sub-commands"                  t_cli_cmds
+run "Task 6: exit codes 1, 2 and 3"                        t_exit_codes
+run "Task 7: test suite and coverage >= 85%"               t_tests
+run "Task 8: ruff lint clean"                              t_ruff
+run "Task 8: black formatting clean"                       t_black
+run "Task 8: mypy --strict clean"                          t_mypy
+run "Task 8: fast timestamp parser in place"               t_fastparse
+run "Task 8: wheel built"                                  t_wheel
+run "Task 8: git tag v0.1.0 and clean tree"                t_git
+echo "Result: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x ~/validate_lab.sh
+~/validate_lab.sh
+Expected:
+PASS  Python 3.10 interpreter
+PASS  Tooling installed (pytest, ruff, black, mypy, ipython)
+PASS  Task 1: logtool installed (editable), version 0.1.0
+PASS  Task 1: sample data generated
+PASS  Task 2: LogRecord / ParseError behaviour
+PASS  Task 3: decorators and context managers
+PASS  Task 4: generator pipeline and filters
+PASS  Task 5: LogAnalyzer aggregation
+PASS  Task 6: summary JSON values
+PASS  Task 6: top and errors sub-commands
+PASS  Task 6: exit codes 1, 2 and 3
+PASS  Task 7: test suite and coverage >= 85%
+PASS  Task 8: ruff lint clean
+PASS  Task 8: black formatting clean
+PASS  Task 8: mypy --strict clean
+PASS  Task 8: fast timestamp parser in place
+PASS  Task 8: wheel built
+PASS  Task 8: git tag v0.1.0 and clean tree
+Result: 18 passed, 0 failed
+For any FAIL, run the corresponding function's commands by hand, without the >/dev/null, to see the error.
+Cleanup
+Keep the repository if you plan to attempt the Challenge Extension. Otherwise:
+deactivate 2>/dev/null || true
+rm -rf ~/logtool-lab ~/validate_lab.sh /tmp/whl /tmp/pytest.out
+Optionally remove the helper packages installed for this lab. Do not remove python3, because Ubuntu depends on it:
+sudo apt-get remove -y jq tree
+sudo apt-get autoremove -y
+Summary and Key Takeaways
+• Packaging. A src/ layout, pyproject.toml, an editable install and a [project.scripts] entry point turn a script into an installable tool. main(argv=None) -> int makes the CLI both testable and exit-code aware.
+• OOP. Each construct has a job:
+• frozen, slotted dataclasses give safe, lean value objects;
+• class methods act as alternative constructors;
+• properties hold derived values;
+• custom exceptions carry diagnostic context;
+• composition (LogAnalyzer has Counters) beats inheritance for aggregation;
+• an ABC plus a registry give clean polymorphism.
+• Context managers. Cleanup belongs in __exit__ or in the finally after a yield. It then runs on success, on exceptions, and when an enclosing generator is closed early.
+• Decorators. Always use functools.wraps. ParamSpec keeps signatures intact for type checkers. Decorator factories (@deprecated(reason)) add configuration, and stacklevel=2 points warnings at the caller.
+• Generators. Lazy pipelines keep memory constant regardless of input size and stop reading as soon as consumers stop. Remember that a generator is single-use, and that groupby needs ordered input.
+• CLI design. Use sub-commands, parent parsers for shared options, validating custom types and -v verbosity. Send output to stdout and diagnostics to stderr, and document exit codes so automation can react without parsing text.
+• Testing.
+• Fixtures (tmp_path, capsys, caplog), parametrize, pytest.raises and pytest.warns cover behaviour, output, logging and warnings.
+• A coverage gate stops untested code from merging.
+• Characterisation tests make refactoring safe.
+• Quality and performance.
+• ruff, black and mypy --strict catch whole classes of defects before runtime.
+• Profile before optimising: cProfile pointed to strptime, not to the code you might have guessed.
+• Measure with timeit and %timeit, and expect smaller end-to-end gains than micro-benchmarks suggest.
+
+From <https://lms.alnafi.com/xblock/block-v1:alnafi+aiops_assess_lab+aiops_assess_lab_2026+type@vertical+block@vertical3?exam_access=&recheck_access=1&show_bookmark=0&show_title=0&view=student_view> 
+
