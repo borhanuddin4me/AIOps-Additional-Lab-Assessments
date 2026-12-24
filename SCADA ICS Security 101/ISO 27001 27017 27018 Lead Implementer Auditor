@@ -1,0 +1,1186 @@
+ISO 27001 Annex A Control Implementation and Internal Audit with ISO 27017/27018 Cloud and PII Extensions on a Linux and Kubernetes Lab
+Overview
+Scenario. You are the newly appointed ISMS Lead Implementer at NimbusPay Cloud Ltd, a small payment-platform provider. NimbusPay runs a multi-tenant Kubernetes service for merchant customers and stores cardholder-adjacent PII (names, e-mail addresses, IBANs) in PostgreSQL. A certification body will run a Stage 2 audit against ISO/IEC 27001:2022 in eight weeks. Two large customers have also asked for evidence of alignment with ISO/IEC 27017:2015 (cloud services) and ISO/IEC 27018:2019 (PII in public clouds).
+Your job in this lab is to work through one full implementer-to-auditor cycle on a single Ubuntu server:
+1. Establish a version-controlled ISMS evidence repository with a scope statement, a risk register and a Statement of Applicability (SoA).
+2. Measure the baseline technical posture of the "production" host with Lynis and OpenSCAP.
+3. Implement selected Annex A technological controls (logging, secure authentication, configuration management, vulnerability management).
+4. Express those controls as executable audit tests with cinc-auditor (open-source InSpec).
+5. Build a multi-tenant k3d Kubernetes cluster, benchmark it with kube-bench and enforce tenant segregation (ISO 27017 CLD.9.5.1).
+6. Add preventive "policy as code" and supply-chain gates with Conftest/OPA, Checkov and Trivy.
+7. Protect PII at rest and in transit with pgcrypto, data masking, retention-based deletion, GPG-encrypted backups and TLS verification (ISO 27018).
+8. Run an internal audit (Clause 9.2). You will aggregate evidence, grade findings as major or minor nonconformities or as observations, raise corrective actions, and seal the evidence pack with hashes and a GPG signature.
+What you will build: ~/isms-lab, a git repository that holds ISMS documents, policy-as-code, Kubernetes manifests, collected evidence and a generated internal audit report.
+Estimated time: 2.5 to 3 hours. Setup takes about 20 minutes. Each task takes 15 to 25 minutes.
+Learning Objectives
+By the end of this lab you will be able to:
+• Define an ISMS scope and build a Statement of Applicability that maps ISO 27001:2022 Annex A, ISO 27017 CLD and ISO 27018 PII controls to implementations and evidence.
+• Use Lynis and OpenSCAP (SCAP Security Guide CIS profile) to create a measurable technical baseline, then show improvement after remediation.
+• Implement and verify controls A.8.5, A.8.8, A.8.9, A.8.15 and A.8.20 on Linux using auditd, OpenSSH, PAM pwquality and sysctl.
+• Write cinc-auditor (InSpec) controls whose metadata traces to Annex A control IDs.
+• Implement ISO 27017 tenant segregation in Kubernetes with namespaces, Pod Security Admission and NetworkPolicy, then prove it with a negative test.
+• Write Rego policies for Conftest. Interpret Checkov and Trivy results as inputs to A.8.8, A.8.25 and A.8.28.
+• Apply ISO 27018-style PII protections: field-level encryption, masking, least privilege, retention and erasure, encrypted backup, and TLS in transit.
+• Perform an internal audit. You will sample evidence, grade findings, raise corrective actions (Clause 10.2) and protect evidence integrity.
+Prerequisites
+• Comfortable with bash, file editing with heredocs, sudo, systemctl and basic git.
+• Basic Docker and kubectl usage.
+• Conceptual knowledge of ISO 27001 clauses 4 to 10, the four Annex A themes of the 2022 edition (Organizational 5.x, People 6.x, Physical 7.x, Technological 8.x), and the purpose of an SoA.
+• The lab server described in the environment: Ubuntu 22.04, user with sudo, internet access.
+	Safety note: Task 3 changes SSH settings. The lab never disables password authentication, and it validates every SSH change with sshd -t before reloading. Keep your current SSH session open until you have confirmed that a second SSH login works.
+Lab Environment Setup
+Step 1: Base packages
+sudo apt-get update
+sudo apt-get install -y git curl wget unzip jq python3-venv python3-pip \
+  lynis auditd audispd-plugins libpam-pwquality unattended-upgrades \
+  gnupg openssl bsdmainutils dnsutils docker.io
+Step 2: Docker group membership
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+Log out of SSH and log back in so the group membership takes effect. Then check it:
+docker run --rm hello-world | grep -i "hello from docker"
+Hello from Docker!
+Step 3: kubectl and k3d (pinned)
+curl -fsSLo /tmp/kubectl https://dl.k8s.io/release/v1.29.4/bin/linux/amd64/kubectl
+sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+curl -fsSL https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.6.3 bash
+kubectl version --client | head -1
+k3d version | head -1
+Client Version: v1.29.4
+k3d version v5.6.3
+Step 4: Trivy and Conftest (pinned)
+curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+  | sudo sh -s -- -b /usr/local/bin v0.50.1
+curl -fsSLo /tmp/conftest.tgz \
+  https://github.com/open-policy-agent/conftest/releases/download/v0.50.0/conftest_0.50.0_Linux_x86_64.tar.gz
+tar -xzf /tmp/conftest.tgz -C /tmp conftest
+sudo install -m 0755 /tmp/conftest /usr/local/bin/conftest
+trivy --version | head -1
+conftest --version
+Version: 0.50.1
+Conftest: 0.50.0
+OPA: 0.6x.x
+Step 5: cinc-auditor (open-source InSpec build)
+curl -fsSL https://omnitruck.cinc.sh/install.sh | sudo bash -s -- -P cinc-auditor -v 5
+cinc-auditor version
+5.22.x
+Step 6: Lab workspace, Python venv with Checkov, and testssl.sh
+mkdir -p ~/isms-lab && cd ~/isms-lab
+python3 -m venv ~/isms-lab/.venv
+source ~/isms-lab/.venv/bin/activate
+pip install --quiet --upgrade pip
+pip install --quiet "checkov==3.2.74"
+checkov --version
+git clone --quiet --depth 1 --branch v3.0.9 https://github.com/drwetter/testssl.sh.git ~/isms-lab/tools/testssl
+~/isms-lab/tools/testssl/testssl.sh --version 2>/dev/null | grep -m1 "testssl.sh"
+3.2.74
+      testssl.sh       3.0.9 from https://testssl.sh/
+	Every new shell needs source ~/isms-lab/.venv/bin/activate before you use checkov or the Python audit script.
+Step 7: OpenSCAP scanner image and SCAP Security Guide content
+The libopenscap8 package in Ubuntu 22.04 is too old for current SCAP Security Guide content, and the packaged content does not include an Ubuntu 22.04 datastream. You will therefore run a modern oscap inside a small Debian container. It scans the host offline through a read-only bind mount using OSCAP_PROBE_ROOT.
+Download the content:
+mkdir -p ~/isms-lab/tools/oscap && cd ~/isms-lab/tools/oscap
+curl -fsSLO https://github.com/ComplianceAsCode/content/releases/download/v0.1.74/scap-security-guide-0.1.74.zip
+unzip -q -o scap-security-guide-0.1.74.zip
+ls scap-security-guide-0.1.74/ | grep ubuntu2204
+ssg-ubuntu2204-ds.xml
+Build the scanner image:
+cat <<'EOF' > Dockerfile
+FROM debian:bookworm-slim
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openscap-scanner \
+    && rm -rf /var/lib/apt/lists/*
+ENTRYPOINT ["oscap"]
+EOF
+docker build -q -t isms/oscap:1.0 .
+docker run --rm isms/oscap:1.0 --version | head -1
+OpenSCAP command line tool (oscap) 1.3.7
+List the CIS profiles in the datastream:
+docker run --rm -v "$PWD/scap-security-guide-0.1.74":/ssg:ro isms/oscap:1.0 \
+  info --profiles /ssg/ssg-ubuntu2204-ds.xml | grep -i cis
+xccdf_org.ssgproject.content_profile_cis_level1_server:CIS Ubuntu 22.04 Level 1 Server Benchmark
+xccdf_org.ssgproject.content_profile_cis_level1_workstation:...
+xccdf_org.ssgproject.content_profile_cis_level2_server:...
+Step 8: git identity
+git config --global user.name  "ISMS Lead Implementer"
+git config --global user.email "isms@nimbuspay.example"
+git config --global init.defaultBranch main
+Task 1: ISMS Repository, Scope, Risk Register and Statement of Applicability
+Standards focus: ISO 27001 Clauses 4.3 (scope), 6.1.2 and 6.1.3 (risk assessment and treatment, SoA), and 7.5 (documented information); A.5.23 (cloud services); A.5.34 (privacy and PII).
+Step 1: Create the repository structure
+cd ~/isms-lab
+git init -q
+mkdir -p isms evidence/{host,k8s,pii,audit} policy/{cinc,conftest} k8s/{tenants,bad} pii scripts secrets
+cat <<'EOF' > .gitignore
+.venv/
+tools/
+secrets/
+*.key
+EOF
+Step 2: Write the scope statement
+cat <<'EOF' > isms/01-scope.md
+# ISMS Scope Statement (ISO/IEC 27001:2022 Clause 4.3)
+Organisation: NimbusPay Cloud Ltd
+Scope: The design, operation and support of the NimbusPay multi-tenant
+merchant platform, comprising:
+  - Linux host "prod-node-01" (Ubuntu 22.04) acting as platform node
+  - Kubernetes cluster "isms" (k3s) hosting tenant workloads
+  - PostgreSQL PII datastore "piidb" and its encrypted backups
+Role: Cloud Service Provider (ISO/IEC 27017) and PII processor (ISO/IEC 27018)
+Interfaces/exclusions: Merchant-side applications, corporate laptops and
+physical premises (hosted by third-party colocation, covered by supplier
+assurance under A.5.19-A.5.22) are out of scope.
+Version: 1.0
+EOF
+Step 3: Write the risk register
+cat <<'EOF' > isms/02-risk-register.csv
+risk_id,asset,threat,vulnerability,likelihood,impact,score,treatment,controls
+R01,prod-node-01,Unauthorised admin access,Weak SSH/auth configuration,3,4,12,Modify,A.8.5;A.8.9
+R02,prod-node-01,Undetected tampering,No security event logging,3,4,12,Modify,A.8.15;A.8.16
+R03,prod-node-01,Exploitation of known CVEs,Unpatched packages,4,4,16,Modify,A.8.8
+R04,k8s cluster,Cross-tenant access,Flat pod network,3,5,15,Modify,A.8.22;CLD.9.5.1
+R05,k8s workloads,Insecure deployments,No admission/IaC checks,3,4,12,Modify,A.8.25;A.8.28;A.8.9
+R06,piidb,PII disclosure,Plaintext PII at rest and in support views,3,5,15,Modify,A.8.24;A.8.11;A.5.34
+R07,piidb,Over-retention of PII,No deletion process,2,4,8,Modify,A.8.10;A.5.34
+R08,backups,Backup theft,Unencrypted dumps,2,5,10,Modify,A.8.13;A.8.24
+EOF
+Step 4: Write the Statement of Applicability
+ISO 27001 requires every Annex A control to appear in the SoA. To keep the lab manageable, you will maintain an extract of the relevant controls plus the 27017 and 27018 extensions. Status values are planned, implemented or verified.
+cat <<'EOF' > isms/03-soa.csv
+control_id,standard,title,applicable,justification,implementation,status,evidence
+A.5.23,27001,Information security for use of cloud services,yes,R04 R05,Cloud responsibility matrix,planned,isms/04-shared-responsibility.md
+A.5.34,27001,Privacy and protection of PII,yes,R06 R07,PII datastore controls,planned,evidence/pii/
+A.8.5,27001,Secure authentication,yes,R01,SSH hardening + pwquality,planned,evidence/host/
+A.8.8,27001,Management of technical vulnerabilities,yes,R03,unattended-upgrades + Trivy,planned,evidence/host/ evidence/k8s/
+A.8.9,27001,Configuration management,yes,R01 R05,CIS baseline + policy-as-code,planned,evidence/host/
+A.8.10,27001,Information deletion,yes,R07,Retention purge function,planned,evidence/pii/
+A.8.11,27001,Data masking,yes,R06,Masked support view,planned,evidence/pii/
+A.8.13,27001,Information backup,yes,R08,GPG-encrypted pg_dump,planned,evidence/pii/
+A.8.15,27001,Logging,yes,R02,auditd rules,planned,evidence/host/
+A.8.20,27001,Networks security,yes,R01,Kernel network hardening,planned,evidence/host/
+A.8.22,27001,Segregation of networks,yes,R04,NetworkPolicy per tenant,planned,evidence/k8s/
+A.8.24,27001,Use of cryptography,yes,R06 R08,pgcrypto + TLS1.2+,planned,evidence/pii/
+A.8.25,27001,Secure development life cycle,yes,R05,Conftest/Checkov gates,planned,evidence/k8s/
+A.8.28,27001,Secure coding,yes,R05,IaC scanning,planned,evidence/k8s/
+A.7.4,27001,Physical security monitoring,no,Colocation provider responsibility,Supplier assurance,n/a,-
+CLD.6.3.1,27017,Shared roles and responsibilities,yes,R04,Responsibility matrix,planned,isms/04-shared-responsibility.md
+CLD.9.5.1,27017,Segregation in virtual computing environments,yes,R04,Namespaces + PSA + NetworkPolicy,planned,evidence/k8s/
+CLD.12.1.5,27017,Administrator's operational security,yes,R05,Documented kubectl procedures + policy gate,planned,evidence/k8s/
+CLD.12.4.5,27017,Monitoring of cloud services,yes,R02,kube-bench reports,planned,evidence/k8s/
+27018-A.11,27018,PII protection - information security controls (encryption/backup),yes,R06 R08,pgcrypto + encrypted backup,planned,evidence/pii/
+27018-A.6,27018,PII use - retention and disclosure limitation,yes,R07,Retention purge + masked view,planned,evidence/pii/
+EOF
+Step 5: Write the shared responsibility matrix (CLD.6.3.1)
+cat <<'EOF' > isms/04-shared-responsibility.md
+# Shared Responsibility Matrix (ISO/IEC 27017 CLD.6.3.1, ISO 27001 A.5.23)
+| Area                         | NimbusPay (CSP) | Merchant (CSC) |
+|------------------------------|-----------------|----------------|
+| Host OS hardening & patching | R/A             | -              |
+| Cluster config & tenant segregation | R/A      | I              |
+| Workload images & app code   | C (scanning gate) | R/A          |
+| PII encryption at rest       | R/A             | I              |
+| PII lawful basis / consent   | C               | R/A (controller) |
+| Backup & restore             | R/A             | I              |
+R=Responsible A=Accountable C=Consulted I=Informed
+EOF
+git add -A && git commit -qm "ISMS baseline: scope, risk register, SoA v0.1, responsibility matrix" && git tag soa-v0.1
+Verification
+cd ~/isms-lab
+git log --oneline | head -1
+git tag
+column -s, -t < isms/03-soa.csv | awk '{print $1, $2, $(NF-1)}' | head -6
+awk -F, 'NR>1 && $7=="planned"' isms/03-soa.csv | wc -l
+xxxxxxx ISMS baseline: scope, risk register, SoA v0.1, responsibility matrix
+soa-v0.1
+control_id standard status
+A.5.23 27001 planned
+...
+20
+The count is 20 planned controls. A.7.4 is justified as not applicable. Recording the justification for an exclusion is what auditors expect to see.
+Task 2: Baseline Technical Assessment with Lynis and OpenSCAP
+Standards focus: A.8.8 and A.8.9. A baseline turns "we think we're secure" into a measurable Clause 9.1 metric.
+Step 1: Run Lynis and capture the hardening index
+cd ~/isms-lab
+sudo lynis audit system --quick --no-colors > /tmp/lynis-before.txt 2>&1
+sudo cp /var/log/lynis-report.dat evidence/host/lynis-before.dat
+sudo chown "$USER": evidence/host/lynis-before.dat
+grep -E "^hardening_index=" evidence/host/lynis-before.dat
+grep -c "^suggestion\[\]=" evidence/host/lynis-before.dat
+hardening_index=60
+45
+The exact numbers vary by image. Record your values. They are your baseline.
+Step 2: Run the OpenSCAP CIS Level 1 Server scan (offline mode)
+SSG=~/isms-lab/tools/oscap/scap-security-guide-0.1.74
+PROFILE=xccdf_org.ssgproject.content_profile_cis_level1_server
+docker run --rm -e OSCAP_PROBE_ROOT=/host \
+  -v /:/host:ro -v "$SSG":/ssg:ro -v ~/isms-lab/evidence/host:/out \
+  isms/oscap:1.0 xccdf eval --profile "$PROFILE" \
+  --results /out/oscap-before.xml --report /out/oscap-before.html \
+  /ssg/ssg-ubuntu2204-ds.xml > /tmp/oscap-before.txt 2>&1
+echo "oscap exit code: $?"
+oscap exit code: 2
+oscap exit codes are: 0 means all rules passed, 1 means an evaluation error, and 2 means at least one rule failed. Exit code 2 is the expected baseline result.
+Step 3: Summarise the result counts
+sudo chown -R "$USER": ~/isms-lab/evidence/host
+grep -oP '(?<=<result>)[a-z]+(?=</result>)' ~/isms-lab/evidence/host/oscap-before.xml | sort | uniq -c
+grep -E "^Title|^Result" /tmp/oscap-before.txt | paste - - | grep -E "fail$" | head -5
+    210 fail
+     20 notapplicable
+     12 notchecked
+    150 pass
+Title   Disable SSH Root Login  Result  fail
+Title   Set SSH MaxAuthTries to 4 or Less       Result  fail
+Title   Ensure auditd Collects Information on ... Result  fail
+...
+	Interpretation (auditor mindset): Your Annex A obligation is not "100 % CIS". CIS is the reference baseline that you chose in A.8.9. Controls that you deliberately do not implement need a documented risk acceptance. Failing a CIS rule is not automatically an ISO nonconformity.
+Step 4: Commit the baseline
+cd ~/isms-lab
+git add evidence/host && git commit -qm "Evidence: host baseline Lynis + OpenSCAP CIS L1 (before)"
+Verification
+ls -1 ~/isms-lab/evidence/host/
+grep -c "<rule-result" ~/isms-lab/evidence/host/oscap-before.xml
+lynis-before.dat
+oscap-before.html
+oscap-before.xml
+3xx
+If the <rule-result count is 0, or every result is notapplicable, see the Troubleshooting entry about the platform check.
+Task 3: Implement Host Controls A.8.5, A.8.8, A.8.9, A.8.15 and A.8.20
+You will apply targeted changes, validate each one, and keep them as configuration files in the repository (A.8.9 and A.8.32 change management).
+Step 1: A.8.15 Logging. Add auditd watch rules for security-relevant files
+cat <<'EOF' | sudo tee /etc/audit/rules.d/50-isms.rules >/dev/null
+## ISO 27001 A.8.15 - NimbusPay ISMS audit rules
+-w /etc/passwd -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/group -p wa -k identity
+-w /etc/gshadow -p wa -k identity
+-w /etc/sudoers -p wa -k privileged
+-w /etc/sudoers.d/ -p wa -k privileged
+-w /etc/ssh/sshd_config -p wa -k sshd_cfg
+-w /etc/ssh/sshd_config.d/ -p wa -k sshd_cfg
+-a always,exit -F arch=b64 -S adjtimex,settimeofday,clock_settime -k time_change
+-w /etc/localtime -p wa -k time_change
+EOF
+sudo systemctl enable --now auditd
+sudo augenrules --load
+sudo auditctl -l | grep -c "key="
+10
+Step 2: A.8.5 Secure authentication. Harden SSH with a drop-in file
+Ubuntu 22.04 includes /etc/ssh/sshd_config.d/*.conf at the top of sshd_config. For each keyword, the first value sshd reads is the one that applies, so a drop-in overrides the defaults below it.
+cat <<'EOF' | sudo tee /etc/ssh/sshd_config.d/50-isms.conf >/dev/null
+# ISO 27001 A.8.5 / A.8.9 - NimbusPay SSH baseline
+PermitRootLogin no
+MaxAuthTries 4
+X11Forwarding no
+PermitEmptyPasswords no
+LoginGraceTime 60
+ClientAliveInterval 300
+ClientAliveCountMax 3
+Banner /etc/issue.net
+EOF
+echo "Authorised use only. Activity on this NimbusPay system is subject to policy." | sudo tee /etc/issue.net >/dev/null
+sudo sshd -t && echo "sshd config OK"
+sudo systemctl reload ssh
+sudo sshd -T | grep -E "^(permitrootlogin|maxauthtries|x11forwarding|clientaliveinterval) "
+sshd config OK
+permitrootlogin no
+maxauthtries 4
+x11forwarding no
+clientaliveinterval 300
+Before you continue, open a second SSH session to the server to confirm that you can still log in.
+Step 3: A.8.5 Password quality and ageing
+sudo sed -i -E 's/^#?\s*minlen\s*=.*/minlen = 14/; s/^#?\s*minclass\s*=.*/minclass = 3/' /etc/security/pwquality.conf
+grep -E "^(minlen|minclass)" /etc/security/pwquality.conf
+sudo sed -i -E 's/^PASS_MAX_DAYS\s+.*/PASS_MAX_DAYS   365/; s/^PASS_MIN_DAYS\s+.*/PASS_MIN_DAYS   1/' /etc/login.defs
+grep -E "^PASS_(MAX|MIN)_DAYS" /etc/login.defs
+minlen = 14
+minclass = 3
+PASS_MAX_DAYS   365
+PASS_MIN_DAYS   1
+Step 4: A.8.20 Networks security. Apply kernel network hardening
+cat <<'EOF' | sudo tee /etc/sysctl.d/60-isms.conf >/dev/null
+# ISO 27001 A.8.20 network hardening (forwarding left enabled: required by Docker/k3d)
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.all.log_martians = 1
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+net.ipv4.tcp_syncookies = 1
+kernel.dmesg_restrict = 1
+EOF
+sudo sysctl --system >/dev/null
+sysctl net.ipv4.conf.all.accept_redirects net.ipv4.tcp_syncookies kernel.dmesg_restrict
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.tcp_syncookies = 1
+kernel.dmesg_restrict = 1
+	Risk-based decision: CIS asks for net.ipv4.ip_forward = 0. The container platform needs forwarding, so you keep it enabled and record a risk acceptance. You will add this to the audit evidence in Task 8.
+Step 5: A.8.8 Vulnerability management. Enable automatic security updates
+cat <<'EOF' | sudo tee /etc/apt/apt.conf.d/20auto-upgrades >/dev/null
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+systemctl is-enabled unattended-upgrades
+enabled
+Step 6: Prove that the logging control works with a real event
+sudo useradd -M -s /usr/sbin/nologin isms-test
+sudo ausearch -k identity -i --start recent | grep -m2 -E "type=SYSCALL|type=PATH" | cut -c1-160
+sudo userdel isms-test
+type=SYSCALL msg=audit(...) : arch=x86_64 syscall=openat ... comm=useradd exe=/usr/sbin/useradd ... key=identity
+Step 7: Copy the configuration into the repository and re-measure
+cd ~/isms-lab
+mkdir -p config/host
+cp /etc/audit/rules.d/50-isms.rules /etc/ssh/sshd_config.d/50-isms.conf /etc/sysctl.d/60-isms.conf config/host/
+sudo lynis audit system --quick --no-colors > /tmp/lynis-after.txt 2>&1
+sudo cp /var/log/lynis-report.dat evidence/host/lynis-after.dat
+SSG=~/isms-lab/tools/oscap/scap-security-guide-0.1.74
+docker run --rm -e OSCAP_PROBE_ROOT=/host -v /:/host:ro -v "$SSG":/ssg:ro -v ~/isms-lab/evidence/host:/out \
+  isms/oscap:1.0 xccdf eval --profile xccdf_org.ssgproject.content_profile_cis_level1_server \
+  --results /out/oscap-after.xml --report /out/oscap-after.html /ssg/ssg-ubuntu2204-ds.xml >/dev/null 2>&1
+sudo chown -R "$USER": evidence/host
+for f in before after; do
+  printf "%-7s lynis=%s  oscap_pass=%s oscap_fail=%s\n" "$f" \
+    "$(grep -oP '^hardening_index=\K\d+' evidence/host/lynis-$f.dat)" \
+    "$(grep -c '<result>pass</result>' evidence/host/oscap-$f.xml)" \
+    "$(grep -c '<result>fail</result>' evidence/host/oscap-$f.xml)"
+done
+git add -A && git commit -qm "A.8.5/8.8/8.9/8.15/8.20 host controls implemented; after-scan evidence"
+before  lynis=60  oscap_pass=150 oscap_fail=210
+after   lynis=66  oscap_pass=175 oscap_fail=185
+Verification
+The after values must improve on before for both tools. Then run the checks below:
+sudo auditctl -l | grep -E "identity|privileged|sshd_cfg" | wc -l
+sudo sshd -T | grep -E "^permitrootlogin no$"
+ls ~/isms-lab/config/host
+8
+permitrootlogin no
+50-isms.conf  50-isms.rules  60-isms.conf
+Task 4: Controls as Code with cinc-auditor (InSpec)
+Auditors test operating effectiveness, not just design. In this task you build a profile whose every control carries its Annex A reference, so it can be re-run as continual monitoring (A.8.16, Clause 9.1).
+Step 1: Create the profile metadata
+cd ~/isms-lab/policy/cinc
+mkdir -p nimbuspay-host/controls
+cat <<'EOF' > nimbuspay-host/inspec.yml
+name: nimbuspay-host
+title: NimbusPay ISO 27001 Annex A host controls
+version: 1.0.0
+maintainer: ISMS Lead Implementer
+license: Apache-2.0
+supports:
+  - platform-family: linux
+EOF
+Step 2: Write the controls (starter with TODOs)
+Specification. The profile must contain these five controls:
+ID	Annex A	Test
+a-8-15-auditd	A.8.15	The auditd service is enabled and running. auditctl -l contains watches for /etc/shadow (key identity) and /etc/sudoers (key privileged).
+a-8-5-ssh	A.8.5	sshd -T shows permitrootlogin no, maxauthtries of 4 or less, and x11forwarding no.
+a-8-5-pwquality	A.8.5	/etc/security/pwquality.conf has minlen of 14 or more.
+a-8-20-sysctl	A.8.20	accept_redirects is 0 and tcp_syncookies is 1.
+a-8-8-autoupdate	A.8.8	The unattended-upgrades package is installed. /etc/apt/apt.conf.d/20auto-upgrades contains Unattended-Upgrade "1".
+Create the starter file:
+cat <<'EOF' > nimbuspay-host/controls/annex_a.rb
+control 'a-8-15-auditd' do
+  impact 0.8
+  title 'Security event logging is active (A.8.15)'
+  tag iso27001: 'A.8.15'
+  describe service('auditd') do
+    it { should be_enabled }
+    it { should be_running }
+  end
+  describe command('auditctl -l') do
+    its('stdout') { should match %r{-w /etc/shadow -p wa -k identity} }
+    # TODO: add a matcher for the /etc/sudoers watch with key privileged
+  end
+end
+control 'a-8-5-ssh' do
+  impact 1.0
+  title 'SSH secure authentication settings (A.8.5)'
+  tag iso27001: 'A.8.5'
+  sshd = command('sshd -T').stdout
+  describe 'sshd effective configuration' do
+    subject { sshd }
+    it { should match(/^permitrootlogin no$/) }
+    # TODO: x11forwarding no
+  end
+  describe 'MaxAuthTries' do
+    subject { sshd[/^maxauthtries (\d+)$/, 1].to_i }
+    # TODO: it { should be <= ... }
+  end
+end
+control 'a-8-5-pwquality' do
+  impact 0.6
+  title 'Password complexity (A.8.5)'
+  tag iso27001: 'A.8.5'
+  describe parse_config_file('/etc/security/pwquality.conf') do
+    # TODO: its('minlen.to_i') { should be >= ... }
+  end
+end
+control 'a-8-20-sysctl' do
+  impact 0.5
+  title 'Kernel network hardening (A.8.20)'
+  tag iso27001: 'A.8.20'
+  describe kernel_parameter('net.ipv4.conf.all.accept_redirects') do
+    its('value') { should eq 0 }
+  end
+  # TODO: net.ipv4.tcp_syncookies should eq 1
+end
+control 'a-8-8-autoupdate' do
+  impact 0.7
+  title 'Automatic security updates (A.8.8)'
+  tag iso27001: 'A.8.8'
+  describe package('unattended-upgrades') do
+    it { should be_installed }
+  end
+  # TODO: file('/etc/apt/apt.conf.d/20auto-upgrades') content should match Unattended-Upgrade "1"
+end
+EOF
+Complete the TODOs yourself. If you get stuck, compare your work with the reference lines below:
+its('stdout') { should match %r{-w /etc/sudoers -p wa -k privileged} }
+it { should match(/^x11forwarding no$/) }
+it { should be <= 4 }
+its('minlen.to_i') { should be >= 14 }
+describe kernel_parameter('net.ipv4.tcp_syncookies') do its('value') { should eq 1 } end
+describe file('/etc/apt/apt.conf.d/20auto-upgrades') do its('content') { should match(/Unattended-Upgrade "1"/) } end
+Step 3: Check and execute the profile
+auditctl and sshd -T need root, so run the profile with sudo.
+cd ~/isms-lab/policy/cinc
+cinc-auditor check nimbuspay-host
+sudo cinc-auditor exec nimbuspay-host --no-color \
+  --reporter cli json:/tmp/cinc-host.json
+cp /tmp/cinc-host.json ~/isms-lab/evidence/host/cinc-host.json
+Summary
+  Location:    nimbuspay-host
+  Profile:     nimbuspay-host
+  Controls:    5
+  Valid:       true
+...
+Profile Summary: 5 successful controls, 0 control failures, 0 controls skipped
+Test Summary: 12 successful, 0 failures, 0 skipped
+Step 4: Troubleshooting drill (negative test)
+Simulate configuration drift, observe the control fail, and then restore the setting:
+sudo sed -i 's/^MaxAuthTries 4/MaxAuthTries 8/' /etc/ssh/sshd_config.d/50-isms.conf
+sudo cinc-auditor exec nimbuspay-host --no-color --controls a-8-5-ssh | grep -E "×|expected|Profile Summary"
+sudo sed -i 's/^MaxAuthTries 8/MaxAuthTries 4/' /etc/ssh/sshd_config.d/50-isms.conf
+sudo sshd -t && sudo systemctl reload ssh
+     ×  MaxAuthTries is expected to be <= 4
+     expected: <= 4
+          got:    8
+Profile Summary: 0 successful controls, 1 control failure, 0 controls skipped
+Note that sshd -T reads the files on disk, so the drift is detected even before the reload.
+Verification
+jq -r '.profiles[0].controls[] | "\(.id) \(.tags.iso27001) \([.results[].status]|unique|join(","))"' ~/isms-lab/evidence/host/cinc-host.json
+cd ~/isms-lab && git add -A && git commit -qm "cinc-auditor profile mapped to Annex A + evidence"
+a-8-15-auditd A.8.15 passed
+a-8-5-ssh A.8.5 passed
+a-8-5-pwquality A.8.5 passed
+a-8-20-sysctl A.8.20 passed
+a-8-8-autoupdate A.8.8 passed
+Task 5: Multi-Tenant Kubernetes, kube-bench and Tenant Segregation (ISO 27017)
+Standards focus: CLD.9.5.1 (segregation in virtual computing environments), A.8.22, CLD.12.4.5 and A.8.9.
+Step 1: Create the cluster
+k3d cluster create isms --agents 1 --wait
+kubectl get nodes
+NAME                STATUS   ROLES                  AGE   VERSION
+k3d-isms-server-0   Ready    control-plane,master   40s   v1.28.x+k3s1
+k3d-isms-agent-0    Ready    <none>                 35s   v1.28.x+k3s1
+Step 2: Run the kube-bench CIS benchmark (CLD.12.4.5 monitoring)
+kubectl apply -f https://raw.githubusercontent.com/aquasecurity/kube-bench/v0.8.0/job.yaml
+kubectl wait --for=condition=complete job/kube-bench --timeout=180s
+kubectl logs job/kube-bench > ~/isms-lab/evidence/k8s/kube-bench.txt
+grep -A5 "== Summary total ==" ~/isms-lab/evidence/k8s/kube-bench.txt
+== Summary total ==
+40 checks PASS
+25 checks FAIL
+50 checks WARN
+0 checks INFO
+	Interpretation: k3s stores its configuration in different locations from kubeadm (/var/lib/rancher/k3s), so several file-permission checks report FAIL or WARN even when the setting is secure. When you are the auditor, you must verify a sample rather than accept tool output blindly. Record this as a tool limitation in the audit report.
+Step 3: Create the tenant manifests
+The manifests define two namespaces with Pod Security Admission, hardened workloads, and default-deny ingress.
+cd ~/isms-lab/k8s/tenants
+for T in tenant-a tenant-b; do
+cat <<EOF > ${T}.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ${T}
+  labels:
+    tenant: ${T}
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: ${T}
+  labels: {app: web, tenant: ${T}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata:
+      labels: {app: web, tenant: ${T}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: web
+        image: nginxinc/nginx-unprivileged:1.27-alpine
+        ports: [{containerPort: 8080}]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: ["ALL"]}
+        resources:
+          requests: {cpu: 50m, memory: 32Mi}
+          limits: {cpu: 200m, memory: 64Mi}
+        volumeMounts: [{name: tmp, mountPath: /tmp}]
+      volumes: [{name: tmp, emptyDir: {}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web, namespace: ${T}}
+spec:
+  selector: {app: web}
+  ports: [{port: 8080, targetPort: 8080}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny-ingress, namespace: ${T}}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-same-namespace, namespace: ${T}}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector: {}
+EOF
+done
+kubectl apply -f ~/isms-lab/k8s/tenants/
+kubectl -n tenant-a rollout status deploy/web --timeout=120s
+kubectl -n tenant-b rollout status deploy/web --timeout=120s
+namespace/tenant-a created
+deployment.apps/web created
+...
+deployment "web" successfully rolled out
+Step 4: Prove segregation with a positive and a negative test
+echo "--- same tenant (expect HTML title) ---"
+kubectl -n tenant-a run probe --image=busybox:1.36 --rm -i --restart=Never -- \
+  wget -qO- -T 5 http://web.tenant-a.svc.cluster.local:8080 | grep -o "<title>.*</title>"
+echo "--- cross tenant (expect timeout) ---"
+kubectl -n tenant-a run probe2 --image=busybox:1.36 --rm -i --restart=Never -- \
+  wget -qO- -T 5 http://web.tenant-b.svc.cluster.local:8080 2>&1 | tail -2
+--- same tenant (expect HTML title) ---
+<title>Welcome to nginx!</title>
+--- cross tenant (expect timeout) ---
+wget: download timed out
+pod "probe2" deleted
+pod tenant-a/probe2 terminated (Error)
+PSA shows Warning: would violate PodSecurity "restricted" for the busybox probe. This is the intended warn mode: the namespace enforces baseline and only warns about restricted.
+Step 5: Save the evidence
+cd ~/isms-lab
+{ echo "# Tenant segregation test $(date -u +%FT%TZ)"
+  kubectl get netpol -A
+  kubectl get ns -L tenant,pod-security.kubernetes.io/enforce | grep tenant
+  echo "cross-tenant wget: timed out (PASS)"; } > evidence/k8s/segregation-test.txt
+git add -A && git commit -qm "CLD.9.5.1 tenant segregation + kube-bench evidence"
+Verification
+kubectl get netpol -n tenant-b --no-headers | wc -l
+kubectl get pods -A -l app=web --no-headers | awk '{print $1, $4}'
+grep -c "checks FAIL" ~/isms-lab/evidence/k8s/kube-bench.txt
+2
+tenant-a Running
+tenant-b Running
+The last command should print 1 or more, confirming that the kube-bench summary was captured.
+Task 6: Preventive Gates. Conftest/OPA, Checkov and Trivy
+Standards focus: A.8.25 and A.8.28 (secure development), A.8.8 (vulnerabilities), A.8.9, and CLD.12.1.5 (administrator operational security: changes go through a documented gate).
+Step 1: Write the Rego policy (starter with TODOs)
+Specification. In package main, produce a deny message for each of the following:
+1. A Namespace without a tenant label. Cite CLD.9.5.1 in the message.
+2. Any Deployment container with securityContext.privileged == true.
+3. Any Deployment container without resources.limits.memory.
+4. Any container image that ends with :latest or has no tag (no :).
+5. A Deployment where neither the pod nor the container sets runAsNonRoot: true.
+Every message must start with the resource name and include the control ID.
+cat <<'EOF' > ~/isms-lab/policy/conftest/k8s.rego
+package main
+import rego.v1
+containers contains c if {
+    input.kind == "Deployment"
+    some c in input.spec.template.spec.containers
+}
+deny contains msg if {
+    input.kind == "Namespace"
+    not input.metadata.labels.tenant
+    msg := sprintf("%s: namespace missing 'tenant' label (ISO 27017 CLD.9.5.1)", [input.metadata.name])
+}
+deny contains msg if {
+    some c in containers
+    c.securityContext.privileged == true
+    msg := sprintf("%s/%s: privileged container forbidden (A.8.9)", [input.metadata.name, c.name])
+}
+# TODO 3: deny containers lacking resources.limits.memory (CLD.9.5.1 resource isolation)
+# TODO 4a: deny images ending with ":latest" (A.8.8)
+# TODO 4b: deny images with no tag at all (A.8.8)
+# TODO 5: deny when run_as_non_root(c) is false (A.8.9)
+run_as_non_root(c) if c.securityContext.runAsNonRoot == true
+run_as_non_root(_) if input.spec.template.spec.securityContext.runAsNonRoot == true
+EOF
+Reference implementations for the TODOs:
+deny contains msg if {
+    some c in containers
+    not c.resources.limits.memory
+    msg := sprintf("%s/%s: memory limit required (CLD.9.5.1)", [input.metadata.name, c.name])
+}
+deny contains msg if {
+    some c in containers
+    endswith(c.image, ":latest")
+    msg := sprintf("%s/%s: ':latest' tag forbidden (A.8.8)", [input.metadata.name, c.name])
+}
+deny contains msg if {
+    some c in containers
+    not contains(c.image, ":")
+    msg := sprintf("%s/%s: image must be pinned to a tag (A.8.8)", [input.metadata.name, c.name])
+}
+deny contains msg if {
+    some c in containers
+    not run_as_non_root(c)
+    msg := sprintf("%s/%s: runAsNonRoot must be true (A.8.9)", [input.metadata.name, c.name])
+}
+Step 2: Create a deliberately non-compliant manifest and test both sets
+cat <<'EOF' > ~/isms-lab/k8s/bad/rogue.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rogue
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rogue
+  namespace: rogue
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: rogue}}
+  template:
+    metadata: {labels: {app: rogue}}
+    spec:
+      containers:
+      - name: app
+        image: nginx
+        securityContext: {privileged: true}
+EOF
+cd ~/isms-lab
+conftest test --policy policy/conftest k8s/tenants/
+conftest test --policy policy/conftest k8s/bad/ ; echo "exit=$?"
+conftest test --policy policy/conftest k8s/bad/ -o json > evidence/k8s/conftest-bad.json || true
+conftest test --policy policy/conftest k8s/tenants/ -o json > evidence/k8s/conftest-tenants.json
+10 tests, 10 passed, 0 warnings, 0 failures, 0 exceptions
+FAIL - k8s/bad/rogue.yaml - main - rogue: namespace missing 'tenant' label (ISO 27017 CLD.9.5.1)
+FAIL - k8s/bad/rogue.yaml - main - rogue/app: image must be pinned to a tag (A.8.8)
+FAIL - k8s/bad/rogue.yaml - main - rogue/app: memory limit required (CLD.9.5.1)
+FAIL - k8s/bad/rogue.yaml - main - rogue/app: privileged container forbidden (A.8.9)
+FAIL - k8s/bad/rogue.yaml - main - rogue/app: runAsNonRoot must be true (A.8.9)
+2 tests, 0 passed, 0 warnings, 5 failures, 0 exceptions
+exit=1
+Test counts vary slightly with the number of YAML documents. What matters is 0 failures for the tenant manifests and 5 failures for the rogue manifest.
+Step 3: Create a gate script that wraps kubectl apply (CLD.12.1.5)
+cat <<'EOF' > ~/isms-lab/scripts/safe-apply.sh
+#!/usr/bin/env bash
+# CLD.12.1.5 / A.8.32: administrators deploy only through this policy gate
+set -euo pipefail
+POLICY_DIR="$HOME/isms-lab/policy/conftest"
+[ $# -eq 1 ] || { echo "usage: $0 <manifest-dir-or-file>"; exit 2; }
+if conftest test --policy "$POLICY_DIR" "$1"; then
+  kubectl apply -f "$1"
+else
+  echo "BLOCKED: manifest violates ISMS policy; change not applied." >&2
+  exit 1
+fi
+EOF
+chmod +x ~/isms-lab/scripts/safe-apply.sh
+~/isms-lab/scripts/safe-apply.sh ~/isms-lab/k8s/bad/rogue.yaml 2>&1 | tail -1
+kubectl get ns rogue 2>&1 | tail -1
+BLOCKED: manifest violates ISMS policy; change not applied.
+Error from server (NotFound): namespaces "rogue" not found
+Step 4: Run a Checkov IaC scan (A.8.28)
+source ~/isms-lab/.venv/bin/activate
+cd ~/isms-lab
+checkov -d k8s/tenants --framework kubernetes --compact --quiet --soft-fail | grep -E "^Check:|FAILED for" | head -10
+checkov -d k8s/tenants --framework kubernetes -o json --soft-fail > evidence/k8s/checkov-tenants.json
+jq '.summary // (.[0].summary)' evidence/k8s/checkov-tenants.json
+Check: CKV_K8S_43: "Image should use digest"
+    FAILED for resource: Deployment.tenant-a.web
+Check: CKV_K8S_8: "Liveness Probe Should be Configured"
+...
+{
+  "passed": 70,
+  "failed": 12,
+  ...
+}
+The remaining Checkov failures, such as image digests and probes, are candidates for observations in the audit, not automatically nonconformities. This is a judgement call you will make in Task 8.
+Step 5: Run Trivy image vulnerability scans (A.8.8)
+Compare the approved image with an outdated image that a developer proposed:
+cd ~/isms-lab
+for IMG in nginxinc/nginx-unprivileged:1.27-alpine nginx:1.21; do
+  F=evidence/k8s/trivy-$(echo "$IMG" | tr '/:' '__').json
+  trivy image --quiet --severity HIGH,CRITICAL --format json -o "$F" "$IMG"
+  printf "%-45s " "$IMG"
+  jq '[.Results[]?.Vulnerabilities[]?.Severity] | group_by(.) | map({(.[0]): length}) | add // {}' -c "$F"
+done
+git add -A && git commit -qm "A.8.25/8.28/8.8 policy-as-code, Checkov, Trivy evidence"
+nginxinc/nginx-unprivileged:1.27-alpine       {}
+nginx:1.21                                    {"CRITICAL":15,"HIGH":80}
+The counts change daily as new CVEs are published. The approved Alpine image typically shows zero or very few findings.
+Verification
+cd ~/isms-lab
+conftest test --policy policy/conftest k8s/tenants/ >/dev/null && echo "tenants: compliant"
+conftest test --policy policy/conftest k8s/bad/ >/dev/null || echo "rogue: blocked"
+ls evidence/k8s/ | grep -E "trivy|checkov|conftest"
+tenants: compliant
+rogue: blocked
+checkov-tenants.json
+conftest-bad.json
+conftest-tenants.json
+trivy_nginx_1.21.json
+trivy_nginxinc_nginx-unprivileged_1.27-alpine.json
+Task 7: PII Protection. pgcrypto, Masking, Retention, Encrypted Backup and TLS (ISO 27018)
+Standards focus: A.5.34, A.8.10, A.8.11, A.8.13 and A.8.24, plus the ISO 27018 Annex A extensions for retention and disclosure limitation, encryption, and backup protection.
+Step 1: Start PostgreSQL and generate a data key outside the database
+cd ~/isms-lab
+openssl rand -base64 32 > secrets/pii.key && chmod 600 secrets/pii.key
+docker network create isms-net >/dev/null 2>&1 || true
+docker run -d --name piidb --network isms-net -e POSTGRES_PASSWORD="$(openssl rand -hex 16)" \
+  -e POSTGRES_DB=nimbus postgres:16-alpine >/dev/null
+until docker exec piidb pg_isready -U postgres -d nimbus >/dev/null 2>&1; do sleep 2; done; echo "piidb ready"
+piidb ready
+The official image runs a temporary server while it initialises. If later commands fail with the database system is starting up, wait 5 seconds and retry.
+Step 2: Create the schema, roles, encrypted columns and masked view
+cat <<'EOF' > pii/01-schema.sql
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+CREATE TABLE customer (
+  id              serial PRIMARY KEY,
+  tenant          text NOT NULL,
+  email_hash      text NOT NULL,          -- lookup without plaintext (SHA-256)
+  email_enc       bytea NOT NULL,         -- A.8.24 field-level encryption
+  full_name_enc   bytea NOT NULL,
+  iban_enc        bytea NOT NULL,
+  iban_last4      text NOT NULL,          -- minimised attribute for support
+  consent_marketing boolean NOT NULL DEFAULT false,
+  retention_until date NOT NULL
+);
+-- Roles: application writer and support (read masked only) -- A.5.15 / A.8.11
+CREATE ROLE app_writer LOGIN PASSWORD 'app_writer_lab';
+CREATE ROLE support_ro LOGIN PASSWORD 'support_ro_lab';
+GRANT INSERT, SELECT, DELETE ON customer TO app_writer;
+GRANT USAGE ON SEQUENCE customer_id_seq TO app_writer;
+CREATE VIEW customer_support AS
+  SELECT id, tenant,
+         'IBAN ****' || iban_last4 AS iban_masked,
+         left(email_hash, 8) || '...' AS email_ref,
+         retention_until
+  FROM customer;
+REVOKE ALL ON customer FROM support_ro;
+GRANT SELECT ON customer_support TO support_ro;
+-- A.8.10 / 27018 retention: purge expired PII, returns rows deleted
+CREATE FUNCTION purge_expired_pii() RETURNS integer LANGUAGE plpgsql AS $$
+DECLARE n integer;
+BEGIN
+  DELETE FROM customer WHERE retention_until < current_date;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RETURN n;
+END $$;
+EOF
+docker exec -i piidb psql -q -U postgres -d nimbus -v ON_ERROR_STOP=1 < pii/01-schema.sql && echo "schema OK"
+schema OK
+Step 3: Load synthetic PII, encrypting with the external key
+cat <<'EOF' > pii/02-seed.sql
+INSERT INTO customer (tenant,email_hash,email_enc,full_name_enc,iban_enc,iban_last4,consent_marketing,retention_until)
+SELECT t.tenant,
+       encode(digest(t.email,'sha256'),'hex'),
+       pgp_sym_encrypt(t.email, :'key', 'cipher-algo=aes256'),
+       pgp_sym_encrypt(t.name,  :'key', 'cipher-algo=aes256'),
+       pgp_sym_encrypt(t.iban,  :'key', 'cipher-algo=aes256'),
+       right(t.iban,4), t.consent, t.keep_until
+FROM (VALUES
+ ('tenant-a','alice@merchant-a.example','Alice Example','DE89370400440532013000',true , current_date + 365),
+ ('tenant-a','bob@merchant-a.example'  ,'Bob Example'  ,'GB29NWBK60161331926819',false, current_date + 365),
+ ('tenant-b','carol@merchant-b.example','Carol Example','FR1420041010050500013M02606',false, current_date - 1),
+ ('tenant-b','dave@merchant-b.example' ,'Dave Example' ,'NL91ABNA0417164300',true , current_date - 30)
+) AS t(tenant,email,name,iban,consent,keep_until);
+EOF
+docker exec -i piidb psql -q -U app_writer -h localhost -d nimbus -v ON_ERROR_STOP=1 \
+  -v key="$(cat secrets/pii.key)" < pii/02-seed.sql
+PGPASSWORD=app_writer_lab docker exec -i -e PGPASSWORD piidb psql -U app_writer -h localhost -d nimbus -At \
+  -c "SELECT count(*) FROM customer"
+4
+The connection uses -h localhost, which goes over TCP. With the official image's default pg_hba.conf, connections from inside the container are trusted. That is acceptable for a lab, and you will record it as a finding in Task 8.
+Step 4: Test disclosure limitation as each role
+echo "--- support_ro on base table (expect denied) ---"
+docker exec piidb psql -U support_ro -h localhost -d nimbus -c "SELECT * FROM customer" 2>&1 | head -1
+echo "--- support_ro on masked view ---"
+docker exec piidb psql -U support_ro -h localhost -d nimbus -c "SELECT * FROM customer_support ORDER BY id"
+echo "--- raw ciphertext at rest ---"
+docker exec piidb psql -U postgres -d nimbus -At -c "SELECT left(encode(iban_enc,'hex'),40) FROM customer LIMIT 1"
+echo "--- authorised decrypt with key ---"
+docker exec -i piidb psql -U app_writer -h localhost -d nimbus -At -v key="$(cat secrets/pii.key)" <<'EOF'
+SELECT pgp_sym_decrypt(full_name_enc, :'key') FROM customer WHERE id=1;
+EOF
+--- support_ro on base table (expect denied) ---
+ERROR:  permission denied for table customer
+--- support_ro on masked view ---
+ id |  tenant  |   iban_masked   |  email_ref  | retention_until
+----+----------+-----------------+-------------+-----------------
+  1 | tenant-a | IBAN ****3000   | 3a1f9b2c... | 2026-..
+...
+--- raw ciphertext at rest ---
+c30d04090302...
+--- authorised decrypt with key ---
+Alice Example
+Step 5: Run the retention purge (A.8.10)
+docker exec piidb psql -U postgres -d nimbus -At -c "SELECT purge_expired_pii()"
+docker exec piidb psql -U postgres -d nimbus -At -c "SELECT tenant, count(*) FROM customer GROUP BY 1 ORDER BY 1"
+2
+tenant-a|2
+Step 6: Create a GPG-encrypted backup (A.8.13)
+Generate a dedicated backup key pair. The lab key has no passphrase. In production the private key would be held offline or in an HSM or KMS.
+cat <<'EOF' > /tmp/gpg-batch
+%no-protection
+Key-Type: RSA
+Key-Length: 3072
+Name-Real: NimbusPay Backup
+Name-Email: backup@nimbuspay.example
+Expire-Date: 1y
+%commit
+EOF
+gpg --batch --quiet --gen-key /tmp/gpg-batch
+docker exec piidb pg_dump -U postgres -d nimbus \
+  | gpg --batch --yes --trust-model always -e -r backup@nimbuspay.example -o ~/isms-lab/evidence/pii/nimbus-backup.sql.gpg
+ls -l ~/isms-lab/evidence/pii/nimbus-backup.sql.gpg
+grep -c "Alice\|CREATE TABLE" ~/isms-lab/evidence/pii/nimbus-backup.sql.gpg || echo "no plaintext found (expected)"
+gpg --batch --quiet -d ~/isms-lab/evidence/pii/nimbus-backup.sql.gpg 2>/dev/null | grep -c "CREATE TABLE public.customer"
+-rw-rw-r-- 1 student student 3xxx ... nimbus-backup.sql.gpg
+0
+no plaintext found (expected)
+1
+The restore test (decrypting and finding the table definition) is evidence that the backup is usable. Auditors look for restore tests, not only for backup jobs.
+Step 7: Verify encryption in transit with a TLS endpoint and testssl.sh (A.8.24)
+mkdir -p ~/isms-lab/pii/tls && cd ~/isms-lab/pii/tls
+openssl req -x509 -newkey rsa:2048 -nodes -days 90 -keyout tls.key -out tls.crt \
+  -subj "/CN=api.nimbuspay.local" -addext "subjectAltName=DNS:api.nimbuspay.local,DNS:localhost" 2>/dev/null
+cat <<'EOF' > default.conf
+server {
+  listen 8443 ssl;
+  server_name api.nimbuspay.local;
+  ssl_certificate     /etc/nginx/tls/tls.crt;
+  ssl_certificate_key /etc/nginx/tls/tls.key;
+  ssl_protocols TLSv1.2 TLSv1.3;
+  ssl_prefer_server_ciphers on;
+  ssl_ciphers ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305;
+  add_header Strict-Transport-Security "max-age=31536000" always;
+  location / { return 200 "nimbuspay api ok\n"; }
+}
+EOF
+docker run -d --name pii-api -p 8443:8443 \
+  -v "$PWD/default.conf":/etc/nginx/conf.d/default.conf:ro -v "$PWD":/etc/nginx/tls:ro nginx:1.27-alpine >/dev/null
+sleep 2
+curl -sk https://localhost:8443/
+openssl s_client -connect localhost:8443 -tls1_3 </dev/null 2>/dev/null | grep -E "^ *Protocol|Cipher is"
+nimbuspay api ok
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+    Protocol  : TLSv1.3
+Run testssl.sh against the endpoint:
+cd ~/isms-lab
+tools/testssl/testssl.sh --quiet --color 0 --warnings off -p -S \
+  --jsonfile evidence/pii/testssl.json https://localhost:8443 | grep -E "SSLv|TLS 1|Chain of trust"
+git add -A ':!pii/tls/tls.key' && git commit -qm "27018/A.8.24 PII encryption, masking, retention, encrypted backup, TLS evidence"
+ SSLv2      not offered (OK)
+ SSLv3      not offered (OK)
+ TLS 1      not offered
+ TLS 1.1    not offered
+ TLS 1.2    offered (OK)
+ TLS 1.3    offered (OK): final
+ Chain of trust               NOT ok (self signed)
+The self-signed chain is a genuine finding. In production you would use an internal or public CA.
+	Key hygiene: tls.key and secrets/pii.key are excluded from git. Committing private keys is a classic audit finding under A.8.24 and A.5.33.
+Verification
+docker exec piidb psql -U support_ro -h localhost -d nimbus -At -c "SELECT count(*) FROM customer_support"
+docker exec piidb psql -U support_ro -h localhost -d nimbus -c "SELECT 1 FROM customer" 2>&1 | grep -c "permission denied"
+jq -r '.[] | select(.id=="TLS1_1" or .id=="TLS1_2") | "\(.id) \(.finding)"' ~/isms-lab/evidence/pii/testssl.json
+cd ~/isms-lab && git ls-files | grep -cE "\.key$" || true
+2
+1
+TLS1_1 not offered
+TLS1_2 offered
+0
+Task 8: Internal Audit, Findings, Corrective Actions and Evidence Integrity
+Standards focus: Clause 9.2 (internal audit), Clause 10.2 (nonconformity and corrective action), Clause 7.5.3 (control of documented information), and A.5.35 (independent review). You now change hats: act as the internal auditor. Be objective, and base every conclusion on evidence.
+Step 1: Record the audit plan
+cat <<'EOF' > ~/isms-lab/isms/05-audit-plan.md
+# Internal Audit Plan IA-2024-01 (Clause 9.2)
+Objective: Verify SoA controls A.8.5, A.8.8, A.8.9, A.8.10, A.8.11, A.8.13, A.8.15,
+A.8.20, A.8.22, A.8.24, A.8.25 and CLD.9.5.1, CLD.12.4.5, 27018 A.6/A.11 are
+implemented and effective.
+Criteria: ISO/IEC 27001:2022, ISO/IEC 27017:2015, ISO/IEC 27018:2019, NimbusPay policies.
+Method: Automated evidence review + re-performance sampling + document review.
+Grading:
+  MAJOR  - control absent/ineffective with direct risk to PII or tenants
+  MINOR  - control partly effective / isolated lapse
+  OBS    - observation / opportunity for improvement
+Auditor independence: auditor did not implement the sampled controls (simulated).
+EOF
+Step 2: Write the evidence aggregation script (starter with TODOs)
+Specification. scripts/audit_report.py must do the following:
+• Read the Lynis before and after indices, the OpenSCAP after pass/fail counts, cinc-auditor failures, Conftest failures for the tenant manifests, Trivy CRITICAL counts for the deployed image, the kube-bench FAIL total, and the testssl chain-of-trust result.
+• Generate findings using these rules:
+• Any cinc-auditor failed control: MINOR.
+• Deployed-image CRITICAL count above 0: MAJOR (A.8.8).
+• Conftest failures on tenant manifests above 0: MAJOR (CLD.9.5.1).
+• Self-signed TLS chain: MINOR (A.8.24).
+• kube-bench FAIL above 0: OBS (CLD.12.4.5, tool calibration).
+• OpenSCAP fail above 0: OBS (A.8.9, residual CIS gaps need risk acceptance).
+• Write evidence/audit/report.md and print one line per finding.
+cat <<'EOF' > ~/isms-lab/scripts/audit_report.py
+#!/usr/bin/env python3
+"""NimbusPay internal audit evidence aggregator (ISO 27001 Clause 9.2)."""
+import json, re, datetime, pathlib
+ROOT = pathlib.Path.home() / "isms-lab"
+EV = ROOT / "evidence"
+DEPLOYED_IMAGE_FILE = EV / "k8s" / "trivy_nginxinc_nginx-unprivileged_1.27-alpine.json"
+def lynis_index(name):
+    m = re.search(r"^hardening_index=(\d+)", (EV / "host" / name).read_text(), re.M)
+    return int(m.group(1)) if m else None
+def oscap_counts(name):
+    txt = (EV / "host" / name).read_text()
+    return {r: len(re.findall(rf"<result>{r}</result>", txt)) for r in ("pass", "fail")}
+def cinc_failed_controls():
+    data = json.loads((EV / "host" / "cinc-host.json").read_text())
+    failed = []
+    for ctl in data["profiles"][0]["controls"]:
+        if any(r["status"] == "failed" for r in ctl["results"]):
+            failed.append((ctl["id"], ctl.get("tags", {}).get("iso27001", "?")))
+    return failed
+def conftest_failures():
+    data = json.loads((EV / "k8s" / "conftest-tenants.json").read_text())
+    return sum(len(f.get("failures") or []) for f in data)
+def trivy_critical(path):
+    data = json.loads(path.read_text())
+    return sum(1 for r in data.get("Results", []) for v in (r.get("Vulnerabilities") or [])
+               if v["Severity"] == "CRITICAL")
+def kube_bench_fail():
+    totals = re.findall(r"(\d+) checks FAIL", (EV / "k8s" / "kube-bench.txt").read_text())
+    return int(totals[-1]) if totals else 0
+def tls_self_signed():
+    data = json.loads((EV / "pii" / "testssl.json").read_text())
+    return any(d.get("id", "").startswith("cert_chain_of_trust") and "self signed" in d.get("finding", "")
+               for d in data)
+def main():
+    f = []  # tuples: (grade, control, statement)
+    for cid, iso in cinc_failed_controls():
+        f.append(("MINOR", iso, f"Automated control test {cid} failed"))
+    crit = trivy_critical(DEPLOYED_IMAGE_FILE)
+    # TODO 1: if crit > 0 append a MAJOR finding for A.8.8 mentioning the count
+    cf = conftest_failures()
+    # TODO 2: if cf > 0 append a MAJOR finding for CLD.9.5.1
+    if tls_self_signed():
+        f.append(("MINOR", "A.8.24", "API TLS certificate is self-signed; no trusted chain"))
+    kb = kube_bench_fail()
+    # TODO 3: if kb > 0 append an OBS finding for CLD.12.4.5 about k3s path calibration
+    osc = oscap_counts("oscap-after.xml")
+    if osc["fail"] > 0:
+        f.append(("OBS", "A.8.9", f"{osc['fail']} CIS L1 rules still failing; risk acceptance required"))
+    f.append(("OBS", "A.8.20", "ip_forward=1 retained for container networking; document risk acceptance"))
+    f.append(("MINOR", "27018 A.11", "PostgreSQL local connections use trust auth (pg_hba); enforce scram-sha-256"))
+lines = [f"# Internal Audit Report IA-2024-01",
+             f"Date: {datetime.date.today()}  |  Criteria: ISO 27001:2022, 27017, 27018",
+             "", "## Metrics (Clause 9.1)",
+             f"- Lynis hardening index: {lynis_index('lynis-before.dat')} -> {lynis_index('lynis-after.dat')}",
+             f"- OpenSCAP CIS L1 after: pass={osc['pass']} fail={osc['fail']}",
+             f"- Deployed image CRITICAL CVEs: {crit}",
+             f"- Conftest failures (tenant manifests): {cf}",
+             f"- kube-bench FAIL total: {kb}",
+             "", "## Findings", "| # | Grade | Control | Statement |", "|---|---|---|---|"]
+    for i, (g, c, s) in enumerate(f, 1):
+        lines.append(f"| F{i:02d} | {g} | {c} | {s} |")
+        print(f"F{i:02d} {g:5} {c:11} {s}")
+    summary = {g: sum(1 for x in f if x[0] == g) for g in ("MAJOR", "MINOR", "OBS")}
+    lines += ["", f"## Conclusion", f"Totals: {summary}",
+              "Certification readiness: " + ("NOT READY (major NC open)" if summary["MAJOR"] else "READY subject to minor NC closure")]
+    (EV / "audit" / "report.md").write_text("\n".join(lines) + "\n")
+    print("TOTALS", summary)
+if __name__ == "__main__":
+    main()
+EOF
+chmod +x ~/isms-lab/scripts/audit_report.py
+Reference lines for the TODOs:
+if crit > 0: f.append(("MAJOR", "A.8.8", f"Deployed image has {crit} CRITICAL vulnerabilities"))
+if cf > 0:   f.append(("MAJOR", "CLD.9.5.1", f"{cf} policy violations in tenant manifests"))
+if kb > 0:   f.append(("OBS", "CLD.12.4.5", f"kube-bench reports {kb} FAIL; benchmark not calibrated for k3s paths"))
+Step 3: Run the audit
+cd ~/isms-lab && source .venv/bin/activate
+python3 scripts/audit_report.py
+F01 MINOR A.8.24      API TLS certificate is self-signed; no trusted chain
+F02 OBS   CLD.12.4.5  kube-bench reports 25 FAIL; benchmark not calibrated for k3s paths
+F03 OBS   A.8.9       185 CIS L1 rules still failing; risk acceptance required
+F04 OBS   A.8.20      ip_forward=1 retained for container networking; document risk acceptance
+F05 MINOR 27018 A.11  PostgreSQL local connections use trust auth (pg_hba); enforce scram-sha-256
+TOTALS {'MAJOR': 0, 'MINOR': 2, 'OBS': 3}
+Step 4: Re-perform one sample manually
+Auditors do not rely solely on automation. Confirm F05 by re-performing the check:
+docker exec piidb sh -c 'grep -vE "^\s*(#|$)" "$PGDATA/pg_hba.conf"'
+local   all             all                                     trust
+host    all             all             127.0.0.1/32            trust
+host    all             all             ::1/128                 trust
+...
+host all all all scram-sha-256
+F05 is confirmed.
+Step 5: Raise a corrective action and close one nonconformity (Clause 10.2)
+cat <<'EOF' > ~/isms-lab/isms/06-capa.csv
+finding,grade,root_cause,correction,corrective_action,owner,due,status
+F05,MINOR,Default container image auth config not reviewed,Switch local/host 127.0.0.1 to scram-sha-256,Add pg_hba review to DB build checklist (A.8.9),DBA,+14d,closed
+F01,MINOR,No internal PKI for lab APIs,-,Issue cert from internal CA and monitor expiry,Platform,+30d,open
+EOF
+docker exec piidb sh -c 'sed -i -E "s/^(local|host)(.*)trust$/\1\2scram-sha-256/" "$PGDATA/pg_hba.conf"'
+docker exec piidb psql -U postgres -d nimbus -c "ALTER ROLE postgres PASSWORD 'lab-postgres-pw'" -c "SELECT pg_reload_conf()" >/dev/null
+docker exec piidb psql -U support_ro -h localhost -d nimbus -w -c "select 1" 2>&1 | tail -1
+PGPASSWORD=support_ro_lab docker exec -e PGPASSWORD piidb psql -U support_ro -h localhost -d nimbus -At -c "SELECT count(*) FROM customer_support"
+psql: error: connection to server at "localhost" (::1), port 5432 failed: fe_sendauth: no password supplied
+2
+A connection without a password is now rejected, and the role still works with its password. This proves the correction is effective.
+Update the audit script so the finding reflects the verified fix, then regenerate the report:
+sed -i 's|    f.append(("MINOR", "27018 A.11", "PostgreSQL local connections use trust auth (pg_hba); enforce scram-sha-256"))|    if "trust" in __import__("subprocess").run(["docker","exec","piidb","sh","-c","grep -E \\"^(local\|host).*trust$\\" $PGDATA/pg_hba.conf \|\| true"],capture_output=True,text=True).stdout:\n        f.append(("MINOR", "27018 A.11", "PostgreSQL connections use trust auth (pg_hba)"))|' scripts/audit_report.py
+python3 scripts/audit_report.py | tail -1
+TOTALS {'MAJOR': 0, 'MINOR': 1, 'OBS': 3}
+If the sed edit is awkward, open the script and wrap the F05 line in an equivalent if that runs the grep check yourself. The result must be one remaining MINOR finding.
+Step 6: Update the SoA statuses
+cd ~/isms-lab
+for C in A.8.5 A.8.8 A.8.9 A.8.10 A.8.11 A.8.13 A.8.15 A.8.20 A.8.22 A.8.25 A.8.28 CLD.9.5.1 CLD.12.1.5 CLD.12.4.5 27018-A.6 27018-A.11 A.5.34 A.5.23 CLD.6.3.1; do
+  sed -i -E "s/^(${C//./\\.},([^,]*,){5})planned,/\1verified,/" isms/03-soa.csv
+done
+sed -i -E "s/^(A\.8\.24,([^,]*,){5})planned,/\1implemented,/" isms/03-soa.csv
+awk -F, 'NR>1{print $7}' isms/03-soa.csv | sort | uniq -c
+      1 implemented
+      1 n/a
+     19 verified
+A.8.24 stays at implemented rather than verified because F01 (the self-signed certificate) is still open. Leaving it there is the honest status.
+Step 7: Seal the evidence pack (Clause 7.5.3)
+Create a hash manifest, sign it, commit and tag:
+cd ~/isms-lab
+find evidence isms -type f ! -name 'MANIFEST*' -print0 | sort -z | xargs -0 sha256sum > evidence/MANIFEST.sha256
+gpg --batch --yes --local-user backup@nimbuspay.example --armor --detach-sign evidence/MANIFEST.sha256
+gpg --verify evidence/MANIFEST.sha256.asc evidence/MANIFEST.sha256 2>&1 | grep -E "Good signature"
+sha256sum -c --quiet evidence/MANIFEST.sha256 && echo "all evidence hashes OK"
+git add -A && git commit -qm "IA-2024-01 internal audit report, CAPA, SoA v1.0, signed evidence manifest"
+git tag -a soa-v1.0 -m "SoA v1.0 after internal audit IA-2024-01"
+git tag
+gpg: Good signature from "NimbusPay Backup <backup@nimbuspay.example>" [ultimate]
+all evidence hashes OK
+soa-v0.1
+soa-v1.0
+	In production, the evidence-signing key and the backup encryption key would be separate (segregation of duties, A.5.3). Reusing one key here keeps the lab short. You can note this yourself as an observation.
+Verification
+Detect tampering, then restore the file:
+cd ~/isms-lab
+cp evidence/audit/report.md /tmp/report.bak
+echo "tampered" >> evidence/audit/report.md
+sha256sum -c --quiet evidence/MANIFEST.sha256 2>&1 | head -1
+cp /tmp/report.bak evidence/audit/report.md
+sha256sum -c --quiet evidence/MANIFEST.sha256 && echo "integrity restored"
+git diff soa-v0.1 soa-v1.0 --stat | tail -1
+evidence/audit/report.md: FAILED
+integrity restored
+ NN files changed, NNNN insertions(+), N deletions(-)
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Group membership not active in the current shell	Log out of SSH and back in. Check with id -nG | grep docker.
+OpenSCAP reports almost everything as notapplicable	The platform CPE check could not read the host's /etc/os-release (missing OSCAP_PROBE_ROOT or mount)	Make sure you passed -e OSCAP_PROBE_ROOT=/host -v /:/host:ro and used ssg-ubuntu2204-ds.xml.
+oscap exit code 1	Wrong profile ID or path	Run oscap info --profiles (Setup Step 7) and copy the ID exactly.
+sshd -t prints Bad configuration option	Typo in the drop-in file	Fix /etc/ssh/sshd_config.d/50-isms.conf. Never reload until sshd -t is silent.
+An sshd setting does not change in sshd -T	An earlier file sets the same keyword first (first match wins)	Run grep -ri <keyword> /etc/ssh/sshd_config.d/. Rename the ISMS file to sort earlier, for example 10-isms.conf.
+augenrules --load reports a rule error	Syntax error in the rules file	Run sudo auditctl -R /etc/audit/rules.d/50-isms.rules to see the line number.
+cinc-auditor a-8-15-auditd fails without sudo	auditctl -l needs root	Run sudo cinc-auditor exec ....
+k3d cluster create hangs or nodes stay NotReady	Low memory or a leftover cluster	Run k3d cluster delete isms, free -m and docker system prune -f, then retry.
+kube-bench job never completes	Image pull is slow	Run kubectl describe pod -l job-name=kube-bench and wait. Re-apply after kubectl delete job kube-bench.
+The cross-tenant wget succeeds	NetworkPolicy not applied, or the probe ran in the wrong namespace	Run kubectl get netpol -n tenant-b and confirm -n tenant-a on the probe.
+Conftest: rego_parse_error ... unexpected if keyword	OPA version too old for import rego.v1	Use Conftest 0.50.0 as pinned in Setup Step 4.
+Conftest passes the rogue manifest	TODO rules not added, or the policy directory path is wrong	Run conftest test --policy policy/conftest k8s/bad/ --trace | head.
+checkov: command not found	venv not active	Run source ~/isms-lab/.venv/bin/activate.
+Trivy is slow or shows failed to download vulnerability DB	First DB download, or GitHub rate limiting	Retry. Optionally set TRIVY_DB_REPOSITORY=public.ecr.aws/aquasecurity/trivy-db.
+psql: ... the database system is starting up	Container still initialising	Wait a few seconds. Use the pg_isready loop.
+ERROR: Wrong key or corrupt data on decrypt	A different key was supplied	Use the same secrets/pii.key that you used to seed the data.
+testssl.sh: hexdump: command not found	Missing bsdmainutils	Run sudo apt-get install -y bsdmainutils.
+port is already allocated for 8443	A previous pii-api container exists	Run docker rm -f pii-api.
+audit_report.py raises FileNotFoundError	An earlier task's evidence file is missing	Re-run the evidence step of that task. Check ls evidence/*/.
+Challenge Extension
+Continuous compliance pipeline with a failing gate and a documented exception.
+1. Write scripts/ci-gate.sh so that a single command runs cinc-auditor, conftest on k8s/, checkov --framework kubernetes (hard fail only on CKV_K8S_16 and CKV_K8S_20), and trivy image --exit-code 1 --severity CRITICAL against every image referenced in k8s/tenants/*.yaml. Extract the images with grep -h 'image:' | awk '{print $2}' | sort -u.
+2. Add a Conftest exception mechanism. A namespace labelled isms.nimbuspay/exception: RA-001 may skip the memory-limit rule, but only if isms/07-risk-acceptances.csv contains RA-001 with a future expiry date. Pass the CSV to Conftest as data with --data after converting it to JSON with Python.
+3. Add an ISO 27018 data-subject erasure request: a SQL function erase_subject(email text) that deletes by email_hash and writes a row to a dsr_log table holding no PII, only the hash, timestamp and row count. Prove that a re-run returns 0.
+4. Extend audit_report.py to read the gate's exit codes and fail with a non-zero status when any MAJOR finding exists, so it could gate a release.
+Success criteria: ci-gate.sh exits 0 on the current repository and exits non-zero when you change one tenant image to nginx:1.21. The exception works only before the expiry date. dsr_log contains no plaintext e-mail address.
+Validation Checklist
+Run this script to check every task. Each line should print PASS.
+cat <<'EOF' > ~/isms-lab/scripts/validate.sh
+#!/usr/bin/env bash
+cd ~/isms-lab || exit 1
+p(){ printf "%-55s %s\n" "$1" "$2"; }
+chk(){ if eval "$2" >/dev/null 2>&1; then p "$1" PASS; else p "$1" FAIL; fi; }
+chk "T1 SoA, scope, risk register committed"      "git ls-files | grep -q isms/03-soa.csv && git tag | grep -q soa-v0.1"
+chk "T2 Baseline Lynis + OpenSCAP evidence"       "test -s evidence/host/lynis-before.dat && grep -q '<rule-result' evidence/host/oscap-before.xml"
+chk "T3 auditd ISMS rules loaded"                 "sudo auditctl -l | grep -q 'key=identity'"
+chk "T3 SSH root login disabled"                  "sudo sshd -T | grep -qx 'permitrootlogin no'"
+chk "T3 Lynis index improved"                     "[ \$(grep -oP '^hardening_index=\K\d+' evidence/host/lynis-after.dat) -gt \$(grep -oP '^hardening_index=\K\d+' evidence/host/lynis-before.dat) ]"
+chk "T4 cinc-auditor all controls passed"         "[ \$(jq '[.profiles[0].controls[].results[] | select(.status==\"failed\")] | length' evidence/host/cinc-host.json) -eq 0 ]"
+chk "T5 Two tenant namespaces with NetworkPolicy" "[ \$(kubectl get netpol -A --no-headers | grep -c tenant-) -eq 4 ]"
+chk "T5 kube-bench evidence captured"             "grep -q 'checks FAIL' evidence/k8s/kube-bench.txt"
+chk "T6 Tenant manifests compliant"               "conftest test --policy policy/conftest k8s/tenants/"
+chk "T6 Rogue manifest blocked"                   "! conftest test --policy policy/conftest k8s/bad/"
+chk "T6 Trivy evidence present"                   "ls evidence/k8s/trivy_*.json"
+chk "T7 Support role denied on base table"        "PGPASSWORD=support_ro_lab docker exec -e PGPASSWORD piidb psql -U support_ro -h localhost -d nimbus -c 'select 1 from customer' 2>&1 | grep -q 'permission denied'"
+chk "T7 Retention purge applied (2 rows left)"    "[ \$(PGPASSWORD=lab-postgres-pw docker exec -e PGPASSWORD piidb psql -U postgres -h localhost -d nimbus -At -c 'select count(*) from customer') -eq 2 ]"
+chk "T7 Backup encrypted, no plaintext"           "! grep -q 'CREATE TABLE' evidence/pii/nimbus-backup.sql.gpg"
+chk "T7 TLS 1.1 not offered"                      "jq -e '.[] | select(.id==\"TLS1_1\") | .finding | test(\"not offered\")' evidence/pii/testssl.json"
+chk "T7 No private keys in git"                   "! git ls-files | grep -qE '\.key\$'"
+chk "T8 Audit report generated"                   "grep -q 'Internal Audit Report' evidence/audit/report.md"
+chk "T8 No MAJOR findings"                        "grep -q \"'MAJOR': 0\" evidence/audit/report.md"
+chk "T8 pg_hba trust removed (CAPA F05)"          "! docker exec piidb sh -c 'grep -E \"^(local|host).*trust\$\" \$PGDATA/pg_hba.conf'"
+chk "T8 Evidence manifest signature valid"        "gpg --verify evidence/MANIFEST.sha256.asc evidence/MANIFEST.sha256"
+chk "T8 SoA v1.0 tag exists"                      "git tag | grep -q soa-v1.0"
+EOF
+chmod +x ~/isms-lab/scripts/validate.sh
+source ~/isms-lab/.venv/bin/activate
+~/isms-lab/scripts/validate.sh
+T1 SoA, scope, risk register committed                  PASS
+T2 Baseline Lynis + OpenSCAP evidence                   PASS
+...
+T8 SoA v1.0 tag exists                                  PASS
+Cleanup
+Remove the lab workloads but keep your repository as portfolio evidence:
+k3d cluster delete isms
+docker rm -f piidb pii-api
+docker network rm isms-net
+docker image rm isms/oscap:1.0 nginx:1.21 >/dev/null 2>&1 || true
+Optional: revert the host hardening. Leaving it in place is recommended.
+sudo rm -f /etc/audit/rules.d/50-isms.rules && sudo augenrules --load
+sudo rm -f /etc/ssh/sshd_config.d/50-isms.conf && sudo sshd -t && sudo systemctl reload ssh
+sudo rm -f /etc/sysctl.d/60-isms.conf && sudo sysctl --system >/dev/null
+Optional: remove the lab GPG key and the whole workspace.
+FPR=$(gpg --list-keys --with-colons backup@nimbuspay.example | awk -F: '/^fpr/{print $10; exit}')
+gpg --batch --yes --delete-secret-and-public-key "$FPR"
+# rm -rf ~/isms-lab
+Summary and Key Takeaways
+• The SoA is the backbone of the ISMS. Every control you implemented traces from a risk (R01 to R08) to an SoA line, to a configuration file or code, to evidence, and finally to an audit finding. Versioning the SoA in git (soa-v0.1 to soa-v1.0) gives you the controlled documented information that Clause 7.5 requires.
+• Measure before and after. Lynis and OpenSCAP turned "hardening" into a Clause 9.1 metric. CIS failures are inputs to risk decisions, such as keeping ip_forward. They are not automatic nonconformities.
+• Controls as code prove operating effectiveness. cinc-auditor tests tagged with Annex A IDs detected configuration drift in seconds and can be re-run as continuous monitoring.
+• ISO 27017 is about the cloud provider's side of shared responsibility. You demonstrated CLD.6.3.1 with a responsibility matrix, CLD.9.5.1 with namespaces, PSA and default-deny NetworkPolicy proven by a negative test, and CLD.12.1.5 with a policy gate in front of kubectl apply.
+• Preventive beats detective. Conftest blocked the non-compliant deployment, while Checkov and Trivy fed A.8.8, A.8.25 and A.8.28 with objective evidence. Choosing the approved image removed a would-be MAJOR finding.
+• ISO 27018 PII protection is layered. The layers were field-level encryption with an external key, a masked least-privilege view, retention-driven deletion, encrypted and restore-tested backups, and TLS 1.2 or later verified by testssl.sh.
+• An auditor works from evidence and samples. Automation produced the findings, manual re-performance confirmed one of them, and a corrective action closed a nonconformity with proof of effectiveness. Hash manifests and a GPG signature protect evidence integrity.
+• Honest grading matters. A.8.24 stays at "implemented" rather than "verified" while the self-signed certificate finding is open. Certification bodies trust organisations whose SoA reflects reality.
+
+ 
