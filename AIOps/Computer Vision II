@@ -1,0 +1,1361 @@
+Computer Vision II: Train, Optimise, Serve and Monitor an Object Detector on CPU
+Overview
+Scenario. You are on the AIOps team of a colocation data centre. Fixed cameras photograph server racks during every walk-through, and the operations team wants an automated inspector that finds three kinds of objects in each frame:
+Class id	Class name	Operational meaning
+0	status_led	Front-panel LED (green, red or amber)
+1	warning_sign	Yellow hazard triangle on a panel
+2	cable_tag	Cable or asset label
+You have no GPU, no cloud account and no labelled production data yet. You will therefore build the full pipeline on a single CPU-only Ubuntu server:
+1. Generate a reproducible, labelled detection dataset in YOLO format and quality-check its annotations.
+2. Implement IoU and Non-Maximum Suppression yourself and verify them against torchvision.
+3. Inspect a COCO-pretrained YOLOv8n detector and see why it cannot solve your problem as delivered.
+4. Fine-tune the detector on your dataset using transfer learning and augmentation.
+5. Evaluate it with precision, recall, mAP50, mAP50-95 and a confusion matrix, choose an operating confidence threshold, and enforce a quality gate.
+6. Export the model to ONNX and write a framework-free inference engine that uses only NumPy, Pillow and onnxruntime. Check its parity with PyTorch and benchmark it.
+7. Package the engine as a containerised FastAPI microservice with health checks and Prometheus metrics.
+8. Simulate camera degradation, measure the accuracy drop, load-test the service, and detect input drift automatically.
+Estimated time: 2.5 to 3 hours. About 20 to 30 minutes of that is unattended CPU training in Task 4.
+Learning Objectives
+By the end of this lab you will be able to:
+• Explain and validate the YOLO annotation format, and find and fix corrupt labels before training.
+• Implement vectorised IoU and greedy NMS, and test them against a reference implementation.
+• Read the raw output tensor of an anchor-free detector ([1, 4+nc, N]) and relate N to input size and strides.
+• Apply transfer learning to a pretrained object detector and justify augmentation choices for a fixed-camera domain.
+• Interpret precision, recall, F1, AP50, AP50-95 and a detection confusion matrix, and select a confidence threshold for production.
+• Export a PyTorch detector to ONNX, implement letterbox preprocessing and output decoding, and verify numerical parity.
+• Containerise a CV inference service with health checks, input validation and Prometheus metrics.
+• Detect covariate (input) drift and quantify robustness under image degradation.
+Prerequisites
+• Comfortable with bash, editing files in nano or vim, and Python 3.
+• Basic knowledge of CNNs, image classification and the idea of bounding-box object detection (Computer Vision I).
+• Basic Docker usage (build, run, logs).
+• The lab environment described below: Ubuntu 22.04, about 2 vCPU, 4 to 8 GB RAM, sudo, internet access.
+Lab Environment Setup
+Step 1: Install system packages and Docker
+sudo apt-get update
+sudo apt-get install -y python3.10-venv python3-pip git curl jq libgl1 libglib2.0-0 docker.io
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+libgl1 and libglib2.0-0 are required because the opencv-python wheel pulled in by Ultralytics links against them, even on a headless server.
+Group membership only takes effect after a new login. Close your SSH session and reconnect, then run:
+docker run --rm hello-world | grep "Hello from Docker"
+Hello from Docker!
+Step 2: Create the project and a pinned Python environment
+mkdir -p ~/cv2lab && cd ~/cv2lab
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip==24.2
+pip install torch==2.3.1 torchvision==0.18.1 --index-url https://download.pytorch.org/whl/cpu
+pip install ultralytics==8.3.40 numpy==1.26.4 opencv-python==4.10.0.84 \
+            onnx==1.16.1 onnxruntime==1.18.1 pandas==2.2.2 pillow==10.4.0 requests==2.32.3
+The CPU-only PyTorch wheels are about 200 MB, compared with more than 2 GB for the CUDA build. NumPy is pinned to 1.26.4 because torch 2.3.1 was built against NumPy 1.x.
+Step 3: Disable Ultralytics telemetry and verify versions
+yolo settings sync=False > /dev/null
+python - <<'EOF'
+import torch, torchvision, ultralytics, cv2, onnxruntime, numpy
+print("torch", torch.__version__, "| torchvision", torchvision.__version__)
+print("ultralytics", ultralytics.__version__, "| opencv", cv2.__version__)
+print("onnxruntime", onnxruntime.__version__, "| numpy", numpy.__version__)
+print("CUDA available:", torch.cuda.is_available(), "| CPU threads:", torch.get_num_threads())
+EOF
+torch 2.3.1+cpu | torchvision 0.18.1+cpu
+ultralytics 8.3.40 | opencv 4.10.0
+onnxruntime 1.18.1 | numpy 1.26.4
+CUDA available: False | CPU threads: 2
+	Every task below assumes you are in ~/cv2lab with the venv active. If you open a new shell, run cd ~/cv2lab && source .venv/bin/activate first.
+
+Task 1: Build and Quality-Check a Labelled Detection Dataset
+Goal: Create a reproducible rack-camera dataset in YOLO format. Then inject the kind of annotation errors that real labelling exports contain, find them with a QA script, and repair them.
+Time: about 20 minutes.
+Step 1.1: Create the dataset generator
+The generator draws 640x480 rack images and saves one label file per image. Each label line has the form class cx cy w h, with all four coordinates normalised to [0, 1].
+The images also contain grey screws and rails. These are distractors, so the model has to learn colour and shape rather than "any round blob".
+cat <<'EOF' > gen_dataset.py
+#!/usr/bin/env python3
+"""Generate the synthetic RackVision object-detection dataset in YOLO format."""
+import argparse
+from pathlib import Path
+import cv2
+import numpy as np
+CLASSES = ["status_led", "warning_sign", "cable_tag"]
+W, H = 640, 480
+LED_COLOURS = [(40, 220, 40), (40, 40, 230), (30, 170, 250)]      # BGR: green, red, amber
+TAG_COLOURS = [(235, 235, 235), (230, 200, 150), (180, 230, 255)]  # white, light blue, cream
+def make_background(rng):
+    base = int(rng.integers(35, 71))
+    img = np.full((H, W, 3), base, dtype=np.uint8)
+    for _ in range(int(rng.integers(3, 8))):            # rack rails / panel seams
+        y = int(rng.integers(0, H))
+        c = int(np.clip(base + int(rng.integers(-20, 26)), 0, 255))
+        cv2.line(img, (0, y), (W - 1, y), (c, c, c), int(rng.integers(1, 4)))
+    for _ in range(int(rng.integers(4, 11))):           # grey screws = distractors
+        cx, cy = int(rng.integers(10, W - 10)), int(rng.integers(10, H - 10))
+        g = int(rng.integers(90, 141))
+        cv2.circle(img, (cx, cy), int(rng.integers(3, 7)), (g, g, g), -1)
+    noise = rng.normal(0, 6, img.shape)
+    return np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+def propose(cls, rng):
+    """Return a candidate box (x1, y1, x2, y2) and drawing parameters."""
+    if cls == 0:
+        r = int(rng.integers(10, 23))
+        cx, cy = int(rng.integers(r + 4, W - r - 4)), int(rng.integers(r + 4, H - r - 4))
+        return (cx - r - 3, cy - r - 3, cx + r + 3, cy + r + 3), {"cx": cx, "cy": cy, "r": r}
+    if cls == 1:
+        s = int(rng.integers(40, 91))
+        h = int(s * 0.87)
+        x, y = int(rng.integers(3, W - s - 3)), int(rng.integers(3, H - h - 3))
+        return (x - 1, y - 1, x + s + 1, y + h + 1), {"x": x, "y": y, "s": s, "h": h}
+    w, h = int(rng.integers(50, 121)), int(rng.integers(18, 37))
+    x, y = int(rng.integers(2, W - w - 2)), int(rng.integers(2, H - h - 2))
+    return (x, y, x + w, y + h), {"x": x, "y": y, "w": w, "h": h}
+def draw(img, cls, p, rng):
+    if cls == 0:
+        col = LED_COLOURS[int(rng.integers(0, 3))]
+        glow = tuple(int(v * 0.45) for v in col)
+        cv2.circle(img, (p["cx"], p["cy"]), p["r"] + 3, glow, -1, cv2.LINE_AA)
+        cv2.circle(img, (p["cx"], p["cy"]), p["r"], col, -1, cv2.LINE_AA)
+        cv2.circle(img, (p["cx"] - p["r"] // 3, p["cy"] - p["r"] // 3),
+                   max(2, p["r"] // 4), (255, 255, 255), -1, cv2.LINE_AA)
+    elif cls == 1:
+        x, y, s, h = p["x"], p["y"], p["s"], p["h"]
+        pts = np.array([[x + s // 2, y], [x, y + h], [x + s, y + h]], dtype=np.int32)
+        cv2.fillPoly(img, [pts], (0, 215, 255), cv2.LINE_AA)
+        cv2.polylines(img, [pts], True, (0, 0, 0), max(2, s // 20), cv2.LINE_AA)
+        t = max(2, s // 12)
+        cv2.line(img, (x + s // 2, y + int(h * 0.35)), (x + s // 2, y + int(h * 0.68)), (0, 0, 0), t)
+        cv2.circle(img, (x + s // 2, y + int(h * 0.83)), t, (0, 0, 0), -1)
+    else:
+        x, y, w, h = p["x"], p["y"], p["w"], p["h"]
+        col = TAG_COLOURS[int(rng.integers(0, 3))]
+        cv2.rectangle(img, (x, y), (x + w, y + h), col, -1)
+        cv2.rectangle(img, (x, y), (x + w, y + h), (60, 60, 60), 1)
+        for k in range(2):
+            yy = y + int(h * (0.35 + 0.35 * k))
+            cv2.line(img, (x + 5, yy), (x + int(w * rng.uniform(0.4, 0.9)), yy), (40, 40, 40), 2)
+def overlaps(box, boxes, margin=6):
+    x1, y1, x2, y2 = box
+    return any(x1 < b[2] + margin and x2 > b[0] - margin and y1 < b[3] + margin and y2 > b[1] - margin
+               for b in boxes)
+def make_image(rng):
+    img = make_background(rng)
+    boxes, labels = [], []
+    target, attempts = int(rng.integers(1, 7)), 0
+    while len(boxes) < target and attempts < 200:
+        attempts += 1
+        cls = int(rng.choice(3, p=[0.45, 0.25, 0.30]))
+        box, params = propose(cls, rng)
+        if overlaps(box, boxes):
+            continue
+        draw(img, cls, params, rng)
+        boxes.append(box)
+        labels.append(cls)
+    return img, boxes, labels
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default="datasets/rackvision")
+    ap.add_argument("--train", type=int, default=300)
+    ap.add_argument("--val", type=int, default=60)
+    ap.add_argument("--test", type=int, default=60)
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args()
+rng = np.random.default_rng(args.seed)
+    out = Path(args.out).resolve()
+    for split, n in (("train", args.train), ("val", args.val), ("test", args.test)):
+        (out / "images" / split).mkdir(parents=True, exist_ok=True)
+        (out / "labels" / split).mkdir(parents=True, exist_ok=True)
+        counts = [0] * len(CLASSES)
+        for i in range(n):
+            img, boxes, labels = make_image(rng)
+            name = f"img_{i:05d}"
+            cv2.imwrite(str(out / "images" / split / f"{name}.jpg"), img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            lines = []
+            for (x1, y1, x2, y2), c in zip(boxes, labels):
+                x1, x2 = max(0, x1), min(W, x2)
+                y1, y2 = max(0, y1), min(H, y2)
+                lines.append(f"{c} {(x1 + x2) / 2 / W:.6f} {(y1 + y2) / 2 / H:.6f} "
+                             f"{(x2 - x1) / W:.6f} {(y2 - y1) / H:.6f}")
+                counts[c] += 1
+            (out / "labels" / split / f"{name}.txt").write_text("\n".join(lines) + "\n")
+        print(f"{split:5s}: {n} images, objects per class: {dict(zip(CLASSES, counts))}")
+yaml_text = (f"path: {out}\ntrain: images/train\nval: images/val\ntest: images/test\nnames:\n"
+                 + "".join(f"  {i}: {c}\n" for i, c in enumerate(CLASSES)))
+    (out / "data.yaml").write_text(yaml_text)
+    print(f"wrote {out / 'data.yaml'}")
+if __name__ == "__main__":
+    main()
+EOF
+python gen_dataset.py
+train: 300 images, objects per class: {'status_led': 4xx, 'warning_sign': 2xx, 'cable_tag': 3xx}
+val  : 60 images, objects per class: {'status_led': 9x, 'warning_sign': 5x, 'cable_tag': 6x}
+test : 60 images, objects per class: {'status_led': 9x, 'warning_sign': 5x, 'cable_tag': 6x}
+wrote /home/<user>/cv2lab/datasets/rackvision/data.yaml
+The generator is seeded, so your counts will be identical every time you run it, but they may differ slightly from the placeholders above.
+Inspect one label file and the dataset YAML:
+head -3 datasets/rackvision/labels/train/img_00000.txt
+cat datasets/rackvision/data.yaml
+0 0.412500 0.310417 0.075000 0.100000
+2 0.735938 0.682292 0.140625 0.058333
+...
+path: /home/<user>/cv2lab/datasets/rackvision
+train: images/train
+val: images/val
+test: images/test
+names:
+  0: status_led
+  1: warning_sign
+  2: cable_tag
+Step 1.2: Create a dataset QA tool
+cat <<'EOF' > check_dataset.py
+#!/usr/bin/env python3
+"""Validate a YOLO-format detection dataset. Exit code 0 = clean, 1 = errors found."""
+import sys
+from pathlib import Path
+import yaml
+root = Path(sys.argv[1] if len(sys.argv) > 1 else "datasets/rackvision")
+cfg = yaml.safe_load((root / "data.yaml").read_text())
+names = cfg["names"]
+nc = len(names)
+errors = []
+for split in ("train", "val", "test"):
+    img_dir, lbl_dir = root / "images" / split, root / "labels" / split
+    if not img_dir.is_dir():
+        errors.append(f"{split}: missing directory {img_dir}")
+        continue
+    imgs = {p.stem: p for p in img_dir.glob("*.jpg")}
+    lbls = {p.stem: p for p in lbl_dir.glob("*.txt")}
+    for s in sorted(set(imgs) - set(lbls)):
+        errors.append(f"{split}/{s}: image has no label file")
+    for s in sorted(set(lbls) - set(imgs)):
+        errors.append(f"{split}/{s}: label file has no image")
+    counts, nboxes = [0] * nc, 0
+    for s, lp in sorted(lbls.items()):
+        for ln, line in enumerate(lp.read_text().splitlines(), 1):
+            if not line.strip():
+                continue
+            parts = line.split()
+            where = f"{split}/{s}.txt:{ln}"
+            if len(parts) != 5:
+                errors.append(f"{where}: expected 5 fields, got {len(parts)}")
+                continue
+            try:
+                c, vals = int(parts[0]), [float(v) for v in parts[1:]]
+            except ValueError:
+                errors.append(f"{where}: non-numeric field: {line}")
+                continue
+            if not 0 <= c < nc:
+                errors.append(f"{where}: class id {c} outside 0..{nc - 1}")
+                continue
+            if any(v < 0 or v > 1 for v in vals):
+                errors.append(f"{where}: coordinate outside [0,1]: {line}")
+                continue
+            if vals[2] <= 0 or vals[3] <= 0:
+                errors.append(f"{where}: zero-size box: {line}")
+                continue
+            counts[c] += 1
+            nboxes += 1
+    print(f"{split:5s}: {len(imgs):4d} images, {nboxes:5d} boxes, per class: "
+          + ", ".join(f"{names[i]}={counts[i]}" for i in range(nc)))
+for e in errors:
+    print("ERROR", e)
+print("DATASET OK" if not errors else f"DATASET HAS {len(errors)} ERRORS")
+sys.exit(1 if errors else 0)
+EOF
+python check_dataset.py
+train:  300 images,  1xxx boxes, per class: status_led=4xx, warning_sign=2xx, cable_tag=3xx
+val  :   60 images,   2xx boxes, per class: ...
+test :   60 images,   2xx boxes, per class: ...
+DATASET OK
+Step 1.3: Simulate a broken annotation export
+Real labelling tools sometimes export bad data. Typical problems are an obsolete class id, a coordinate that was never normalised, and a frame whose label file never arrived. Inject one of each:
+python - <<'EOF'
+from pathlib import Path
+d = Path("datasets/rackvision/labels/train")
+f7 = d / "img_00007.txt"
+f7.write_text(f7.read_text() + "7 0.500000 0.500000 0.100000 0.100000\n")
+f13 = d / "img_00013.txt"
+lines = f13.read_text().splitlines()
+p = lines[0].split(); p[1] = "1.4"; lines[0] = " ".join(p)
+f13.write_text("\n".join(lines) + "\n")
+(d / "img_00021.txt").unlink()
+print("corruption injected")
+EOF
+python check_dataset.py; echo "exit code: $?"
+train:  300 images,  1xxx boxes, per class: ...
+...
+ERROR train/img_00021: image has no label file
+ERROR train/img_00007.txt:N: class id 7 outside 0..2
+ERROR train/img_00013.txt:1: coordinate outside [0,1]: 0 1.4 0.xxxxxx 0.xxxxxx 0.xxxxxx
+DATASET HAS 3 ERRORS
+exit code: 1
+Step 1.4: Repair the dataset (independent problem-solving)
+Decide how to fix each error before reading the suggested fix. Keep three rules in mind:
+• In YOLO format, an image with no label file is treated as a background image with no objects. If you train on this frame, the model is taught that its LEDs are background.
+• If you delete only the broken line in img_00013.txt, you leave a real object unlabelled.
+• The extra line in img_00007.txt is clearly spurious, because it uses class 7, which does not exist.
+One correct approach is to delete the spurious line and quarantine the two images whose labels you cannot trust:
+sed -i '/^7 /d' datasets/rackvision/labels/train/img_00007.txt
+mkdir -p datasets/quarantine
+mv datasets/rackvision/images/train/img_00013.jpg datasets/rackvision/labels/train/img_00013.txt datasets/quarantine/
+mv datasets/rackvision/images/train/img_00021.jpg datasets/quarantine/
+	Ultralytics would not stop on these errors. It logs a warning such as ignoring corrupt image/label and silently drops the whole image. A missing label file would not be flagged at all. Always run your own QA gate before training.
+Verification
+python check_dataset.py && ls datasets/quarantine
+train:  298 images, ...
+val  :   60 images, ...
+test :   60 images, ...
+DATASET OK
+img_00013.jpg  img_00013.txt  img_00021.jpg
+
+Task 2: Implement IoU and Non-Maximum Suppression
+Goal: Implement the two primitives that every detector and every detection metric depends on:
+• IoU (Intersection over Union) measures how much two boxes overlap.
+• NMS (Non-Maximum Suppression) removes duplicate detections of the same object.
+You will reuse these functions in Tasks 5, 6 and 7.
+Time: about 20 minutes.
+Step 2.1: Create the starter module
+cat <<'EOF' > cvlab_utils.py
+"""Box utilities shared by evaluation, the ONNX engine and the service."""
+import numpy as np
+def box_iou(a, b):
+    """Pairwise IoU.
+    a: (N, 4) boxes, b: (M, 4) boxes, both in [x1, y1, x2, y2] pixel format.
+    Returns an (N, M) float64 array; IoU is 0 where the union is 0.
+    """
+    a = np.asarray(a, dtype=np.float64).reshape(-1, 4)
+    b = np.asarray(b, dtype=np.float64).reshape(-1, 4)
+    # TODO 1: compute area_a (N,) and area_b (M,). Clip negative widths/heights to 0.
+    # TODO 2: compute the intersection rectangle for every pair using broadcasting:
+    #         left-top  = maximum of the top-left corners     -> shape (N, M, 2)
+    #         right-bot = minimum of the bottom-right corners -> shape (N, M, 2)
+    #         clip (right-bot - left-top) at 0, multiply w*h  -> inter (N, M)
+    # TODO 3: union = area_a[:, None] + area_b[None, :] - inter; return inter/union (0 where union == 0)
+    return np.zeros((a.shape[0], b.shape[0]))
+def nms(boxes, scores, iou_thr=0.5):
+    """Greedy NMS. Returns int64 indices of kept boxes, ordered by descending score.
+    A box is suppressed when its IoU with an already-kept box is strictly greater than iou_thr.
+    """
+    boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
+    scores = np.asarray(scores, dtype=np.float64).reshape(-1)
+    keep = []
+    # TODO 4: sort indices by descending score; repeatedly take the best remaining box,
+    #         append it to keep, and drop every remaining box whose IoU with it is > iou_thr.
+    return np.array(keep, dtype=np.int64)
+def yolo_to_xyxy(cx, cy, w, h, img_w, img_h):
+    """Normalised YOLO (cx, cy, w, h) -> pixel [x1, y1, x2, y2]."""
+    return [(cx - w / 2) * img_w, (cy - h / 2) * img_h, (cx + w / 2) * img_w, (cy + h / 2) * img_h]
+def xyxy_to_yolo(x1, y1, x2, y2, img_w, img_h):
+    """Pixel [x1, y1, x2, y2] -> normalised YOLO (cx, cy, w, h)."""
+    return [(x1 + x2) / 2 / img_w, (y1 + y2) / 2 / img_h, (x2 - x1) / img_w, (y2 - y1) / img_h]
+EOF
+Specification
+Function	Requirement
+box_iou	Must be fully vectorised (no Python loops). Must agree with torchvision.ops.box_iou to within 1e-6.
+nms	Must return exactly the same indices, in the same order, as torchvision.ops.nms for thresholds 0.3, 0.5 and 0.7.
+Step 2.2: Create the test suite
+cat <<'EOF' > test_cvlab_utils.py
+import numpy as np
+import torch
+from torchvision.ops import box_iou as tv_iou, nms as tv_nms
+from cvlab_utils import box_iou, nms, yolo_to_xyxy, xyxy_to_yolo
+def rand_boxes(rng, n):
+    xy = rng.uniform(0, 300, (n, 2))
+    wh = rng.uniform(5, 100, (n, 2))
+    return np.hstack([xy, xy + wh])
+rng = np.random.default_rng(0)
+a = np.array([[0, 0, 10, 10]], dtype=float)
+cases = [([0, 0, 10, 10], 1.0), ([5, 0, 15, 10], 1 / 3), ([10, 0, 20, 10], 0.0),
+         ([20, 20, 30, 30], 0.0), ([2, 2, 8, 8], 0.36)]
+for b, exp in cases:
+    got = box_iou(a, np.array([b], dtype=float))[0, 0]
+    assert abs(got - exp) < 1e-6, f"IoU([0,0,10,10], {b}) = {got:.4f}, expected {exp:.4f}"
+print("[ok] hand-computed IoU cases (identical, half overlap, touching, disjoint, contained)")
+A, B = rand_boxes(rng, 50), rand_boxes(rng, 40)
+ref = tv_iou(torch.from_numpy(A), torch.from_numpy(B)).numpy()
+got = box_iou(A, B)
+assert got.shape == (50, 40), f"wrong shape {got.shape}"
+assert np.allclose(got, ref, atol=1e-6), "box_iou differs from torchvision"
+print("[ok] box_iou matches torchvision on 50x40 random boxes")
+for thr in (0.3, 0.5, 0.7):
+    boxes, scores = rand_boxes(rng, 200), rng.uniform(0, 1, 200)
+    ref = tv_nms(torch.from_numpy(boxes), torch.from_numpy(scores), thr).numpy()
+    got = nms(boxes, scores, thr)
+    assert np.array_equal(got, ref), f"nms differs at thr={thr}: kept {len(got)} vs {len(ref)}"
+print("[ok] nms matches torchvision at IoU thresholds 0.3 / 0.5 / 0.7")
+box = yolo_to_xyxy(0.5, 0.5, 0.25, 0.5, 640, 480)
+assert np.allclose(box, [240, 120, 400, 360])
+assert np.allclose(xyxy_to_yolo(*box, 640, 480), [0.5, 0.5, 0.25, 0.5])
+print("[ok] YOLO <-> xyxy round trip")
+print("ALL TESTS PASSED")
+EOF
+python test_cvlab_utils.py
+Until you complete the TODOs, the suite fails on the first case:
+AssertionError: IoU([0,0,10,10], [0, 0, 10, 10]) = 0.0000, expected 1.0000
+Step 2.3: Complete the TODOs
+Edit cvlab_utils.py and implement the TODOs. Use the reference below only after you have made a genuine attempt.
+Reference implementation (replace the two function bodies)
+def box_iou(a, b):
+    a = np.asarray(a, dtype=np.float64).reshape(-1, 4)
+    b = np.asarray(b, dtype=np.float64).reshape(-1, 4)
+    area_a = (a[:, 2] - a[:, 0]).clip(0) * (a[:, 3] - a[:, 1]).clip(0)
+    area_b = (b[:, 2] - b[:, 0]).clip(0) * (b[:, 3] - b[:, 1]).clip(0)
+    lt = np.maximum(a[:, None, :2], b[None, :, :2])
+    rb = np.minimum(a[:, None, 2:], b[None, :, 2:])
+    wh = (rb - lt).clip(0)
+    inter = wh[..., 0] * wh[..., 1]
+    union = area_a[:, None] + area_b[None, :] - inter
+    return np.where(union > 0, inter / np.where(union > 0, union, 1), 0.0)
+def nms(boxes, scores, iou_thr=0.5):
+    boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
+    scores = np.asarray(scores, dtype=np.float64).reshape(-1)
+    order = np.argsort(-scores, kind="stable")
+    keep = []
+    while order.size > 0:
+        i = order[0]
+        keep.append(int(i))
+        if order.size == 1:
+            break
+        ious = box_iou(boxes[i:i + 1], boxes[order[1:]])[0]
+        order = order[1:][ious <= iou_thr]
+    return np.array(keep, dtype=np.int64)
+Verification
+python test_cvlab_utils.py
+[ok] hand-computed IoU cases (identical, half overlap, touching, disjoint, contained)
+[ok] box_iou matches torchvision on 50x40 random boxes
+[ok] nms matches torchvision at IoU thresholds 0.3 / 0.5 / 0.7
+[ok] YOLO <-> xyxy round trip
+ALL TESTS PASSED
+
+Task 3: Inspect a Pretrained Detector and Its Raw Output
+Goal: Load a COCO-pretrained YOLOv8n and look at three things:
+• its size and compute cost,
+• the shape of its raw output tensor,
+• how it behaves on a COCO-style image compared with your rack images.
+Time: about 15 minutes.
+Step 3.1: Create the inspection script
+cat <<'EOF' > baseline_pretrained.py
+import torch
+from ultralytics import YOLO
+from ultralytics.utils import ASSETS
+model = YOLO("yolov8n.pt")            # downloads ~6 MB on first use
+model.info()
+net = model.model.eval()
+with torch.no_grad():
+    for size in (640, 320):
+        out = net(torch.zeros(1, 3, size, size))
+        pred = out[0] if isinstance(out, (list, tuple)) else out
+        print(f"raw output @{size}x{size}: {tuple(pred.shape)}")
+print("number of COCO classes:", len(model.names))
+for src in (ASSETS / "bus.jpg", "datasets/rackvision/images/val/img_00000.jpg"):
+    r = model.predict(str(src), imgsz=640, conf=0.25, device="cpu", verbose=False)[0]
+    print(f"\n{src}: {len(r.boxes)} detections, inference {r.speed['inference']:.0f} ms")
+    for b in r.boxes:
+        print(f"  {model.names[int(b.cls)]:15s} conf={float(b.conf):.2f} "
+              f"box={[round(v) for v in b.xyxy[0].tolist()]}")
+EOF
+python baseline_pretrained.py
+YOLOv8n summary: 225 layers, 3,157,200 parameters, 0 gradients, 8.9 GFLOPs
+raw output @640x640: (1, 84, 8400)
+raw output @320x320: (1, 84, 2100)
+number of COCO classes: 80
+/home/<user>/cv2lab/.venv/lib/python3.10/site-packages/ultralytics/assets/bus.jpg: 5 detections, inference 1xx ms
+  bus             conf=0.87 box=[...]
+  person          conf=0.87 box=[...]
+  person          conf=0.85 box=[...]
+  person          conf=0.83 box=[...]
+  ...
+datasets/rackvision/images/val/img_00000.jpg: 0 detections, inference 1xx ms
+The layer count in the summary line can differ slightly between Ultralytics releases. The parameter count should be about 3.16 M.
+On the rack image you will see no detections, or a few spurious COCO classes such as clock, traffic light or frisbee. You will never see status_led, because the head only knows the 80 COCO classes.
+Step 3.2: Interpret the output (answer in answers.txt)
+Use these facts to answer the questions:
+• YOLOv8 is anchor-free.
+• It predicts on three feature maps with strides 8, 16 and 32.
+• Each grid cell outputs 4 box values (cx, cy, w, h) followed by one sigmoid score per class.
+• There is no separate objectness score.
+cat <<'EOF' > answers.txt
+Q1. Show why N = 8400 at 640x640 and N = 2100 at 320x320:
+    TODO
+Q2. Why is the channel dimension 84 here, and what will it become for our 3-class model?
+    TODO
+Q3. Why can the pretrained model not detect status_led, even though LEDs look like small circles?
+    TODO
+EOF
+Expected answers
+• Q1. At 640: 80² + 40² + 20² = 6400 + 1600 + 400 = 8400. At 320: 40² + 20² + 10² = 1600 + 400 + 100 = 2100.
+• Q2. 84 = 4 box values + 80 COCO class scores. For our model it becomes 4 + 3 = 7, so the output is (1, 7, 2100) at 320.
+• Q3. The classification head has no output for that class. The backbone features are reusable, but the head must be replaced and fine-tuned. That is transfer learning.
+Verification
+ls -lh yolov8n.pt && python -c "from ultralytics import YOLO; print(len(YOLO('yolov8n.pt').names))"
+-rw-rw-r-- 1 <user> <user> 6.3M ... yolov8n.pt
+80
+
+Task 4: Fine-Tune the Detector with Transfer Learning
+Goal: Fine-tune YOLOv8n on the RackVision dataset on CPU. Choose augmentation that suits a fixed camera, smoke-test the configuration first, then run the full training in the background.
+Time: about 10 minutes of hands-on work plus 20 to 30 minutes of unattended training.
+Step 4.1: Create the training script
+The augmentation choices below are deliberate:
+• Rack cameras are mounted upright, so vertical flips (flipud) and rotations (degrees) would create impossible images.
+• Horizontal flips are safe, because a mirrored LED is still an LED.
+• Lighting varies between walk-throughs, so HSV jitter is kept.
+• Mosaic improves small-object recall. It is switched off for the last epochs (close_mosaic) so that the model can settle on realistic, unmosaicked images.
+cat <<'EOF' > train.py
+import argparse
+from pathlib import Path
+from ultralytics import YOLO
+ap = argparse.ArgumentParser()
+ap.add_argument("--data", default="datasets/rackvision/data.yaml")
+ap.add_argument("--epochs", type=int, default=25)
+ap.add_argument("--batch", type=int, default=16)
+ap.add_argument("--fraction", type=float, default=1.0, help="fraction of the training set to use")
+ap.add_argument("--name", default="rackvision")
+args = ap.parse_args()
+model = YOLO("yolov8n.pt")                  # COCO-pretrained backbone + neck; head re-initialised for nc=3
+model.train(
+    data=args.data, epochs=args.epochs, imgsz=320, batch=args.batch, device="cpu",
+    workers=2, cache=True, fraction=args.fraction,
+    project=str(Path.cwd() / "runs"), name=args.name, exist_ok=True,
+    seed=0, deterministic=True, patience=10,
+    # augmentation tuned for a fixed, upright rack camera
+    hsv_h=0.015, hsv_s=0.5, hsv_v=0.4,
+    fliplr=0.5, flipud=0.0, degrees=0.0,
+    translate=0.1, scale=0.5, mosaic=1.0, close_mosaic=5,
+    plots=True, verbose=True,
+)
+EOF
+Step 4.2: Run a one-epoch smoke test
+A smoke test catches path, YAML and memory problems in about a minute, rather than after half an hour.
+python train.py --epochs 1 --fraction 0.2 --name smoke 2>&1 | grep -E "Overriding|Transferred|train: Scanning|val: Scanning|all |epochs completed"
+Overriding model.yaml nc=80 with nc=3
+Transferred 319/355 items from pretrained weights
+train: Scanning /home/<user>/cv2lab/datasets/rackvision/labels/train... 59 images, 0 backgrounds, 0 corrupt: 100%
+val: Scanning /home/<user>/cv2lab/datasets/rackvision/labels/val... 60 images, 0 backgrounds, 0 corrupt: 100%
+                   all         60        2xx      ...
+1 epochs completed in 0.0xx hours.
+The lines Overriding ... nc=3 and Transferred 319/355 are the transfer learning in action. All backbone and neck weights are reused. Only the class-specific layers of the detection head are freshly initialised.
+Step 4.3: Run the full training in the background
+nohup python train.py > train.log 2>&1 &
+echo "training PID $!"
+sleep 60; grep -aE "^\s+[0-9]+/25" train.log | tail -2
+While training runs, watch the progress with tail -f train.log (press Ctrl+C to stop following). Check memory with free -m. Expect about 40 to 80 seconds per epoch on 2 vCPU.
+When training finishes, the end of the log looks like this:
+tail -8 train.log
+25 epochs completed in 0.4xx hours.
+...
+                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95)
+                   all         60        2xx      0.9xx      0.9xx      0.9xx      0.8xx
+            status_led         60         9x      0.9xx      0.9xx      0.9xx      0.8xx
+          warning_sign         60         5x      0.9xx      0.9xx      0.9xx      0.8xx
+             cable_tag         60         6x      0.9xx      0.9xx      0.9xx      0.8xx
+Results saved to /home/<user>/cv2lab/runs/rackvision
+Exact values vary with CPU. mAP50 above 0.9 is typical for this dataset.
+Step 4.4: Analyse the training curves from the terminal
+cat <<'EOF' > summarize_training.py
+import sys
+import pandas as pd
+df = pd.read_csv(sys.argv[1] if len(sys.argv) > 1 else "runs/rackvision/results.csv")
+df.columns = df.columns.str.strip()
+cols = ["epoch", "train/box_loss", "train/cls_loss", "val/box_loss",
+        "metrics/precision(B)", "metrics/recall(B)", "metrics/mAP50(B)", "metrics/mAP50-95(B)"]
+view = pd.concat([df[cols].iloc[::5], df[cols].tail(1)]).drop_duplicates()
+print(view.to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+best = df.loc[df["metrics/mAP50-95(B)"].idxmax()]
+print(f"\nbest epoch {int(best['epoch'])}: mAP50={best['metrics/mAP50(B)']:.3f} "
+      f"mAP50-95={best['metrics/mAP50-95(B)']:.3f}")
+first, last = df["train/box_loss"].iloc[0], df["train/box_loss"].iloc[-1]
+print(f"train/box_loss {first:.3f} -> {last:.3f} ({'decreasing' if last < first else 'NOT decreasing'})")
+EOF
+python summarize_training.py
+ epoch  train/box_loss  train/cls_loss  val/box_loss  metrics/precision(B)  ...  metrics/mAP50-95(B)
+     1           1.6xx           3.xxx         1.4xx                 0.0xx  ...                0.0xx
+     6           1.1xx           1.xxx         ...
+   ...
+    25           0.6xx           0.4xx         0.6xx                 0.9xx  ...                0.8xx
+best epoch 2x: mAP50=0.9xx mAP50-95=0.8xx
+train/box_loss 1.6xx -> 0.6xx (decreasing)
+Look at the relationship between the losses. If val/box_loss rose while train/box_loss kept falling, the model would be overfitting. On this dataset both losses should fall together.
+Verification
+ls -lh runs/rackvision/weights/
+python -c "from ultralytics import YOLO; m=YOLO('runs/rackvision/weights/best.pt'); print(m.names)"
+-rw-rw-r-- 1 <user> <user> 6.0M ... best.pt
+-rw-rw-r-- 1 <user> <user> 6.0M ... last.pt
+{0: 'status_led', 1: 'warning_sign', 2: 'cable_tag'}
+
+Task 5: Evaluate, Choose an Operating Threshold and Gate the Release
+Goal: Evaluate the model on the held-out test split and analyse its errors per class. Then choose a production confidence threshold with your own IoU-based matcher, and automate a pass/fail quality gate of the kind a CI pipeline would run.
+Time: about 25 minutes.
+Step 5.1: Run test-split evaluation
+cat <<'EOF' > evaluate.py
+import argparse
+import json
+from pathlib import Path
+from ultralytics import YOLO
+ap = argparse.ArgumentParser()
+ap.add_argument("--weights", default="runs/rackvision/weights/best.pt")
+ap.add_argument("--data", default="datasets/rackvision/data.yaml")
+ap.add_argument("--split", default="test")
+ap.add_argument("--name", default="rackvision_test")
+ap.add_argument("--out", default="metrics_test.json")
+args = ap.parse_args()
+m = YOLO(args.weights).val(data=args.data, split=args.split, imgsz=320, batch=16, device="cpu",
+                           conf=0.001, iou=0.6, plots=True, project=str(Path.cwd() / "runs"),
+                           name=args.name, exist_ok=True, verbose=False)
+names = m.names
+res = {"map50": float(m.box.map50), "map50_95": float(m.box.map),
+       "precision": float(m.box.mp), "recall": float(m.box.mr), "per_class": {}}
+for i, c in enumerate(m.box.ap_class_index):
+    res["per_class"][names[int(c)]] = {"ap50": float(m.box.ap50[i]), "ap50_95": float(m.box.ap[i]),
+                                       "precision": float(m.box.p[i]), "recall": float(m.box.r[i])}
+print(f"\n{'class':14s} {'P':>6s} {'R':>6s} {'AP50':>6s} {'AP50-95':>8s}")
+for k, v in res["per_class"].items():
+    print(f"{k:14s} {v['precision']:6.3f} {v['recall']:6.3f} {v['ap50']:6.3f} {v['ap50_95']:8.3f}")
+print(f"{'ALL':14s} {res['precision']:6.3f} {res['recall']:6.3f} {res['map50']:6.3f} {res['map50_95']:8.3f}")
+cm = getattr(m, "confusion_matrix", None)
+if cm is not None:
+    labels = [names[i] for i in range(len(names))] + ["background"]
+    print("\nconfusion matrix (rows = predicted, cols = true, conf >= 0.25, IoU >= 0.45)")
+    print(" " * 14 + "".join(f"{l[:10]:>11s}" for l in labels))
+    for i, row in enumerate(cm.matrix.astype(int)):
+        print(f"{labels[i]:14s}" + "".join(f"{v:11d}" for v in row))
+    res["confusion_matrix"] = cm.matrix.astype(int).tolist()
+Path(args.out).write_text(json.dumps(res, indent=2))
+print(f"\nwrote {args.out}")
+EOF
+python evaluate.py 2>&1 | grep -v -E "^\s*$|Scanning|Ultralytics|Model summary|Class|Speed|Results saved"
+class               P      R   AP50  AP50-95
+status_led      0.9xx  0.9xx  0.9xx    0.8xx
+warning_sign    0.9xx  0.9xx  0.9xx    0.8xx
+cable_tag       0.9xx  0.9xx  0.9xx    0.8xx
+ALL             0.9xx  0.9xx  0.9xx    0.8xx
+confusion matrix (rows = predicted, cols = true, conf >= 0.25, IoU >= 0.45)
+               status_led warning_si  cable_tag background
+status_led             9x          0          0          x
+warning_sign            0         5x          0          x
+cable_tag               0          0         6x          x
+background              x          0          x          0
+wrote metrics_test.json
+How to read the matrix:
+• The diagonal counts correct detections.
+• The bottom row counts missed objects (false negatives).
+• The right column counts false positives, meaning detections that match no ground-truth box.
+For this scenario, think about the cost of each error. A missed red LED (bottom row, first column) is more expensive than a false alarm.
+Why is mAP50-95 lower than mAP50? mAP50-95 averages AP over IoU thresholds from 0.50 to 0.95, so it also rewards precise box placement, not just finding the object.
+Step 5.2: Sweep confidence thresholds with your own matcher
+mAP summarises performance over all thresholds, but production needs a single number. Write a sweep that reuses your box_iou. It applies per-class greedy matching at IoU 0.5 and reports precision, recall and F1 at each threshold.
+cat <<'EOF' > threshold_sweep.py
+import json
+from pathlib import Path
+import numpy as np
+from ultralytics import YOLO
+from cvlab_utils import box_iou, yolo_to_xyxy
+root = Path("datasets/rackvision")
+model = YOLO("runs/rackvision/weights/best.pt")
+imgs = sorted((root / "images" / "test").glob("*.jpg"))
+nc = len(model.names)
+preds, gts = {}, {}
+for r in model.predict([str(p) for p in imgs], imgsz=320, conf=0.05, iou=0.6,
+                       device="cpu", verbose=False, stream=True):
+    stem = Path(r.path).stem
+    h, w = r.orig_shape
+    preds[stem] = (r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy(),
+                   r.boxes.cls.cpu().numpy().astype(int))
+    rows = [list(map(float, l.split())) for l in (root / "labels" / "test" / f"{stem}.txt").read_text().splitlines() if l.strip()]
+    gts[stem] = (np.array([yolo_to_xyxy(*r_[1:], w, h) for r_ in rows]).reshape(-1, 4),
+                 np.array([int(r_[0]) for r_ in rows], dtype=int))
+def score_at(t):
+    tp = fp = fn = 0
+    for stem, (pb, ps, pc) in preds.items():
+        gb, gc = gts[stem]
+        keep = ps >= t
+        pb, ps, pc = pb[keep], ps[keep], pc[keep]
+        for c in range(nc):
+            p_idx, g_idx = np.where(pc == c)[0], np.where(gc == c)[0]
+            p_idx = p_idx[np.argsort(-ps[p_idx])]
+            matched = np.zeros(len(g_idx), dtype=bool)
+            ious = box_iou(pb[p_idx], gb[g_idx]) if len(p_idx) and len(g_idx) else None
+            for k in range(len(p_idx)):
+                if ious is not None:
+                    cand = np.where(~matched & (ious[k] >= 0.5))[0]
+                    if cand.size:
+                        matched[cand[ious[k, cand].argmax()]] = True
+                        tp += 1
+                        continue
+                fp += 1
+            fn += int((~matched).sum())
+    p = tp / (tp + fp) if tp + fp else 0.0
+    r = tp / (tp + fn) if tp + fn else 0.0
+    f1 = 2 * p * r / (p + r) if p + r else 0.0
+    return tp, fp, fn, p, r, f1
+print(f"{'conf':>5s} {'TP':>5s} {'FP':>5s} {'FN':>5s} {'prec':>6s} {'recall':>6s} {'F1':>6s}")
+best = None
+for t in np.round(np.arange(0.1, 0.91, 0.1), 2):
+    tp, fp, fn, p, r, f1 = score_at(t)
+    print(f"{t:5.2f} {tp:5d} {fp:5d} {fn:5d} {p:6.3f} {r:6.3f} {f1:6.3f}")
+    if best is None or f1 > best["f1"]:
+        best = {"conf_threshold": float(t), "precision": p, "recall": r, "f1": f1}
+Path("operating_point.json").write_text(json.dumps(best, indent=2))
+print(f"\nselected operating point: {best}")
+EOF
+python threshold_sweep.py
+ conf    TP    FP    FN   prec recall     F1
+ 0.10   2xx    xx     x  0.9xx  0.9xx  0.9xx
+ 0.20   2xx     x     x  0.9xx  0.9xx  0.9xx
+ ...
+ 0.90   1xx     0    xx  1.000  0.7xx  0.8xx
+selected operating point: {'conf_threshold': 0.x, 'precision': 0.9..., 'recall': 0.9..., 'f1': 0.9...}
+As the threshold rises, FP falls and FN rises. That is the precision/recall trade-off. Maximising F1 is a reasonable default. If missed red LEDs are very costly, you could instead choose the highest threshold that keeps recall at or above 0.98.
+Step 5.3: Automate a release quality gate
+cat <<'EOF' > quality_gate.py
+import argparse
+import json
+import sys
+ap = argparse.ArgumentParser()
+ap.add_argument("metrics")
+ap.add_argument("--min-map50", type=float, default=0.80)
+ap.add_argument("--min-class-ap50", type=float, default=0.70)
+a = ap.parse_args()
+m = json.load(open(a.metrics))
+fails = []
+if m["map50"] < a.min_map50:
+    fails.append(f"mAP50 {m['map50']:.3f} < {a.min_map50}")
+for c, v in m["per_class"].items():
+    if v["ap50"] < a.min_class_ap50:
+        fails.append(f"{c} AP50 {v['ap50']:.3f} < {a.min_class_ap50}")
+print(f"mAP50={m['map50']:.3f} mAP50-95={m['map50_95']:.3f}")
+for f in fails:
+    print("  FAIL:", f)
+print("QUALITY GATE:", "PASS" if not fails else "FAIL")
+sys.exit(1 if fails else 0)
+EOF
+python quality_gate.py metrics_test.json; echo "exit=$?"
+python quality_gate.py metrics_test.json --min-map50 1.01; echo "exit=$?"
+mAP50=0.9xx mAP50-95=0.8xx
+QUALITY GATE: PASS
+exit=0
+mAP50=0.9xx mAP50-95=0.8xx
+  FAIL: mAP50 0.9xx < 1.01
+QUALITY GATE: FAIL
+exit=1
+Verification
+jq '{map50, map50_95}' metrics_test.json
+jq . operating_point.json
+python quality_gate.py metrics_test.json > /dev/null && echo "gate ok"
+
+Task 6: Export to ONNX and Build a Framework-Free Inference Engine
+Goal: Remove PyTorch and Ultralytics from the serving path. You will:
+• export the model to ONNX,
+• implement letterbox preprocessing and YOLOv8 output decoding with NumPy and Pillow,
+• prove parity with the PyTorch model,
+• compare latency.
+Time: about 30 minutes.
+Step 6.1: Export the model and inspect the graph interface
+python - <<'EOF'
+from ultralytics import YOLO
+path = YOLO("runs/rackvision/weights/best.pt").export(format="onnx", imgsz=320, opset=12,
+                                                       simplify=False, dynamic=False, device="cpu")
+print("exported:", path)
+EOF
+python - <<'EOF'
+import onnxruntime as ort
+s = ort.InferenceSession("runs/rackvision/weights/best.onnx", providers=["CPUExecutionProvider"])
+print("inputs :", [(i.name, i.shape, i.type) for i in s.get_inputs()])
+print("outputs:", [(o.name, o.shape) for o in s.get_outputs()])
+meta = s.get_modelmeta().custom_metadata_map
+print("names  :", meta["names"]); print("stride :", meta["stride"], "| imgsz:", meta["imgsz"])
+EOF
+ONNX: export success ... saved as '.../runs/rackvision/weights/best.onnx' (1x.x MB)
+exported: /home/<user>/cv2lab/runs/rackvision/weights/best.onnx
+inputs : [('images', [1, 3, 320, 320], 'tensor(float)')]
+outputs: [('output0', [1, 7, 2100])]
+names  : {0: 'status_led', 1: 'warning_sign', 2: 'cable_tag'}
+stride : 32 | imgsz: [320, 320]
+The output shape (1, 7, 2100) confirms your Task 3 prediction: 4 box values plus 3 classes, over 2100 grid cells.
+Step 6.2: Create the engine starter
+Letterbox preprocessing. The engine does the following:
+1. Scales the image by r = min(320/w, 320/h). For 640x480 input, r = 0.5 and the resized image is 320x240.
+2. Pads the result to 320x320 with grey (114) on both sides. Here that means 40 px at the top and 40 px at the bottom.
+3. Converts to RGB, scales to [0, 1], and lays the data out as NCHW.
+cat <<'EOF' > ort_detector.py
+"""Framework-free YOLOv8 ONNX detector: Pillow + NumPy + onnxruntime only."""
+import ast
+import numpy as np
+import onnxruntime as ort
+from PIL import Image
+from cvlab_utils import nms
+class OrtDetector:
+    def __init__(self, model_path, conf=0.25, iou=0.5, threads=0):
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = threads            # 0 = let onnxruntime decide
+        self.sess = ort.InferenceSession(model_path, sess_options=so, providers=["CPUExecutionProvider"])
+        inp = self.sess.get_inputs()[0]
+        self.input_name, self.imgsz = inp.name, int(inp.shape[2])
+        meta = self.sess.get_modelmeta().custom_metadata_map
+        self.names = {int(k): v for k, v in ast.literal_eval(meta.get("names", "{}")).items()}
+        self.conf, self.iou = conf, iou
+def letterbox(self, img):
+        w, h = img.size
+        r = min(self.imgsz / w, self.imgsz / h)
+        nw, nh = int(round(w * r)), int(round(h * r))
+        resized = img.resize((nw, nh), Image.Resampling.BILINEAR)
+        canvas = Image.new("RGB", (self.imgsz, self.imgsz), (114, 114, 114))
+        left, top = (self.imgsz - nw) // 2, (self.imgsz - nh) // 2
+        canvas.paste(resized, (left, top))
+        return canvas, r, (left, top)
+def preprocess(self, img):
+        canvas, r, pad = self.letterbox(img.convert("RGB"))
+        x = np.asarray(canvas, dtype=np.float32) / 255.0          # HWC, RGB, 0..1
+        return np.ascontiguousarray(x.transpose(2, 0, 1)[None]), r, pad   # 1x3xHxW
+def postprocess(self, out, r, pad, orig_w, orig_h):
+        """out: (1, 4+nc, N). Return a list of dicts sorted by descending confidence:
+        {"class_id": int, "class_name": str, "confidence": float, "box": [x1, y1, x2, y2]}
+        with boxes in ORIGINAL image pixel coordinates.
+        """
+        # TODO 1: transpose to (N, 4+nc); split boxes (cx, cy, w, h) and class scores
+        # TODO 2: class id = argmax over scores, confidence = max score; keep conf >= self.conf
+        # TODO 3: convert cx,cy,w,h -> x1,y1,x2,y2 (letterboxed pixel space)
+        # TODO 4: undo letterbox: subtract pad (left from x, top from y), divide by r, clip to image
+        # TODO 5: class-aware NMS with cvlab_utils.nms (hint: offset boxes by class_id * 4096)
+        return []
+def __call__(self, img):
+        x, r, pad = self.preprocess(img)
+        out = self.sess.run(None, {self.input_name: x})[0]
+        return self.postprocess(out, r, pad, img.size[0], img.size[1])
+if __name__ == "__main__":
+    import json
+    import sys
+    det = OrtDetector(sys.argv[1])
+    print(json.dumps(det(Image.open(sys.argv[2])), indent=2))
+EOF
+Implement postprocess. Use the reference below only after you have tried it yourself.
+Reference implementation of postprocess
+    def postprocess(self, out, r, pad, orig_w, orig_h):
+        pred = out[0].T                                   # (N, 4+nc)
+        xywh, scores = pred[:, :4], pred[:, 4:]
+        cls, conf = scores.argmax(1), scores.max(1)
+        keep = conf >= self.conf
+        xywh, cls, conf = xywh[keep], cls[keep], conf[keep]
+        if conf.size == 0:
+            return []
+        xyxy = np.empty_like(xywh)
+        xyxy[:, 0] = xywh[:, 0] - xywh[:, 2] / 2
+        xyxy[:, 1] = xywh[:, 1] - xywh[:, 3] / 2
+        xyxy[:, 2] = xywh[:, 0] + xywh[:, 2] / 2
+        xyxy[:, 3] = xywh[:, 1] + xywh[:, 3] / 2
+        xyxy[:, [0, 2]] -= pad[0]
+        xyxy[:, [1, 3]] -= pad[1]
+        xyxy /= r
+        xyxy[:, [0, 2]] = xyxy[:, [0, 2]].clip(0, orig_w)
+        xyxy[:, [1, 3]] = xyxy[:, [1, 3]].clip(0, orig_h)
+        idx = nms(xyxy + cls[:, None] * 4096.0, conf, self.iou)
+        return [{"class_id": int(cls[i]),
+                 "class_name": self.names.get(int(cls[i]), str(int(cls[i]))),
+                 "confidence": round(float(conf[i]), 4),
+                 "box": [round(float(v), 1) for v in xyxy[i]]} for i in idx]
+Quick test against the ground truth of one image:
+python ort_detector.py runs/rackvision/weights/best.onnx datasets/rackvision/images/test/img_00000.jpg | head -12
+cat datasets/rackvision/labels/test/img_00000.txt
+[
+  {
+    "class_id": 1,
+    "class_name": "warning_sign",
+    "confidence": 0.9xxx,
+    "box": [ ... ]
+  },
+...
+The number of detections and their classes should match the label file.
+Step 6.3: Check parity with PyTorch and benchmark
+cat <<'EOF' > parity_check.py
+import argparse
+import sys
+import time
+from pathlib import Path
+import numpy as np
+from PIL import Image
+from ultralytics import YOLO
+from cvlab_utils import box_iou
+from ort_detector import OrtDetector
+ap = argparse.ArgumentParser()
+ap.add_argument("--weights", default="runs/rackvision/weights/best.pt")
+ap.add_argument("--onnx", default="runs/rackvision/weights/best.onnx")
+ap.add_argument("--n", type=int, default=20)
+ap.add_argument("--no-bench", action="store_true")
+a = ap.parse_args()
+yolo, det = YOLO(a.weights), OrtDetector(a.onnx, conf=0.25, iou=0.5)
+imgs = sorted(Path("datasets/rackvision/images/test").glob("*.jpg"))[: a.n]
+total = matched = 0
+diffs = []
+for p in imgs:
+    r = yolo.predict(str(p), imgsz=320, conf=0.25, iou=0.5, device="cpu", verbose=False)[0]
+    tb, tc, ts = (r.boxes.xyxy.cpu().numpy(), r.boxes.cls.cpu().numpy().astype(int),
+                  r.boxes.conf.cpu().numpy())
+    od = det(Image.open(p))
+    ob = np.array([d["box"] for d in od], dtype=float).reshape(-1, 4)
+    oc = np.array([d["class_id"] for d in od], dtype=int)
+    osc = np.array([d["confidence"] for d in od], dtype=float)
+    total += len(tb)
+    if len(tb) and len(ob):
+        ious = box_iou(tb, ob)
+        for i in range(len(tb)):
+            j = int(ious[i].argmax())
+            if ious[i, j] >= 0.8 and oc[j] == tc[i]:
+                matched += 1
+                diffs.append(abs(float(ts[i]) - float(osc[j])))
+rate = matched / max(total, 1)
+print(f"PyTorch detections: {total}, matched by ONNX (same class, IoU>=0.8): {matched} ({rate:.1%})")
+print(f"max |confidence difference| on matches: {max(diffs) if diffs else 0:.4f}")
+if not a.no_bench:
+    img = Image.open(imgs[0])
+    for name, fn in (("ultralytics/PyTorch", lambda: yolo.predict(str(imgs[0]), imgsz=320, device="cpu", verbose=False)),
+                     ("onnxruntime engine ", lambda: det(img))):
+        for _ in range(5):
+            fn()
+        t0 = time.perf_counter()
+        for _ in range(30):
+            fn()
+        print(f"{name}: {(time.perf_counter() - t0) / 30 * 1000:6.1f} ms / image (end-to-end)")
+sys.exit(0 if rate >= 0.9 else 1)
+EOF
+python parity_check.py
+PyTorch detections: 7x, matched by ONNX (same class, IoU>=0.8): 7x (9x.x%)
+max |confidence difference| on matches: 0.0xxx
+ultralytics/PyTorch:   xx.x ms / image (end-to-end)
+onnxruntime engine :   xx.x ms / image (end-to-end)
+Small differences are expected, for two reasons:
+• Ultralytics pads PyTorch input to a minimal rectangle (320x256), whereas the ONNX graph has a fixed 320x320 input.
+• Pillow and OpenCV implement bilinear resizing slightly differently.
+A match rate below 90 % means your decoding has a bug. See the Troubleshooting section.
+Verification
+python parity_check.py --no-bench; echo "exit=$?"
+PyTorch detections: 7x, matched by ONNX (same class, IoU>=0.8): 7x (9x.x%)
+...
+exit=0
+
+Task 7: Containerise the Detector as an Observable Microservice
+Goal: Package the ONNX engine in a small FastAPI container. It runs without PyTorch, as a non-root user, with a Docker health check and Prometheus metrics. You then exercise it with curl.
+Time: about 25 minutes.
+Step 7.1: Assemble the build context
+mkdir -p service
+cp runs/rackvision/weights/best.onnx service/model.onnx
+cp ort_detector.py cvlab_utils.py service/
+cat <<'EOF' > service/requirements.txt
+fastapi==0.110.3
+uvicorn==0.29.0
+python-multipart==0.0.9
+onnxruntime==1.18.1
+numpy==1.26.4
+pillow==10.4.0
+prometheus-client==0.20.0
+EOF
+Step 7.2: Create the API
+The metrics are chosen for operations, not for show:
+• Latency histogram: supports SLOs.
+• Per-class detection counter: shows a business signal, for example a spike in warning signs.
+• Confidence histogram and empty-result counter: model-health signals.
+• Input brightness histogram: detects input drift, which you will use in Task 8.
+cat <<'EOF' > service/app.py
+import io
+import os
+import time
+import numpy as np
+from fastapi import FastAPI, File, HTTPException, Response, UploadFile
+from PIL import Image, UnidentifiedImageError
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from ort_detector import OrtDetector
+MODEL_PATH = os.getenv("MODEL_PATH", "/app/model.onnx")
+MODEL_VERSION = os.getenv("MODEL_VERSION", "rackvision-v1")
+CONF = float(os.getenv("CONF_THRESHOLD", "0.25"))
+MAX_BYTES = 5 * 1024 * 1024
+detector = OrtDetector(MODEL_PATH, conf=CONF, iou=0.5)
+REQS = Counter("cv_requests_total", "Prediction requests", ["status"])
+LAT = Histogram("cv_inference_seconds", "Model inference latency (pre+infer+post)",
+                buckets=(0.005, 0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28))
+DETS = Counter("cv_detections_total", "Detections returned, by class", ["class_name"])
+CONFH = Histogram("cv_detection_confidence", "Confidence of returned detections",
+                  buckets=(0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1.0))
+BRIGHT = Histogram("cv_input_brightness", "Mean grayscale brightness of input images",
+                   buckets=(16, 32, 48, 64, 80, 96, 128, 160, 255))
+EMPTY = Counter("cv_empty_predictions_total", "Requests that returned zero detections")
+app = FastAPI(title="RackVision detector")
+@app.get("/healthz")
+def healthz():
+    return {"status": "ok", "model": MODEL_VERSION, "classes": detector.names,
+            "imgsz": detector.imgsz, "conf_threshold": CONF}
+@app.post("/predict")
+def predict(file: UploadFile = File(...)):
+    data = file.file.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        REQS.labels(status="too_large").inc()
+        raise HTTPException(status_code=413, detail="image larger than 5 MB")
+    try:
+        img = Image.open(io.BytesIO(data))
+        img.load()
+        img = img.convert("RGB")
+    except (UnidentifiedImageError, OSError):
+        REQS.labels(status="bad_request").inc()
+        raise HTTPException(status_code=400, detail="file is not a decodable image")
+brightness = float(np.asarray(img.convert("L"), dtype=np.float32).mean())
+    t0 = time.perf_counter()
+    dets = detector(img)
+    dt = time.perf_counter() - t0
+LAT.observe(dt)
+    BRIGHT.observe(brightness)
+    REQS.labels(status="ok").inc()
+    if not dets:
+        EMPTY.inc()
+    for d in dets:
+        DETS.labels(class_name=d["class_name"]).inc()
+        CONFH.observe(d["confidence"])
+    return {"model": MODEL_VERSION, "inference_ms": round(dt * 1000, 2),
+            "image_size": list(img.size), "brightness": round(brightness, 1), "detections": dets}
+@app.get("/metrics")
+def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+EOF
+predict is a plain def rather than async def. FastAPI therefore runs it in a thread pool, so CPU-bound inference does not block the event loop.
+Step 7.3: Create the Dockerfile, then build and run the service
+cat <<'EOF' > service/Dockerfile
+FROM python:3.10-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY cvlab_utils.py ort_detector.py app.py model.onnx ./
+RUN useradd -r -u 10001 appuser
+USER appuser
+EXPOSE 8000
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz').status==200 else 1)"
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+EOF
+docker build -t rackvision:1.0 service
+docker images rackvision:1.0 --format '{{.Repository}}:{{.Tag}} {{.Size}}'
+...
+Successfully tagged rackvision:1.0      (or: naming to docker.io/library/rackvision:1.0 done)
+rackvision:1.0 2xxMB
+The image is about 250 MB, compared with several GB if it contained PyTorch.
+Start the container with the confidence threshold you chose in Task 5. It runs with resource limits similar to a modest production pod.
+CONF=$(jq -r .conf_threshold operating_point.json)
+docker run -d --name rackvision -p 8000:8000 --cpus 1.5 --memory 1g \
+  -e CONF_THRESHOLD="$CONF" -e MODEL_VERSION=rackvision-v1 rackvision:1.0
+for i in $(seq 1 20); do s=$(docker inspect -f '{{.State.Health.Status}}' rackvision); echo "health: $s"; [ "$s" = healthy ] && break; sleep 3; done
+health: starting
+...
+health: healthy
+Step 7.4: Exercise the API with curl
+curl -s localhost:8000/healthz | jq
+curl -s -F "file=@datasets/rackvision/images/test/img_00000.jpg" localhost:8000/predict | jq '{inference_ms, brightness, n: (.detections|length), first: .detections[0]}'
+curl -s -o /dev/null -w "non-image upload -> HTTP %{http_code}\n" -F "file=@/etc/hostname" localhost:8000/predict
+curl -s -o /dev/null -w "wrong field name -> HTTP %{http_code}\n" -F "image=@datasets/rackvision/images/test/img_00000.jpg" localhost:8000/predict
+{
+  "status": "ok",
+  "model": "rackvision-v1",
+  "classes": { "0": "status_led", "1": "warning_sign", "2": "cable_tag" },
+  "imgsz": 320,
+  "conf_threshold": 0.x
+}
+{
+  "inference_ms": 1x.xx,
+  "brightness": 5x.x,
+  "n": x,
+  "first": { "class_id": 1, "class_name": "warning_sign", "confidence": 0.9xxx, "box": [ ... ] }
+}
+non-image upload -> HTTP 400
+wrong field name -> HTTP 422
+Look at the metrics:
+curl -s localhost:8000/metrics | grep -E '^cv_(requests_total|detections_total|inference_seconds_count|empty)'
+cv_requests_total{status="ok"} 1.0
+cv_requests_total{status="bad_request"} 1.0
+cv_detections_total{class_name="warning_sign"} x.0
+...
+cv_inference_seconds_count 1.0
+cv_empty_predictions_total 0.0
+Verification
+docker inspect -f '{{.State.Health.Status}} user={{.Config.User}}' rackvision
+curl -sf -F "file=@datasets/rackvision/images/test/img_00001.jpg" localhost:8000/predict | jq -e '.detections | length > 0'
+healthy user=appuser
+true
+
+Task 8: Robustness Testing, Load Testing and Drift Detection
+Goal: Simulate a degraded camera (low light, defocus, sensor noise) and quantify the accuracy loss. Load-test the service with clean and degraded traffic, then build a label-free drift monitor that would alert operations before anyone notices missed detections.
+Time: about 25 minutes.
+Step 8.1: Create a degraded copy of the test set
+cat <<'EOF' > make_shifted.py
+import argparse
+import shutil
+from pathlib import Path
+import cv2
+import numpy as np
+ap = argparse.ArgumentParser()
+ap.add_argument("--src", default="datasets/rackvision")
+ap.add_argument("--dst", default="datasets/rackvision_shifted")
+ap.add_argument("--gain", type=float, default=0.25, help="brightness multiplier (low light)")
+ap.add_argument("--blur", type=int, default=7, help="Gaussian kernel size (defocus)")
+ap.add_argument("--noise", type=float, default=12.0, help="sensor noise sigma")
+ap.add_argument("--seed", type=int, default=7)
+a = ap.parse_args()
+rng = np.random.default_rng(a.seed)
+src, dst = Path(a.src), Path(a.dst).resolve()
+(dst / "images" / "test").mkdir(parents=True, exist_ok=True)
+(dst / "labels" / "test").mkdir(parents=True, exist_ok=True)
+imgs = sorted((src / "images" / "test").glob("*.jpg"))
+for p in imgs:
+    img = cv2.imread(str(p)).astype(np.float32) * a.gain
+    img = cv2.GaussianBlur(img, (a.blur, a.blur), 0)
+    img = np.clip(img + rng.normal(0, a.noise, img.shape), 0, 255).astype(np.uint8)
+    cv2.imwrite(str(dst / "images" / "test" / p.name), img)
+    shutil.copy(src / "labels" / "test" / f"{p.stem}.txt", dst / "labels" / "test")
+(dst / "data.yaml").write_text(
+    f"path: {dst}\ntrain: images/test\nval: images/test\ntest: images/test\n"
+    "names:\n  0: status_led\n  1: warning_sign\n  2: cable_tag\n")
+print(f"wrote {len(imgs)} degraded images to {dst}")
+EOF
+python make_shifted.py
+wrote 60 degraded images to /home/<user>/cv2lab/datasets/rackvision_shifted
+The YAML points train and val at the test images only because Ultralytics requires both keys. Nothing is trained on this data.
+Step 8.2: Quantify the accuracy drop
+python evaluate.py --data datasets/rackvision_shifted/data.yaml --name rackvision_shifted --out metrics_shifted.json > /dev/null 2>&1
+python - <<'EOF'
+import json
+c, s = json.load(open("metrics_test.json")), json.load(open("metrics_shifted.json"))
+print(f"{'metric':12s} {'clean':>7s} {'shifted':>8s} {'delta':>7s}")
+for k in ("precision", "recall", "map50", "map50_95"):
+    print(f"{k:12s} {c[k]:7.3f} {s[k]:8.3f} {s[k]-c[k]:+7.3f}")
+for cls in c["per_class"]:
+    print(f"AP50 {cls:12s} {c['per_class'][cls]['ap50']:7.3f} {s['per_class'][cls]['ap50']:8.3f}")
+EOF
+python quality_gate.py metrics_shifted.json; echo "exit=$?"
+metric         clean  shifted   delta
+precision      0.9xx    0.xxx  -0.xxx
+recall         0.9xx    0.xxx  -0.xxx
+map50          0.9xx    0.xxx  -0.xxx
+map50_95       0.8xx    0.xxx  -0.xxx
+AP50 status_led   0.9xx    0.xxx
+...
+QUALITY GATE: FAIL        (typical; the exact drop depends on your training run)
+Note which class suffers most. Dim, blurred LEDs lose their colour signature, while the large warning triangles usually survive better.
+In production you do not have labels for live traffic, so you could not compute this table. That is why you need the label-free monitoring in the next steps.
+Step 8.3: Load-test the service with clean and degraded traffic
+cat <<'EOF' > load_test.py
+import argparse
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import numpy as np
+import requests
+ap = argparse.ArgumentParser()
+ap.add_argument("--url", default="http://localhost:8000/predict")
+ap.add_argument("--images", required=True)
+ap.add_argument("--concurrency", type=int, default=4)
+ap.add_argument("--repeat", type=int, default=2)
+ap.add_argument("--out")
+a = ap.parse_args()
+def call(path):
+    t0 = time.perf_counter()
+    with open(path, "rb") as f:
+        r = requests.post(a.url, files={"file": (path.name, f, "image/jpeg")}, timeout=30)
+    return r.status_code, (time.perf_counter() - t0) * 1000, (r.json() if r.ok else None)
+imgs = sorted(Path(a.images).glob("*.jpg")) * a.repeat
+t0 = time.perf_counter()
+with ThreadPoolExecutor(a.concurrency) as pool:
+    results = list(pool.map(call, imgs))
+wall = time.perf_counter() - t0
+ok = [r for r in results if r[0] == 200]
+lat = np.array([r[1] for r in ok])
+server = np.array([r[2]["inference_ms"] for r in ok])
+ndet = np.array([len(r[2]["detections"]) for r in ok])
+confs = np.array([d["confidence"] for r in ok for d in r[2]["detections"]] or [0.0])
+summary = {"requests": len(results), "errors": len(results) - len(ok),
+           "throughput_rps": round(len(results) / wall, 1),
+           "client_p50_ms": round(float(np.percentile(lat, 50)), 1),
+           "client_p95_ms": round(float(np.percentile(lat, 95)), 1),
+           "server_infer_mean_ms": round(float(server.mean()), 1),
+           "detections_per_image": round(float(ndet.mean()), 2),
+           "mean_confidence": round(float(confs.mean()), 3),
+           "empty_rate": round(float((ndet == 0).mean()), 3)}
+print(json.dumps(summary, indent=2))
+if a.out:
+    Path(a.out).write_text(json.dumps(summary, indent=2))
+EOF
+python load_test.py --images datasets/rackvision/images/test --out load_clean.json
+python load_test.py --images datasets/rackvision_shifted/images/test --out load_shifted.json
+{
+  "requests": 120,
+  "errors": 0,
+  "throughput_rps": xx.x,
+  "client_p50_ms": xx.x,
+  "client_p95_ms": xx.x,
+  "server_infer_mean_ms": xx.x,
+  "detections_per_image": 3.x,
+  "mean_confidence": 0.9xx,
+  "empty_rate": 0.0
+}
+{
+  "requests": 120,
+  "errors": 0,
+  ...
+  "detections_per_image": (noticeably lower),
+  "mean_confidence": (lower),
+  "empty_rate": (higher)
+}
+Compare client_p95_ms with server_infer_mean_ms. The difference is queueing and HTTP overhead. With 4 concurrent clients and only 1.5 CPUs, queueing dominates.
+Fewer detections per image and lower confidence are the model-side symptoms of drift.
+Now confirm that the service's own metrics captured the shift in input brightness:
+curl -s localhost:8000/metrics | grep '^cv_input_brightness_bucket'
+cv_input_brightness_bucket{le="16.0"} xx.0
+cv_input_brightness_bucket{le="32.0"} 12x.0
+cv_input_brightness_bucket{le="48.0"} 1xx.0
+...
+Prometheus histogram buckets are cumulative. About 120 requests fall into the buckets at 32 or below; these are the degraded frames. Clean frames sit around 40 to 80.
+Step 8.4: Build a label-free input-drift monitor
+The monitor learns a reference distribution of per-image brightness from the training set. For a new batch, it computes a z-score for each image and raises an alarm if more than 20 % of the images fall outside |z| > 3. The exit code 2 means "drift detected", so a cron job or CI step can act on it.
+cat <<'EOF' > drift_monitor.py
+import argparse
+import json
+import sys
+from pathlib import Path
+import numpy as np
+from PIL import Image
+ap = argparse.ArgumentParser()
+ap.add_argument("--reference", default="datasets/rackvision/images/train")
+ap.add_argument("--images", required=True)
+ap.add_argument("--z", type=float, default=3.0)
+ap.add_argument("--max-outlier-frac", type=float, default=0.2)
+ap.add_argument("--out", required=True)
+a = ap.parse_args()
+def brightness(d):
+    return np.array([np.asarray(Image.open(p).convert("L"), dtype=np.float32).mean()
+                     for p in sorted(Path(d).glob("*.jpg"))])
+ref, cur = brightness(a.reference), brightness(a.images)
+mu, sd = float(ref.mean()), float(ref.std())
+z = (cur - mu) / sd
+frac = float((np.abs(z) > a.z).mean())
+report = {"images": a.images, "n": int(cur.size), "ref_mean": round(mu, 2), "ref_std": round(sd, 2),
+          "batch_mean": round(float(cur.mean()), 2), "outlier_fraction": round(frac, 3),
+          "drift": bool(frac > a.max_outlier_frac)}
+Path(a.out).write_text(json.dumps(report, indent=2))
+print(json.dumps(report, indent=2))
+sys.exit(2 if report["drift"] else 0)
+EOF
+python drift_monitor.py --images datasets/rackvision/images/test --out drift_clean.json; echo "exit=$?"
+python drift_monitor.py --images datasets/rackvision_shifted/images/test --out drift_shifted.json; echo "exit=$?"
+{
+  "images": "datasets/rackvision/images/test",
+  "n": 60,
+  "ref_mean": 5x.xx,
+  "ref_std": 1x.xx,
+  "batch_mean": 5x.xx,
+  "outlier_fraction": 0.0,
+  "drift": false
+}
+exit=0
+{
+  "images": "datasets/rackvision_shifted/images/test",
+  "n": 60,
+  ...
+  "batch_mean": 1x.xx,
+  "outlier_fraction": 0.9xx,
+  "drift": true
+}
+exit=2
+Step 8.5: Write the incident note (independent work)
+In answers.txt, add 4 to 6 lines that cover the following points:
+• Detection: which signals detected the problem without labels. Use the brightness histogram, the drift monitor, and the confidence and empty-rate changes.
+• Impact: which class was affected most, and how you know.
+• Short-term mitigation: for example, raise an alert, route frames to human review, or lower the confidence threshold temporarily. Discuss the trade-offs of each.
+• Long-term fix: retrain with low-light augmentation or with real low-light data, then re-run the quality gate on both clean and shifted sets.
+Verification
+jq '.drift' drift_clean.json drift_shifted.json
+jq '{clean: .detections_per_image}' load_clean.json; jq '{shifted: .detections_per_image}' load_shifted.json
+false
+true
+{ "clean": 3.x }
+{ "shifted": x.x }
+
+Troubleshooting
+Symptom	Likely cause	Fix
+ImportError: libGL.so.1: cannot open shared object file	The opencv-python wheel needs OpenGL libraries, even on a headless server.	sudo apt-get install -y libgl1 libglib2.0-0
+A module that was compiled using NumPy 1.x cannot be run in NumPy 2.x	NumPy was upgraded past the version torch 2.3.1 was built against.	pip install numpy==1.26.4 opencv-python==4.10.0.84
+permission denied while trying to connect to the Docker daemon socket	You are not yet in the docker group in this session.	Run sudo usermod -aG docker $USER, then reconnect SSH. Check with id | grep docker.
+Dataset 'datasets/rackvision/data.yaml' images not found	The path: in the YAML is wrong, or you ran from a different directory.	Run from ~/cv2lab, check with cat datasets/rackvision/data.yaml, and regenerate with python gen_dataset.py if needed.
+Training process disappears; dmesg | tail shows Out of memory: Killed process	Batch size, worker count or RAM cache are too large for a 4 GB VM.	python train.py --batch 8. Also set workers=0 and cache=False in train.py.
+Training is extremely slow (more than 3 minutes per epoch)	CPU contention, or other heavy processes running.	Check with top. Stop other containers. Use --epochs 15. Accept a slightly lower mAP.
+yolov8n.pt download fails or times out	GitHub release download was blocked or rate-limited.	curl -L -o yolov8n.pt https://github.com/ultralytics/assets/releases/download/v8.2.0/yolov8n.pt
+Log shows WARNING ... ignoring corrupt image/label	Bad label lines remain in the dataset.	Re-run python check_dataset.py. Fix or quarantine the files. Delete stale caches with rm datasets/rackvision/labels/*.cache.
+Quality gate fails on clean data (mAP50 < 0.80)	Undertrained model; training stopped early or ran too few epochs.	Check summarize_training.py. Retrain with --epochs 40. Make sure the corrupt labels from Task 1 were fixed.
+Export tries to pip install onnxslim	simplify=True (the default) needs onnxslim.	Export with simplify=False as shown, or pip install onnxslim.
+Parity match rate near 0 %	Output not transposed, or boxes left in letterboxed space.	Transpose (7, N) to (N, 7). Subtract the pad before dividing by r.
+Parity around 50 %, with boxes vertically shifted	Pad offsets swapped (left used for y).	x -= pad[0] (left) and y -= pad[1] (top).
+Very low confidences in your engine	BGR input or values not scaled to 0..1.	Feed RGB float32 / 255. Pillow already loads RGB.
+Duplicate boxes in API output	NMS skipped, or applied across classes incorrectly.	Use the class-offset trick: boxes + cls * 4096 before nms.
+/predict returns HTTP 422	Wrong multipart field name.	The form field must be named file: curl -F "file=@img.jpg" ...
+RuntimeError: Form data requires "python-multipart"	Dependency missing from the image.	Make sure python-multipart is in service/requirements.txt, then rebuild.
+docker run fails: port is already allocated	An old container is still bound to port 8000.	docker rm -f rackvision, or map another port with -p 8080:8000.
+Container stays unhealthy	The app crashed on startup, for example because model.onnx is missing.	Check docker logs rackvision. Confirm ls service/model.onnx, then rebuild.
+Challenge Extension
+Close the robustness loop and ship v2. Do this without looking at the shifted test set during training.
+1. Add low-light augmentation. Extend gen_dataset.py (or write augment_lowlight.py) to add a low-light, blurred, noisy copy of 30 % of the training images. Use randomised parameters, for example gain 0.2 to 0.6, blur 3 to 7 and noise 5 to 15, and seed them differently from make_shifted.py. Re-run check_dataset.py.
+2. Retrain. Train as --name rackvision_v2.
+3. Re-evaluate on both sets. Evaluate on the clean and shifted test sets. Both must pass quality_gate.py.
+4. Experiment with quantisation (optional). Export v2 to ONNX and use onnxruntime.quantization.quantize_static with a calibration reader over 50 training images to produce an INT8 model. Report its latency and mAP versus FP32, using a variant of parity_check.py. Decide whether the accuracy loss is acceptable.
+5. Deploy v2 alongside v1. Build rackvision:2.0 with MODEL_VERSION=rackvision-v2 and run it on port 8001. Use load_test.py to compare v1 and v2 on shifted traffic.
+Success criteria:
+• v2 shifted mAP50 is at least 0.80.
+• v2 clean mAP50 is within 0.02 of v1.
+• Both containers are healthy.
+• A short comparison table is written to answers.txt.
+Validation Checklist
+Run this script at the end. Every line should read [PASS].
+cat <<'EOF' > validate_lab.sh
+#!/usr/bin/env bash
+cd ~/cv2lab || exit 1
+source .venv/bin/activate
+pass=0; fail=0
+check() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then echo "[PASS] $d"; pass=$((pass+1)); else echo "[FAIL] $d"; fail=$((fail+1)); fi; }
+check "T1 dataset passes QA"               python check_dataset.py datasets/rackvision
+check "T1 corrupt samples quarantined"     test -f datasets/quarantine/img_00021.jpg
+check "T2 IoU/NMS tests pass"              python test_cvlab_utils.py
+check "T3 pretrained weights present"      test -s yolov8n.pt
+check "T4 fine-tuned best.pt exists"       test -s runs/rackvision/weights/best.pt
+check "T4 training curves present"         test -s runs/rackvision/results.csv
+check "T5 quality gate passes (clean)"     python quality_gate.py metrics_test.json
+check "T5 operating threshold chosen"      python -c "import json;t=json.load(open('operating_point.json'))['conf_threshold'];assert 0<t<1"
+check "T6 ONNX output is (1,7,2100)"       python -c "import onnxruntime as o;s=o.InferenceSession('runs/rackvision/weights/best.onnx',providers=['CPUExecutionProvider']);assert s.get_outputs()[0].shape==[1,7,2100]"
+check "T6 ONNX/PyTorch parity >= 90%"      python parity_check.py --no-bench
+check "T7 container healthy"               bash -c '[ "$(docker inspect -f "{{.State.Health.Status}}" rackvision)" = healthy ]'
+check "T7 predict returns detections"      bash -c 'curl -sf -F file=@datasets/rackvision/images/test/img_00000.jpg localhost:8000/predict | jq -e ".detections|length>0"'
+check "T7 bad input rejected with 400"     bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" -F file=@/etc/hostname localhost:8000/predict)" = 400 ]'
+check "T7 Prometheus metrics exposed"      bash -c 'curl -s localhost:8000/metrics | grep -q "^cv_requests_total{"'
+check "T8 shifted evaluation recorded"     test -s metrics_shifted.json
+check "T8 load tests recorded"             bash -c 'jq -e ".errors==0" load_clean.json && jq -e ".errors==0" load_shifted.json'
+check "T8 drift detected on shifted data"  python -c "import json;assert json.load(open('drift_shifted.json'))['drift'] is True"
+check "T8 no false alarm on clean data"    python -c "import json;assert json.load(open('drift_clean.json'))['drift'] is False"
+echo "----"; echo "passed: $pass  failed: $fail"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x validate_lab.sh
+./validate_lab.sh
+[PASS] T1 dataset passes QA
+[PASS] T1 corrupt samples quarantined
+[PASS] T2 IoU/NMS tests pass
+...
+[PASS] T8 no false alarm on clean data
+----
+passed: 18  failed: 0
+Cleanup
+docker rm -f rackvision
+docker rmi rackvision:1.0 python:3.10-slim hello-world
+deactivate 2>/dev/null || true
+rm -rf ~/cv2lab
+rm -rf ~/.config/Ultralytics
+If you want to keep the trained artefacts for a portfolio, copy them out before deleting the project:
+tar czf ~/rackvision_artifacts.tgz -C ~/cv2lab runs/rackvision/weights metrics_*.json operating_point.json answers.txt
+Summary and Key Takeaways
+• Data quality gates come first. YOLO-format errors such as a bad class id, unnormalised coordinates or a missing label file are silently dropped or misread by training frameworks. A missing label file even turns a positive frame into a background frame. Automated QA and quarantine prevent poisoned training data.
+• IoU and NMS underpin detection. They drive matching in evaluation, duplicate suppression in inference and the definition of mAP. Implementing and testing them against torchvision gives you confidence in every downstream metric.
+• Transfer learning makes CPU training practical. Reusing a COCO-pretrained backbone and neck and re-initialising only the class head gives a high-accuracy, domain-specific detector in minutes. Augmentation should reflect the physics of the camera, which is why this lab used no vertical flips or rotations.
+• A single mAP is not a deployment decision. Per-class AP, the confusion matrix and a precision/recall threshold sweep tell you how the model fails. The operating point and the quality gate turn that analysis into an automated release criterion.
+• ONNX plus onnxruntime decouples serving from training. You need correct letterbox preprocessing and correct decoding of the (1, 4+nc, N) output. Proving parity before deployment catches the classic pad, scale and transpose bugs.
+• An observable microservice is part of the model. Health checks, input validation, a non-root user, resource limits and Prometheus metrics for latency, class counts, confidence and input statistics are what make a CV model operable.
+• Drift is detected from inputs and outputs, not labels. Image degradation caused a large accuracy drop. Brightness statistics, confidence and empty-result rates exposed it without any ground truth, which is the core AIOps practice of monitoring a model in production.
+
+ 
