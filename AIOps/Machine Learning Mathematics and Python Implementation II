@@ -1,0 +1,1511 @@
+
+Machine Learning - Mathematics and Python Implementation II
+Overview
+Scenario. You are a machine learning engineer on the platform reliability team at NimbusOps, a mid-sized SaaS company. The team is building an in-house AIOps engine. Library calls alone are not enough: the engine must be explainable, auditable and debuggable by the SREs who are paged at 3 a.m. Your lead has asked you to build the core models from their mathematical definitions with NumPy and SciPy. You will then validate each one against a reference implementation (scikit-learn or SciPy) and package them into a batch scorer for telemetry.
+The telemetry is a realistic simulation of a microservice fleet. It has eight metrics per one-minute window: CPU, memory, request rate, disk I/O wait, GC pause, TCP retransmits, p95 latency and error rate. It also contains labelled incidents of three types: CPU saturation, memory leak and network degradation.
+What you will build
+Task	Component	Core mathematics
+1	Reproducible telemetry dataset and standardiser	Vectorised statistics, z-scores, data leakage
+2	Latency regression	Normal equations, gradient descent, Hessian eigenvalues, conditioning, ridge
+3	Incident classifier	Logistic loss, analytic and numerical gradients, convexity, L2 regularisation
+4	Evaluation toolkit	Confusion matrix, F1, ROC AUC as Mann-Whitney U, cost-sensitive thresholds, k-fold CV
+5	PCA anomaly scorer	SVD, covariance eigendecomposition, explained variance, reconstruction error
+6	Gaussian anomaly detector	Cholesky factorisation, Mahalanobis distance, log-determinant, chi-square thresholds
+7	Root-cause neural network	Softmax cross-entropy, backpropagation, gradient checking, Adam
+8	Batch scoring pipeline and tests	Model persistence, input validation, determinism, unit tests
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Implement and vectorise standardisation, linear regression and logistic regression in NumPy. You will be able to explain each formula you use.
+2. Derive and select a stable gradient descent learning rate from the Hessian's largest eigenvalue. You will also diagnose divergence caused by poor conditioning.
+3. Verify analytic gradients with central finite differences for both a convex model and a neural network.
+4. Compute classification metrics from first principles, including ROC AUC through rank statistics. You will choose decision thresholds against an operational cost model and tune hyperparameters with leakage-free k-fold cross-validation.
+5. Perform PCA through SVD, prove the link to the covariance eigendecomposition numerically, and use reconstruction error as an anomaly score.
+6. Build a multivariate Gaussian detector with Cholesky factorisation, set thresholds from the chi-square distribution, and handle singular covariance matrices.
+7. Implement forward and backward passes of a softmax MLP and an Adam optimiser.
+8. Package models into a validated, deterministic scoring pipeline with automated tests.
+Prerequisites
+• Comfortable with the Linux shell, a terminal editor (nano or vim) and Python 3 syntax.
+• Working knowledge of NumPy arrays, matrix multiplication and broadcasting.
+• Mathematics:
+• Partial derivatives and the chain rule.
+• Matrix transpose and inverse.
+• Eigenvalues.
+• Basic probability: Gaussian distribution, likelihood.
+• Completion of the first part of this unit (Mathematics and Python Implementation I), or equivalent knowledge.
+Lab Environment Setup
+All work happens in ~/aiops-ml-lab inside a Python virtual environment. No Docker or GPU is needed.
+9. Install the system packages:
+sudo apt-get update
+sudo apt-get install -y python3-venv python3-pip nano
+python3 --version
+Expected output:
+Python 3.10.12
+10. Create the project layout and the virtual environment:
+mkdir -p ~/aiops-ml-lab/{src,data,models,reports,tests}
+cd ~/aiops-ml-lab
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip==24.0
+pip install numpy==1.26.4 scipy==1.11.4 pandas==2.1.4 scikit-learn==1.3.2 pytest==7.4.4
+11. Confirm the pinned versions:
+python -c "import numpy, scipy, pandas, sklearn, pytest; print(numpy.__version__, scipy.__version__, pandas.__version__, sklearn.__version__, pytest.__version__)"
+Expected output:
+1.26.4 1.11.4 2.1.4 1.3.2 7.4.4
+12. Create the pytest configuration so that tests can import from src/:
+cat <<'EOF' > ~/aiops-ml-lab/pytest.ini
+[pytest]
+pythonpath = src
+testpaths = tests
+EOF
+	Every new SSH session: run cd ~/aiops-ml-lab && source .venv/bin/activate first. All commands below assume this.
+	About expected outputs: all data and models use fixed random seeds, so your runs are reproducible. Numeric values shown in this guide are representative. Rely on the PASS/MATCH lines and the stated ranges rather than exact digits.
+
+Task 1: Reproducible Telemetry Dataset and a From-Scratch Standardiser
+Goal: generate a seeded telemetry dataset with known ground truth, split it, and implement z-score standardisation correctly. Correctly means fitting on the training split only.
+The simulator builds the metrics from one latent "load" factor plus noise, then injects incidents. The p95 latency is an exact linear function of the other metrics plus Gaussian noise (sigma = 10 ms):
+latency = 120 + 1.5*cpu + 0.08*req + 0.8*gc + 40*net + noise
+You will use this ground truth in Task 2.
+Steps
+13. Create the shared helper module:
+cat <<'EOF' > src/common.py
+"""Shared helpers for the AIOps ML lab."""
+from pathlib import Path
+import numpy as np
+import pandas as pd
+ROOT = Path(__file__).resolve().parent.parent
+DATA = ROOT / "data"
+MODELS = ROOT / "models"
+REPORTS = ROOT / "reports"
+FEATURES = ["cpu_util", "mem_util", "req_rate", "disk_io_wait",
+            "gc_pause_ms", "net_retrans", "p95_latency_ms", "error_rate"]
+REG_FEATURES = ["cpu_util", "mem_util", "req_rate", "disk_io_wait",
+                "gc_pause_ms", "net_retrans"]
+REG_TARGET = "p95_latency_ms"
+CATEGORIES = ["normal", "cpu_saturation", "memory_leak", "network_degradation"]
+def load(name):
+    return pd.read_csv(DATA / f"{name}.csv")
+class Standardizer:
+    """z = (x - mean) / std, with mean and std estimated on the data passed to fit()."""
+def __init__(self):
+        self.mean_ = None
+        self.std_ = None
+def fit(self, X):
+        X = np.asarray(X, dtype=float)
+        self.mean_ = X.mean(axis=0)
+        std = X.std(axis=0)            # population std (ddof=0), same convention as sklearn
+        std[std == 0.0] = 1.0          # guard: constant columns would divide by zero
+        self.std_ = std
+        return self
+def transform(self, X):
+        return (np.asarray(X, dtype=float) - self.mean_) / self.std_
+def fit_transform(self, X):
+        return self.fit(X).transform(X)
+def add_bias(X):
+    """Prepend a column of ones so that w[0] is the intercept."""
+    return np.hstack([np.ones((X.shape[0], 1)), X])
+def sigmoid(z):
+    """Numerically stable logistic function: never evaluates exp() of a large positive number."""
+    z = np.asarray(z, dtype=float)
+    out = np.empty_like(z)
+    pos = z >= 0
+    out[pos] = 1.0 / (1.0 + np.exp(-z[pos]))
+    ez = np.exp(z[~pos])
+    out[~pos] = ez / (1.0 + ez)
+    return out
+EOF
+14. Create the telemetry simulator:
+cat <<'EOF' > src/generate_data.py
+"""Generate a seeded synthetic telemetry dataset with labelled incidents."""
+import argparse
+import numpy as np
+import pandas as pd
+from common import DATA, CATEGORIES
+def simulate(n, seed):
+    rng = np.random.default_rng(seed)
+    load = rng.normal(0.0, 1.0, n)                       # latent traffic/load factor
+    cpu = 45 + 12 * load + rng.normal(0, 4, n)
+    req = 800 + 200 * load + rng.normal(0, 50, n)
+    mem = 55 + 5 * load + rng.normal(0, 5, n)
+    disk = 5 + 1.5 * load + rng.normal(0, 1, n)
+    net = 0.5 + 0.1 * load + rng.normal(0, 0.15, n)
+    cat = rng.choice(4, size=n, p=[0.88, 0.04, 0.04, 0.04])
+c1, c2, c3 = cat == 1, cat == 2, cat == 3
+    cpu[c1] += rng.uniform(25, 40, c1.sum())             # CPU saturation
+    disk[c1] += rng.uniform(1, 3, c1.sum())
+    mem[c2] += rng.uniform(20, 35, c2.sum())             # memory leak
+    gc = 20 + 0.8 * (mem - 55) + rng.normal(0, 3, n)
+    gc[c2] += rng.uniform(30, 60, c2.sum())
+    net[c3] += rng.uniform(1.5, 3.0, c3.sum())           # network degradation
+cpu = np.clip(cpu, 0, 100)
+    mem = np.clip(mem, 0, 100)
+    req = np.clip(req, 0, None)
+    disk = np.clip(disk, 0, None)
+    gc = np.clip(gc, 0, None)
+    net = np.clip(net, 0, None)
+latency = 120 + 0.08 * req + 1.5 * cpu + 0.8 * gc + 40 * net + rng.normal(0, 10, n)
+    error = 0.5 + 0.005 * (latency - 200) + rng.normal(0, 0.1, n)
+    error[c3] += rng.uniform(2, 5, c3.sum())
+    error = np.clip(error, 0, None)
+df = pd.DataFrame({
+        "cpu_util": cpu, "mem_util": mem, "req_rate": req, "disk_io_wait": disk,
+        "gc_pause_ms": gc, "net_retrans": net, "p95_latency_ms": latency,
+        "error_rate": error,
+    }).round(4)
+    df["category"] = cat
+    df["category_name"] = [CATEGORIES[c] for c in cat]
+    df["incident"] = (cat > 0).astype(int)
+    return df
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--n", type=int, default=6000)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--batch", metavar="FILE",
+                    help="write a single unsplit batch to data/FILE instead of train/val/test")
+    args = ap.parse_args()
+DATA.mkdir(exist_ok=True)
+    df = simulate(args.n, args.seed)
+    if args.batch:
+        df.to_csv(DATA / args.batch, index=False)
+        print(f"wrote data/{args.batch}: rows={len(df)} incidents={int(df.incident.sum())}")
+        return
+idx = np.random.default_rng(args.seed + 1).permutation(len(df))
+    n_tr, n_va = int(0.6 * len(df)), int(0.2 * len(df))
+    parts = {"train": idx[:n_tr], "val": idx[n_tr:n_tr + n_va], "test": idx[n_tr + n_va:]}
+    for name, ix in parts.items():
+        part = df.iloc[ix].reset_index(drop=True)
+        part.to_csv(DATA / f"{name}.csv", index=False)
+        print(f"{name:5s} rows={len(part):5d} incidents={int(part.incident.sum()):4d} "
+              f"({part.incident.mean():.1%})")
+if __name__ == "__main__":
+    main()
+EOF
+python src/generate_data.py
+Expected output (incident counts are approximate):
+train rows= 3600 incidents= 430 (11.9%)
+val   rows= 1200 incidents= 145 (12.1%)
+test  rows= 1200 incidents= 150 (12.5%)
+15. Explore the data and validate the standardiser against scikit-learn:
+cat <<'EOF' > src/explore.py
+"""Task 1: explore the data and validate the from-scratch standardiser."""
+import numpy as np
+from sklearn.preprocessing import StandardScaler as SkScaler
+from common import load, Standardizer, FEATURES
+tr, va = load("train"), load("val")
+print("train shape:", tr.shape)
+print(tr["category_name"].value_counts().to_string(), "\n")
+print(tr[FEATURES].describe().T[["mean", "std", "min", "max"]].round(2).to_string(), "\n")
+print("Correlation (normal rows only):")
+print(tr.loc[tr.category == 0, FEATURES].corr().round(2).to_string())
+Xtr, Xva = tr[FEATURES].to_numpy(float), va[FEATURES].to_numpy(float)
+sc = Standardizer().fit(Xtr)
+Ztr, Zva = sc.transform(Xtr), sc.transform(Xva)
+diff = np.abs(Ztr - SkScaler().fit(Xtr).transform(Xtr)).max()
+print(f"\nmax |ours - sklearn| on train z-scores: {diff:.2e}")
+print("train z mean (should be 0):", np.round(Ztr.mean(0), 6))
+print("train z std  (should be 1):", np.round(Ztr.std(0), 6))
+print("val   z mean (NOT exactly 0: scaler was fitted on train):", np.round(Zva.mean(0), 3))
+EOF
+python src/explore.py
+Expected output (key lines, values approximate):
+train shape: (3600, 11)
+normal                 3170
+cpu_saturation          150
+memory_leak             145
+network_degradation     135
+...
+                cpu_util  mem_util  req_rate ...
+cpu_util            1.00      0.67      0.92 ...
+...
+max |ours - sklearn| on train z-scores: 0.00e+00   (or a value below 1e-14)
+train z mean (should be 0): [ 0. -0.  0. ...]
+train z std  (should be 1): [1. 1. 1. 1. 1. 1. 1. 1.]
+val   z mean (NOT exactly 0: scaler was fitted on train): [ 0.012 -0.031 ...]
+16. Think about the result. Correlations of about 0.9 between cpu_util, req_rate and p95_latency_ms come from the shared load factor. This correlation will matter for conditioning (Task 2) and for PCA (Task 5).
+The validation mean is not zero, and that is correct. Fitting the scaler on validation or test data would leak information about the evaluation set into training.
+Verification
+sha256sum data/train.csv data/val.csv data/test.csv > /tmp/h1
+python src/generate_data.py > /dev/null
+sha256sum -c /tmp/h1
+python - <<'EOF'
+import pandas as pd
+sizes = [len(pd.read_csv(f"data/{s}.csv")) for s in ("train", "val", "test")]
+tr = pd.read_csv("data/train.csv")
+assert sizes == [3600, 1200, 1200], sizes
+assert 0.08 < tr.incident.mean() < 0.16
+assert set(tr.category.unique()) == {0, 1, 2, 3}
+print("Task 1 verification: PASS")
+EOF
+Expected output:
+data/train.csv: OK
+data/val.csv: OK
+data/test.csv: OK
+Task 1 verification: PASS
+
+Task 2: Latency Regression Three Ways, Conditioning and Ridge
+Goal: predict p95 latency from six resource metrics. You will:
+• Solve the least-squares problem with the normal equations, with lstsq (QR/SVD) and with gradient descent, and show that all three agree.
+• Derive the step size from the Hessian.
+• Recover the true coefficients.
+• Study ridge shrinkage.
+The mathematics is as follows. The objective is J(w) = (1/n)||Xw - y||^2 + lam*||w[1:]||^2, so the bias is not penalised.
+• Gradient: (2/n) X^T (Xw - y) + 2 lam D w.
+• Hessian: H = (2/n) X^T X + 2 lam D, where D is the identity with D[0,0] = 0.
+• Gradient descent converges if and only if lr < 2 / lambda_max(H).
+• The convergence speed depends on the condition number kappa = lambda_max / lambda_min.
+Steps
+17. Create the regression module:
+cat <<'EOF' > src/linreg.py
+"""Task 2: linear regression three ways (normal equations, lstsq, gradient descent) + ridge."""
+import argparse
+import json
+import numpy as np
+from common import load, Standardizer, add_bias, REG_FEATURES, REG_TARGET, REPORTS
+TRUE_COEF = {"cpu_util": 1.5, "mem_util": 0.0, "req_rate": 0.08,
+             "disk_io_wait": 0.0, "gc_pause_ms": 0.8, "net_retrans": 40.0}
+def penalty_mask(d):
+    m = np.ones(d)
+    m[0] = 0.0                      # never penalise the intercept
+    return m
+def mse(X, y, w):
+    r = X @ w - y
+    return float(np.mean(r * r))
+def r2_score(y, yhat):
+    return float(1.0 - np.sum((y - yhat) ** 2) / np.sum((y - y.mean()) ** 2))
+def fit_closed_form(X, y, lam=0.0):
+    """Solve (X'X/n + lam*D) w = X'y/n. Never form an explicit inverse."""
+    n, d = X.shape
+    A = X.T @ X / n + lam * np.diag(penalty_mask(d))
+    return np.linalg.solve(A, X.T @ y / n)
+def hessian(X, lam=0.0):
+    n, d = X.shape
+    return 2.0 * X.T @ X / n + 2.0 * lam * np.diag(penalty_mask(d))
+def fit_gd(X, y, lam=0.0, lr=None, iters=5000):
+    n, d = X.shape
+    m = penalty_mask(d)
+    if lr is None:                  # lr = 1/L, where L = largest Hessian eigenvalue
+        lr = 1.0 / np.linalg.eigvalsh(hessian(X, lam)).max()
+    w = np.zeros(d)
+    history, step = [], max(1, iters // 5)
+    for t in range(iters):
+        grad = 2.0 * X.T @ (X @ w - y) / n + 2.0 * lam * m * w
+        w = w - lr * grad
+        if t % step == 0 or t == iters - 1:
+            history.append((t, mse(X, y, w)))
+    return w, lr, history
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--raw", action="store_true", help="use UNSCALED features (divergence demo)")
+    ap.add_argument("--lr", type=float, default=None)
+    ap.add_argument("--iters", type=int, default=5000)
+    args = ap.parse_args()
+tr, va, te = load("train"), load("val"), load("test")
+    Xtr_raw = tr[REG_FEATURES].to_numpy(float)
+    ytr, yva, yte = (d[REG_TARGET].to_numpy(float) for d in (tr, va, te))
+if args.raw:
+        X = add_bias(Xtr_raw)
+        ev = np.linalg.eigvalsh(hessian(X))
+        print(f"cond(X'X) raw            : {ev.max() / ev.min():.3e}")
+        print(f"largest Hessian eigenval : {ev.max():.3e}")
+        print(f"max stable lr (2/L)      : {2.0 / ev.max():.3e}")
+        lr = 0.01 if args.lr is None else args.lr
+        with np.errstate(over="ignore", invalid="ignore"):
+            _, _, hist = fit_gd(X, ytr, lr=lr, iters=args.iters)
+        for t, loss in hist:
+            print(f"iter {t:5d}  lr={lr:.1e}  mse={loss:.4e}")
+        return
+sc = Standardizer().fit(Xtr_raw)
+    Xtr = add_bias(sc.transform(Xtr_raw))
+    Xva = add_bias(sc.transform(va[REG_FEATURES].to_numpy(float)))
+    Xte = add_bias(sc.transform(te[REG_FEATURES].to_numpy(float)))
+    ev = np.linalg.eigvalsh(hessian(Xtr))
+    print(f"cond(X'X) standardised   : {ev.max() / ev.min():.3e}")
+w_cf = fit_closed_form(Xtr, ytr)
+    w_ls, *_ = np.linalg.lstsq(Xtr, ytr, rcond=None)
+    w_gd, lr, hist = fit_gd(Xtr, ytr, lr=args.lr, iters=args.iters)
+    print(f"gradient descent lr = 1/L = {lr:.4f}")
+    for t, loss in hist:
+        print(f"  iter {t:5d}  train mse={loss:.4f}")
+    d_ls = float(np.abs(w_cf - w_ls).max())
+    d_gd = float(np.abs(w_cf - w_gd).max())
+    print(f"max |w_closed - w_lstsq| = {d_ls:.2e}")
+    print(f"max |w_closed - w_gd|    = {d_gd:.2e}")
+# Undo the standardisation: y = w0 + sum w_j (x_j - mu_j)/s_j
+    coef_raw = w_cf[1:] / sc.std_
+    intercept_raw = float(w_cf[0] - np.sum(w_cf[1:] * sc.mean_ / sc.std_))
+    print(f"\n{'feature':15s} {'true':>8s} {'estimated':>10s}")
+    print(f"{'intercept':15s} {120.0:8.3f} {intercept_raw:10.3f}")
+    for name, c in zip(REG_FEATURES, coef_raw):
+        print(f"{name:15s} {TRUE_COEF[name]:8.3f} {c:10.3f}")
+r2 = r2_score(yte, Xte @ w_cf)
+    rmse = float(np.sqrt(mse(Xte, yte, w_cf)))
+    print(f"\ntest R^2 = {r2:.4f}   test RMSE = {rmse:.2f} ms")
+print("\nRidge path (fit on train, scored on validation):")
+    lams = [0.0, 0.01, 0.1, 1.0, 10.0]
+    norms, val_mse = [], []
+    for lam in lams:
+        w = fit_closed_form(Xtr, ytr, lam)
+        norms.append(float(np.linalg.norm(w[1:])))
+        val_mse.append(mse(Xva, yva, w))
+        print(f"  lambda={lam:<6} ||w||={norms[-1]:8.3f}  val mse={val_mse[-1]:10.3f}")
+    best = lams[int(np.argmin(val_mse))]
+    print(f"best lambda on validation: {best}")
+REPORTS.mkdir(exist_ok=True)
+    report = {"r2_test": r2, "rmse_test": rmse, "max_diff_lstsq_closed": d_ls,
+              "max_diff_gd_closed": d_gd, "intercept_raw": intercept_raw,
+              "coef_raw": {k: float(v) for k, v in zip(REG_FEATURES, coef_raw)},
+              "ridge_lambdas": lams, "ridge_norms": norms, "ridge_val_mse": val_mse,
+              "best_lambda": best}
+    (REPORTS / "linreg.json").write_text(json.dumps(report, indent=2))
+if __name__ == "__main__":
+    main()
+EOF
+18. Troubleshooting exercise: reproduce a divergence. A colleague trained on raw metrics with lr=0.01 and got nan weights. Reproduce it:
+python src/linreg.py --raw --iters 50
+Expected output (orders of magnitude are what matter):
+cond(X'X) raw            : 2.1e+07          (very large, 1e7 or more)
+largest Hessian eigenval : 1.4e+06
+max stable lr (2/L)      : 1.5e-06
+iter     0  lr=1.0e-02  mse=1.3e+13
+iter    10  lr=1.0e-02  mse=...e+95
+iter    20  lr=1.0e-02  mse=...e+177
+iter    30  lr=1.0e-02  mse=...e+259
+iter    40  lr=1.0e-02  mse=inf
+iter    49  lr=1.0e-02  mse=nan
+The step size is about 7000 times larger than 2/L. Each iteration multiplies the error along the top eigenvector by about |1 - lr*L|, which is roughly 1.4e4.
+19. Now use a step size that is stable for the raw data:
+python src/linreg.py --raw --lr 1e-6 --iters 5000
+The MSE stays finite but stalls in the thousands. With kappa around 1e7, the low-curvature directions barely move. A stable step size is necessary but not sufficient: you must also fix the conditioning.
+20. Run the standardised version:
+python src/linreg.py
+Expected output (key lines, values approximate):
+cond(X'X) standardised   : 6.5e+01          (tens to low hundreds)
+gradient descent lr = 1/L = 0.14
+  iter     0  train mse=...
+  iter  4999  train mse=99.8                (close to the noise variance 10^2 = 100)
+max |w_closed - w_lstsq| = 1e-13            (any value < 1e-9)
+max |w_closed - w_gd|    = 1e-12            (any value < 1e-4)
+feature             true  estimated
+intercept        120.000    119.x
+cpu_util           1.500      1.50x
+mem_util           0.000     -0.0xx
+req_rate           0.080      0.080
+disk_io_wait       0.000      0.0xx
+gc_pause_ms        0.800      0.80x
+net_retrans       40.000     40.xxx
+test R^2 = 0.96   test RMSE = 10.x ms
+Ridge path (fit on train, scored on validation):
+  lambda=0.0    ||w||=  ...   val mse=   ~100
+  ...
+  lambda=10.0   ||w||=  (much smaller)  val mse= (much larger)
+21. Interpret the result. Standardisation reduced the condition number by about five orders of magnitude, so lr = 1/L converges in a few thousand iterations.
+The model recovers the true generating coefficients, including mem_util at about 0. Memory only affects latency through gc_pause_ms. The training MSE floor of about 100 is the irreducible noise variance. On this large, well-specified problem, ridge shrinks the weight norm monotonically but does not help validation error. That is the expected bias-variance trade-off when variance is already low.
+Verification
+python - <<'EOF'
+import json
+r = json.load(open("reports/linreg.json"))
+c = r["coef_raw"]
+assert r["r2_test"] > 0.9, r["r2_test"]
+assert r["max_diff_lstsq_closed"] < 1e-8
+assert r["max_diff_gd_closed"] < 1e-4, r["max_diff_gd_closed"]
+assert abs(c["cpu_util"] - 1.5) < 0.2 and abs(c["req_rate"] - 0.08) < 0.02
+assert abs(c["gc_pause_ms"] - 0.8) < 0.15 and abs(c["net_retrans"] - 40) < 3
+assert all(a >= b for a, b in zip(r["ridge_norms"], r["ridge_norms"][1:]))
+print("Task 2 verification: PASS")
+EOF
+Expected output:
+Task 2 verification: PASS
+
+Task 3: Logistic Regression from First Principles with Gradient Checking
+Goal: implement the regularised logistic regression loss and gradient yourself, prove the gradient correct numerically, train with gradient descent, and match scikit-learn's solution to three decimal places.
+Specification
+• Model: p = sigmoid(Xw), where X includes the bias column.
+• Loss: J(w) = mean( log(1 + e^z) - y*z ) + (lam/2)*||D w||^2 with z = Xw. This is binary cross-entropy rewritten so that it never computes log(0) or overflows. np.logaddexp(0, z) computes log(1 + e^z) stably.
+• Gradient: grad J = (1/n) X^T (p - y) + lam * D w.
+• Numerical gradient: g_j = (J(w + eps*e_j) - J(w - eps*e_j)) / (2*eps). Its error is O(eps^2).
+• Relative error: ||g_a - g_n|| / (||g_a|| + ||g_n||). Expect less than 1e-6. Values around 1e-2 mean a bug.
+• Equivalence to scikit-learn: sklearn minimises 0.5||w||^2 + C * sum(loss_i). Dividing by C*n shows that this equals our objective when C = 1/(lam*n).
+Steps
+22. Create the starter file:
+cat <<'EOF' > src/logreg.py
+"""Task 3: logistic regression from first principles."""
+import argparse
+import json
+import warnings
+import numpy as np
+from common import load, Standardizer, add_bias, sigmoid, FEATURES, MODELS, REPORTS
+def penalty_mask(d):
+    m = np.ones(d)
+    m[0] = 0.0
+    return m
+def loss(w, X, y, lam):
+    """Mean binary cross-entropy + (lam/2)*||w[1:]||^2.
+    Use the identity  -[y log p + (1-y) log(1-p)] = log(1+e^z) - y*z  with z = X @ w,
+    and np.logaddexp(0, z) for log(1+e^z). Return a Python float."""
+    # TODO 1: implement the loss
+    raise NotImplementedError("TODO 1: implement loss()")
+def gradient(w, X, y, lam):
+    """(1/n) X^T (sigmoid(Xw) - y) + lam * penalty_mask * w"""
+    # TODO 2: implement the analytic gradient (vectorised, no Python loops)
+    raise NotImplementedError("TODO 2: implement gradient()")
+def numerical_gradient(f, w, eps=1e-5):
+    """Central differences: g_j = (f(w + eps*e_j) - f(w - eps*e_j)) / (2*eps)"""
+    # TODO 3: loop over the coordinates of w and return an array shaped like w
+    raise NotImplementedError("TODO 3: implement numerical_gradient()")
+def grad_check(X, y, lam, seed=0):
+    rng = np.random.default_rng(seed)
+    w = rng.normal(0, 0.5, X.shape[1])
+    g_a = gradient(w, X, y, lam)
+    g_n = numerical_gradient(lambda v: loss(v, X, y, lam), w)
+    return float(np.linalg.norm(g_a - g_n) / (np.linalg.norm(g_a) + np.linalg.norm(g_n)))
+def predict_proba(w, X):
+    return sigmoid(X @ w)
+def fit(X, y, lam=0.01, iters=20000, tol=1e-8):
+    """Full-batch gradient descent. The logistic Hessian is (1/n) X^T S X + lam*D with
+    S = diag(p(1-p)) <= 1/4, so L = 0.25*lambda_max(X^T X / n) + lam bounds the curvature."""
+    n, d = X.shape
+    L = 0.25 * np.linalg.eigvalsh(X.T @ X / n).max() + lam
+    lr = 1.0 / L
+    w = np.zeros(d)
+    gnorm = np.inf
+    t = 0
+    for t in range(1, iters + 1):
+        g = gradient(w, X, y, lam)
+        gnorm = float(np.linalg.norm(g))
+        if gnorm < tol:
+            break
+        w = w - lr * g
+    return w, {"iterations": t, "lr": lr, "grad_norm": gnorm, "loss": loss(w, X, y, lam)}
+def prepare(df, scaler=None):
+    X_raw = df[FEATURES].to_numpy(float)
+    if scaler is None:
+        scaler = Standardizer().fit(X_raw)
+    return add_bias(scaler.transform(X_raw)), df["incident"].to_numpy(float), scaler
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--lam", type=float, default=0.01)
+    args = ap.parse_args()
+tr, va = load("train"), load("val")
+    Xtr, ytr, sc = prepare(tr)
+    Xva, yva, _ = prepare(va, sc)
+rel = grad_check(Xtr[:200], ytr[:200], args.lam)
+    print(f"gradient check relative error: {rel:.2e} -> {'PASS' if rel < 1e-6 else 'FAIL'}")
+w, info = fit(Xtr, ytr, args.lam)
+    print(f"GD finished: iterations={info['iterations']} lr={info['lr']:.4f} "
+          f"grad_norm={info['grad_norm']:.2e} loss={info['loss']:.5f}")
+from sklearn.exceptions import ConvergenceWarning
+    from sklearn.linear_model import LogisticRegression
+    n = Xtr.shape[0]
+    sk = LogisticRegression(C=1.0 / (args.lam * n), tol=1e-10, max_iter=10000)
+    with warnings.catch_warnings():
+        # lbfgs may stop on its function-change criterion at this very tight tol; harmless here
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        sk.fit(Xtr[:, 1:], ytr)
+    w_sk = np.concatenate([sk.intercept_, sk.coef_.ravel()])
+    d_sk = float(np.abs(w - w_sk).max())
+    print(f"max |w_ours - w_sklearn| = {d_sk:.2e}")
+print(f"\n{'parameter':16s} {'ours':>9s} {'sklearn':>9s}")
+    for name, a, b in zip(["bias"] + FEATURES, w, w_sk):
+        print(f"{name:16s} {a:9.4f} {b:9.4f}")
+acc = float(np.mean((predict_proba(w, Xva) >= 0.5) == yva))
+    print(f"\nvalidation accuracy @0.5 = {acc:.4f}")
+MODELS.mkdir(exist_ok=True)
+    REPORTS.mkdir(exist_ok=True)
+    np.savez(MODELS / "logreg.npz", w=w, mean=sc.mean_, std=sc.std_, lam=args.lam)
+    report = {"grad_check_rel_error": rel, "iterations": info["iterations"],
+              "train_loss": info["loss"], "max_diff_sklearn": d_sk, "val_accuracy": acc}
+    (REPORTS / "logreg.json").write_text(json.dumps(report, indent=2))
+if __name__ == "__main__":
+    main()
+EOF
+python src/logreg.py
+Expected output before you complete the TODOs:
+NotImplementedError: TODO 2: implement gradient()
+23. Open src/logreg.py with nano src/logreg.py and implement TODO 1, 2 and 3 following the docstrings.
+• Do not penalise w[0].
+• TODO 3 needs a fresh copy of w for each perturbation, so that you never modify the caller's array.
+24. If you are stuck after a genuine attempt, compare your work with this reference implementation:
+def loss(w, X, y, lam):
+    z = X @ w
+    data = np.mean(np.logaddexp(0.0, z) - y * z)
+    reg = 0.5 * lam * np.sum((penalty_mask(len(w)) * w) ** 2)
+    return float(data + reg)
+def gradient(w, X, y, lam):
+    p = sigmoid(X @ w)
+    return X.T @ (p - y) / X.shape[0] + lam * penalty_mask(len(w)) * w
+def numerical_gradient(f, w, eps=1e-5):
+    g = np.zeros(len(w), dtype=float)
+    for j in range(len(w)):
+        e = np.zeros(len(w), dtype=float)
+        e[j] = eps
+        g[j] = (f(w + e) - f(w - e)) / (2.0 * eps)
+    return g
+25. Run the completed script:
+python src/logreg.py
+Expected output (values approximate):
+gradient check relative error: 3.1e-10 -> PASS
+GD finished: iterations=2xxx lr=0.2xxx grad_norm=9.9e-09 loss=0.0xxxx
+max |w_ours - w_sklearn| = 2e-06              (any value < 1e-3)
+parameter             ours   sklearn
+bias               -4.xxxx   -4.xxxx
+cpu_util            ...       (identical to 3+ decimals)
+...
+validation accuracy @0.5 = 0.98xx
+26. Debugging drill. Deliberately break the gradient by replacing / X.shape[0] with nothing, or by penalising the bias. Re-run and note the relative error, which jumps to about 1e-1 or worse. Then restore the correct code. This shows how gradient checking catches bugs that "training still sort of works" would hide.
+27. Check numerical stability of the sigmoid. Run Python with warnings turned into errors:
+PYTHONPATH=src python -W error -c "import numpy as np; from common import sigmoid; print(sigmoid(np.array([-1000.0, 0.0, 1000.0])))"
+python -W error -c "import numpy as np; z=np.array([-1000.0]); print(1/(1+np.exp(-z)))" ; echo "naive exit code: $?"
+Expected output:
+[0.  0.5 1. ]
+...RuntimeWarning: overflow encountered in exp
+naive exit code: 1
+Verification
+python - <<'EOF'
+import json, numpy as np
+r = json.load(open("reports/logreg.json"))
+assert r["grad_check_rel_error"] < 1e-6, r
+assert r["max_diff_sklearn"] < 1e-3, r
+assert r["val_accuracy"] > 0.95, r
+m = np.load("models/logreg.npz")
+assert m["w"].shape == (9,) and m["mean"].shape == (8,)
+print("Task 3 verification: PASS")
+EOF
+Expected output:
+Task 3 verification: PASS
+
+Task 4: Evaluation Toolkit, Cost-Sensitive Thresholds and K-Fold Cross-Validation
+Goal: implement the metrics an on-call team actually needs and prove that they equal scikit-learn's. Then answer two operational questions: which threshold should page a human, and which regularisation strength should we use?
+The mathematics:
+• ROC AUC equals the probability that a random incident scores higher than a random normal window. Computed from ranks (the Mann-Whitney U statistic): AUC = (sum of ranks of positives - n_pos(n_pos+1)/2) / (n_pos * n_neg), using average ranks for ties.
+• Expected cost per window: (c_fn*FN + c_fp*FP) / n. Here a missed incident costs 10 and a false page costs 1. For calibrated probabilities the Bayes-optimal threshold is c_fp / (c_fp + c_fn) = 1/11, which is about 0.09.
+• K-fold CV without leakage: the standardiser must be fitted inside each fold, on that fold's training part only.
+Steps
+28. Create the module:
+cat <<'EOF' > src/metrics.py
+"""Task 4: evaluation metrics, threshold selection and k-fold cross-validation."""
+import json
+import numpy as np
+from scipy.stats import rankdata
+from common import load, Standardizer, add_bias, FEATURES, MODELS, REPORTS
+import logreg
+def confusion(y_true, y_pred):
+    y_true = np.asarray(y_true).astype(int)
+    y_pred = np.asarray(y_pred).astype(int)
+    tp = int(np.sum((y_true == 1) & (y_pred == 1)))
+    fp = int(np.sum((y_true == 0) & (y_pred == 1)))
+    fn = int(np.sum((y_true == 1) & (y_pred == 0)))
+    tn = int(np.sum((y_true == 0) & (y_pred == 0)))
+    return tp, fp, fn, tn
+def precision_recall_f1(y_true, y_pred):
+    tp, fp, fn, _ = confusion(y_true, y_pred)
+    precision = tp / (tp + fp) if tp + fp else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    return precision, recall, f1
+def roc_auc(y_true, scores):
+    """AUC via the Mann-Whitney U statistic (average ranks handle ties)."""
+    y_true = np.asarray(y_true).astype(int)
+    ranks = rankdata(scores)
+    n_pos = int(y_true.sum())
+    n_neg = len(y_true) - n_pos
+    if n_pos == 0 or n_neg == 0:
+        raise ValueError("AUC needs both classes present")
+    return float((ranks[y_true == 1].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+def expected_cost(y_true, y_pred, c_fn=10.0, c_fp=1.0):
+    _, fp, fn, _ = confusion(y_true, y_pred)
+    return (c_fn * fn + c_fp * fp) / len(y_true)
+def best_threshold(y_true, scores, objective="f1", c_fn=10.0, c_fp=1.0):
+    """Search every distinct score as a candidate threshold (predict 1 if score >= t)."""
+    best_t, best_v = None, None
+    for t in np.unique(scores):
+        y_pred = (scores >= t).astype(int)
+        if objective == "f1":
+            v = precision_recall_f1(y_true, y_pred)[2]
+            better = best_v is None or v > best_v
+        else:
+            v = expected_cost(y_true, y_pred, c_fn, c_fp)
+            better = best_v is None or v < best_v
+        if better:
+            best_t, best_v = float(t), float(v)
+    return best_t, best_v
+def kfold_indices(n, k=5, seed=0):
+    folds = np.array_split(np.random.default_rng(seed).permutation(n), k)
+    for i in range(k):
+        train_idx = np.concatenate([folds[j] for j in range(k) if j != i])
+        yield train_idx, folds[i]
+def cross_validate(X_raw, y, lams, k=5, iters=5000):
+    results = {}
+    for lam in lams:
+        losses, aucs = [], []
+        for tr_idx, va_idx in kfold_indices(len(y), k):
+            sc = Standardizer().fit(X_raw[tr_idx])          # fitted on this fold's train part only
+            Xa = add_bias(sc.transform(X_raw[tr_idx]))
+            Xb = add_bias(sc.transform(X_raw[va_idx]))
+            w, _ = logreg.fit(Xa, y[tr_idx], lam=lam, iters=iters)
+            losses.append(logreg.loss(w, Xb, y[va_idx], 0.0))   # unregularised validation log-loss
+            aucs.append(roc_auc(y[va_idx], logreg.predict_proba(w, Xb)))
+        results[str(lam)] = {"val_logloss_mean": float(np.mean(losses)),
+                             "val_logloss_std": float(np.std(losses)),
+                             "val_auc_mean": float(np.mean(aucs))}
+    return results
+def main():
+    REPORTS.mkdir(exist_ok=True)
+    model = np.load(MODELS / "logreg.npz")
+    sc = Standardizer()
+    sc.mean_, sc.std_ = model["mean"], model["std"]
+    w = model["w"]
+    tr, va, te = load("train"), load("val"), load("test")
+    Xva = add_bias(sc.transform(va[FEATURES].to_numpy(float)))
+    Xte = add_bias(sc.transform(te[FEATURES].to_numpy(float)))
+    yva, yte = va["incident"].to_numpy(int), te["incident"].to_numpy(int)
+    p_va, p_te = logreg.predict_proba(w, Xva), logreg.predict_proba(w, Xte)
+# 1) our metrics vs scikit-learn
+    from sklearn import metrics as skm
+    yhat = (p_te >= 0.5).astype(int)
+    tp, fp, fn, tn = confusion(yte, yhat)
+    sk_tn, sk_fp, sk_fn, sk_tp = skm.confusion_matrix(yte, yhat, labels=[0, 1]).ravel()
+    prec, rec, f1 = precision_recall_f1(yte, yhat)
+    auc = roc_auc(yte, p_te)
+    checks = {
+        "confusion": bool((tp, fp, fn, tn) == (sk_tp, sk_fp, sk_fn, sk_tn)),
+        "precision": bool(abs(prec - skm.precision_score(yte, yhat, zero_division=0)) < 1e-10),
+        "recall": bool(abs(rec - skm.recall_score(yte, yhat, zero_division=0)) < 1e-10),
+        "f1": bool(abs(f1 - skm.f1_score(yte, yhat, zero_division=0)) < 1e-10),
+        "roc_auc": bool(abs(auc - skm.roc_auc_score(yte, p_te)) < 1e-10),
+    }
+    print("Comparison with scikit-learn at threshold 0.5 (test set):")
+    for name, ok in checks.items():
+        print(f"  {name:10s} {'MATCH' if ok else 'MISMATCH'}")
+    print(f"  TP={tp} FP={fp} FN={fn} TN={tn}  AUC={auc:.4f}")
+# 2) thresholds chosen on VALIDATION, reported on TEST
+    t_f1, _ = best_threshold(yva, p_va, "f1")
+    t_cost, _ = best_threshold(yva, p_va, "cost")
+    print(f"\nBayes-optimal threshold for c_fn=10, c_fp=1: {1 / 11:.4f}")
+    print(f"{'policy':22s} {'threshold':>9s} {'TP':>4s} {'FP':>4s} {'FN':>4s} "
+          f"{'prec':>6s} {'rec':>6s} {'f1':>6s} {'cost':>7s}")
+    for label, t in [("default 0.5", 0.5), ("F1-optimal (val)", t_f1), ("cost-optimal (val)", t_cost)]:
+        yh = (p_te >= t).astype(int)
+        a, b, c, _ = confusion(yte, yh)
+        P, R, F = precision_recall_f1(yte, yh)
+        print(f"{label:22s} {t:9.4f} {a:4d} {b:4d} {c:4d} {P:6.3f} {R:6.3f} {F:6.3f} "
+              f"{expected_cost(yte, yh):7.4f}")
+# 3) 5-fold CV over lambda on the training split
+    lams = [1e-4, 1e-3, 1e-2, 1e-1, 1.0]
+    X_raw, y = tr[FEATURES].to_numpy(float), tr["incident"].to_numpy(float)
+    cv = cross_validate(X_raw, y, lams)
+    print("\n5-fold CV on train (scaler refitted inside every fold):")
+    for lam, r in cv.items():
+        print(f"  lambda={lam:<7s} logloss={r['val_logloss_mean']:.4f} "
+              f"+/- {r['val_logloss_std']:.4f}  auc={r['val_auc_mean']:.4f}")
+    best_lam = min(cv, key=lambda k: cv[k]["val_logloss_mean"])
+    print(f"best lambda by CV log-loss: {best_lam}")
+report = {"checks": checks, "test_auc": auc, "threshold_f1": t_f1,
+              "threshold_cost": t_cost, "cv": cv, "best_lambda_cv": float(best_lam)}
+    (REPORTS / "metrics.json").write_text(json.dumps(report, indent=2))
+if __name__ == "__main__":
+    main()
+EOF
+python src/metrics.py
+Expected output (key lines, values approximate; CV takes 10 to 40 seconds):
+Comparison with scikit-learn at threshold 0.5 (test set):
+  confusion  MATCH
+  precision  MATCH
+  recall     MATCH
+  f1         MATCH
+  roc_auc    MATCH
+  TP=14x FP=x FN=x TN=10xx  AUC=0.99xx
+Bayes-optimal threshold for c_fn=10, c_fp=1: 0.0909
+policy                 threshold   TP   FP   FN   prec    rec     f1    cost
+default 0.5               0.5000  ...
+F1-optimal (val)          0.xxxx  ...
+cost-optimal (val)        0.0xxx  ...   (usually lower threshold, more FP, fewer FN)
+5-fold CV on train (scaler refitted inside every fold):
+  lambda=0.0001  logloss=0.0x +/- 0.0x  auc=0.99xx
+  ...
+  lambda=1.0     logloss=0.1x +/- ...   (heavy regularisation underfits)
+best lambda by CV log-loss: 0.0001 or 0.001
+29. Interpret the result. The cost-optimal policy accepts more false pages to avoid missed incidents, which is exactly what the 10:1 cost ratio implies. Thresholds are tuned on validation and reported on test. Tuning on test would make the reported numbers optimistic.
+Verification
+python - <<'EOF'
+import json
+r = json.load(open("reports/metrics.json"))
+assert all(r["checks"].values()), r["checks"]
+assert len(r["cv"]) == 5
+assert 0.0 < r["threshold_f1"] < 1.0 and 0.0 < r["threshold_cost"] < 1.0
+assert r["test_auc"] > 0.95
+print("Task 4 verification: PASS")
+EOF
+Expected output:
+Task 4 verification: PASS
+
+Task 5: PCA via SVD and Reconstruction-Error Anomaly Scoring
+Goal: learn the subspace of "normal" behaviour from incident-free windows only. Score new windows by how far they fall from that subspace.
+The mathematics, for a centred matrix Xc = U S V^T:
+• The principal axes are the rows of V^T.
+• The variance along axis j is S_j^2/(n-1), which equals the eigenvalues of the covariance matrix Xc^T Xc/(n-1).
+• Projecting onto k axes gives a mean squared reconstruction error on the fitting data of exactly (n-1)/n * sum_{j>k} eigval_j. This is the Eckart-Young result.
+Specification for your TODOs
+• pca_fit(X) returns (mu, Vt, eigvals), sorted by decreasing variance. Use np.linalg.svd(..., full_matrices=False).
+• reconstruction_error(X, mu, Vt, k) returns one squared distance per row, shape (n,).
+Steps
+30. Create the starter file:
+cat <<'EOF' > src/pca.py
+"""Task 5: PCA from the SVD, and reconstruction-error anomaly scoring."""
+import json
+import numpy as np
+from common import load, Standardizer, FEATURES, MODELS, REPORTS
+from metrics import roc_auc
+def pca_fit(X):
+    """Return (mu, Vt, eigvals).
+    mu      : column means of X, shape (d,)
+    Vt      : principal axes as ROWS, shape (d, d), sorted by decreasing variance
+    eigvals : variance along each axis = S**2 / (n - 1), shape (d,)"""
+    # TODO 1: centre X, take the thin SVD, convert singular values to variances
+    raise NotImplementedError("TODO 1: implement pca_fit()")
+def reconstruction_error(X, mu, Vt, k):
+    """Z = (X - mu) @ Vt[:k].T ; X_hat = Z @ Vt[:k] + mu ; return sum((X - X_hat)**2, axis=1)"""
+    # TODO 2
+    raise NotImplementedError("TODO 2: implement reconstruction_error()")
+def choose_k(ratio, target=0.90):
+    return int(np.searchsorted(np.cumsum(ratio), target) + 1)
+def main():
+    tr, te = load("train"), load("test")
+    normal = tr[tr.category == 0]
+    sc = Standardizer().fit(normal[FEATURES].to_numpy(float))       # fitted on NORMAL rows only
+    Xn = sc.transform(normal[FEATURES].to_numpy(float))
+    Xte = sc.transform(te[FEATURES].to_numpy(float))
+    yte = te["incident"].to_numpy(int)
+    n, d = Xn.shape
+mu, Vt, ev = pca_fit(Xn)
+    ratio = ev / ev.sum()
+eig = np.sort(np.linalg.eigvalsh(np.cov(Xn, rowvar=False)))[::-1]
+    d_eig = float(np.abs(eig - ev).max())
+from sklearn.decomposition import PCA
+    sk = PCA(svd_solver="full").fit(Xn)
+    d_ratio = float(np.abs(sk.explained_variance_ratio_ - ratio).max())
+    d_comp = float(np.abs(np.abs(sk.components_) - np.abs(Vt)).max())   # signs are arbitrary
+print("component  variance   ratio  cumulative")
+    for i, (e, r, c) in enumerate(zip(ev, ratio, np.cumsum(ratio)), 1):
+        print(f"PC{i:<8d} {e:8.4f}  {r:6.3f}  {c:6.3f}")
+    print(f"max |eig(cov) - S^2/(n-1)|        = {d_eig:.2e}")
+    print(f"max |ratio ours - sklearn|        = {d_ratio:.2e}")
+    print(f"max ||comp| ours - |comp| sklearn| = {d_comp:.2e}")
+k = choose_k(ratio, 0.90)
+    print(f"\nk for >= 90% explained variance: {k}")
+    print("PC1 loadings: " + ", ".join(f"{f}={v:+.2f}" for f, v in zip(FEATURES, Vt[0])))
+err_k = float(reconstruction_error(Xn, mu, Vt, k).mean())
+    theory = float(ev[k:].sum() * (n - 1) / n)
+    full = float(reconstruction_error(Xn, mu, Vt, d).max())
+    by_k = [float(reconstruction_error(Xn, mu, Vt, j).mean()) for j in range(1, d + 1)]
+    print(f"mean train error at k={k}: {err_k:.6f}   theory (n-1)/n*sum(discarded): {theory:.6f}")
+    print(f"max error with all {d} components (should be ~0): {full:.2e}")
+s_te = reconstruction_error(Xte, mu, Vt, k)
+    auc = roc_auc(yte, s_te)
+    print(f"\ntest ROC AUC (reconstruction error as score): {auc:.4f}")
+    for c, name in enumerate(["normal", "cpu_saturation", "memory_leak", "network_degradation"]):
+        print(f"  mean score {name:20s}: {s_te[te.category.to_numpy() == c].mean():8.3f}")
+MODELS.mkdir(exist_ok=True)
+    np.savez(MODELS / "pca.npz", mu=mu, Vt=Vt, ev=ev, k=k, mean=sc.mean_, std=sc.std_)
+    report = {"k": k, "explained_ratio": [float(r) for r in ratio],
+              "max_diff_eig_vs_svd": d_eig, "max_diff_sklearn_ratio": d_ratio,
+              "max_diff_sklearn_components": d_comp, "identity_gap": abs(err_k - theory),
+              "full_rank_error": full, "mean_error_by_k": by_k, "test_auc": auc}
+    REPORTS.mkdir(exist_ok=True)
+    (REPORTS / "pca.json").write_text(json.dumps(report, indent=2))
+if __name__ == "__main__":
+    main()
+EOF
+31. Implement TODO 1 and TODO 2 with nano src/pca.py. If you get stuck, here is the reference implementation:
+def pca_fit(X):
+    mu = X.mean(axis=0)
+    U, S, Vt = np.linalg.svd(X - mu, full_matrices=False)
+    return mu, Vt, S ** 2 / (X.shape[0] - 1)
+def reconstruction_error(X, mu, Vt, k):
+    P = Vt[:k]
+    X_hat = (X - mu) @ P.T @ P + mu
+    return np.sum((X - X_hat) ** 2, axis=1)
+32. Run the script:
+python src/pca.py
+Expected output (key lines, values approximate):
+component  variance   ratio  cumulative
+PC1        4.4xxx   0.55x   0.55x
+PC2        1.4xxx   0.18x   0.73x
+...
+max |eig(cov) - S^2/(n-1)|        = 3e-15      (< 1e-8)
+max |ratio ours - sklearn|        = 1e-16
+max ||comp| ours - |comp| sklearn| = 1e-15
+k for >= 90% explained variance: 4            (typically 4 or 5)
+PC1 loadings: cpu_util=+0.4x, ... (overall sign may be flipped)
+mean train error at k=4: 0.7xxxxx   theory (n-1)/n*sum(discarded): 0.7xxxxx  (identical)
+max error with all 8 components (should be ~0): 1e-29
+test ROC AUC (reconstruction error as score): 0.9x
+  mean score normal              :    0.8
+  mean score cpu_saturation      :   (much larger)
+  ...
+33. Interpret the result. PC1 is the load factor: CPU, request rate, latency and error rate move together. Incidents break these correlations. For example, CPU rises without matching request rate, or the error rate jumps without matching latency. So incidents land far from the normal subspace even though each metric on its own may look plausible.
+Verification
+python - <<'EOF'
+import json
+r = json.load(open("reports/pca.json"))
+assert r["max_diff_eig_vs_svd"] < 1e-8 and r["max_diff_sklearn_ratio"] < 1e-8
+assert r["identity_gap"] < 1e-8 and r["full_rank_error"] < 1e-20
+assert all(a >= b - 1e-12 for a, b in zip(r["mean_error_by_k"], r["mean_error_by_k"][1:]))
+assert r["test_auc"] > 0.8, r["test_auc"]
+print("Task 5 verification: PASS")
+EOF
+Expected output:
+Task 5 verification: PASS
+
+Task 6: Multivariate Gaussian Detector with Cholesky and Chi-Square Thresholds
+Goal: model normal telemetry as N(mu, Sigma) and score windows by the squared Mahalanobis distance. Set the alert threshold from statistics rather than guesswork, and handle a singular covariance matrix.
+The mathematics, with Sigma = L L^T (Cholesky):
+• d^2(x) = ||L^{-1}(x - mu)||^2, computed with a triangular solve and no explicit inverse.
+• log|Sigma| = 2 sum log L_ii.
+• log p(x) = -0.5 (d log 2pi + log|Sigma| + d^2).
+• If x is Gaussian, d^2 ~ chi^2(d). So the threshold chi2.ppf(1 - alpha, d) gives a false-positive rate of about alpha on normal data.
+Steps
+34. Create the module:
+cat <<'EOF' > src/gaussian.py
+"""Task 6: multivariate Gaussian anomaly detector (Cholesky, Mahalanobis, chi-square threshold)."""
+import argparse
+import json
+import numpy as np
+from scipy import linalg, stats
+from common import load, Standardizer, FEATURES, MODELS, REPORTS
+from metrics import roc_auc, precision_recall_f1, best_threshold
+class GaussianDetector:
+    def __init__(self, shrink=0.0):
+        self.shrink = shrink
+def fit(self, X):
+        n, d = X.shape
+        self.d_ = d
+        self.mu_ = X.mean(axis=0)
+        cov = np.cov(X, rowvar=False)
+        if self.shrink > 0:
+            cov = cov + self.shrink * np.eye(d)       # ridge-style shrinkage towards the identity
+        self.cov_ = cov
+        self.L_ = np.linalg.cholesky(cov)             # raises LinAlgError if not positive definite
+        return self
+def mahalanobis_sq(self, X):
+        Z = linalg.solve_triangular(self.L_, (X - self.mu_).T, lower=True)
+        return np.sum(Z * Z, axis=0)
+def logpdf(self, X):
+        logdet = 2.0 * np.sum(np.log(np.diag(self.L_)))
+        return -0.5 * (self.d_ * np.log(2.0 * np.pi) + logdet + self.mahalanobis_sq(X))
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--add-constant", action="store_true",
+                    help="append a zero-variance 'replicas' metric (static config value)")
+    ap.add_argument("--shrink", type=float, default=0.0)
+    ap.add_argument("--alpha", type=float, default=0.001)
+    args = ap.parse_args()
+tr, va, te = load("train"), load("val"), load("test")
+    feats = list(FEATURES)
+    if args.add_constant:
+        for df in (tr, va, te):
+            df["replicas"] = 3.0
+        feats.append("replicas")
+normal = tr[tr.category == 0]
+    sc = Standardizer().fit(normal[feats].to_numpy(float))
+    Xn = sc.transform(normal[feats].to_numpy(float))
+    Xva = sc.transform(va[feats].to_numpy(float))
+    Xte = sc.transform(te[feats].to_numpy(float))
+    yva, yte = va["incident"].to_numpy(int), te["incident"].to_numpy(int)
+    va_normal = (va["category"] == 0).to_numpy()
+try:
+        det = GaussianDetector(shrink=args.shrink).fit(Xn)
+    except np.linalg.LinAlgError as exc:
+        ev = np.linalg.eigvalsh(np.cov(Xn, rowvar=False))
+        print(f"Cholesky failed: {exc}")
+        print(f"smallest covariance eigenvalue: {ev.min():.3e}")
+        print("Hint: drop zero-variance/duplicate features, or re-run with --shrink 1e-3")
+        raise SystemExit(1)
+lp_scipy = stats.multivariate_normal(mean=det.mu_, cov=det.cov_).logpdf(Xte)
+    d_lp = float(np.abs(det.logpdf(Xte) - lp_scipy).max())
+    thr = float(stats.chi2.ppf(1.0 - args.alpha, df=len(feats)))
+    d2n = det.mahalanobis_sq(Xva[va_normal])
+    fpr = float(np.mean(d2n > thr))
+    s_va, s_te = det.mahalanobis_sq(Xva), det.mahalanobis_sq(Xte)
+    auc = roc_auc(yte, s_te)
+    P, R, F = precision_recall_f1(yte, (s_te > thr).astype(int))
+    t_f1, _ = best_threshold(yva, s_va, "f1")
+    P2, R2, F2 = precision_recall_f1(yte, (s_te >= t_f1).astype(int))
+print(f"features used: {len(feats)}  shrink={args.shrink}")
+    print(f"max |logpdf ours - scipy| = {d_lp:.2e}")
+    print(f"chi-square threshold (alpha={args.alpha}, df={len(feats)}): {thr:.3f}")
+    print(f"normal val rows: mean d^2 = {d2n.mean():.3f} (theory {len(feats)}), "
+          f"false-positive rate = {fpr:.4f} (target {args.alpha})")
+    print(f"test ROC AUC (score = d^2): {auc:.4f}")
+    print(f"test @chi2 threshold        : precision={P:.3f} recall={R:.3f} f1={F:.3f}")
+    print(f"test @F1 threshold {t_f1:8.2f} : precision={P2:.3f} recall={R2:.3f} f1={F2:.3f}")
+    per_cat = {}
+    for c, name in [(1, "cpu_saturation"), (2, "memory_leak"), (3, "network_degradation")]:
+        per_cat[name] = float(np.mean(s_te[te.category.to_numpy() == c] > thr))
+        print(f"  recall {name:20s}: {per_cat[name]:.3f}")
+if not args.add_constant:
+        MODELS.mkdir(exist_ok=True)
+        REPORTS.mkdir(exist_ok=True)
+        np.savez(MODELS / "gauss.npz", mu=det.mu_, cov=det.cov_, L=det.L_, mean=sc.mean_,
+                 std=sc.std_, threshold=thr, threshold_f1=t_f1)
+        report = {"max_diff_logpdf_scipy": d_lp, "chi2_threshold": thr,
+                  "val_normal_mean_d2": float(d2n.mean()), "val_normal_fpr": fpr,
+                  "test_auc": auc, "test_precision": P, "test_recall": R,
+                  "threshold_f1": t_f1, "per_category_recall": per_cat}
+        (REPORTS / "gaussian.json").write_text(json.dumps(report, indent=2))
+if __name__ == "__main__":
+    main()
+EOF
+python src/gaussian.py
+Expected output (values approximate):
+features used: 8  shrink=0.0
+max |logpdf ours - scipy| = 3.6e-15          (< 1e-8)
+chi-square threshold (alpha=0.001, df=8): 26.125
+normal val rows: mean d^2 = 8.0xx (theory 8), false-positive rate = 0.00xx (target 0.001)
+test ROC AUC (score = d^2): 0.99xx
+test @chi2 threshold        : precision=0.9xx recall=0.9xx f1=0.9xx
+test @F1 threshold    ...   : precision=... recall=... f1=...
+  recall cpu_saturation      : 0.8x-1.0
+  recall memory_leak         : 1.000
+  recall network_degradation : 1.000
+35. Troubleshooting exercise: singular covariance. The metrics exporter adds a static replicas gauge that never changes. Simulate it:
+python src/gaussian.py --add-constant; echo "exit code: $?"
+Expected output:
+Cholesky failed: Matrix is not positive definite
+smallest covariance eigenvalue: 0.000e+00
+Hint: drop zero-variance/duplicate features, or re-run with --shrink 1e-3
+exit code: 1
+A zero-variance column produces a zero row and column in Sigma, so |Sigma| = 0 and Sigma^{-1} does not exist. Apply the shrinkage workaround:
+python src/gaussian.py --add-constant --shrink 1e-3
+It now runs. Notice that the chi-square threshold uses df=9 while the mean d^2 on normal rows is still about 8. The dead feature adds a degree of freedom without adding information. Shrinkage is a numerical patch. The correct engineering fix is to remove zero-variance features in the pipeline.
+36. Re-run the default configuration so that the saved model and report come from the 8-feature detector:
+python src/gaussian.py > /dev/null && ls -l models/gauss.npz reports/gaussian.json
+Verification
+python src/gaussian.py --add-constant > /dev/null; echo "singular case exit code: $?"
+python - <<'EOF'
+import json
+r = json.load(open("reports/gaussian.json"))
+assert r["max_diff_logpdf_scipy"] < 1e-8
+assert 7.0 < r["val_normal_mean_d2"] < 9.5, r["val_normal_mean_d2"]
+assert r["val_normal_fpr"] < 0.01
+assert r["test_auc"] > 0.95
+print("Task 6 verification: PASS")
+EOF
+Expected output:
+singular case exit code: 1
+Task 6 verification: PASS
+
+Task 7: Root-Cause Classifier - a Neural Network with Backprop and Adam
+Goal: an alert is only half the job; on-call engineers need a likely root cause. Build a one-hidden-layer network that classifies each window into four categories. You will implement the forward and backward passes yourself, verify them with gradient checking, and train with Adam.
+Specification
+• Forward pass:
+• A1 = X W1 + b1
+• H = tanh(A1)
+• logits = H W2 + b2
+• P = softmax(logits)
+• Return (P, cache), where cache holds "X", "H" and "logits".
+• Loss: mean(logsumexp(logits) - logits[true class]) + (lam/2)(||W1||^2 + ||W2||^2). This form is numerically stable.
+• Backward pass, where Y is the one-hot matrix of labels:
+• dlogits = (P - Y)/n
+• dW2 = H^T dlogits + lam W2
+• db2 = sum_rows(dlogits)
+• dA1 = (dlogits W2^T) * (1 - H^2)
+• dW1 = X^T dA1 + lam W1
+• db1 = sum_rows(dA1)
+• Gradient check relative error: below 1e-6 for every parameter.
+• Expected result: test accuracy above 0.95 and macro F1 above 0.85.
+Steps
+37. Create the starter file:
+cat <<'EOF' > src/mlp.py
+"""Task 7: one-hidden-layer neural network (tanh + softmax) trained with backprop and Adam."""
+import argparse
+import json
+import numpy as np
+from scipy.special import logsumexp
+from common import load, Standardizer, FEATURES, CATEGORIES, MODELS, REPORTS
+def init_params(d, h, k, seed=0):
+    rng = np.random.default_rng(seed)
+    return {"W1": rng.normal(0, np.sqrt(1.0 / d), (d, h)),   # LeCun/Xavier scaling suits tanh
+            "b1": np.zeros(h),
+            "W2": rng.normal(0, np.sqrt(1.0 / h), (h, k)),
+            "b2": np.zeros(k)}
+def softmax(logits):
+    z = logits - logits.max(axis=1, keepdims=True)           # shift for numerical stability
+    e = np.exp(z)
+    return e / e.sum(axis=1, keepdims=True)
+def one_hot(y, k):
+    Y = np.zeros((len(y), k))
+    Y[np.arange(len(y)), y] = 1.0
+    return Y
+def forward(params, X):
+    """Return (P, cache) with cache = {"X": X, "H": H, "logits": logits}."""
+    # TODO 1: implement the forward pass
+    raise NotImplementedError("TODO 1: implement forward()")
+def backward(params, cache, P, y, lam):
+    """Return {"W1":..., "b1":..., "W2":..., "b2":...} with the same shapes as params."""
+    # TODO 2: implement backpropagation (see the specification in the lab guide)
+    raise NotImplementedError("TODO 2: implement backward()")
+def loss_fn(params, X, y, lam):
+    _, cache = forward(params, X)
+    logits = cache["logits"]
+    n = X.shape[0]
+    ce = np.mean(logsumexp(logits, axis=1) - logits[np.arange(n), y])
+    reg = 0.5 * lam * (np.sum(params["W1"] ** 2) + np.sum(params["W2"] ** 2))
+    return float(ce + reg)
+def grad_check(seed=1, n=40, d=8, h=5, k=4, lam=1e-3, eps=1e-5):
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, d))
+    y = rng.integers(0, k, n)
+    params = init_params(d, h, k, seed)
+    P, cache = forward(params, X)
+    grads = backward(params, cache, P, y, lam)
+    worst = 0.0
+    for name, p in params.items():
+        num = np.zeros_like(p)
+        for i in np.ndindex(p.shape):
+            old = p[i]
+            p[i] = old + eps
+            fp = loss_fn(params, X, y, lam)
+            p[i] = old - eps
+            fm = loss_fn(params, X, y, lam)
+            p[i] = old
+            num[i] = (fp - fm) / (2 * eps)
+        rel = float(np.linalg.norm(num - grads[name]) /
+                    (np.linalg.norm(num) + np.linalg.norm(grads[name]) + 1e-12))
+        print(f"  {name}: relative error {rel:.2e}")
+        worst = max(worst, rel)
+    return worst
+class Adam:
+    def __init__(self, params, lr=0.01, b1=0.9, b2=0.999, eps=1e-8):
+        self.lr, self.b1, self.b2, self.eps, self.t = lr, b1, b2, eps, 0
+        self.m = {k: np.zeros_like(v) for k, v in params.items()}
+        self.v = {k: np.zeros_like(v) for k, v in params.items()}
+def step(self, params, grads):
+        self.t += 1
+        for k in params:
+            self.m[k] = self.b1 * self.m[k] + (1 - self.b1) * grads[k]
+            self.v[k] = self.b2 * self.v[k] + (1 - self.b2) * grads[k] ** 2
+            m_hat = self.m[k] / (1 - self.b1 ** self.t)          # bias correction
+            v_hat = self.v[k] / (1 - self.b2 ** self.t)
+            params[k] -= self.lr * m_hat / (np.sqrt(v_hat) + self.eps)
+def train(X, y, h=16, lam=1e-4, lr=0.01, epochs=200, batch=128, seed=0, log_every=40):
+    params = init_params(X.shape[1], h, len(CATEGORIES), seed)
+    opt = Adam(params, lr)
+    rng = np.random.default_rng(seed)
+    n = X.shape[0]
+    for epoch in range(1, epochs + 1):
+        perm = rng.permutation(n)
+        for s in range(0, n, batch):
+            idx = perm[s:s + batch]
+            P, cache = forward(params, X[idx])
+            opt.step(params, backward(params, cache, P, y[idx], lam))
+        if epoch == 1 or epoch % log_every == 0:
+            print(f"  epoch {epoch:4d}  train loss={loss_fn(params, X, y, lam):.4f}")
+    return params
+def confusion_matrix(y, yhat, k):
+    M = np.zeros((k, k), dtype=int)
+    np.add.at(M, (y, yhat), 1)
+    return M
+def per_class_f1(M):
+    tp = np.diag(M).astype(float)
+    fp, fn = M.sum(axis=0) - tp, M.sum(axis=1) - tp
+    denom = 2 * tp + fp + fn
+    return np.where(denom > 0, 2 * tp / np.maximum(denom, 1), 0.0)
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--hidden", type=int, default=16)
+    ap.add_argument("--epochs", type=int, default=200)
+    ap.add_argument("--lr", type=float, default=0.01)
+    ap.add_argument("--lam", type=float, default=1e-4)
+    args = ap.parse_args()
+print("gradient check:")
+    rel = grad_check()
+    print(f"worst relative error: {rel:.2e} -> {'PASS' if rel < 1e-6 else 'FAIL'}")
+    if rel >= 1e-6:
+        raise SystemExit("fix backward() before training")
+tr, te = load("train"), load("test")
+    sc = Standardizer().fit(tr[FEATURES].to_numpy(float))
+    Xtr, Xte = sc.transform(tr[FEATURES].to_numpy(float)), sc.transform(te[FEATURES].to_numpy(float))
+    ytr, yte = tr["category"].to_numpy(int), te["category"].to_numpy(int)
+print("training:")
+    params = train(Xtr, ytr, h=args.hidden, lam=args.lam, lr=args.lr, epochs=args.epochs)
+yhat = forward(params, Xte)[0].argmax(axis=1)
+    M = confusion_matrix(yte, yhat, len(CATEGORIES))
+    f1s = per_class_f1(M)
+    acc, macro = float(np.mean(yhat == yte)), float(f1s.mean())
+    from sklearn.metrics import f1_score
+    sk_macro = f1_score(yte, yhat, average="macro", labels=list(range(4)), zero_division=0)
+print("\ntest confusion matrix (rows = true, cols = predicted):")
+    print(" " * 21 + " ".join(f"{c[:7]:>8s}" for c in CATEGORIES))
+    for name, row in zip(CATEGORIES, M):
+        print(f"{name:>20s} " + " ".join(f"{v:8d}" for v in row))
+    for name, f in zip(CATEGORIES, f1s):
+        print(f"  F1 {name:20s}: {f:.3f}")
+    print(f"test accuracy = {acc:.4f}   macro F1 = {macro:.4f}   "
+          f"(sklearn macro F1 = {sk_macro:.4f})")
+MODELS.mkdir(exist_ok=True)
+    REPORTS.mkdir(exist_ok=True)
+    np.savez(MODELS / "mlp.npz", **params, mean=sc.mean_, std=sc.std_)
+    report = {"grad_check_rel_error": rel, "test_accuracy": acc, "test_macro_f1": macro,
+              "sklearn_macro_f1": float(sk_macro), "per_class_f1": dict(zip(CATEGORIES, map(float, f1s)))}
+    (REPORTS / "mlp.json").write_text(json.dumps(report, indent=2))
+if __name__ == "__main__":
+    main()
+EOF
+38. Implement TODO 1 and TODO 2 with nano src/mlp.py. Derive dlogits = (P - Y)/n yourself before coding it: it is the derivative of the mean softmax cross-entropy with respect to the logits. If you get stuck, here is the reference implementation:
+def forward(params, X):
+    H = np.tanh(X @ params["W1"] + params["b1"])
+    logits = H @ params["W2"] + params["b2"]
+    return softmax(logits), {"X": X, "H": H, "logits": logits}
+def backward(params, cache, P, y, lam):
+    X, H = cache["X"], cache["H"]
+    n, k = P.shape
+    dlogits = (P - one_hot(y, k)) / n
+    dA1 = (dlogits @ params["W2"].T) * (1.0 - H ** 2)
+    return {"W2": H.T @ dlogits + lam * params["W2"], "b2": dlogits.sum(axis=0),
+            "W1": X.T @ dA1 + lam * params["W1"], "b1": dA1.sum(axis=0)}
+39. Run the script:
+python src/mlp.py
+Expected output (values approximate):
+gradient check:
+  W1: relative error 3e-10
+  b1: relative error 5e-10
+  W2: relative error 2e-11
+  b2: relative error 1e-11
+worst relative error: 5e-10 -> PASS
+training:
+  epoch    1  train loss=0.3xxx
+  epoch   40  train loss=0.0xxx
+  ...
+  epoch  200  train loss=0.0xxx
+test confusion matrix (rows = true, cols = predicted):
+                       normal  cpu_sat  memory_  network
+              normal     10xx        x        x        x
+      cpu_saturation        x      4x        0        0
+         memory_leak        0        0      4x        0
+ network_degradation        0        0        0      4x
+  F1 normal              : 0.99x
+  ...
+test accuracy = 0.99xx   macro F1 = 0.9xxx   (sklearn macro F1 = same value)
+40. Debugging drill. In backward, replace (1.0 - H ** 2) with (1.0 - H) and run python src/mlp.py. The gradient check for W1 and b1 now fails, and the script refuses to train. The W2/b2 checks still pass, which tells you exactly which layer is wrong. Restore the correct line afterwards.
+Verification
+python - <<'EOF'
+import json, numpy as np
+r = json.load(open("reports/mlp.json"))
+assert r["grad_check_rel_error"] < 1e-6
+assert r["test_accuracy"] > 0.95 and r["test_macro_f1"] > 0.85, r
+assert abs(r["test_macro_f1"] - r["sklearn_macro_f1"]) < 1e-9
+m = np.load("models/mlp.npz")
+assert m["W1"].shape == (8, 16) and m["W2"].shape == (16, 4)
+print("Task 7 verification: PASS")
+EOF
+Expected output:
+Task 7 verification: PASS
+
+Task 8: Batch Scoring Pipeline, Input Validation and Regression Tests
+Goal: combine the three saved models into a production-style batch scorer:
+• Alert: the logistic classifier exceeds its F1-tuned threshold, OR the Gaussian detector exceeds its chi-square threshold.
+• Root cause: comes from the MLP.
+The scorer must reject malformed input, produce deterministic output, and be protected by unit tests for the core mathematics.
+Steps
+41. Generate a fresh, unseen batch with a different seed:
+python src/generate_data.py --n 500 --seed 7 --batch new_batch.csv
+Expected output (count approximate):
+wrote data/new_batch.csv: rows=500 incidents=6x
+42. Create the scorer:
+cat <<'EOF' > src/score_batch.py
+"""Task 8: score a telemetry batch with all saved models and write an incident report."""
+import argparse
+import json
+import numpy as np
+import pandas as pd
+from scipy.linalg import solve_triangular
+from common import DATA, MODELS, REPORTS, FEATURES, CATEGORIES, Standardizer, add_bias, sigmoid
+from metrics import precision_recall_f1
+import mlp
+def scaler_from(npz):
+    sc = Standardizer()
+    sc.mean_, sc.std_ = npz["mean"], npz["std"]
+    return sc
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--input", default="new_batch.csv")
+    ap.add_argument("--output", default="incident_report.json")
+    args = ap.parse_args()
+df = pd.read_csv(DATA / args.input)
+    missing = [c for c in FEATURES if c not in df.columns]
+    if missing:
+        raise SystemExit(f"input is missing columns: {missing}")
+    if df[FEATURES].isna().any().any():
+        raise SystemExit("input contains NaN values; fix the exporter before scoring")
+    X = df[FEATURES].to_numpy(float)
+lr_m, g_m, m_m = (np.load(MODELS / f) for f in ("logreg.npz", "gauss.npz", "mlp.npz"))
+    thr = json.loads((REPORTS / "metrics.json").read_text())
+p_inc = sigmoid(add_bias(scaler_from(lr_m).transform(X)) @ lr_m["w"])
+    Zg = scaler_from(g_m).transform(X)
+    d2 = np.sum(solve_triangular(g_m["L"], (Zg - g_m["mu"]).T, lower=True) ** 2, axis=0)
+    params = {k: m_m[k] for k in ("W1", "b1", "W2", "b2")}
+    cat_pred = mlp.forward(params, scaler_from(m_m).transform(X))[0].argmax(axis=1)
+alert_clf = p_inc >= thr["threshold_f1"]
+    alert_anom = d2 > float(g_m["threshold"])
+    alert = alert_clf | alert_anom
+    root = np.where(cat_pred > 0, np.array(CATEGORIES)[cat_pred], "unknown_anomaly")
+report = {
+        "input": args.input,
+        "rows": int(len(df)),
+        "alerts": int(alert.sum()),
+        "alerts_by_source": {"classifier": int(alert_clf.sum()),
+                             "anomaly_detector": int(alert_anom.sum()),
+                             "both": int((alert_clf & alert_anom).sum())},
+        "root_cause_counts": {name: int(np.sum(alert & (root == name)))
+                              for name in CATEGORIES[1:] + ["unknown_anomaly"]},
+        "top_anomalies": [{"row": int(i), "mahalanobis_sq": round(float(d2[i]), 3),
+                           "p_incident": round(float(p_inc[i]), 4),
+                           "root_cause": str(root[i]) if alert[i] else "none"}
+                          for i in np.argsort(-d2)[:5]],
+    }
+    if "incident" in df.columns:
+        y = df["incident"].to_numpy(int)
+        P, R, F = precision_recall_f1(y, alert.astype(int))
+        detected = alert & (y == 1)
+        rc_acc = float(np.mean(cat_pred[detected] == df["category"].to_numpy(int)[detected])) \
+            if detected.any() else 0.0
+        report["evaluation"] = {"precision": round(P, 4), "recall": round(R, 4), "f1": round(F, 4),
+                                "root_cause_accuracy_on_detected": round(rc_acc, 4)}
+REPORTS.mkdir(exist_ok=True)
+    (REPORTS / args.output).write_text(json.dumps(report, indent=2, sort_keys=True))
+    print(f"rows={report['rows']} alerts={report['alerts']} by_source={report['alerts_by_source']}")
+    print(f"root causes: {report['root_cause_counts']}")
+    if "evaluation" in report:
+        print(f"evaluation: {report['evaluation']}")
+    print(f"report written to reports/{args.output}")
+if __name__ == "__main__":
+    main()
+EOF
+python src/score_batch.py
+Expected output (values approximate):
+rows=500 alerts=6x by_source={'classifier': 6x, 'anomaly_detector': 6x, 'both': 5x}
+root causes: {'cpu_saturation': 2x, 'memory_leak': 2x, 'network_degradation': 2x, 'unknown_anomaly': x}
+evaluation: {'f1': 0.9x, 'precision': 0.9x, 'recall': 0.9x, 'root_cause_accuracy_on_detected': 0.9x}
+report written to reports/incident_report.json
+43. Troubleshooting exercise: malformed input. A broken exporter drops a column, and another emits NaN values. Simulate both:
+python - <<'EOF'
+import numpy as np, pandas as pd
+df = pd.read_csv("data/new_batch.csv")
+df.drop(columns=["gc_pause_ms"]).to_csv("data/broken_columns.csv", index=False)
+df.loc[3, "cpu_util"] = np.nan
+df.to_csv("data/broken_nan.csv", index=False)
+EOF
+python src/score_batch.py --input broken_columns.csv --output broken1.json; echo "exit code: $?"
+python src/score_batch.py --input broken_nan.csv --output broken2.json; echo "exit code: $?"
+Expected output:
+input is missing columns: ['gc_pause_ms']
+exit code: 1
+input contains NaN values; fix the exporter before scoring
+exit code: 1
+44. Prove the pipeline is deterministic:
+python src/score_batch.py --output run_a.json > /dev/null
+python src/score_batch.py --output run_b.json > /dev/null
+sha256sum reports/run_a.json reports/run_b.json
+cmp reports/run_a.json reports/run_b.json && echo "reports identical"
+Expected output:
+<hash>  reports/run_a.json
+<same hash>  reports/run_b.json
+reports identical
+45. Write regression tests that pin down the mathematics. These tests catch a future refactor that silently breaks a gradient or a metric:
+cat <<'EOF' > tests/test_math.py
+import numpy as np
+import pytest
+from scipy import stats
+from sklearn.metrics import roc_auc_score
+from common import sigmoid
+import gaussian
+import logreg
+import metrics
+import mlp
+import pca
+def test_sigmoid_is_stable():
+    with np.errstate(over="raise", invalid="raise"):
+        s = sigmoid(np.array([-1000.0, 0.0, 1000.0]))
+    assert np.allclose(s, [0.0, 0.5, 1.0])
+def test_auc_matches_sklearn_with_ties():
+    rng = np.random.default_rng(0)
+    y = rng.integers(0, 2, 300)
+    s = rng.normal(size=300) + y
+    s[:50] = np.round(s[:50], 1)
+    assert abs(metrics.roc_auc(y, s) - roc_auc_score(y, s)) < 1e-12
+def test_logreg_gradient():
+    rng = np.random.default_rng(1)
+    X = np.hstack([np.ones((100, 1)), rng.normal(size=(100, 4))])
+    y = (rng.random(100) < 0.3).astype(float)
+    assert logreg.grad_check(X, y, lam=0.1) < 1e-6
+def test_pca_reconstruction_identity():
+    rng = np.random.default_rng(2)
+    X = rng.normal(size=(200, 5)) @ rng.normal(size=(5, 5))
+    mu, Vt, ev = pca.pca_fit(X)
+    n = X.shape[0]
+    for k in range(1, 6):
+        assert np.isclose(pca.reconstruction_error(X, mu, Vt, k).mean(), ev[k:].sum() * (n - 1) / n)
+def test_gaussian_logpdf_matches_scipy():
+    rng = np.random.default_rng(3)
+    X = rng.normal(size=(500, 4)) @ rng.normal(size=(4, 4))
+    det = gaussian.GaussianDetector().fit(X)
+    ref = stats.multivariate_normal(det.mu_, det.cov_).logpdf(X)
+    assert np.allclose(det.logpdf(X), ref, atol=1e-8)
+def test_gaussian_rejects_singular_covariance():
+    X = np.column_stack([np.random.default_rng(4).normal(size=(100, 3)), np.zeros(100)])
+    with pytest.raises(np.linalg.LinAlgError):
+        gaussian.GaussianDetector().fit(X)
+def test_mlp_gradients():
+    assert mlp.grad_check() < 1e-6
+EOF
+python -m pytest -q
+Expected output:
+.......                                                                  [100%]
+7 passed in 2.xxs
+Verification
+python - <<'EOF'
+import json
+r = json.load(open("reports/incident_report.json"))
+assert r["rows"] == 500
+assert r["evaluation"]["recall"] > 0.8 and r["evaluation"]["precision"] > 0.7, r["evaluation"]
+assert len(r["top_anomalies"]) == 5
+assert sum(r["root_cause_counts"].values()) == r["alerts"]
+print("Task 8 verification: PASS")
+EOF
+Expected output:
+Task 8 verification: PASS
+
+Troubleshooting
+Symptom	Likely cause	Fix
+ModuleNotFoundError: No module named 'common'	Script run from the wrong directory, or Python started without src on the path	Run cd ~/aiops-ml-lab and use python src/<script>.py. For inline snippets, prefix PYTHONPATH=src.
+python3 -m venv fails with ensurepip is not available	python3-venv not installed	Run sudo apt-get install -y python3-venv, then recreate .venv.
+pip install compiles SciPy or NumPy from source and takes forever	Old pip that cannot select manylinux wheels	Run pip install --upgrade pip==24.0 inside the venv, then reinstall.
+NotImplementedError: TODO ...	Starter function not yet completed	Implement the function named in the message. The tasks build on each other, so Task 4 needs Task 3 finished.
+Gradient-descent MSE grows to inf/nan	Unscaled features with a step size above 2/lambda_max(H)	Standardise features and use lr = 1/L from the Hessian eigenvalues (Task 2).
+GD finite but stuck far from the closed-form solution	Ill-conditioned X^T X (huge kappa), or too few iterations	Standardise. Check cond(X'X). Increase --iters.
+Gradient check relative error about 1e-1 or worse	Wrong sign, missing 1/n, or regularising the bias	Compare each term with the specification. Check the per-parameter errors to locate the layer (Task 7).
+Gradient check about 1e-4 to 1e-5 instead of below 1e-7	eps too small (round-off) or too large (truncation), or float32 arrays	Use eps=1e-5 and float64 arrays.
+`max	w_ours - w_sklearn	` is large
+LinAlgError: Matrix is not positive definite	Zero-variance or perfectly collinear feature makes the covariance singular	Drop the feature (preferred) or use --shrink 1e-3.
+Mahalanobis false-positive rate far above alpha	Scaler or covariance fitted on data that includes incidents, or non-Gaussian features	Fit only on category == 0 training rows. Inspect feature distributions.
+PCA AUC much lower than expected	PCA fitted on all rows, so incidents become part of "normal"	Fit the scaler and PCA on normal training rows only.
+MLP loss becomes nan	Learning rate too high, or softmax without max subtraction	Keep softmax as provided. Lower --lr to 0.003.
+FileNotFoundError: models/...npz in the scorer	An earlier task's script was not run successfully	Re-run Tasks 3, 4, 6 and 7 in order.
+Scorer exits with "missing columns" or "NaN values"	Input batch is malformed	Fix the data source. The scorer deliberately refuses to guess.
+Challenge Extension
+Newton's method (IRLS) for logistic regression. Gradient descent needed thousands of iterations in Task 3. Newton's method uses curvature information and converges quadratically.
+Create src/newton.py that reuses logreg.loss, logreg.gradient, logreg.prepare and common.sigmoid, and implements the following:
+46. Hessian: H(w) = (1/n) X^T diag(p(1-p)) X + lam*D. Compute it without building the n-by-n diagonal: use X.T @ (X * s[:, None]).
+47. Update: w <- w - solve(H, g), using np.linalg.solve and not an inverse. Stop when ||g|| < 1e-10.
+48. Print the gradient norm at each iteration. You should see the number of correct digits roughly double each step once close to the optimum (quadratic convergence).
+49. Report the iteration count and wall-clock time (time.perf_counter) versus logreg.fit. Explain the per-iteration cost: O(n d^2 + d^3) for Newton versus O(n d) for GD. Explain why GD and L-BFGS win when d is large.
+Acceptance criteria:
+• Fewer than 15 iterations.
+• max |w_newton - w_gd| < 1e-5.
+• A short written explanation in reports/newton.md.
+Starter skeleton:
+cat <<'EOF' > src/newton.py
+"""Challenge: Newton/IRLS for L2-regularised logistic regression."""
+import time
+import numpy as np
+from common import load, sigmoid
+import logreg
+def fit_newton(X, y, lam=0.01, tol=1e-10, max_iter=50):
+    n, d = X.shape
+    w = np.zeros(d)
+    D = np.diag(logreg.penalty_mask(d))
+    for it in range(1, max_iter + 1):
+        g = logreg.gradient(w, X, y, lam)
+        # TODO: stop if ||g|| < tol; build H; w = w - np.linalg.solve(H, g); print it and ||g||
+        raise NotImplementedError
+    return w, it
+if __name__ == "__main__":
+    Xtr, ytr, _ = logreg.prepare(load("train"))
+    # TODO: time fit_newton and logreg.fit, compare weights, print a summary
+EOF
+Validation Checklist
+Run this script at the end to confirm every task in one pass:
+cat <<'EOF' > ~/aiops-ml-lab/validate.py
+"""Final validation for the lab: checks the artefacts of all eight tasks."""
+import json
+import subprocess
+import sys
+from pathlib import Path
+import numpy as np
+ROOT = Path(__file__).resolve().parent
+R, M, D = ROOT / "reports", ROOT / "models", ROOT / "data"
+results = []
+def j(name):
+    return json.loads((R / name).read_text())
+def check(name, fn):
+    try:
+        ok = bool(fn())
+    except Exception as exc:
+        ok, name = False, f"{name}  ({type(exc).__name__}: {exc})"
+    results.append(ok)
+    print(f"{'PASS' if ok else 'FAIL'}  {name}")
+def rows(f):
+    with open(D / f) as fh:
+        return sum(1 for _ in fh) - 1
+check("T1 data splits are 3600/1200/1200",
+      lambda: [rows(f"{s}.csv") for s in ("train", "val", "test")] == [3600, 1200, 1200])
+check("T2 R^2 > 0.9 and GD equals closed form",
+      lambda: j("linreg.json")["r2_test"] > 0.9 and j("linreg.json")["max_diff_gd_closed"] < 1e-4)
+check("T2 ridge norm shrinks as lambda grows",
+      lambda: all(a >= b for a, b in zip(j("linreg.json")["ridge_norms"], j("linreg.json")["ridge_norms"][1:])))
+check("T3 logistic gradient verified and matches sklearn",
+      lambda: j("logreg.json")["grad_check_rel_error"] < 1e-6 and j("logreg.json")["max_diff_sklearn"] < 1e-3
+      and (M / "logreg.npz").exists())
+check("T4 metrics match sklearn and CV completed",
+      lambda: all(j("metrics.json")["checks"].values()) and len(j("metrics.json")["cv"]) == 5)
+check("T5 PCA identities hold and AUC > 0.8",
+      lambda: j("pca.json")["max_diff_eig_vs_svd"] < 1e-8 and j("pca.json")["identity_gap"] < 1e-8
+      and j("pca.json")["test_auc"] > 0.8)
+check("T6 Gaussian detector correct and calibrated",
+      lambda: j("gaussian.json")["max_diff_logpdf_scipy"] < 1e-8 and j("gaussian.json")["test_auc"] > 0.95
+      and j("gaussian.json")["val_normal_fpr"] < 0.01)
+check("T7 MLP gradients verified and macro F1 > 0.85",
+      lambda: j("mlp.json")["grad_check_rel_error"] < 1e-6 and j("mlp.json")["test_macro_f1"] > 0.85
+      and np.load(M / "mlp.npz")["W1"].shape == (8, 16))
+check("T8 incident report produced with recall > 0.8",
+      lambda: j("incident_report.json")["rows"] == 500 and j("incident_report.json")["evaluation"]["recall"] > 0.8)
+check("T8 scorer is deterministic",
+      lambda: (R / "run_a.json").read_bytes() == (R / "run_b.json").read_bytes())
+check("T8 unit tests pass",
+      lambda: subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=ROOT,
+                             capture_output=True).returncode == 0)
+print(f"\n{sum(results)}/{len(results)} checks passed")
+sys.exit(0 if all(results) else 1)
+EOF
+cd ~/aiops-ml-lab && python validate.py
+Expected output:
+PASS  T1 data splits are 3600/1200/1200
+PASS  T2 R^2 > 0.9 and GD equals closed form
+PASS  T2 ridge norm shrinks as lambda grows
+PASS  T3 logistic gradient verified and matches sklearn
+PASS  T4 metrics match sklearn and CV completed
+PASS  T5 PCA identities hold and AUC > 0.8
+PASS  T6 Gaussian detector correct and calibrated
+PASS  T7 MLP gradients verified and macro F1 > 0.85
+PASS  T8 incident report produced with recall > 0.8
+PASS  T8 scorer is deterministic
+PASS  T8 unit tests pass
+11/11 checks passed
+Cleanup
+50. Leave the virtual environment:
+deactivate 2>/dev/null || true
+51. Optional: keep your code but remove the generated artefacts:
+rm -rf ~/aiops-ml-lab/data/*.csv ~/aiops-ml-lab/models/*.npz ~/aiops-ml-lab/reports/*
+52. Full removal of the lab, its virtual environment and pip's download cache:
+rm -rf ~/aiops-ml-lab
+rm -rf ~/.cache/pip
+Summary and Key Takeaways
+• Linear algebra drives optimisation. The largest Hessian eigenvalue sets the maximum stable step size (lr < 2/L), and the condition number sets how fast gradient descent converges. Standardisation cut kappa by about five orders of magnitude and turned a diverging run into one that converges in a few thousand iterations.
+• Solve, don't invert. np.linalg.solve, lstsq, Cholesky and triangular solves are faster and more accurate than explicit inverses. They also fail loudly on singular matrices instead of returning garbage.
+• Verify gradients before trusting training. Central finite differences, with relative error around 1e-9, caught bugs in both a convex model and a neural network. They even localised the faulty layer.
+• Numerical stability is part of the model. Stable sigmoid, logaddexp, logsumexp, max-shifted softmax and log-determinants via Cholesky keep the mathematics valid at extreme inputs.
+• Evaluation is a decision, not a number. AUC is a rank statistic. Thresholds should come from operational costs and be tuned on validation data, with leakage-free cross-validation for hyperparameters.
+• Unsupervised AIOps detectors exploit correlation structure. PCA reconstruction error and Mahalanobis distance flag windows that break normal relationships between metrics. The chi-square distribution gives a principled alert threshold with a known false-positive rate.
+• Engineering closes the loop. Persisted parameters, input validation, deterministic output and unit tests turn mathematical prototypes into components an SRE team can trust in production.
+
+ 
