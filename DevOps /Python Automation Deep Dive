@@ -1,0 +1,2004 @@
+Python Automation Deep Dive: Building an Ops Automation Toolkit
+Overview
+Scenario. You have joined the platform team at a small online retailer. The team runs its operational checks by hand. Someone greps nginx logs. Someone else SSHes into each node to look at disk usage. Proxy configs are copy-pasted between environments, and the inventory API is queried with ad-hoc curl loops that break whenever the service has a hiccup.
+Your job is to replace these manual steps with a single tested Python toolkit called opskit. It must be safe to run unattended from cron.
+What you will build. All of it runs on your single Ubuntu server:
+Component	Python skills practised	Local stand-in for production
+opskit.logparse	regex, generators, gzip, collections.Counter, argparse, exit codes	Generated nginx access logs (plain and rotated .gz)
+opskit.sysutil	subprocess done safely, timeouts, shutil, psutil, tarfile, idempotency	The server itself
+opskit.api_client	requests sessions, auth headers, retries with backoff, pagination, error handling	A deliberately flaky Flask inventory API
+opskit.dockerops	Docker SDK for Python: build, run, networks, labels, health polling	Local Docker Engine
+opskit.render	YAML config, Jinja2 templating, validation, change detection, nginx -t in a container	Two nginx reverse-proxy containers (staging and prod)
+opskit.remote	Paramiko SSH and SFTP, host-key verification, thread pools	Two SSH "nodes" running as containers
+opskit CLI	pytest with mocks, pyproject.toml packaging, console scripts, cron with flock	Your user crontab
+Estimated time.
+• Environment setup: 15 minutes.
+• Tasks: 2 h 30 min to 3 h, as follows:
+Task	Time
+Task 1	10 min
+Task 2	20 min
+Task 3	20 min
+Task 4	25 min
+Task 5	20 min
+Task 6	25 min
+Task 7	25 min
+Task 8	20 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Create a reproducible Python project with a virtual environment, pinned dependencies and a lock file.
+2. Parse and aggregate semi-structured log data (including compressed rotated logs) with regular expressions and standard-library collections. Return meaningful exit codes for automation.
+3. Run external commands safely from Python, without shell injection and with timeouts, and turn failures into clear exceptions.
+4. Write idempotent filesystem automation (archive and retention jobs) that is safe to re-run.
+5. Consume a REST API robustly, using:
+• token authentication from the environment,
+• timeouts,
+• automatic retries with backoff,
+• pagination,
+• structured error handling.
+6. Drive Docker from Python: build images, manage networks and labelled containers, and wait on health checks.
+7. Generate environment-specific configuration from YAML with Jinja2. Validate it before deployment and deploy only tested config.
+8. Automate remote hosts over SSH with Paramiko: strict host-key checking, parallel execution with concurrent.futures, and SFTP with integrity verification.
+9. Unit-test automation code with pytest and unittest.mock, package it as a CLI with pyproject.toml, and schedule it with cron and flock.
+Prerequisites
+• Comfortable with the Linux shell: navigation, editing files with nano or vim, pipes, environment variables, sudo.
+• Basic Python 3:
+• functions, dicts and lists, exceptions,
+• import,
+• running scripts.
+• Basic understanding of HTTP status codes, containers and SSH keys.
+• An Ubuntu 22.04 server with passwordless sudo and internet access, reached via SSH.
+Lab Environment Setup
+1. Confirm the platform
+lsb_release -ds
+python3 --version
+uname -m
+Ubuntu 22.04.4 LTS
+Python 3.10.12
+x86_64
+The point release (22.04.x) and Python patch level may differ slightly. Python must be 3.10.x.
+2. Install base packages
+sudo apt-get update
+sudo apt-get install -y python3-venv python3-pip git curl jq ca-certificates gnupg cron openssh-client tree
+sudo systemctl enable --now cron
+3. Install Docker Engine (skip if docker version already works)
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Group membership only applies to new logins. Disconnect your SSH session (exit) and reconnect, then check:
+id -nG | tr ' ' '\n' | grep -x docker
+docker run --rm hello-world | grep -m1 Hello
+systemctl is-active docker
+docker
+Hello from Docker!
+active
+4. Pre-pull the container images used in the lab
+for img in python:3.10-slim nginx:1.25.5-alpine ubuntu:22.04; do docker pull "$img"; done
+docker image ls --format '{{.Repository}}:{{.Tag}}' | grep -E 'python:3.10-slim|nginx:1.25.5-alpine|ubuntu:22.04'
+python:3.10-slim
+nginx:1.25.5-alpine
+ubuntu:22.04
+
+Task 1: Project Bootstrap, Pinned Dependencies and Shared Logging
+A toolkit that will run unattended must be reproducible. In this task you will:
+• isolate it in a virtual environment,
+• pin direct dependencies,
+• record a full lock file,
+• add one shared logging configuration that every module uses.
+Step 1.1: Create the project layout and the virtual environment
+mkdir -p ~/opskit && cd ~/opskit
+mkdir -p opskit tools data/logs mockapi config templates sshtarget tests reports cron
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip==24.0 setuptools==69.5.1 wheel==0.43.0
+which python
+/home/<your-user>/opskit/.venv/bin/python
+Step 1.2: Pin direct dependencies
+cryptography is pinned explicitly. Newer releases make Paramiko 3.4 print deprecation warnings at import time.
+cat <<'EOF' > requirements.txt
+# Direct dependencies of the opskit toolkit and its lab services (pinned for reproducibility)
+requests==2.31.0
+urllib3==2.2.2
+PyYAML==6.0.1
+Jinja2==3.1.4
+docker==7.1.0
+paramiko==3.4.0
+cryptography==42.0.8
+psutil==5.9.8
+Flask==3.0.3
+pytest==8.2.2
+EOF
+pip install -r requirements.txt
+pip freeze > requirements.lock
+wc -l requirements.lock
+Successfully installed ... docker-7.1.0 ... paramiko-3.4.0 ... requests-2.31.0 ...
+requirements.lock should contain roughly 25-30 lines. These are the direct dependencies plus every transitive one, such as bcrypt, MarkupSafe and Werkzeug.
+	Why two files? requirements.txt states your intent: the packages you chose. requirements.lock records the exact environment that worked, so pip install -r requirements.lock on another machine rebuilds it identically.
+Step 1.3: Package marker and shared logging module
+cat <<'EOF' > opskit/__init__.py
+"""opskit - operations automation toolkit."""
+__version__ = "1.0.0"
+EOF
+cat <<'EOF' > opskit/logconf.py
+"""Central logging configuration for every opskit module.
+Rules used across the toolkit:
+  - machine-readable results (JSON) go to stdout
+  - human-readable diagnostics go to stderr through the logging module
+This lets you pipe results into jq or files without mixing in log noise.
+"""
+import logging
+import os
+import sys
+FORMAT = "%(asctime)s %(levelname)-8s %(name)s: %(message)s"
+def setup_logging(level=None):
+    """Configure root logging. Level comes from the argument, OPSKIT_LOG_LEVEL, or INFO."""
+    level = (level or os.environ.get("OPSKIT_LOG_LEVEL", "INFO")).upper()
+    logging.basicConfig(level=level, format=FORMAT, stream=sys.stderr, force=True)
+EOF
+Step 1.4: Session helper, git repository and ignore rules
+lab.env restores your working context after a reconnect. Later tasks add a secret to it, so it is git-ignored.
+cat <<'EOF' > lab.env
+cd "$HOME/opskit"
+source .venv/bin/activate
+EOF
+cat <<'EOF' > .gitignore
+.venv/
+__pycache__/
+*.egg-info/
+build/
+reports/
+data/
+lab.env
+config/known_hosts*
+sshtarget/authorized_keys
+EOF
+git init -q
+git config user.name "opskit student"
+git config user.email "student@lab.local"
+git add -A && git commit -qm "Task 1: project skeleton" && git log --oneline
+a1b2c3d Task 1: project skeleton
+From now on, after any reconnect run: source ~/opskit/lab.env
+Verification
+cd ~/opskit && source lab.env
+python -c "import requests, yaml, jinja2, docker, paramiko, psutil; print(requests.__version__, yaml.__version__, jinja2.__version__, docker.__version__, paramiko.__version__, psutil.__version__)"
+python -c "from opskit.logconf import setup_logging; import logging; setup_logging(); logging.getLogger('opskit.test').info('logging works')"
+tree -L 1 --dirsfirst -I .venv
+2.31.0 6.0.1 3.1.4 7.1.0 3.4.0 5.9.8
+2025-01-01 10:00:00,000 INFO     opskit.test: logging works
+.
+├── config
+├── cron
+├── data
+├── mockapi
+├── opskit
+├── reports
+├── sshtarget
+├── templates
+├── tests
+├── tools
+├── lab.env
+├── requirements.lock
+└── requirements.txt
+
+
+Task 2: Log Analysis with Regex, Generators and Exit Codes
+The on-call team wants a summary with these fields:
+• request totals,
+• status-code distribution,
+• top client IPs,
+• 5xx error rate.
+The summary must cover both the live log and the rotated, gzipped log. The command must exit non-zero when the error rate exceeds a threshold, so cron or CI can alert on it.
+Step 2.1: Generate deterministic sample logs
+The generator is deterministic, so everyone gets identical numbers.
+cat <<'EOF' > tools/gen_logs.py
+#!/usr/bin/env python3
+"""Generate deterministic nginx 'combined'-style access logs for the lab."""
+import gzip
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+OUT = Path(__file__).resolve().parent.parent / "data" / "logs"
+BASE = datetime(2024, 5, 1, 10, 0, 0, tzinfo=timezone.utc)
+PATHS = ["/", "/api/orders", "/api/products", "/health"]
+def make_line(i):
+    ts = (BASE + timedelta(seconds=i)).strftime("%d/%b/%Y:%H:%M:%S %z")
+    method = "GET"
+    if i % 10 == 0:                      # a scanner probing for WordPress
+        ip, path, status = "203.0.113.50", "/wp-login.php", 404
+    else:
+        ip = "198.51.100.7" if i % 10 in (1, 2) else f"10.0.0.{i % 50 + 1}"
+        if i % 50 == 1:
+            method, path, status = "POST", "/api/orders", 500
+        elif i % 25 == 3:
+            path, status = "/api/payments", 503
+        else:
+            path, status = PATHS[i % 4], 200
+    size = 150 + (i % 7) * 100
+    return f'{ip} - - [{ts}] "{method} {path} HTTP/1.1" {status} {size} "-" "curl/7.81.0"\n'
+def main():
+    OUT.mkdir(parents=True, exist_ok=True)
+    rotated, current = [], []
+    for i in range(1000):
+        target = rotated if i < 500 else current
+        target.append(make_line(i))
+        if i % 100 == 99:
+            target.append("garbage line without the expected format\n")
+    with gzip.open(OUT / "access.log.1.gz", "wt", encoding="utf-8") as fh:
+        fh.writelines(rotated)
+    (OUT / "access.log").write_text("".join(current), encoding="utf-8")
+    print(f"wrote {len(rotated)} lines to access.log.1.gz and {len(current)} lines to access.log in {OUT}")
+if __name__ == "__main__":
+    main()
+EOF
+python tools/gen_logs.py
+head -n 2 data/logs/access.log
+zcat data/logs/access.log.1.gz | wc -l
+wrote 505 lines to access.log.1.gz and 505 lines to access.log in /home/<your-user>/opskit/data/logs
+203.0.113.50 - - [01/May/2024:10:08:20 +0000] "GET /wp-login.php HTTP/1.1" 404 450 "-" "curl/7.81.0"
+198.51.100.7 - - [01/May/2024:10:08:21 +0000] "POST /api/orders HTTP/1.1" 500 550 "-" "curl/7.81.0"
+505
+Step 2.2: Create the parser (starter with TODOs)
+Specification:
+• TODO 1: LINE_RE must match a valid line from the start and expose these named groups: ip, ts, method, path, status, size. Garbage lines must not match.
+• TODO 2: parse_line() returns a dict built from the named groups, with status and size converted to int. It returns None for malformed lines.
+• TODO 3: In summarize(), count each record's status in status and its client IP in ips.
+cat <<'EOF' > opskit/logparse.py
+"""Parse nginx access logs (plain or gzip) and produce a JSON summary."""
+import argparse
+import gzip
+import json
+import logging
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+from opskit.logconf import setup_logging
+log = logging.getLogger("opskit.logparse")
+# TODO 1: regex with named groups ip, ts, method, path, status, size
+#   example line:
+#   10.0.0.4 - - [01/May/2024:10:00:03 +0000] "GET /health HTTP/1.1" 200 450 "-" "curl/7.81.0"
+LINE_RE = re.compile(r"TODO")
+def open_log(path: Path):
+    """Open .gz files transparently in text mode."""
+    if path.suffix == ".gz":
+        return gzip.open(path, "rt", encoding="utf-8")
+    return path.open("r", encoding="utf-8")
+def parse_line(line):
+    """Return a dict for a valid line or None for a malformed one."""
+    m = LINE_RE.match(line)
+    if not m:
+        return None
+    # TODO 2: build the dict from m.groupdict() and convert status and size to int
+    return None
+def iter_records(paths, stats):
+    """Yield parsed records from all files; count malformed lines in stats."""
+    for path in paths:
+        with open_log(path) as fh:
+            for lineno, line in enumerate(fh, 1):
+                rec = parse_line(line)
+                if rec is None:
+                    stats["malformed"] += 1
+                    log.debug("malformed line %s:%d", path.name, lineno)
+                    continue
+                yield rec
+def summarize(paths, top=3):
+    stats, status, ips = Counter(), Counter(), Counter()
+    total = 0
+    for rec in iter_records(paths, stats):
+        total += 1
+        # TODO 3: count status codes and client IPs
+    errors_5xx = sum(count for code, count in status.items() if code >= 500)
+    return {
+        "files": [p.name for p in paths],
+        "total_requests": total,
+        "malformed_lines": stats["malformed"],
+        "status_counts": {str(code): count for code, count in sorted(status.items())},
+        "error_rate_5xx_pct": round(100 * errors_5xx / total, 2) if total else 0.0,
+        "top_ips": ips.most_common(top),
+    }
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="opskit logs", description="Summarise nginx access logs")
+    parser.add_argument("paths", nargs="+", type=Path, help="log files (.gz supported)")
+    parser.add_argument("--top", type=int, default=3, help="number of top client IPs")
+    parser.add_argument("--threshold", type=float, default=5.0, help="max allowed 5xx rate in percent")
+    parser.add_argument("--output", type=Path, help="write JSON here instead of stdout")
+    args = parser.parse_args(argv)
+    setup_logging()
+missing = [str(p) for p in args.paths if not p.is_file()]
+    if missing:
+        log.error("missing log files: %s", ", ".join(missing))
+        return 1
+report = summarize(args.paths, args.top)
+    text = json.dumps(report, indent=2)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(text + "\n", encoding="utf-8")
+        log.info("report written to %s", args.output)
+    else:
+        print(text)
+if report["error_rate_5xx_pct"] > args.threshold:
+        log.warning("5xx error rate %.2f%% exceeds threshold %.2f%%",
+                    report["error_rate_5xx_pct"], args.threshold)
+        return 2
+    return 0
+if __name__ == "__main__":
+    sys.exit(main())
+EOF
+Implement the three TODOs. Test your regex in isolation before running the full tool:
+python - <<'EOF'
+from opskit.logparse import parse_line
+print(parse_line('10.0.0.4 - - [01/May/2024:10:00:03 +0000] "GET /health HTTP/1.1" 200 450 "-" "curl/7.81.0"\n'))
+print(parse_line("garbage line without the expected format\n"))
+EOF
+{'ip': '10.0.0.4', 'ts': '01/May/2024:10:00:03 +0000', 'method': 'GET', 'path': '/health', 'status': 200, 'size': 450}
+None
+Reference implementation (compare after attempting):
+LINE_RE = re.compile(
+    r'^(?P<ip>\S+) \S+ \S+ \[(?P<ts>[^\]]+)\] '
+    r'"(?P<method>[A-Z]+) (?P<path>\S+) HTTP/[\d.]+" '
+    r'(?P<status>\d{3}) (?P<size>\d+)'
+)
+# TODO 2:
+    rec = m.groupdict()
+    rec["status"] = int(rec["status"])
+    rec["size"] = int(rec["size"])
+    return rec
+# TODO 3:
+        status[rec["status"]] += 1
+        ips[rec["ip"]] += 1
+Step 2.3: Run it and observe the exit code
+python -m opskit.logparse data/logs/access.log data/logs/access.log.1.gz; echo "exit=$?"
+{
+  "files": [
+    "access.log",
+    "access.log.1.gz"
+  ],
+  "total_requests": 1000,
+  "malformed_lines": 10,
+  "status_counts": {
+    "200": 840,
+    "404": 100,
+    "500": 20,
+    "503": 40
+  },
+  "error_rate_5xx_pct": 6.0,
+  "top_ips": [
+    [
+      "198.51.100.7",
+      200
+    ],
+    [
+      "203.0.113.50",
+      100
+    ],
+    [
+      "10.0.0.4",
+      20
+    ]
+  ]
+}
+2025-01-01 10:05:00,000 WARNING  opskit.logparse: 5xx error rate 6.00% exceeds threshold 5.00%
+exit=2
+Because results go to stdout and diagnostics go to stderr, you can pipe results straight into jq:
+python -m opskit.logparse data/logs/access.log* 2>/dev/null | jq -c '.status_counts'
+{"200":840,"404":100,"500":20,"503":40}
+Step 2.4: Troubleshooting exercise
+Run the tool against a file that does not exist, and with debug logging to see the malformed lines:
+python -m opskit.logparse data/logs/nope.log; echo "exit=$?"
+OPSKIT_LOG_LEVEL=DEBUG python -m opskit.logparse data/logs/access.log --threshold 10 2>&1 >/dev/null | grep malformed | head -n 2
+2025-01-01 10:06:00,000 ERROR    opskit.logparse: missing log files: data/logs/nope.log
+exit=1
+2025-01-01 10:06:01,000 DEBUG    opskit.logparse: malformed line access.log:101
+2025-01-01 10:06:01,000 DEBUG    opskit.logparse: malformed line access.log:202
+Verification
+python -m opskit.logparse data/logs/access.log data/logs/access.log.1.gz --threshold 10 --output reports/access-summary.json; echo "exit=$?"
+jq -c '{total_requests, malformed_lines, error_rate_5xx_pct}' reports/access-summary.json
+2025-01-01 10:07:00,000 INFO     opskit.logparse: report written to reports/access-summary.json
+exit=0
+{"total_requests":1000,"malformed_lines":10,"error_rate_5xx_pct":6}
+jq prints 6.0 as 6. That is expected.
+
+Task 3: Safe Subprocess Calls, System Checks and Idempotent Archiving
+Ops scripts often wrap shell commands. Done carelessly this leads to shell injection, hung jobs and swallowed errors. In this task you will:
+• build a safe run() wrapper,
+• add service, disk and process checks,
+• write a retention job that is safe to run any number of times.
+Step 3.1: Create test data with old timestamps
+mkdir -p data/app-logs
+for d in 10 9 8 1 0; do
+  echo "log line written $d days ago" > "data/app-logs/app-${d}d.log"
+  touch -d "$d days ago" "data/app-logs/app-${d}d.log"
+done
+ls -l --time-style=+%F data/app-logs
+-rw-rw-r-- 1 user user 28 2025-01-01 app-0d.log
+-rw-rw-r-- 1 user user 28 2024-12-22 app-10d.log
+-rw-rw-r-- 1 user user 28 2024-12-31 app-1d.log
+-rw-rw-r-- 1 user user 28 2024-12-24 app-8d.log
+-rw-rw-r-- 1 user user 28 2024-12-23 app-9d.log
+Your dates will be relative to today.
+Step 3.2: Create the module (starter with one TODO)
+Specification for archive_old_files(). The docstring in the code repeats it:
+• Consider files in src matching pattern (non-recursive), processed in sorted name order.
+• Skip files modified within the last older_than_days days.
+• The archive is dest/<name>.tar.gz and contains only that file, stored with arcname=<name>.
+• Write to <archive>.part first, then rename it. This guarantees no half-written archives.
+• If the archive already exists, do not overwrite it, but still remove the source file.
+• With dry_run=True, only log; change nothing; still return the names.
+• Return the list of archived file names.
+cat <<'EOF' > opskit/sysutil.py
+"""System automation helpers: safe subprocess calls, service/disk/process checks, log archiving."""
+import argparse
+import json
+import logging
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+import psutil
+from opskit.logconf import setup_logging
+log = logging.getLogger("opskit.sysutil")
+class CommandError(RuntimeError):
+    """Raised when an external command fails, times out or does not exist."""
+def run(cmd, timeout=10):
+    """Run a command WITHOUT a shell and return stripped stdout.
+A string is split with shlex, so shell metacharacters (; | && $()) are passed as
+    literal arguments instead of being interpreted. That is what prevents injection.
+    """
+    if isinstance(cmd, str):
+        cmd = shlex.split(cmd)
+    log.debug("running %s", cmd)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=True)
+    except FileNotFoundError as exc:
+        raise CommandError(f"command not found: {cmd[0]}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise CommandError(f"timeout after {timeout}s: {' '.join(cmd)}") from exc
+    except subprocess.CalledProcessError as exc:
+        raise CommandError(f"exit {exc.returncode}: {' '.join(cmd)}: {exc.stderr.strip()}") from exc
+    return proc.stdout.strip()
+def service_status(name):
+    """Return the systemd state of a unit.
+'systemctl is-active' exits non-zero for inactive units, which is a valid answer
+    rather than an error, so check=True is deliberately not used here.
+    """
+    proc = subprocess.run(["systemctl", "is-active", name], capture_output=True, text=True, timeout=5)
+    return proc.stdout.strip() or "unknown"
+def disk_report(paths, warn_pct=80.0):
+    rows = []
+    for p in paths:
+        usage = shutil.disk_usage(p)
+        pct = round(100 * usage.used / usage.total, 1)
+        rows.append({"path": str(p), "total_gb": round(usage.total / 1e9, 1),
+                     "used_pct": pct, "status": "WARN" if pct >= warn_pct else "OK"})
+    return rows
+def top_processes(n=5):
+    procs = []
+    for p in psutil.process_iter(["pid", "name", "memory_info"]):
+        mem = p.info.get("memory_info")
+        if mem is None:          # process vanished or access denied
+            continue
+        procs.append({"pid": p.info["pid"], "name": p.info["name"], "rss_mb": round(mem.rss / 1048576, 1)})
+    return sorted(procs, key=lambda r: r["rss_mb"], reverse=True)[:n]
+def archive_old_files(src, dest, pattern="*.log", older_than_days=7, dry_run=False):
+    """Compress and remove files older than N days.
+Specification:
+      - consider files in src matching pattern (non-recursive), sorted by name
+      - skip files whose mtime is newer than now - older_than_days
+      - target archive is dest/<file name>.tar.gz containing only that file (arcname = file name)
+      - write to <archive>.part first, then rename (no half-written archives)
+      - if the archive already exists, do not overwrite it, but still remove the source
+      - dry_run=True: log what would happen, change nothing, still return the names
+      - return the list of archived file names
+    """
+    # TODO: implement following the specification above
+    raise NotImplementedError("TODO: implement archive_old_files")
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="opskit sys", description="System checks and housekeeping")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    d = sub.add_parser("disk", help="disk usage per path")
+    d.add_argument("paths", nargs="*", default=["/"])
+    d.add_argument("--warn", type=float, default=80.0)
+    s = sub.add_parser("services", help="systemd unit states")
+    s.add_argument("names", nargs="+")
+    pr = sub.add_parser("procs", help="top processes by memory")
+    pr.add_argument("-n", type=int, default=5)
+    a = sub.add_parser("archive", help="archive and remove old files")
+    a.add_argument("src")
+    a.add_argument("dest")
+    a.add_argument("--pattern", default="*.log")
+    a.add_argument("--days", type=int, default=7)
+    a.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    setup_logging()
+if args.cmd == "disk":
+        rows = disk_report(args.paths, args.warn)
+        print(json.dumps(rows, indent=2, sort_keys=True))
+        return 1 if any(r["status"] == "WARN" for r in rows) else 0
+    if args.cmd == "services":
+        states = {name: service_status(name) for name in args.names}
+        print(json.dumps(states, indent=2, sort_keys=True))
+        return 0 if all(v == "active" for v in states.values()) else 1
+    if args.cmd == "procs":
+        print(json.dumps(top_processes(args.n), indent=2))
+        return 0
+    archived = archive_old_files(args.src, args.dest, args.pattern, args.days, args.dry_run)
+    print(json.dumps({"archived": archived, "dry_run": args.dry_run}, indent=2, sort_keys=True))
+    return 0
+if __name__ == "__main__":
+    sys.exit(main())
+EOF
+Reference implementation (replace the TODO body after attempting):
+    src, dest = Path(src), Path(dest)
+    cutoff = time.time() - older_than_days * 86400
+    archived = []
+    for path in sorted(src.glob(pattern)):
+        if not path.is_file() or path.stat().st_mtime >= cutoff:
+            continue
+        target = dest / f"{path.name}.tar.gz"
+        if dry_run:
+            log.info("[dry-run] would archive %s -> %s", path, target)
+            archived.append(path.name)
+            continue
+        dest.mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            tmp = target.with_name(target.name + ".part")
+            with tarfile.open(tmp, "w:gz") as tar:
+                tar.add(path, arcname=path.name)
+            tmp.rename(target)
+        path.unlink()
+        log.info("archived %s -> %s", path, target)
+        archived.append(path.name)
+    return archived
+Step 3.3: Explore the safe run() wrapper
+python -c 'from opskit.sysutil import run; print(run("echo hello; whoami"))'
+python -c 'from opskit.sysutil import run; run(["sleep", "5"], timeout=1)' 2>&1 | tail -n 1
+python -c 'from opskit.sysutil import run; run("ls /nonexistent")' 2>&1 | tail -n 1
+python -c 'from opskit.sysutil import run; run("nosuchcmd --version")' 2>&1 | tail -n 1
+hello; whoami
+opskit.sysutil.CommandError: timeout after 1s: sleep 5
+opskit.sysutil.CommandError: exit 2: ls /nonexistent: ls: cannot access '/nonexistent': No such file or directory
+opskit.sysutil.CommandError: command not found: nosuchcmd
+The first line is the key lesson. ; whoami was not executed, because no shell was involved. With shell=True and untrusted input, that string could have been ; rm -rf ~.
+Step 3.4: System checks
+python -m opskit.sysutil services ssh cron docker nginx; echo "exit=$?"
+python -m opskit.sysutil disk / /tmp "$HOME"
+python -m opskit.sysutil procs -n 3
+{
+  "cron": "active",
+  "docker": "active",
+  "nginx": "inactive",
+  "ssh": "active"
+}
+exit=1
+[
+  {
+    "path": "/",
+    "status": "OK",
+    "total_gb": 31.1,
+    "used_pct": 24.6
+  },
+  ...
+]
+[
+  {
+    "pid": 812,
+    "name": "dockerd",
+    "rss_mb": 78.4
+  },
+  ...
+]
+There is no nginx unit on the host, so its state is inactive and the command exits 1. Disk and process numbers will differ on your machine.
+Step 3.5: Archive, then prove idempotency
+python -m opskit.sysutil archive data/app-logs data/archive --days 7 --dry-run
+ls data/app-logs
+python -m opskit.sysutil archive data/app-logs data/archive --days 7
+python -m opskit.sysutil archive data/app-logs data/archive --days 7
+... INFO     opskit.sysutil: [dry-run] would archive data/app-logs/app-10d.log -> data/archive/app-10d.log.tar.gz
+... INFO     opskit.sysutil: [dry-run] would archive data/app-logs/app-8d.log -> data/archive/app-8d.log.tar.gz
+... INFO     opskit.sysutil: [dry-run] would archive data/app-logs/app-9d.log -> data/archive/app-9d.log.tar.gz
+{
+  "archived": [
+    "app-10d.log",
+    "app-8d.log",
+    "app-9d.log"
+  ],
+  "dry_run": true
+}
+app-0d.log  app-10d.log  app-1d.log  app-8d.log  app-9d.log
+... INFO     opskit.sysutil: archived data/app-logs/app-10d.log -> data/archive/app-10d.log.tar.gz
+...
+{
+  "archived": [
+    "app-10d.log",
+    "app-8d.log",
+    "app-9d.log"
+  ],
+  "dry_run": false
+}
+{
+  "archived": [],
+  "dry_run": false
+}
+The third run archives nothing. That is idempotency: re-running a job causes no damage and no duplicate work.
+Verification
+ls data/app-logs data/archive
+tar -tzf data/archive/app-10d.log.tar.gz
+ls data/archive/*.part 2>/dev/null | wc -l
+data/app-logs:
+app-0d.log  app-1d.log
+data/archive:
+app-10d.log.tar.gz  app-8d.log.tar.gz  app-9d.log.tar.gz
+app-10d.log
+0
+
+Task 4: A Robust REST API Client (Auth, Retries, Pagination)
+The team's inventory service is flaky. Under load it returns 503, it paginates results, and it requires a bearer token. You will run a local stand-in for it and write a client that copes with all three.
+Step 4.1: Create the mock inventory API
+cat <<'EOF' > mockapi/app.py
+"""Flaky inventory API: local stand-in for a real CMDB/inventory service.
+FLAKY_EVERY=N makes every Nth authenticated GET under /api/ return 503 (0 disables).
+"""
+import os
+import threading
+from flask import Flask, jsonify, request
+app = Flask(__name__)
+TOKEN = os.environ.get("API_TOKEN", "opskit-token")
+FLAKY_EVERY = int(os.environ.get("FLAKY_EVERY", "3"))
+PER_PAGE = 5
+_lock = threading.Lock()
+_counter = {"n": 0}
+HOSTS = []
+for role, count in (("web", 4), ("app", 4), ("db", 2), ("cache", 2)):
+    for i in range(1, count + 1):
+        HOSTS.append({
+            "name": f"{role}{i:02d}",
+            "role": role,
+            "env": "prod" if i <= count // 2 else "staging",
+            "ip": f"10.20.0.{len(HOSTS) + 10}",
+            "maintenance": False,
+        })
+@app.before_request
+def auth_and_chaos():
+    if not request.path.startswith("/api/"):
+        return None
+    if request.headers.get("Authorization") != f"Bearer {TOKEN}":
+        return jsonify(error="unauthorized"), 401
+    if FLAKY_EVERY > 0 and request.method == "GET":
+        with _lock:
+            _counter["n"] += 1
+            n = _counter["n"]
+        if n % FLAKY_EVERY == 0:
+            return jsonify(error="temporarily unavailable"), 503
+    return None
+@app.get("/health")
+def health():
+    return jsonify(status="ok", flaky_every=FLAKY_EVERY)
+@app.get("/api/hosts")
+def list_hosts():
+    try:
+        page = int(request.args.get("page", "1"))
+    except ValueError:
+        return jsonify(error="page must be an integer"), 400
+    pages = (len(HOSTS) + PER_PAGE - 1) // PER_PAGE
+    if page < 1 or page > pages:
+        return jsonify(error="page out of range"), 404
+    start = (page - 1) * PER_PAGE
+    return jsonify(page=page, pages=pages, total=len(HOSTS), items=HOSTS[start:start + PER_PAGE])
+@app.post("/api/hosts/<name>/maintenance")
+def set_maintenance(name):
+    body = request.get_json(silent=True) or {}
+    for host in HOSTS:
+        if host["name"] == name:
+            host["maintenance"] = bool(body.get("enabled", True))
+            return jsonify(host)
+    return jsonify(error="not found"), 404
+if __name__ == "__main__":
+    app.run(host=os.environ.get("BIND", "127.0.0.1"), port=int(os.environ.get("PORT", "5000")))
+EOF
+nohup python mockapi/app.py > /tmp/mockapi.log 2>&1 &
+sleep 2
+curl -s http://127.0.0.1:5000/health
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5000/api/hosts
+curl -s -H 'Authorization: Bearer opskit-token' 'http://127.0.0.1:5000/api/hosts?page=1' | jq -c '{page, pages, total, first: .items[0].name}'
+{"flaky_every":3,"status":"ok"}
+401
+{"page":1,"pages":3,"total":12,"first":"web01"}
+Step 4.2: Store the token outside the code
+Secrets belong in the environment, not in source files. lab.env is git-ignored.
+echo 'export OPSKIT_API_TOKEN=opskit-token' >> lab.env
+source lab.env
+git check-ignore -v lab.env
+.gitignore:6:lab.env	lab.env
+Step 4.3: Create the client (starter with one TODO)
+Specification for list_hosts():
+• Call self._get("/api/hosts", page=1).
+• Read pages from the response.
+• Fetch pages 2 to pages with self._get("/api/hosts", page=N).
+• Return the concatenated items in order.
+Keep these exact call signatures; the unit tests in Task 8 depend on them.
+cat <<'EOF' > opskit/api_client.py
+"""Inventory API client with timeouts, retries with backoff, and pagination."""
+import argparse
+import json
+import logging
+import os
+import sys
+from collections import Counter
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+from opskit.logconf import setup_logging
+log = logging.getLogger("opskit.api")
+class InventoryClient:
+    def __init__(self, base_url, token, timeout=5.0, retries=3, backoff=0.5):
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.session = requests.Session()
+        self.session.headers.update({"Authorization": f"Bearer {token}", "User-Agent": "opskit/1.0"})
+        retry = Retry(
+            total=retries,
+            backoff_factor=backoff,
+            status_forcelist=(500, 502, 503, 504),
+            allowed_methods=frozenset({"GET"}),   # only retry idempotent calls
+            raise_on_status=False,                # hand back the last response so we can raise_for_status
+        )
+        adapter = HTTPAdapter(max_retries=retry)
+        self.session.mount("http://", adapter)
+        self.session.mount("https://", adapter)
+def _get(self, path, **params):
+        resp = self.session.get(f"{self.base_url}{path}", params=params, timeout=self.timeout)
+        resp.raise_for_status()
+        return resp.json()
+def health(self):
+        return self._get("/health")
+def list_hosts(self):
+        """Return every host across all pages."""
+        hosts = []
+        # TODO: fetch page 1, read "pages", fetch the remaining pages, collect "items"
+        return hosts
+def set_maintenance(self, name, enabled=True):
+        resp = self.session.post(f"{self.base_url}/api/hosts/{name}/maintenance",
+                                 json={"enabled": enabled}, timeout=self.timeout)
+        resp.raise_for_status()
+        return resp.json()
+def summarize_hosts(hosts):
+    return {
+        "total": len(hosts),
+        "by_role": dict(Counter(h["role"] for h in hosts)),
+        "by_env": dict(Counter(h["env"] for h in hosts)),
+        "in_maintenance": sorted(h["name"] for h in hosts if h.get("maintenance")),
+    }
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="opskit api", description="Inventory API client")
+    parser.add_argument("--url", default=os.environ.get("OPSKIT_API_URL", "http://127.0.0.1:5000"))
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("health")
+    sub.add_parser("summary")
+    m = sub.add_parser("maintenance")
+    m.add_argument("name")
+    m.add_argument("--off", action="store_true", help="take the host out of maintenance")
+    args = parser.parse_args(argv)
+    setup_logging()
+token = os.environ.get("OPSKIT_API_TOKEN")
+    if not token:
+        log.error("OPSKIT_API_TOKEN is not set")
+        return 1
+    client = InventoryClient(args.url, token)
+    try:
+        if args.cmd == "health":
+            out = client.health()
+        elif args.cmd == "summary":
+            out = summarize_hosts(client.list_hosts())
+        else:
+            out = client.set_maintenance(args.name, enabled=not args.off)
+    except requests.exceptions.ConnectionError as exc:
+        log.error("cannot reach %s (%s)", args.url, type(exc).__name__)
+        return 3
+    except requests.exceptions.HTTPError as exc:
+        log.error("HTTP %s from %s", exc.response.status_code, exc.response.url)
+        return 4
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0
+if __name__ == "__main__":
+    sys.exit(main())
+EOF
+Reference implementation:
+        first = self._get("/api/hosts", page=1)
+        hosts = list(first["items"])
+        for page in range(2, first["pages"] + 1):
+            hosts.extend(self._get("/api/hosts", page=page)["items"])
+        return hosts
+Step 4.4: Run the client and watch the retries happen
+python -m opskit.api_client summary
+OPSKIT_LOG_LEVEL=DEBUG python -m opskit.api_client summary 2>&1 >/dev/null | grep -E '503|Retry'
+{
+  "by_env": {
+    "prod": 6,
+    "staging": 6
+  },
+  "by_role": {
+    "app": 4,
+    "cache": 2,
+    "db": 2,
+    "web": 4
+  },
+  "in_maintenance": [],
+  "total": 12
+}
+... DEBUG    urllib3.connectionpool: http://127.0.0.1:5000 "GET /api/hosts?page=2 HTTP/1.1" 503 37
+... DEBUG    urllib3.util.retry: Incremented Retry for (url='/api/hosts?page=2'): Retry(total=2, connect=None, read=None, redirect=None, status=None)
+... DEBUG    urllib3.connectionpool: Retry: /api/hosts?page=2
+The page number that hits the 503 depends on the server's request counter. At least one retry line must appear, and the summary still succeeds.
+Step 4.5: State-changing call, then failure modes
+python -m opskit.api_client maintenance web01 | jq -c .
+python -m opskit.api_client summary | jq -c .in_maintenance
+OPSKIT_API_TOKEN=wrong python -m opskit.api_client summary; echo "exit=$?"
+python -m opskit.api_client --url http://127.0.0.1:5999 summary; echo "exit=$?"
+pkill -f mockapi/app.py; sleep 1
+FLAKY_EVERY=1 nohup python mockapi/app.py > /tmp/mockapi.log 2>&1 &
+sleep 2
+python -m opskit.api_client summary; echo "exit=$?"
+{"env":"prod","ip":"10.20.0.10","maintenance":true,"name":"web01","role":"web"}
+["web01"]
+... ERROR    opskit.api: HTTP 401 from http://127.0.0.1:5000/api/hosts?page=1
+exit=4
+... ERROR    opskit.api: cannot reach http://127.0.0.1:5999 (ConnectionError)
+exit=3
+... ERROR    opskit.api: HTTP 503 from http://127.0.0.1:5000/api/hosts?page=1
+exit=4
+With FLAKY_EVERY=1 every GET fails. The client makes the original request plus 3 retries, then gives up cleanly with a distinct exit code; there is no stack trace. Each failure class has its own exit code, so a wrapper script can react differently to auth problems and outages.
+Restore normal behaviour, then stop the local API. Task 5 runs it in a container instead.
+pkill -f mockapi/app.py; sleep 1
+Verification
+nohup python mockapi/app.py > /tmp/mockapi.log 2>&1 &
+sleep 2
+python -m opskit.api_client summary | jq '.total'
+python -c 'from opskit.api_client import InventoryClient; c = InventoryClient("http://127.0.0.1:5000", "opskit-token"); print([h["name"] for h in c.list_hosts()][-2:])'
+pkill -f mockapi/app.py
+12
+['cache01', 'cache02']
+
+Task 5: Driving Docker from Python with the Docker SDK
+Next, the API should run as a container managed by your toolkit. In this task you will:
+• build the image from Python,
+• attach the container to a dedicated network,
+• label it so the toolkit can find what it owns,
+• wait until Docker reports it healthy.
+Step 5.1: Dockerfile with a health check
+cat <<'EOF' > mockapi/Dockerfile
+FROM python:3.10-slim
+WORKDIR /app
+RUN pip install --no-cache-dir flask==3.0.3
+COPY app.py .
+ENV BIND=0.0.0.0 PORT=5000 FLAKY_EVERY=3
+EXPOSE 5000
+HEALTHCHECK --interval=5s --timeout=3s --start-period=5s --retries=3 \
+  CMD python -c "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=2).status == 200 else 1)"
+RUN useradd -r -u 10001 app
+USER app
+CMD ["python", "app.py"]
+EOF
+Step 5.2: Create the Docker module (starter with one TODO)
+Specification for wait_healthy(container, timeout=60):
+• Loop until timeout seconds have passed, using time.monotonic().
+• In each iteration, call container.reload() and read container.attrs["State"].
+• If State["Health"]["Status"] is "healthy", return the whole seconds waited as an int.
+• If State["Status"] is "exited" or "dead", raise RuntimeError with the container name.
+• Otherwise sleep 2 seconds and continue.
+• If the time runs out, raise TimeoutError.
+cat <<'EOF' > opskit/dockerops.py
+"""Manage opskit containers with the Docker SDK for Python."""
+import argparse
+import json
+import logging
+import sys
+import time
+from pathlib import Path
+import docker
+from docker.errors import APIError, BuildError, DockerException, NotFound
+from opskit.logconf import setup_logging
+log = logging.getLogger("opskit.docker")
+ROOT = Path(__file__).resolve().parent.parent
+LABEL = {"opskit.managed": "true"}
+NETWORK = "opskit-net"
+API_IMAGE = "opskit/mockapi:1.0"
+API_NAME = "opskit-mockapi"
+def get_client():
+    return docker.from_env()
+def ensure_network(client, name=NETWORK):
+    existing = [n for n in client.networks.list() if n.name == name]   # exact match only
+    if existing:
+        return existing[0]
+    log.info("creating network %s", name)
+    return client.networks.create(name, driver="bridge", labels=LABEL)
+def build_image(client, path, tag):
+    log.info("building %s from %s", tag, path)
+    image, logs = client.images.build(path=str(path), tag=tag, rm=True, labels=LABEL)
+    for chunk in logs:
+        line = chunk.get("stream", "").strip()
+        if line:
+            log.debug(line)
+    return image
+def remove_if_exists(client, name):
+    try:
+        container = client.containers.get(name)
+    except NotFound:
+        return False
+    log.info("removing existing container %s", name)
+    container.remove(force=True)
+    return True
+def wait_healthy(container, timeout=60):
+    """Poll Docker's health status until healthy. See the lab specification."""
+    # TODO: implement following the specification
+    raise NotImplementedError("TODO: implement wait_healthy")
+def deploy_mockapi(client, host_port=8081, flaky_every=0):
+    ensure_network(client)
+    build_image(client, ROOT / "mockapi", API_IMAGE)
+    remove_if_exists(client, API_NAME)
+    container = client.containers.run(
+        API_IMAGE, name=API_NAME, detach=True,
+        ports={"5000/tcp": host_port},
+        environment={"FLAKY_EVERY": str(flaky_every)},
+        network=NETWORK, labels=LABEL,
+        restart_policy={"Name": "unless-stopped"},
+    )
+    log.info("started %s (%s), waiting for health", container.name, container.short_id)
+    waited = wait_healthy(container)
+    log.info("%s is healthy after %ss", container.name, waited)
+    return container
+def status(client):
+    rows = []
+    for c in client.containers.list(all=True, filters={"label": "opskit.managed=true"}):
+        health = c.attrs["State"].get("Health", {}).get("Status", "n/a")
+        ports = ", ".join(f"{binds[0]['HostPort']}->{cport}"
+                          for cport, binds in (c.ports or {}).items() if binds)
+        rows.append({"name": c.name, "image": c.image.tags[0] if c.image.tags else c.image.short_id,
+                     "status": c.status, "health": health, "ports": ports})
+    return sorted(rows, key=lambda r: r["name"])
+def destroy(client):
+    for c in client.containers.list(all=True, filters={"label": "opskit.managed=true"}):
+        log.info("removing container %s", c.name)
+        c.remove(force=True)
+    for n in client.networks.list(filters={"label": "opskit.managed=true"}):
+        log.info("removing network %s", n.name)
+        n.remove()
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="opskit docker", description="Manage opskit containers")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    d = sub.add_parser("deploy-api", help="build and (re)start the inventory API container")
+    d.add_argument("--port", type=int, default=8081)
+    d.add_argument("--flaky", type=int, default=0)
+    sub.add_parser("status", help="list opskit-managed containers")
+    lg = sub.add_parser("logs", help="show container logs")
+    lg.add_argument("name")
+    lg.add_argument("--tail", type=int, default=20)
+    sub.add_parser("destroy", help="remove all opskit-managed containers and networks")
+    args = parser.parse_args(argv)
+    setup_logging()
+try:
+        client = get_client()
+        if args.cmd == "deploy-api":
+            deploy_mockapi(client, args.port, args.flaky)
+            print(json.dumps(status(client), indent=2, sort_keys=True))
+        elif args.cmd == "status":
+            print(json.dumps(status(client), indent=2, sort_keys=True))
+        elif args.cmd == "logs":
+            print(client.containers.get(args.name).logs(tail=args.tail).decode(errors="replace"), end="")
+        else:
+            destroy(client)
+    except NotFound as exc:
+        log.error("not found: %s", exc.explanation)
+        return 1
+    except (BuildError, APIError, TimeoutError, RuntimeError) as exc:
+        log.error("%s: %s", type(exc).__name__, exc)
+        return 1
+    except DockerException as exc:
+        log.error("cannot talk to Docker: %s", exc)
+        return 1
+    return 0
+if __name__ == "__main__":
+    sys.exit(main())
+EOF
+Reference implementation:
+    start = time.monotonic()
+    deadline = start + timeout
+    while time.monotonic() < deadline:
+        container.reload()
+        state = container.attrs["State"]
+        if state.get("Health", {}).get("Status") == "healthy":
+            return int(time.monotonic() - start)
+        if state["Status"] in ("exited", "dead"):
+            raise RuntimeError(f"container {container.name} stopped: {state['Status']}")
+        time.sleep(2)
+    raise TimeoutError(f"{container.name} not healthy after {timeout}s")
+Step 5.3: Deploy, then deploy again (idempotency)
+python -m opskit.dockerops deploy-api
+python -m opskit.dockerops deploy-api 2>&1 | grep -E 'removing|healthy'
+... INFO     opskit.docker: creating network opskit-net
+... INFO     opskit.docker: building opskit/mockapi:1.0 from /home/<your-user>/opskit/mockapi
+... INFO     opskit.docker: started opskit-mockapi (3f2a9c1d8b7e), waiting for health
+... INFO     opskit.docker: opskit-mockapi is healthy after 6s
+[
+  {
+    "health": "healthy",
+    "image": "opskit/mockapi:1.0",
+    "name": "opskit-mockapi",
+    "ports": "8081->5000/tcp",
+    "status": "running"
+  }
+]
+... INFO     opskit.docker: removing existing container opskit-mockapi
+... INFO     opskit.docker: opskit-mockapi is healthy after 6s
+The second run reuses the network and the cached image layers, and replaces the container. Running it again converges to the same state.
+Step 5.4: Point the API client at the container
+export OPSKIT_API_URL=http://127.0.0.1:8081
+python -m opskit.api_client health
+python -m opskit.api_client summary | jq -c '{total, by_env}'
+unset OPSKIT_API_URL
+python -m opskit.dockerops logs opskit-mockapi --tail 3
+{
+  "flaky_every": 0,
+  "status": "ok"
+}
+{"total":12,"by_env":{"prod":6,"staging":6}}
+172.18.0.1 - - [01/Jan/2025 10:30:00] "GET /api/hosts?page=1 HTTP/1.1" 200 -
+172.18.0.1 - - [01/Jan/2025 10:30:00] "GET /api/hosts?page=2 HTTP/1.1" 200 -
+172.18.0.1 - - [01/Jan/2025 10:30:00] "GET /api/hosts?page=3 HTTP/1.1" 200 -
+Verification
+docker ps --filter label=opskit.managed=true --format '{{.Names}} {{.Status}}'
+docker inspect -f '{{.State.Health.Status}} {{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' opskit-mockapi
+curl -s http://127.0.0.1:8081/health
+opskit-mockapi Up 1 minute (healthy)
+healthy opskit-net
+{"flaky_every":0,"status":"ok"}
+
+Task 6: Config as Code with YAML, Jinja2, Validation and Tested Deployment
+Staging and prod each get an nginx reverse proxy in front of the API, and their settings differ. You will:
+• keep the settings in one YAML file,
+• render configs from one template,
+• validate the inputs,
+• test each rendered file with nginx -t in a throwaway container before deploying it.
+Step 6.1: Environment data and template
+cat <<'EOF' > config/environments.yaml
+defaults:
+  upstream_host: opskit-mockapi
+  upstream_port: 5000
+  client_max_body_size: 1m
+  proxy_timeout_s: 10
+environments:
+  staging:
+    host_port: 8080
+    server_name: staging.opskit.local
+    rate_limit_rps: 20
+    extra_headers:
+      X-OpsKit-Env: staging
+  prod:
+    host_port: 8090
+    server_name: opskit.local
+    rate_limit_rps: 5
+    extra_headers:
+      X-OpsKit-Env: prod
+      Strict-Transport-Security: "max-age=31536000"
+EOF
+cat <<'EOF' > templates/nginx.conf.j2
+# Managed by opskit - do not edit by hand. Environment: {{ env_name }}
+limit_req_zone $binary_remote_addr zone=opskit_{{ env_name }}:10m rate={{ rate_limit_rps }}r/s;
+upstream opskit_api {
+    server {{ upstream_host }}:{{ upstream_port }};
+}
+server {
+    listen 80;
+    server_name {{ server_name }};
+    client_max_body_size {{ client_max_body_size }};
+{% for name, value in (extra_headers | default({})) | dictsort %}
+    add_header {{ name }} "{{ value }}" always;
+{% endfor %}
+location /health {
+        proxy_pass http://opskit_api;
+    }
+location /api/ {
+        limit_req zone=opskit_{{ env_name }} burst=10 nodelay;
+        proxy_pass http://opskit_api;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout {{ proxy_timeout_s }}s;
+    }
+}
+EOF
+Step 6.2: Create the render module (starter with one TODO)
+Specification for validate(data). It returns a list of error strings; an empty list means valid. Check in this order:
+1. For each key in REQUIRED, in dict order:
+• If the key is missing, append missing key: <key>.
+• If its value is not the required type, append <key> must be <type>, got <actual>. For example: host_port must be int, got str. Note that a bool must not pass as an int.
+2. For host_port and upstream_port, if the value is an int outside 1-65535, append <key> out of range: <value>.
+3. If rate_limit_rps is an int and <= 0, append rate_limit_rps must be > 0.
+cat <<'EOF' > opskit/render.py
+"""Render per-environment nginx configs from YAML + Jinja2, validate, test and deploy them."""
+import argparse
+import logging
+import sys
+import time
+from pathlib import Path
+import requests
+import yaml
+from docker.errors import ContainerError, DockerException
+from jinja2 import Environment, FileSystemLoader, StrictUndefined
+from opskit.dockerops import LABEL, NETWORK, get_client, remove_if_exists
+from opskit.logconf import setup_logging
+log = logging.getLogger("opskit.render")
+ROOT = Path(__file__).resolve().parent.parent
+NGINX_IMAGE = "nginx:1.25.5-alpine"
+CONF_PATH = "/etc/nginx/conf.d/default.conf"
+REQUIRED = {"host_port": int, "server_name": str, "rate_limit_rps": int,
+            "upstream_host": str, "upstream_port": int}
+def load_config(path):
+    with open(path, encoding="utf-8") as fh:
+        return yaml.safe_load(fh)        # never yaml.load on untrusted input
+def merged_env(cfg, name):
+    if name not in cfg.get("environments", {}):
+        raise KeyError(f"unknown environment {name!r}")
+    data = dict(cfg.get("defaults", {}))
+    data.update(cfg["environments"][name])
+    data["env_name"] = name
+    return data
+def validate(data):
+    """Return a list of human-readable errors (empty list = valid). See the lab specification."""
+    errors = []
+    # TODO: implement the checks from the specification
+    return errors
+def render(data, template_dir, template_name="nginx.conf.j2"):
+    env = Environment(loader=FileSystemLoader(str(template_dir)), undefined=StrictUndefined,
+                      trim_blocks=True, lstrip_blocks=True, keep_trailing_newline=True)
+    return env.get_template(template_name).render(**data)
+def write_if_changed(path, text):
+    """Write only when content differs. Returns True if the file changed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.read_text(encoding="utf-8") == text:
+        return False
+    path.write_text(text, encoding="utf-8")
+    return True
+def nginx_test(client, conf_path):
+    """Run 'nginx -t' against the rendered file in a throwaway container on the app network."""
+    try:
+        out = client.containers.run(
+            NGINX_IMAGE, ["nginx", "-t"], remove=True, stdout=True, stderr=True,
+            volumes={str(conf_path): {"bind": CONF_PATH, "mode": "ro"}},
+            network=NETWORK, environment={"NGINX_ENTRYPOINT_QUIET_LOGS": "1"},
+        )
+        return True, out.decode(errors="replace")
+    except ContainerError as exc:
+        return False, exc.stderr.decode(errors="replace") if exc.stderr else str(exc)
+def deploy_proxy(client, env_name, conf_path, host_port):
+    name = f"opskit-proxy-{env_name}"
+    remove_if_exists(client, name)
+    client.containers.run(
+        NGINX_IMAGE, name=name, detach=True, ports={"80/tcp": host_port},
+        volumes={str(conf_path): {"bind": CONF_PATH, "mode": "ro"}},
+        network=NETWORK, labels={**LABEL, "opskit.env": env_name},
+        environment={"NGINX_ENTRYPOINT_QUIET_LOGS": "1"},
+        restart_policy={"Name": "unless-stopped"},
+    )
+    url = f"http://127.0.0.1:{host_port}/health"
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            if requests.get(url, timeout=2).status_code == 200:
+                log.info("%s: proxy live on %s", env_name, url)
+                return True
+        except requests.RequestException:
+            pass
+        time.sleep(1)
+    log.error("%s: proxy did not become ready at %s", env_name, url)
+    return False
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="opskit render", description="Render/test/deploy nginx configs")
+    parser.add_argument("envs", nargs="+")
+    parser.add_argument("--config", type=Path, default=ROOT / "config" / "environments.yaml")
+    parser.add_argument("--out", type=Path, default=ROOT / "build")
+    parser.add_argument("--test", action="store_true", help="run nginx -t in a throwaway container")
+    parser.add_argument("--deploy", action="store_true", help="(re)create the proxy; implies --test")
+    args = parser.parse_args(argv)
+    setup_logging()
+cfg = load_config(args.config)
+    client, failed = None, False
+    for name in args.envs:
+        try:
+            data = merged_env(cfg, name)
+        except KeyError as exc:
+            log.error("%s", exc.args[0])
+            failed = True
+            continue
+        errors = validate(data)
+        if errors:
+            for err in errors:
+                log.error("%s: %s", name, err)
+            failed = True
+            continue
+        conf = (args.out / name / "default.conf").resolve()
+        changed = write_if_changed(conf, render(data, ROOT / "templates"))
+        log.info("%s: %s %s", name, "updated" if changed else "unchanged", conf)
+        if not (args.test or args.deploy):
+            continue
+        if client is None:
+            try:
+                client = get_client()
+            except DockerException as exc:
+                log.error("cannot talk to Docker: %s", exc)
+                return 1
+        ok, msg = nginx_test(client, conf)
+        if not ok:
+            log.error("%s: nginx -t failed:\n%s", name, msg.strip())
+            failed = True
+            continue
+        log.info("%s: nginx -t passed", name)
+        if args.deploy and not deploy_proxy(client, name, conf, data["host_port"]):
+            failed = True
+    return 1 if failed else 0
+if __name__ == "__main__":
+    sys.exit(main())
+EOF
+Reference implementation:
+    for key, typ in REQUIRED.items():
+        if key not in data:
+            errors.append(f"missing key: {key}")
+            continue
+        value = data[key]
+        if isinstance(value, bool) or not isinstance(value, typ):
+            errors.append(f"{key} must be {typ.__name__}, got {type(value).__name__}")
+    for key in ("host_port", "upstream_port"):
+        value = data.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and not 1 <= value <= 65535:
+            errors.append(f"{key} out of range: {value}")
+    rps = data.get("rate_limit_rps")
+    if isinstance(rps, int) and not isinstance(rps, bool) and rps <= 0:
+        errors.append("rate_limit_rps must be > 0")
+Step 6.3: Prove validation catches bad input before anything is deployed
+cat <<'EOF' > config/bad.yaml
+defaults:
+  upstream_host: opskit-mockapi
+  upstream_port: 5000
+  client_max_body_size: 1m
+  proxy_timeout_s: 10
+environments:
+  qa:
+    host_port: "eighty"
+    rate_limit_rps: 0
+EOF
+python -m opskit.render qa --config config/bad.yaml; echo "exit=$?"
+python -m opskit.render dev; echo "exit=$?"
+... ERROR    opskit.render: qa: host_port must be int, got str
+... ERROR    opskit.render: qa: missing key: server_name
+... ERROR    opskit.render: qa: rate_limit_rps must be > 0
+exit=1
+... ERROR    opskit.render: unknown environment 'dev'
+exit=1
+Step 6.4: Render, test and deploy both environments
+python -m opskit.render staging prod --deploy
+cat build/staging/default.conf
+... INFO     opskit.render: staging: updated /home/<your-user>/opskit/build/staging/default.conf
+... INFO     opskit.render: staging: nginx -t passed
+... INFO     opskit.render: staging: proxy live on http://127.0.0.1:8080/health
+... INFO     opskit.render: prod: updated /home/<your-user>/opskit/build/prod/default.conf
+... INFO     opskit.render: prod: nginx -t passed
+... INFO     opskit.render: prod: proxy live on http://127.0.0.1:8090/health
+# Managed by opskit - do not edit by hand. Environment: staging
+limit_req_zone $binary_remote_addr zone=opskit_staging:10m rate=20r/s;
+upstream opskit_api {
+    server opskit-mockapi:5000;
+}
+server {
+    listen 80;
+    server_name staging.opskit.local;
+    client_max_body_size 1m;
+add_header X-OpsKit-Env "staging" always;
+location /health {
+        proxy_pass http://opskit_api;
+    }
+location /api/ {
+        limit_req zone=opskit_staging burst=10 nodelay;
+        proxy_pass http://opskit_api;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 10s;
+    }
+}
+Run the render-only step again and note the change detection:
+python -m opskit.render staging prod
+... INFO     opskit.render: staging: unchanged /home/<your-user>/opskit/build/staging/default.conf
+... INFO     opskit.render: prod: unchanged /home/<your-user>/opskit/build/prod/default.conf
+Step 6.5: Exercise the proxies
+curl -si http://127.0.0.1:8080/health | grep -E '^HTTP|^X-OpsKit|^\{'
+curl -si http://127.0.0.1:8090/health | grep -E '^HTTP|^X-OpsKit|^Strict'
+OPSKIT_API_URL=http://127.0.0.1:8080 python -m opskit.api_client summary | jq .total
+for i in $(seq 1 30); do curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $OPSKIT_API_TOKEN" http://127.0.0.1:8090/api/hosts; done | sort | uniq -c
+HTTP/1.1 200 OK
+X-OpsKit-Env: staging
+{"flaky_every":0,"status":"ok"}
+HTTP/1.1 200 OK
+Strict-Transport-Security: max-age=31536000
+X-OpsKit-Env: prod
+12
+     12 200
+     18 503
+Prod allows 5 requests per second with a burst of 10, so roughly 11-14 requests succeed and the rest are rejected by nginx with 503. The exact split varies with timing.
+Step 6.6: Troubleshooting exercise: a dependency is down
+docker stop opskit-mockapi
+python -m opskit.render staging --test; echo "exit=$?"
+docker start opskit-mockapi && sleep 10
+python -m opskit.render staging prod --deploy 2>&1 | grep -E 'passed|live'
+... ERROR    opskit.render: staging: nginx -t failed:
+nginx: [emerg] host not found in upstream "opskit-mockapi:5000" in /etc/nginx/conf.d/default.conf:5
+nginx: configuration file /etc/nginx/nginx.conf test failed
+exit=1
+... INFO     opskit.render: staging: nginx -t passed
+... INFO     opskit.render: staging: proxy live on http://127.0.0.1:8080/health
+... INFO     opskit.render: prod: nginx -t passed
+... INFO     opskit.render: prod: proxy live on http://127.0.0.1:8090/health
+nginx resolves upstream names when it loads its config. The test caught a config that would have failed in production, and nothing was deployed. After the dependency is back, the proxies are redeployed so they resolve its current IP.
+Verification
+python -m opskit.dockerops status | jq -r '.[] | "\(.name) \(.status) \(.ports)"'
+curl -fs -D - -o /dev/null http://127.0.0.1:8080/health | grep -i '^x-opskit-env'
+curl -fs -D - -o /dev/null http://127.0.0.1:8090/health | grep -i '^strict-transport'
+opskit-mockapi running 8081->5000/tcp
+opskit-proxy-prod running 8090->80/tcp
+opskit-proxy-staging running 8080->80/tcp
+X-OpsKit-Env: staging
+Strict-Transport-Security: max-age=31536000
+
+Task 7: Remote Automation over SSH with Paramiko
+Some checks must run on the nodes themselves. You will start two SSH-enabled "nodes" as containers, then use Paramiko to:
+• verify host keys strictly,
+• run checks on both nodes in parallel,
+• upload a file over SFTP and verify its checksum remotely.
+Step 7.1: Create a dedicated key and build the node image
+Host keys are generated when each container starts, not at image build time. Otherwise every node would share the same identity.
+ssh-keygen -t ed25519 -N "" -C opskit-lab -f ~/.ssh/opskit_ed25519 -q
+cp ~/.ssh/opskit_ed25519.pub sshtarget/authorized_keys
+cat <<'EOF' > sshtarget/Dockerfile
+FROM ubuntu:22.04
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /run/sshd \
+ && rm -f /etc/ssh/ssh_host_*
+RUN useradd -m -s /bin/bash opsuser
+COPY authorized_keys /home/opsuser/.ssh/authorized_keys
+RUN chown -R opsuser:opsuser /home/opsuser/.ssh \
+ && chmod 700 /home/opsuser/.ssh \
+ && chmod 600 /home/opsuser/.ssh/authorized_keys \
+ && printf 'PasswordAuthentication no\nPermitRootLogin no\n' > /etc/ssh/sshd_config.d/opskit.conf
+EXPOSE 22
+CMD ["/bin/sh", "-c", "ssh-keygen -A && exec /usr/sbin/sshd -D -e"]
+EOF
+docker build -q -t opskit/sshtarget:1.0 sshtarget
+docker run -d --name opskit-node1 --hostname node1 --label opskit.managed=true -p 2221:22 opskit/sshtarget:1.0
+docker run -d --name opskit-node2 --hostname node2 --label opskit.managed=true -p 2222:22 opskit/sshtarget:1.0
+sleep 3
+ssh -i ~/.ssh/opskit_ed25519 -p 2221 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null opsuser@127.0.0.1 hostname 2>/dev/null
+sha256:5d1e...
+8c41f0...
+2b97aa...
+node1
+The manual ssh line skips host-key checks only as a quick smoke test. Your Python code will not do that.
+Step 7.2: Fleet inventory
+cat <<'EOF' > config/fleet.yaml
+user: opsuser
+key_file: ~/.ssh/opskit_ed25519
+known_hosts: config/known_hosts
+nodes:
+  - name: node1
+    host: 127.0.0.1
+    port: 2221
+  - name: node2
+    host: 127.0.0.1
+    port: 2222
+checks:
+  - name: hostname
+    cmd: cat /etc/hostname
+  - name: kernel
+    cmd: uname -r
+  - name: os
+    cmd: . /etc/os-release && echo "$PRETTY_NAME"
+  - name: root_disk_pct
+    cmd: df --output=pcent / | tail -n 1
+EOF
+Step 7.3: Create the remote module (starter with one TODO)
+Specification for check_node(node, cfg):
+• Start from result = {"node": node["name"], "ok": True, "checks": {}, "failed": []}.
+• Connect with connect(). For each check in cfg["checks"], call run_remote():
+• On rc == 0, store the output in result["checks"][name].
+• Otherwise store "rc=<rc> <stderr>", append the name to failed, and set ok to False.
+• On any exception, set ok to False and add result["error"] = "<ExceptionClass>: <message>".
+• Always close the client in finally.
+• Return result. It must never raise, because it runs in a worker thread.
+cat <<'EOF' > opskit/remote.py
+"""Run checks on and push files to a fleet of SSH nodes with Paramiko."""
+import argparse
+import hashlib
+import json
+import logging
+import os
+import shlex
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import paramiko
+import yaml
+from opskit.logconf import setup_logging
+log = logging.getLogger("opskit.remote")
+ROOT = Path(__file__).resolve().parent.parent
+def load_fleet(path):
+    with open(path, encoding="utf-8") as fh:
+        cfg = yaml.safe_load(fh)
+    cfg["key_file"] = os.path.expanduser(cfg["key_file"])
+    kh = Path(cfg["known_hosts"])
+    cfg["known_hosts"] = kh if kh.is_absolute() else ROOT / kh
+    return cfg
+def connect(node, cfg):
+    """Open an SSH connection with STRICT host-key checking (RejectPolicy)."""
+    client = paramiko.SSHClient()
+    if cfg["known_hosts"].exists():
+        client.load_host_keys(str(cfg["known_hosts"]))
+    client.set_missing_host_key_policy(paramiko.RejectPolicy())
+    client.connect(node["host"], port=node["port"], username=cfg["user"],
+                   key_filename=cfg["key_file"], timeout=10, banner_timeout=10,
+                   auth_timeout=10, allow_agent=False, look_for_keys=False)
+    return client
+def run_remote(client, cmd, timeout=15):
+    _stdin, stdout, stderr = client.exec_command(cmd, timeout=timeout)
+    out = stdout.read().decode(errors="replace").strip()
+    err = stderr.read().decode(errors="replace").strip()
+    rc = stdout.channel.recv_exit_status()
+    return rc, out, err
+def check_node(node, cfg):
+    """Run every configured check on one node. Never raises. See the lab specification."""
+    result = {"node": node["name"], "ok": True, "checks": {}, "failed": []}
+    # TODO: connect, run each check, record results, handle exceptions, close in finally
+    result["ok"] = False
+    result["error"] = "TODO: implement check_node"
+    return result
+def push_file(node, cfg, local, remote_path):
+    """Upload via SFTP and compare SHA-256 on both sides. Never raises."""
+    try:
+        local_sum = hashlib.sha256(Path(local).read_bytes()).hexdigest()
+        client = connect(node, cfg)
+        try:
+            with client.open_sftp() as sftp:
+                sftp.put(str(local), remote_path)
+                size = sftp.stat(remote_path).st_size
+            rc, out, _ = run_remote(client, f"sha256sum {shlex.quote(remote_path)}")
+            remote_sum = out.split()[0] if rc == 0 and out else ""
+            return {"node": node["name"], "bytes": size, "sha256_match": remote_sum == local_sum}
+        finally:
+            client.close()
+    except Exception as exc:  # noqa: BLE001 - report per node, keep the fleet run going
+        return {"node": node["name"], "error": f"{type(exc).__name__}: {exc}"}
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="opskit fleet", description="SSH fleet automation")
+    parser.add_argument("--fleet", type=Path, default=ROOT / "config" / "fleet.yaml")
+    parser.add_argument("--workers", type=int, default=4)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check", help="run configured checks on every node")
+    p = sub.add_parser("push", help="upload a file to every node")
+    p.add_argument("local", type=Path)
+    p.add_argument("remote")
+    args = parser.parse_args(argv)
+    setup_logging()
+    logging.getLogger("paramiko").setLevel(logging.WARNING)
+cfg = load_fleet(args.fleet)
+    nodes = cfg["nodes"]
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        if args.cmd == "check":
+            results = list(pool.map(lambda n: check_node(n, cfg), nodes))
+            ok = all(r["ok"] for r in results)
+        else:
+            if not args.local.is_file():
+                log.error("no such file: %s", args.local)
+                return 1
+            results = list(pool.map(lambda n: push_file(n, cfg, args.local, args.remote), nodes))
+            ok = all(r.get("sha256_match") for r in results)
+    for r in results:
+        if r.get("error") or r.get("failed"):
+            log.error("%s: %s", r["node"], r.get("error") or f"failed checks: {r['failed']}")
+    print(json.dumps(results, indent=2, sort_keys=True))
+    return 0 if ok else 1
+if __name__ == "__main__":
+    sys.exit(main())
+EOF
+Reference implementation:
+    client = None
+    try:
+        client = connect(node, cfg)
+        for chk in cfg["checks"]:
+            rc, out, err = run_remote(client, chk["cmd"])
+            if rc == 0:
+                result["checks"][chk["name"]] = out
+            else:
+                result["checks"][chk["name"]] = f"rc={rc} {err}".strip()
+                result["failed"].append(chk["name"])
+                result["ok"] = False
+    except Exception as exc:  # noqa: BLE001
+        result["ok"] = False
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        if client is not None:
+            client.close()
+    return result
+Step 7.4: Strict host-key checking in action
+First run without any known hosts. Paramiko must refuse to connect:
+python -m opskit.remote check 2>&1 | grep ERROR; echo "exit=${PIPESTATUS[0]}"
+... ERROR    opskit.remote: node1: SSHException: Server '[127.0.0.1]:2221' not found in known_hosts
+... ERROR    opskit.remote: node2: SSHException: Server '[127.0.0.1]:2222' not found in known_hosts
+exit=1
+Record the nodes' host keys, as you would after verifying fingerprints out-of-band, then retry:
+ssh-keyscan -p 2221 127.0.0.1 2>/dev/null > config/known_hosts
+ssh-keyscan -p 2222 127.0.0.1 2>/dev/null >> config/known_hosts
+cut -d' ' -f1,2 config/known_hosts | sort -u
+python -m opskit.remote check; echo "exit=$?"
+[127.0.0.1]:2221 ecdsa-sha2-nistp256
+[127.0.0.1]:2221 ssh-ed25519
+[127.0.0.1]:2221 ssh-rsa
+[127.0.0.1]:2222 ecdsa-sha2-nistp256
+[127.0.0.1]:2222 ssh-ed25519
+[127.0.0.1]:2222 ssh-rsa
+[
+  {
+    "checks": {
+      "hostname": "node1",
+      "kernel": "5.15.0-105-generic",
+      "os": "Ubuntu 22.04.4 LTS",
+      "root_disk_pct": "25%"
+    },
+    "failed": [],
+    "node": "node1",
+    "ok": true
+  },
+  {
+    "checks": {
+      "hostname": "node2",
+      ...
+    },
+    "failed": [],
+    "node": "node2",
+    "ok": true
+  }
+]
+exit=0
+Note that kernel shows the host's kernel. Containers share the host kernel, which is a classic point of confusion when you inspect containerised "servers".
+Step 7.5: Push a file and verify integrity remotely
+python -m opskit.remote push build/staging/default.conf /tmp/opskit-default.conf
+[
+  {
+    "bytes": 762,
+    "node": "node1",
+    "sha256_match": true
+  },
+  {
+    "bytes": 762,
+    "node": "node2",
+    "sha256_match": true
+  }
+]
+The byte count matches stat -c %s build/staging/default.conf.
+Step 7.6: Troubleshooting exercise: a node is rebuilt
+Recreate node1. It gets new host keys, exactly like a reinstalled server:
+docker rm -f opskit-node1 >/dev/null
+docker run -d --name opskit-node1 --hostname node1 --label opskit.managed=true -p 2221:22 opskit/sshtarget:1.0 >/dev/null
+sleep 3
+python -m opskit.remote check 2>&1 | grep ERROR
+... ERROR    opskit.remote: node1: BadHostKeyException: Host key for server '[127.0.0.1]:2221' does not match: got 'AAAAC3Nza...', expected 'AAAAC3Nza...'
+This is the protection that AutoAddPolicy would silently disable. Once you have confirmed the change was legitimate, replace the stale entry:
+ssh-keygen -R '[127.0.0.1]:2221' -f config/known_hosts >/dev/null
+ssh-keyscan -p 2221 127.0.0.1 2>/dev/null >> config/known_hosts
+python -m opskit.remote check > /dev/null; echo "exit=$?"
+exit=0
+Finally, see how a failing check is reported. Temporarily add one and then remove it again:
+cp config/fleet.yaml /tmp/fleet.bak
+cat <<'EOF' >> config/fleet.yaml
+  - name: nginx_installed
+    cmd: command -v nginx
+EOF
+python -m opskit.remote check 2>&1 | grep ERROR
+cp /tmp/fleet.bak config/fleet.yaml
+... ERROR    opskit.remote: node1: failed checks: ['nginx_installed']
+... ERROR    opskit.remote: node2: failed checks: ['nginx_installed']
+Verification
+python -m opskit.remote check | jq -c '[.[] | {node, ok, host: .checks.hostname}]'
+python -m opskit.remote push build/prod/default.conf /tmp/opskit-default.conf | jq -c '[.[] | .sha256_match]'
+[{"node":"node1","ok":true,"host":"node1"},{"node":"node2","ok":true,"host":"node2"}]
+[true,true]
+
+Task 8: Test, Package and Schedule the Toolkit
+The modules now work. To make them trustworthy, you will:
+• add unit tests (including mocks so the tests need no live services),
+• expose everything through a single installed opskit command,
+• run the log report from cron with overlap protection.
+Step 8.1: Single CLI entry point and packaging metadata
+Only the toolkit's runtime dependencies go into pyproject.toml. Flask is a dependency of the lab's mock service, not of opskit.
+cat <<'EOF' > opskit/cli.py
+"""Single entry point: opskit <command> [options]."""
+import sys
+from opskit import __version__
+USAGE = """usage: opskit <command> [options]
+commands:
+  logs     summarise nginx access logs           (opskit.logparse)
+  sys      disk, services, processes, archiving  (opskit.sysutil)
+  api      inventory API client                  (opskit.api_client)
+  docker   build/run/inspect lab containers      (opskit.dockerops)
+  render   render, test and deploy nginx configs (opskit.render)
+  fleet    SSH checks and file push              (opskit.remote)
+run 'opskit <command> -h' for command help"""
+def _commands():
+    # imported lazily so 'opskit --help' stays fast
+    from opskit import api_client, dockerops, logparse, remote, render, sysutil
+    return {"logs": logparse.main, "sys": sysutil.main, "api": api_client.main,
+            "docker": dockerops.main, "render": render.main, "fleet": remote.main}
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if not argv or argv[0] in ("-h", "--help"):
+        print(USAGE)
+        return 0
+    if argv[0] == "--version":
+        print(f"opskit {__version__}")
+        return 0
+    commands = _commands()
+    if argv[0] not in commands:
+        print(f"opskit: unknown command {argv[0]!r}\n\n{USAGE}", file=sys.stderr)
+        return 1
+    return commands[argv[0]](argv[1:])
+if __name__ == "__main__":
+    sys.exit(main())
+EOF
+cat <<'EOF' > pyproject.toml
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "opskit"
+version = "1.0.0"
+description = "Operations automation toolkit built in the Python Automation Deep Dive lab"
+requires-python = ">=3.10"
+dependencies = [
+  "requests>=2.31,<3",
+  "PyYAML>=6.0",
+  "Jinja2>=3.1",
+  "docker>=7.1",
+  "paramiko>=3.4",
+  "psutil>=5.9",
+]
+[project.scripts]
+opskit = "opskit.cli:main"
+[tool.setuptools.packages.find]
+include = ["opskit*"]
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+EOF
+pip install -q -e .
+which opskit
+opskit --version
+opskit sys services docker cron
+/home/<your-user>/opskit/.venv/bin/opskit
+opskit 1.0.0
+{
+  "cron": "active",
+  "docker": "active"
+}
+	Editable install note. ROOT in the modules resolves to ~/opskit because the editable install points at your source tree. A real release would ship templates and config as package data, or take their paths from options. That is part of the Challenge Extension.
+Step 8.2: Unit tests (one TODO)
+The API test uses unittest.mock.patch.object to replace _get, so pagination is tested without any server.
+cat <<'EOF' > tests/test_logparse.py
+import gzip
+import pytest
+from opskit.logparse import main, parse_line, summarize
+GOOD = '10.0.0.1 - - [01/May/2024:10:00:00 +0000] "GET /health HTTP/1.1" 200 512 "-" "curl/7.81.0"\n'
+def test_parse_good_line():
+    rec = parse_line(GOOD)
+    assert rec["ip"] == "10.0.0.1"
+    assert rec["path"] == "/health"
+    assert rec["status"] == 200 and rec["size"] == 512
+def test_parse_bad_line():
+    assert parse_line("garbage\n") is None
+def test_summarize_plain_and_gzip(tmp_path):
+    plain = tmp_path / "a.log"
+    plain.write_text(GOOD * 3 + "junk\n")
+    gz = tmp_path / "a.log.1.gz"
+    with gzip.open(gz, "wt") as fh:
+        fh.write(GOOD.replace(" 200 ", " 503 "))
+    rep = summarize([plain, gz])
+    assert rep["total_requests"] == 4
+    assert rep["malformed_lines"] == 1
+    assert rep["status_counts"] == {"200": 3, "503": 1}
+    assert rep["error_rate_5xx_pct"] == 25.0
+def test_threshold_exit_code(tmp_path):
+    # TODO: write a log file containing one 200 line and one 503 line (50% 5xx),
+    #       assert main([str(path), "--threshold", "10"]) returns 2,
+    #       and main([str(path), "--threshold", "60"]) returns 0.
+    #       Remove the skip below when done.
+    pytest.skip("TODO: implement test_threshold_exit_code")
+EOF
+cat <<'EOF' > tests/test_sysutil.py
+import os
+import tarfile
+import time
+import pytest
+from opskit.sysutil import CommandError, archive_old_files, run
+def test_run_returns_stdout():
+    assert run(["echo", "hello"]) == "hello"
+def test_run_timeout_raises():
+    with pytest.raises(CommandError, match="timeout"):
+        run(["sleep", "3"], timeout=1)
+def test_archive_is_idempotent(tmp_path):
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    src.mkdir()
+    old, new = src / "old.log", src / "new.log"
+    old.write_text("old")
+    new.write_text("new")
+    ten_days_ago = time.time() - 10 * 86400
+    os.utime(old, (ten_days_ago, ten_days_ago))
+    assert archive_old_files(src, dest, older_than_days=7) == ["old.log"]
+    assert not old.exists() and new.exists()
+    with tarfile.open(dest / "old.log.tar.gz") as tar:
+        assert tar.getnames() == ["old.log"]
+    assert archive_old_files(src, dest, older_than_days=7) == []
+EOF
+cat <<'EOF' > tests/test_api_client.py
+from unittest.mock import patch
+from opskit.api_client import InventoryClient, summarize_hosts
+def test_list_hosts_follows_pagination():
+    pages = {1: {"page": 1, "pages": 2, "items": [{"name": "a"}]},
+             2: {"page": 2, "pages": 2, "items": [{"name": "b"}]}}
+    client = InventoryClient("http://example.invalid", "t")
+    with patch.object(client, "_get", side_effect=lambda path, page: pages[page]) as fake:
+        hosts = client.list_hosts()
+    assert [h["name"] for h in hosts] == ["a", "b"]
+    assert fake.call_count == 2
+def test_retry_policy_configured():
+    client = InventoryClient("http://example.invalid", "t", retries=4)
+    retry = client.session.get_adapter("http://example.invalid").max_retries
+    assert retry.total == 4
+    assert 503 in retry.status_forcelist
+    assert "POST" not in retry.allowed_methods
+def test_summarize_hosts():
+    hosts = [{"name": "a", "role": "web", "env": "prod", "maintenance": True},
+             {"name": "b", "role": "db", "env": "prod", "maintenance": False}]
+    summary = summarize_hosts(hosts)
+    assert summary["total"] == 2
+    assert summary["by_env"] == {"prod": 2}
+    assert summary["in_maintenance"] == ["a"]
+EOF
+cat <<'EOF' > tests/test_render.py
+from opskit.render import ROOT, load_config, merged_env, render, validate
+CFG = load_config(ROOT / "config" / "environments.yaml")
+def test_valid_environments_pass():
+    for name in ("staging", "prod"):
+        assert validate(merged_env(CFG, name)) == []
+def test_invalid_environment_reports_errors():
+    data = merged_env(CFG, "staging")
+    data["host_port"] = 70000
+    del data["server_name"]
+    errors = validate(data)
+    assert "missing key: server_name" in errors
+    assert any("host_port out of range" in e for e in errors)
+def test_render_contains_headers_and_upstream():
+    text = render(merged_env(CFG, "prod"), ROOT / "templates")
+    assert 'add_header X-OpsKit-Env "prod" always;' in text
+    assert "server opskit-mockapi:5000;" in text
+EOF
+python -m pytest
+............s                                                            [100%]
+12 passed, 1 skipped in 1.5s
+Now implement test_threshold_exit_code. Write the file with tmp_path, call main() directly and assert on the return codes. Then remove the pytest.skip. Rerun:
+python -m pytest
+.............                                                            [100%]
+13 passed in 1.6s
+Reference implementation:
+def test_threshold_exit_code(tmp_path):
+    path = tmp_path / "t.log"
+    path.write_text(GOOD + GOOD.replace(" 200 ", " 503 "))
+    assert main([str(path), "--threshold", "10"]) == 2
+    assert main([str(path), "--threshold", "60"]) == 0
+Step 8.3: Schedule the report with cron and flock
+flock -n ensures that a slow run is never overlapped by the next one. Every path is absolute, because cron starts with a minimal environment. The comment line carries the opskit-report marker, so the install command is idempotent.
+cat <<'EOF' > cron/opskit.cron
+# opskit-report: summarise access logs every minute (lab setting; use */15 or hourly in production)
+* * * * * cd "$HOME/opskit" && /usr/bin/flock -n /tmp/opskit-report.lock "$HOME/opskit/.venv/bin/opskit" logs data/logs/access.log data/logs/access.log.1.gz --threshold 10 --output reports/access-summary.json >> "$HOME/opskit/reports/cron.log" 2>&1
+EOF
+mkdir -p reports
+rm -f reports/access-summary.json
+( crontab -l 2>/dev/null | grep -v 'opskit-report' ; cat cron/opskit.cron ) | crontab -
+crontab -l | grep -c opskit-report
+echo "waiting for cron..."; sleep 70
+ls -l reports/
+tail -n 1 reports/cron.log
+jq .total_requests reports/access-summary.json
+2
+waiting for cron...
+-rw-rw-r-- 1 user user  366 Jan  1 11:02 access-summary.json
+-rw-rw-r-- 1 user user   96 Jan  1 11:02 cron.log
+2025-01-01 11:02:01,123 INFO     opskit.logparse: report written to reports/access-summary.json
+1000
+Step 8.4: Commit your work
+git add -A
+git commit -qm "Tasks 2-8: opskit toolkit with tests, packaging and cron"
+git log --oneline | head -n 2
+git status --short | wc -l
+d4e5f6a Tasks 2-8: opskit toolkit with tests, packaging and cron
+a1b2c3d Task 1: project skeleton
+0
+Verification
+python -m pytest
+opskit --help | head -n 1
+opskit api --url http://127.0.0.1:8080 summary | jq .total
+opskit fleet check > /dev/null && echo "fleet ok"
+crontab -l | grep -q opskit-report && echo "cron installed"
+13 passed in 1.6s
+usage: opskit <command> [options]
+12
+fleet ok
+cron installed
+
+Troubleshooting
+Symptom	Likely cause	Fix
+PermissionError(13, 'Permission denied') or cannot talk to Docker	Your user is not in the docker group in the current session	sudo usermod -aG docker "$USER", log out and SSH back in, then check id -nG
+ModuleNotFoundError: No module named 'opskit' (or yaml, docker)	Wrong directory or venv not active	source ~/opskit/lab.env; then which python must show .venv/bin/python
+NotImplementedError: TODO: ...	A starter TODO has not been implemented yet	Implement it per the specification, or compare with the reference implementation
+Log summary shows total_requests: 0 and malformed_lines: 1010	Regex never matches	Test parse_line() on one line (Step 2.2); check spaces, escaped [ and ", and the anchor ^
+OPSKIT_API_TOKEN is not set	New shell without the env file	source ~/opskit/lab.env
+HTTP 401 from ...	Wrong token, or Authorization header not sent	Check echo $OPSKIT_API_TOKEN (expected opskit-token)
+HTTP 503 ... exit=4 on every run	Mock API started with FLAKY_EVERY=1, or nginx rate limit hit	Restart the API without the variable; slow down requests to the prod proxy
+cannot reach http://127.0.0.1:5000 (ConnectionError)	Local Flask API not running (expected after Task 4)	Use --url http://127.0.0.1:8081 or :8080, or start mockapi/app.py again
+OSError: [Errno 98] Address already in use in /tmp/mockapi.log	A previous Flask process is still bound to port 5000	pkill -f mockapi/app.py and start again
+TimeoutError: opskit-mockapi not healthy after 60s	App crashed or health check fails	opskit docker logs opskit-mockapi; docker inspect -f '{{json .State.Health}}' opskit-mockapi | jq
+Bind for 0.0.0.0:8080 failed: port is already allocated	Another container or process holds the port	docker ps --format '{{.Names}} {{.Ports}}'; remove the old container or change host_port
+nginx: [emerg] host not found in upstream "opskit-mockapi:5000"	API container stopped or not on opskit-net	docker start opskit-mockapi; check docker network inspect opskit-net
+Proxy returns 502 Bad Gateway after the API was restarted	nginx resolved the old container IP at startup	opskit render staging prod --deploy
+SSHException: Server '[127.0.0.1]:2221' not found in known_hosts	Host keys not recorded	Run ssh-keyscan into config/known_hosts (Step 7.4)
+BadHostKeyException ... does not match	Node rebuilt with new host keys (or a real MITM)	Verify, then ssh-keygen -R '[127.0.0.1]:2221' -f config/known_hosts and rescan
+AuthenticationException: Authentication failed.	Image built with a different public key than ~/.ssh/opskit_ed25519	cp ~/.ssh/opskit_ed25519.pub sshtarget/authorized_keys, rebuild the image, recreate the nodes, rescan host keys
+NoValidConnectionsError: [Errno None] Unable to connect to port 2221	Node container not running	docker ps -a --filter name=opskit-node; docker start opskit-node1
+CryptographyDeprecationWarning: TripleDES has been moved	A newer cryptography was installed over the pin	pip install cryptography==42.0.8
+Cron report never appears	Cron not running, wrong path, or a stale lock	systemctl is-active cron; grep CRON /var/log/syslog | tail; cat reports/cron.log; check that .venv/bin/opskit exists
+pytest fails with import errors	Package not installed into the venv	pip install -e . and run python -m pytest from ~/opskit
+Challenge Extension
+Self-healing watchdog with an event log. Add opskit/watchdog.py and expose it as opskit watch.
+Specification:
+1. Read the proxies to watch from config/environments.yaml, using each environment's host_port. Poll http://127.0.0.1:<port>/health every --interval seconds (default 5). Use the retry-enabled requests session pattern from Task 4.
+2. After --failures consecutive failures (default 3), recreate the proxy:
+• re-render it,
+• run nginx -t,
+• deploy it. Reuse the functions from opskit.render; do not shell out.
+3. Remediation must use exponential backoff: wait 5 s, 10 s, 20 s, up to a 60 s cap between remediation attempts for the same environment. Reset after a successful health check.
+4. Append one JSON object per line to reports/events.jsonl for every state change, with keys ts (ISO 8601 UTC), env, event (down, remediated, remediation_failed, up) and detail.
+5. Handle SIGTERM and Ctrl+C gracefully: finish the current cycle, log watchdog stopping, exit 0.
+6. Add at least two pytest tests that mock requests.Session.get and the deploy function. One must prove that remediation is triggered only after N consecutive failures; the other must prove that the backoff sequence is [5, 10, 20, 40, 60, 60].
+7. Package templates/ and config/ as package data, and make ROOT-relative paths overridable with an OPSKIT_HOME environment variable. A non-editable pip install . must then work from another directory.
+Acceptance test. Start opskit watch --interval 2 &, run docker rm -f opskit-proxy-staging, and within about 15 seconds:
+• curl -s http://127.0.0.1:8080/health succeeds again, and
+• jq -c 'select(.env=="staging") | .event' reports/events.jsonl shows "down", then "remediated", then "up".
+Validation Checklist
+Create and run the final validation script. Every line must print PASS.
+cat <<'EOF' > tools/validate_lab.sh
+#!/usr/bin/env bash
+# Final validation for the Python Automation Deep Dive lab
+set -u
+cd "$HOME/opskit" || { echo "FAIL  project directory missing"; exit 1; }
+source .venv/bin/activate
+export OPSKIT_API_TOKEN=opskit-token
+PASS=0; FAIL=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    printf 'PASS  %s\n' "$desc"; PASS=$((PASS + 1))
+  else
+    printf 'FAIL  %s\n' "$desc"; FAIL=$((FAIL + 1))
+  fi
+}
+check "T1 pinned packages importable" python -c 'import requests, docker, paramiko, yaml, jinja2; assert requests.__version__ == "2.31.0" and docker.__version__ == "7.1.0" and paramiko.__version__ == "3.4.0"'
+check "T1 lock file written" test -s requirements.lock
+check "T2 log summary values" python -c '
+from pathlib import Path
+from opskit.logparse import summarize
+r = summarize([Path("data/logs/access.log"), Path("data/logs/access.log.1.gz")])
+assert r["total_requests"] == 1000 and r["malformed_lines"] == 10
+assert r["status_counts"] == {"200": 840, "404": 100, "500": 20, "503": 40}
+assert r["top_ips"][0] == ("198.51.100.7", 200)
+'
+check "T2 threshold exit code is 2" bash -c 'python -m opskit.logparse data/logs/access.log data/logs/access.log.1.gz >/dev/null 2>&1; test $? -eq 2'
+check "T3 run() enforces timeouts" python -c '
+from opskit.sysutil import run, CommandError
+try:
+    run(["sleep", "3"], timeout=1)
+except CommandError:
+    pass
+else:
+    raise SystemExit(1)
+'
+check "T3 old logs archived, new logs kept" bash -c 'test -f data/archive/app-10d.log.tar.gz && test ! -e data/app-logs/app-10d.log && test -f data/app-logs/app-0d.log'
+check "T4 client paginates all 12 hosts" python -c 'from opskit.api_client import InventoryClient; c = InventoryClient("http://127.0.0.1:8081", "opskit-token"); assert len(c.list_hosts()) == 12'
+check "T5 API container healthy on opskit-net" bash -c 'test "$(docker inspect -f "{{.State.Health.Status}}" opskit-mockapi)" = healthy && docker network inspect opskit-net | grep -q opskit-mockapi'
+check "T6 validation rejects bad config" bash -c '! python -m opskit.render qa --config config/bad.yaml'
+check "T6 staging proxy header" bash -c 'curl -fs -D - -o /dev/null http://127.0.0.1:8080/health | grep -qi "^X-OpsKit-Env: staging"'
+check "T6 prod proxy HSTS header" bash -c 'curl -fs -D - -o /dev/null http://127.0.0.1:8090/health | grep -qi "^Strict-Transport-Security"'
+check "T7 fleet checks pass with strict host keys" python -m opskit.remote check
+check "T7 SFTP push verified" bash -c 'python -m opskit.remote push build/staging/default.conf /tmp/opskit-default.conf | grep -q "\"sha256_match\": true"'
+check "T8 unit tests (13) pass" bash -c 'python -m pytest 2>&1 | grep -q "13 passed"'
+check "T8 opskit CLI installed" bash -c 'command -v opskit && opskit --version | grep -q "1.0.0"'
+check "T8 cron job installed" bash -c 'crontab -l | grep -q opskit-report'
+check "T8 cron produced report" bash -c 'test -s reports/access-summary.json && jq -e ".total_requests == 1000" reports/access-summary.json'
+check "T8 work committed" bash -c 'test "$(git log --oneline | wc -l)" -ge 2'
+echo "----"
+echo "passed: $PASS  failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x tools/validate_lab.sh
+./tools/validate_lab.sh
+PASS  T1 pinned packages importable
+PASS  T1 lock file written
+PASS  T2 log summary values
+PASS  T2 threshold exit code is 2
+PASS  T3 run() enforces timeouts
+PASS  T3 old logs archived, new logs kept
+PASS  T4 client paginates all 12 hosts
+PASS  T5 API container healthy on opskit-net
+PASS  T6 validation rejects bad config
+PASS  T6 staging proxy header
+PASS  T6 prod proxy HSTS header
+PASS  T7 fleet checks pass with strict host keys
+PASS  T7 SFTP push verified
+PASS  T8 unit tests (13) pass
+PASS  T8 opskit CLI installed
+PASS  T8 cron job installed
+PASS  T8 cron produced report
+PASS  T8 work committed
+----
+passed: 18  failed: 0
+Cleanup
+Remove the cron job, every opskit-managed container and network, the images, the lab key and the project:
+cd ~/opskit && source .venv/bin/activate
+( crontab -l 2>/dev/null | grep -v 'opskit-report' ) | crontab -
+pkill -f mockapi/app.py || true
+opskit docker destroy
+docker image rm opskit/mockapi:1.0 opskit/sshtarget:1.0
+deactivate
+rm -f ~/.ssh/opskit_ed25519 ~/.ssh/opskit_ed25519.pub /tmp/opskit-report.lock /tmp/mockapi.log /tmp/fleet.bak
+cd ~ && rm -rf ~/opskit
+docker ps -a --filter label=opskit.managed=true --format '{{.Names}}' | wc -l
+crontab -l 2>/dev/null | grep -c opskit-report
+... INFO     opskit.docker: removing container opskit-node1
+... INFO     opskit.docker: removing container opskit-node2
+... INFO     opskit.docker: removing container opskit-proxy-prod
+... INFO     opskit.docker: removing container opskit-proxy-staging
+... INFO     opskit.docker: removing container opskit-mockapi
+... INFO     opskit.docker: removing network opskit-net
+0
+0
+Optionally free disk space from the base images:
+docker image rm python:3.10-slim nginx:1.25.5-alpine ubuntu:22.04 hello-world
+Summary and Key Takeaways
+• Reproducibility comes first. A venv, pinned direct dependencies and a frozen lock file make automation behave the same on every machine. Secrets live in the environment (lab.env, git-ignored), never in code.
+• Results and diagnostics are separate. Results go to stdout as JSON; diagnostics go to stderr via logging. Meaningful exit codes (0, 1, 2, 3, 4) let cron, CI and wrapper scripts react without parsing text.
+• Generators and Counter process large or rotated (.gz) logs in a single streaming pass.
+• Subprocess safety means three things:
+• list arguments, not shell=True,
+• always set a timeout,
+• turn failures into specific exceptions with useful messages. Treat a non-zero exit as an answer, not always an error (systemctl is-active).
+• Idempotency (archive once, write config only when it changed, recreate containers to converge) makes jobs safe to re-run, which is the foundation of unattended automation.
+• Robust API clients combine:
+• sessions,
+• bearer tokens from the environment,
+• explicit timeouts,
+• urllib3 Retry with backoff that retries only idempotent methods,
+• pagination loops,
+• distinct handling for connection, auth and server errors.
+• The Docker SDK turns container operations into testable Python. Labels define what the tool owns; dedicated networks provide service discovery; health checks plus polling replace sleep and hope.
+• Config as code means data (YAML), a template (Jinja2 with StrictUndefined), validation before rendering, and a real syntax test (nginx -t in a throwaway container) before deployment.
+• SSH automation must keep host-key verification strict (RejectPolicy with a managed known_hosts). Thread pools run fleet-wide work in parallel, and per-node error capture keeps one bad node from aborting the run. SFTP uploads should be verified with checksums.
+• Tests with mocks let you verify retry policy, pagination and file-handling logic without live services. Packaging with pyproject.toml and a console script gives the team one tool, and cron with flock and absolute paths runs it safely on a schedule.
+
+ 
