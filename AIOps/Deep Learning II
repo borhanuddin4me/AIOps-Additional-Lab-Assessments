@@ -1,0 +1,1406 @@
+Deep Learning II: Sequence Models, Autoencoders and Attention for AIOps Anomaly Detection
+Overview
+Scenario. You are an ML engineer on the AIOps team of an online payments provider. The SRE team has two requests:
+1. Their threshold-based alerts on service metrics (CPU, memory, latency, error rate) are noisy and miss subtle incidents. They want a deep-learning detector that learns what "normal" looks like.
+2. They want an automatic way to spot abnormal request sessions in application logs.
+Your job is to build, compare and ship these models on a CPU-only Linux server.
+What you will build:
+• A reproducible synthetic telemetry generator. It produces 14 days of 1-minute metrics with 6 labelled incidents, plus about 36,000 raw application log lines from 3,000 sessions.
+• A log parser that turns raw log lines into event-ID sequences.
+• A leakage-safe windowing and scaling pipeline in PyTorch.
+• LSTM and GRU latency forecasters, benchmarked against a persistence baseline.
+• An LSTM autoencoder for unsupervised multivariate anomaly detection, with a calibrated threshold and event-level evaluation.
+• A DeepLog-style LSTM next-event model for unsupervised log anomaly detection.
+• A Transformer encoder session classifier with padding masks, compared against DeepLog.
+• An ONNX export of the autoencoder, verified for numerical parity and served by a FastAPI container that you test with curl.
+Estimated time: 2.5 to 3 hours. CPU training time is about 10 minutes in total on 2 vCPU.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Build sliding-window datasets for sequence models and avoid train/test leakage when scaling features.
+2. Implement and train LSTM and GRU networks in PyTorch with:
+• gradient clipping
+• weight decay
+• dropout
+• learning-rate scheduling
+• early stopping
+3. Explain parameter-count differences between LSTM and GRU, and benchmark models against a naive baseline.
+4. Design an LSTM autoencoder for unsupervised anomaly detection, calibrate a threshold on validation data, and evaluate with both point-wise and incident-level metrics.
+5. Use embeddings and next-token prediction (DeepLog) to detect anomalous log sessions, and tune the top-k decision rule.
+6. Build a Transformer encoder with positional embeddings, key-padding masks and masked pooling. Prove the mask is correct and handle class imbalance.
+7. Export a recurrent model to ONNX, verify numerical parity, and serve it in a container behind a REST API.
+Prerequisites
+• Comfortable with the Linux shell, Python 3 and virtual environments.
+• Knows Deep Learning I material:
+• feed-forward networks
+• loss functions
+• backpropagation
+• optimisers
+• overfitting and regularisation
+• Basic understanding of precision, recall and F1.
+• Server resources: Ubuntu 22.04, about 2 vCPU, at least 4 GB RAM, and at least 6 GB free disk space.
+Lab Environment Setup
+Step 1: Check the machine
+lsb_release -ds; nproc; free -h | awk 'NR<=2'; df -h ~ | tail -1
+Ubuntu 22.04.x LTS
+2
+               total        used        free      shared  buff/cache   available
+Mem:           7.7Gi       ...
+/dev/...        29G   ...   ...  ..% /
+Step 2: Install system packages and Docker Engine
+sudo apt-get update
+sudo apt-get install -y python3-venv python3-pip python3-dev build-essential git curl jq docker.io
+sudo systemctl enable --now docker
+sudo docker version --format 'Docker server {{.Server.Version}}'
+python3 --version
+Docker server 24.0.x
+Python 3.10.12
+This lab runs Docker with sudo docker ..., so you do not need to change group membership.
+Step 3: Create the project and a pinned virtual environment
+mkdir -p ~/dl2-lab/{data,models,reports,serve}
+cd ~/dl2-lab
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip==24.0
+pip install torch==2.3.1+cpu --index-url https://download.pytorch.org/whl/cpu
+pip install numpy==1.26.4 pandas==2.2.2 scikit-learn==1.5.1 onnx==1.16.1 onnxruntime==1.18.1
+The +cpu wheel is about 190 MB. The default PyPI torch wheel pulls more than 2 GB of CUDA libraries that you cannot use here.
+Step 4: Verify the stack
+python -c "import torch, numpy, pandas, sklearn, onnx, onnxruntime as ort; torch.set_num_threads(2); print('torch', torch.__version__, '| cuda', torch.cuda.is_available(), '| threads', torch.get_num_threads()); print('numpy', numpy.__version__, '| pandas', pandas.__version__, '| sklearn', sklearn.__version__, '| onnx', onnx.__version__, '| ort', ort.__version__)"
+torch 2.3.1+cpu | cuda False | threads 2
+numpy 1.26.4 | pandas 2.2.2 | sklearn 1.5.1 | onnx 1.16.1 | ort 1.18.1
+	Every later task assumes you are in ~/dl2-lab with the venv active. If you open a new SSH session, run: cd ~/dl2-lab && source .venv/bin/activate
+
+Task 1: Generate Telemetry and Parse Raw Logs into Event Sequences
+Real AIOps pipelines start from raw telemetry. In this task you generate reproducible data, then write the template-matching part of a log parser. This is the step that tools such as Drain automate.
+Step 1.1: Create the data generator
+cat <<'EOF' > gen_data.py
+#!/usr/bin/env python3
+"""Generate synthetic AIOps telemetry: service metrics + application logs."""
+import json
+import os
+from datetime import datetime, timedelta
+import numpy as np
+import pandas as pd
+rng = np.random.default_rng(42)
+os.makedirs("data", exist_ok=True)
+# ------------------------------------------------------------------ metrics
+N = 14 * 1440                                   # 14 days, 1-minute resolution
+t = np.arange(N)
+daily = np.sin(2 * np.pi * t / 1440 - np.pi / 2)  # low at midnight, peak at noon
+weekly = np.sin(2 * np.pi * t / (7 * 1440))
+cpu = 40 + 18 * daily + 4 * weekly + rng.normal(0, 2.0, N)
+mem = 60 + 6 * np.sin(2 * np.pi * t / 1440) + rng.normal(0, 1.0, N)
+lat = 120 + 1.2 * (cpu - 40) + rng.normal(0, 4.0, N)          # latency follows CPU
+err = np.clip(1.0 + 0.03 * (cpu - 40) + rng.normal(0, 0.15, N), 0, None)
+labels = np.zeros(N, dtype=int)
+kinds = np.array([""] * N, dtype=object)
+ANOMALIES = [
+    {"type": "latency_spike",        "start": 16400, "duration": 20},
+    {"type": "cpu_saturation",       "start": 16900, "duration": 30},
+    {"type": "error_burst",          "start": 17500, "duration": 15},
+    {"type": "memory_leak",          "start": 18200, "duration": 60},
+    {"type": "latency_shift",        "start": 18900, "duration": 45},
+    {"type": "cpu_latency_decouple", "start": 19500, "duration": 30},
+]
+for a in ANOMALIES:
+    s, d = a["start"], a["duration"]
+    sl = slice(s, s + d)
+    if a["type"] == "latency_spike":
+        lat[sl] += 150
+    elif a["type"] == "cpu_saturation":
+        cpu[sl] = 97 + rng.normal(0, 1.0, d)
+        lat[sl] += 80
+    elif a["type"] == "error_burst":
+        err[sl] += 6
+    elif a["type"] == "memory_leak":
+        mem[sl] += np.linspace(0, 30, d)
+    elif a["type"] == "latency_shift":
+        lat[sl] += 40
+    elif a["type"] == "cpu_latency_decouple":
+        cpu[sl] += 30                     # CPU rises but latency does not follow
+    labels[sl] = 1
+    kinds[sl] = a["type"]
+cpu = np.clip(cpu, 0, 100)
+metrics = pd.DataFrame({
+    "timestamp": pd.date_range("2024-03-01", periods=N, freq="min"),
+    "cpu_pct": cpu.round(3), "mem_pct": mem.round(3),
+    "latency_ms": lat.round(3), "error_rate": err.round(4),
+    "is_anomaly": labels, "anomaly_type": kinds,
+})
+metrics.to_csv("data/metrics.csv", index=False)
+json.dump(ANOMALIES, open("data/anomalies.json", "w"), indent=2)
+# --------------------------------------------------------------------- logs
+TEMPLATES = {
+    1: ("INFO", "Connection opened from {ip}"),
+    2: ("INFO", "User {user} authenticated"),
+    3: ("INFO", "Read {n} bytes from block {blk}"),
+    4: ("INFO", "Wrote {n} bytes to block {blk}"),
+    5: ("DEBUG", "Cache hit for key {key}"),
+    6: ("INFO", "Transaction {tx} committed"),
+    7: ("INFO", "Connection closed after {ms} ms"),
+    8: ("WARN", "Retrying operation attempt {k}"),
+    9: ("WARN", "Authentication failed for user {user}"),
+    10: ("ERROR", "Operation timed out after {ms} ms"),
+    11: ("ERROR", "Disk I/O error on device {dev}"),
+    12: ("ERROR", "Checksum mismatch on block {blk}"),
+}
+def render(eid):
+    lvl, tpl = TEMPLATES[eid]
+    msg = tpl.format(
+        ip=f"10.{rng.integers(0, 256)}.{rng.integers(0, 256)}.{rng.integers(1, 255)}",
+        user=f"user{rng.integers(1, 500)}",
+        n=int(rng.integers(64, 65536)),
+        blk=f"blk_{rng.integers(10**6, 10**7)}",
+        key=f"k{int(rng.integers(0, 10000)):04d}",
+        tx=f"tx{rng.integers(0, 10**6)}",
+        ms=int(rng.integers(5, 30000)),
+        k=int(rng.integers(1, 4)),
+        dev="sd" + "abc"[int(rng.integers(0, 3))],
+    )
+    return lvl, msg
+def normal_body():
+    seq = [1, 2]
+    for _ in range(int(rng.integers(3, 11))):
+        op = 3 if rng.random() < 0.6 else 4
+        seq.append(op)
+        if rng.random() < 0.02:
+            seq += [8, op]                      # transient retry is normal
+        if op == 3 and rng.random() < 0.3:
+            seq.append(5)
+    return seq
+def normal_session():
+    return normal_body() + [6, 7]
+def anomalous_session(kind):
+    s = normal_body()
+    if kind == "auth_failure":                  # reads after a FAILED login
+        s[1] = 9
+        return s + [6, 7]
+    if kind == "timeout":
+        cut = int(rng.integers(3, len(s)))
+        return s[:cut] + [10, 7]
+    if kind == "disk_error":
+        pos = int(rng.integers(3, len(s)))
+        return s[:pos] + [11, 8] + s[pos:] + [6, 7]
+    if kind == "checksum":
+        return s + [12, 7]                      # no commit
+    if kind == "out_of_order":                  # commit before any I/O
+        return [1, 2, 6] + s[2:] + [7]
+    raise ValueError(kind)
+KINDS = ["auth_failure", "timeout", "disk_error", "checksum", "out_of_order"]
+N_SESS, N_ANOM = 3000, 240
+anom_idx = rng.choice(N_SESS, N_ANOM, replace=False)
+kind_of = {int(i): KINDS[j % len(KINDS)] for j, i in enumerate(anom_idx)}
+base = datetime(2024, 3, 1)
+records, truth, labels_rows = [], [], []
+for i in range(N_SESS):
+    sid = f"sess-{i:06d}"
+    kind = kind_of.get(i, "normal")
+    seq = normal_session() if kind == "normal" else anomalous_session(kind)
+    ts = rng.uniform(0, 86400)
+    for eid in seq:
+        ts += rng.uniform(0.01, 2.0)
+        lvl, msg = render(eid)
+        records.append((ts, sid, lvl, msg))
+    truth.append((sid, " ".join(map(str, seq))))
+    labels_rows.append((sid, int(kind != "normal"), kind))
+records.sort(key=lambda r: r[0])
+with open("data/app.log", "w") as fh:
+    for ts, sid, lvl, msg in records:
+        stamp = (base + timedelta(seconds=ts)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
+        fh.write(f"{stamp} {lvl} [{sid}] {msg}\n")
+pd.DataFrame(truth, columns=["session_id", "events"]).to_csv(
+    "data/ground_truth_sequences.csv", index=False)
+pd.DataFrame(labels_rows, columns=["session_id", "label", "kind"]).to_csv(
+    "data/session_labels.csv", index=False)
+print(f"metrics: {N} rows, {labels.sum()} anomalous points in {len(ANOMALIES)} incidents -> data/metrics.csv")
+print(f"logs:    {N_SESS} sessions ({N_ANOM} anomalous), {len(records)} lines -> data/app.log")
+EOF
+python gen_data.py
+metrics: 20160 rows, 200 anomalous points in 6 incidents -> data/metrics.csv
+logs:    3000 sessions (240 anomalous), 3xxxx lines -> data/app.log
+The line count is roughly 35,000 to 37,000. The generator is seeded, so it is identical on every rerun.
+Step 1.2: Inspect the raw data
+head -3 data/metrics.csv
+head -5 data/app.log
+grep -c ERROR data/app.log
+timestamp,cpu_pct,mem_pct,latency_ms,error_rate,is_anomaly,anomaly_type
+2024-03-01 00:00:00,22.6..,59.8..,98.6..,0.4...,0,
+...
+2024-03-01T00:00:0x.xxx INFO [sess-00xxxx] Connection opened from 10.x.x.x
+...
+144
+The log lines from different sessions are interleaved, as in a real service. There are exactly 144 ERROR lines: 48 timeouts, 48 disk errors and 48 checksum mismatches.
+Step 1.3: Complete the log parser (your code)
+Specification.
+• Every raw line has the form <timestamp> <LEVEL> [<session-id>] <message>.
+• Map each message to its template ID (1 to 12) using anchored regular expressions.
+• Group the IDs per session in order of appearance.
+• Write the result to data/events.csv with the columns session_id,events,label,kind.
+• The script must report zero unmatched lines.
+• Two template regexes are missing: ID 3 (Read <n> bytes from block blk_<digits>) and ID 12 (Checksum mismatch on block blk_<digits>).
+cat <<'EOF' > parse_logs.py
+#!/usr/bin/env python3
+"""Template-based log parser: raw lines -> per-session event-ID sequences."""
+import collections
+import re
+import pandas as pd
+LINE = re.compile(r"^(\S+) (INFO|DEBUG|WARN|ERROR) \[(sess-\d{6})\] (.*)$")
+TEMPLATES = [
+    (1, re.compile(r"^Connection opened from \d+\.\d+\.\d+\.\d+$")),
+    (2, re.compile(r"^User \w+ authenticated$")),
+    (3, None),   # TODO: regex for "Read <n> bytes from block blk_<digits>"
+    (4, re.compile(r"^Wrote \d+ bytes to block blk_\d+$")),
+    (5, re.compile(r"^Cache hit for key k\d{4}$")),
+    (6, re.compile(r"^Transaction tx\d+ committed$")),
+    (7, re.compile(r"^Connection closed after \d+ ms$")),
+    (8, re.compile(r"^Retrying operation attempt \d+$")),
+    (9, re.compile(r"^Authentication failed for user \w+$")),
+    (10, re.compile(r"^Operation timed out after \d+ ms$")),
+    (11, re.compile(r"^Disk I/O error on device sd[a-c]$")),
+    (12, None),  # TODO: regex for "Checksum mismatch on block blk_<digits>"
+]
+def match_template(msg):
+    for eid, rx in TEMPLATES:
+        if rx is not None and rx.match(msg):
+            return eid
+    return None
+sessions = collections.OrderedDict()
+counts = collections.Counter()
+unmatched = []
+parsed = 0
+with open("data/app.log") as fh:
+    for line in fh:
+        m = LINE.match(line.rstrip("\n"))
+        if not m:
+            unmatched.append(line.strip())
+            continue
+        _, _, sid, msg = m.groups()
+        eid = match_template(msg)
+        if eid is None:
+            unmatched.append(line.strip())
+            continue
+        sessions.setdefault(sid, []).append(eid)
+        counts[eid] += 1
+        parsed += 1
+print(f"parsed lines   : {parsed}")
+print(f"unmatched lines: {len(unmatched)}")
+for u in unmatched[:3]:
+    print(f"   e.g. {u}")
+print(f"sessions       : {len(sessions)}")
+print("template counts:", " ".join(f"E{k}={counts[k]}" for k in sorted(counts)))
+labels = pd.read_csv("data/session_labels.csv")
+df = pd.DataFrame({"session_id": list(sessions.keys()),
+                   "events": [" ".join(map(str, v)) for v in sessions.values()]})
+df = df.merge(labels, on="session_id", how="left").sort_values("session_id")
+df.to_csv("data/events.csv", index=False)
+print(f"wrote data/events.csv ({len(df)} sessions, {int(df.label.sum())} anomalous)")
+EOF
+python parse_logs.py
+Before you finish the TODOs, the run looks like this. This is realistic troubleshooting: unknown templates silently drop events.
+parsed lines   : 2xxxx
+unmatched lines: 1xxxx
+   e.g. 2024-03-01T00:0x:xx.xxx INFO [sess-00xxxx] Read 4xxxx bytes from block blk_xxxxxxx
+...
+Fill in the two regexes in the same style as the others, then run the parser again.
+python parse_logs.py
+parsed lines   : 3xxxx
+unmatched lines: 0
+sessions       : 3000
+template counts: E1=3000 E2=2952 E3=... E4=... E5=... E6=2904 E7=3000 E8=... E9=48 E10=48 E11=48 E12=48
+wrote data/events.csv (3000 sessions, 240 anomalous)
+	If stuck: re.compile(r"^Read \d+ bytes from block blk_\d+$") and re.compile(r"^Checksum mismatch on block blk_\d+$").
+Verification
+python - <<'EOF'
+import pandas as pd
+ev = pd.read_csv("data/events.csv")
+gt = pd.read_csv("data/ground_truth_sequences.csv")
+m = ev.merge(gt, on="session_id", suffixes=("", "_gt"))
+print("sessions:", len(m), "| sequences identical to ground truth:", bool((m.events == m.events_gt).all()))
+print(ev.groupby("kind").size().to_string())
+EOF
+sessions: 3000 | sequences identical to ground truth: True
+kind
+auth_failure      48
+checksum          48
+disk_error        48
+normal          2760
+out_of_order      48
+timeout           48
+
+Task 2: Leakage-Safe Windowing and Scaling Pipeline
+Sequence models consume fixed-length windows. In this task you build a shared module that:
+• splits the time series chronologically
+• fits the scaler on training data only
+• builds sliding windows for forecasting (X, y) and for reconstruction (X only)
+It also holds the generic training loop used by every later task.
+Step 2.1: Create the shared module (your code: make_windows)
+Specification for make_windows(arr, window, horizon=0, target_col=None):
+• Input arr has shape (T, F).
+• If horizon == 0, return X with shape (T - window + 1, window, F).
+• If horizon > 0, return (X, y):
+• X has shape (N, window, F) and y has shape (N, horizon), where N = T - window - horizon + 1.
+• y[i] = arr[i+window : i+window+horizon, target_col].
+• Both outputs must be float32 copies, not read-only views. Use numpy.lib.stride_tricks.sliding_window_view rather than a Python loop.
+cat <<'EOF' > common.py
+"""Shared helpers for the Deep Learning II lab."""
+import copy
+import json
+import time
+import numpy as np
+import pandas as pd
+import torch
+from numpy.lib.stride_tricks import sliding_window_view
+FEATURES = ["cpu_pct", "mem_pct", "latency_ms", "error_rate"]
+WINDOW = 60
+PAD, EOS, VOCAB = 0, 13, 14          # log vocabulary: 0=PAD, 1..12 events, 13=EOS
+def set_seed(seed=42):
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.set_num_threads(2)
+def load_splits(path="data/metrics.csv"):
+    """Chronological 70/10/20 split. The original row index is kept on purpose."""
+    df = pd.read_csv(path, parse_dates=["timestamp"])
+    n = len(df)
+    a, b = n * 70 // 100, n * 80 // 100
+    return df.iloc[:a].copy(), df.iloc[a:b].copy(), df.iloc[b:].copy()
+def load_sessions(path="data/events.csv"):
+    """Session split 60/20/20 by session id; adds an int-list column 'seq'."""
+    df = pd.read_csv(path).sort_values("session_id").reset_index(drop=True)
+    df["seq"] = df["events"].apply(lambda s: [int(e) for e in str(s).split()])
+    n = len(df)
+    a, b = n * 60 // 100, n * 80 // 100
+    return df.iloc[:a].copy(), df.iloc[a:b].copy(), df.iloc[b:].copy()
+class Scaler:
+    """Per-feature standardisation that can be saved as JSON for serving."""
+def fit(self, X):
+        self.mean_ = X.mean(axis=0)
+        self.std_ = X.std(axis=0) + 1e-8
+        return self
+def transform(self, X):
+        return (X - self.mean_) / self.std_
+def inverse(self, X):
+        return X * self.std_ + self.mean_
+def save(self, path):
+        json.dump({"features": FEATURES, "mean": self.mean_.tolist(),
+                   "std": self.std_.tolist()}, open(path, "w"), indent=2)
+@classmethod
+    def load(cls, path):
+        d = json.load(open(path))
+        s = cls()
+        s.mean_, s.std_ = np.array(d["mean"]), np.array(d["std"])
+        return s
+def make_windows(arr, window, horizon=0, target_col=None):
+    """
+    arr: array (T, F).
+      horizon == 0 -> X of shape (T-window+1, window, F)
+      horizon  > 0 -> (X, y): X (N, window, F), y (N, horizon), N = T-window-horizon+1,
+                      y[i] = arr[i+window : i+window+horizon, target_col]
+    Outputs are float32 copies (writable).
+    """
+    n_win = len(arr) - window - horizon + 1
+    # TODO 1: sliding_window_view(arr, window, axis=0) has shape (T-window+1, F, window).
+    #         Keep the first n_win windows, transpose to (N, window, F), cast with .astype(np.float32)
+    X = None
+    if horizon == 0:
+        return X
+    # TODO 2: build y with sliding_window_view(arr[window:, target_col], horizon),
+    #         keep the first n_win rows, cast with .astype(np.float32)
+    y = None
+    return X, y
+@torch.no_grad()
+def evaluate_loss(model, loader, loss_fn):
+    model.eval()
+    total, n = 0.0, 0
+    for xb, yb in loader:
+        total += loss_fn(model(xb), yb).item() * len(xb)
+        n += len(xb)
+    return total / n
+def fit(model, train_dl, val_dl, loss_fn, epochs=20, lr=1e-3, patience=4,
+        clip=1.0, weight_decay=0.0):
+    """Adam + ReduceLROnPlateau + gradient clipping + early stopping (restores best weights)."""
+    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="min", factor=0.5, patience=1)
+    best, best_state, bad, history = float("inf"), None, 0, []
+    for ep in range(1, epochs + 1):
+        t0 = time.time()
+        model.train()
+        tr, n, max_gn = 0.0, 0, 0.0
+        for xb, yb in train_dl:
+            opt.zero_grad()
+            loss = loss_fn(model(xb), yb)
+            loss.backward()
+            if clip and clip > 0:
+                gn = torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
+                max_gn = max(max_gn, float(gn))
+            opt.step()
+            tr += loss.item() * len(xb)
+            n += len(xb)
+        va = evaluate_loss(model, val_dl, loss_fn)
+        sched.step(va)
+        history.append({"epoch": ep, "train": tr / n, "val": va})
+        print(f"epoch {ep:02d} train={tr / n:.4f} val={va:.4f} "
+              f"lr={opt.param_groups[0]['lr']:.1e} max_grad_norm={max_gn:.2f} "
+              f"time={time.time() - t0:.1f}s")
+        if va < best - 1e-5:
+            best, best_state, bad = va, copy.deepcopy(model.state_dict()), 0
+        else:
+            bad += 1
+            if bad >= patience:
+                print(f"early stopping at epoch {ep} (best val={best:.4f})")
+                break
+    model.load_state_dict(best_state)
+    return history
+@torch.no_grad()
+def predict(model, X, batch_size=1024):
+    model.eval()
+    outs = [model(torch.from_numpy(X[i:i + batch_size])).numpy()
+            for i in range(0, len(X), batch_size)]
+    return np.concatenate(outs)
+EOF
+	If stuck:
+	• TODO 1: X = sliding_window_view(arr, window, axis=0)[:n_win].transpose(0, 2, 1).astype(np.float32)
+	• TODO 2: y = sliding_window_view(arr[window:, target_col], horizon)[:n_win].astype(np.float32)
+Step 2.2: Create a pipeline checker
+cat <<'EOF' > check_windows.py
+#!/usr/bin/env python3
+import numpy as np
+from common import FEATURES, WINDOW, Scaler, load_splits, make_windows
+train, val, test = load_splits()
+print(f"splits      : train={len(train)} val={len(val)} test={len(test)} "
+      f"(test starts at row {test.index[0]})")
+print("anomalous points per split:", int(train.is_anomaly.sum()), int(val.is_anomaly.sum()),
+      int(test.is_anomaly.sum()))
+scaler = Scaler().fit(train[FEATURES].to_numpy())
+tgt = FEATURES.index("latency_ms")
+sc = {k: scaler.transform(d[FEATURES].to_numpy()) for k, d in
+      {"train": train, "val": val, "test": test}.items()}
+Xtr, ytr = make_windows(sc["train"], WINDOW, 5, tgt)
+Xva, _ = make_windows(sc["val"], WINDOW, 5, tgt)
+Xte, _ = make_windows(sc["test"], WINDOW, 5, tgt)
+print(f"forecast X/y: train {Xtr.shape} {ytr.shape} | val {Xva.shape} | test {Xte.shape}")
+A = [make_windows(sc[k], WINDOW).shape for k in ("train", "val", "test")]
+print(f"autoenc X   : train {A[0]} | val {A[1]} | test {A[2]}")
+assert Xtr.dtype == np.float32 and ytr.dtype == np.float32 and Xtr.flags.writeable
+assert np.allclose(Xtr[0], sc["train"][:WINDOW]), "X[0] must equal rows 0..59"
+assert np.allclose(ytr[0], sc["train"][WINDOW:WINDOW + 5, tgt]), "y[0] must be latency at t=60..64"
+assert np.allclose(Xtr[1, -1], sc["train"][WINDOW]), "windows must slide by one step"
+print("window/target alignment: OK")
+full = Scaler().fit(np.concatenate([train, val, test])[:, 1:5].astype(float))
+print("scaler mean (train only):", np.round(scaler.mean_, 3))
+print("scaler mean (ALL data)  :", np.round(full.mean_, 3), " <- fitting here would leak test statistics")
+EOF
+python check_windows.py
+splits      : train=14112 val=2016 test=4032 (test starts at row 16128)
+anomalous points per split: 0 0 200
+forecast X/y: train (14048, 60, 4) (14048, 5) | val (1952, 60, 4) | test (3968, 60, 4)
+autoenc X   : train (14053, 60, 4) | val (1957, 60, 4) | test (3973, 60, 4)
+window/target alignment: OK
+scaler mean (train only): [ 4x.xxx  60.0xx 12x.xxx  1.0xx]
+scaler mean (ALL data)  : [ 4x.xxx  60.xxx 12x.xxx  1.0xx]  <- fitting here would leak test statistics
+All incidents are in the test split. This mimics training on a "known-good" period. The test split also contains the 59 rows needed before the first incident can be scored.
+Verification
+python -c "
+import numpy as np; from common import make_windows
+a = np.arange(20, dtype=float).reshape(10, 2)
+X, y = make_windows(a, 3, 2, 1); Xa = make_windows(a, 3)
+print(X.shape, y.shape, Xa.shape, X.dtype, y[0].tolist(), X[0, :, 1].tolist())"
+(6, 3, 2) (6, 2) (8, 3, 2) float32 [7.0, 9.0] [1.0, 3.0, 5.0]
+
+Task 3: Recurrent Forecasters (LSTM vs GRU) with Regularisation and a Baseline
+Forecasting latency is the building block for predictive alerting. In this task you train LSTM and GRU forecasters that predict the next 5 minutes of latency from the previous 60 minutes of all 4 metrics.
+The training loop includes:
+• gradient clipping, which protects RNNs from exploding gradients
+• dropout between stacked layers
+• weight decay
+• ReduceLROnPlateau
+• early stopping with best-weight restore
+Every model is compared against a persistence baseline. Incident windows are excluded from the benchmark.
+Step 3.1: Create the forecaster script (your code: GRUForecaster)
+Specification.
+• GRUForecaster must have the same constructor signature and behaviour as LSTMForecaster:
+• a 2-layer nn.GRU with batch_first=True and dropout applied between layers
+• a linear head on the output of the last time step, producing horizon values
+• With default arguments it must have exactly 38,725 parameters. The LSTM has 51,525.
+cat <<'EOF' > train_forecast.py
+#!/usr/bin/env python3
+"""Train LSTM/GRU latency forecasters and benchmark them against persistence."""
+import argparse
+import json
+import time
+import numpy as np
+import torch
+import torch.nn as nn
+from numpy.lib.stride_tricks import sliding_window_view
+from torch.utils.data import DataLoader, TensorDataset
+from common import FEATURES, WINDOW, Scaler, fit, load_splits, make_windows, predict, set_seed
+HORIZON = 5
+TARGET = FEATURES.index("latency_ms")
+class LSTMForecaster(nn.Module):
+    def __init__(self, n_features=4, hidden=64, layers=2, horizon=HORIZON, dropout=0.2):
+        super().__init__()
+        self.rnn = nn.LSTM(n_features, hidden, num_layers=layers,
+                           batch_first=True, dropout=dropout)
+        self.head = nn.Linear(hidden, horizon)
+def forward(self, x):                 # x: (B, T, F)
+        out, _ = self.rnn(x)              # out: (B, T, hidden)
+        return self.head(out[:, -1, :])   # (B, horizon)
+class GRUForecaster(nn.Module):
+    def __init__(self, n_features=4, hidden=64, layers=2, horizon=HORIZON, dropout=0.2):
+        super().__init__()
+        # TODO 1: self.rnn = 2-layer GRU, batch_first, dropout between layers
+        # TODO 2: self.head = Linear(hidden -> horizon)
+        raise NotImplementedError("GRUForecaster is not implemented yet")
+def forward(self, x):
+        # TODO 3: run the GRU, take the LAST time step, apply the head
+        raise NotImplementedError
+MODELS = {"lstm": LSTMForecaster, "gru": GRUForecaster}
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--models", default="lstm,gru")
+    ap.add_argument("--epochs", type=int, default=15)
+    ap.add_argument("--lr", type=float, default=2e-3)
+    ap.add_argument("--clip", type=float, default=1.0)
+    ap.add_argument("--no-scale", action="store_true", help="skip standardisation (for the experiment)")
+    ap.add_argument("--out", default="reports/forecast.json")
+    args = ap.parse_args()
+    set_seed(42)
+train, val, test = load_splits()
+    scaler = Scaler().fit(train[FEATURES].to_numpy())
+    if args.no_scale:
+        scaler.mean_, scaler.std_ = np.zeros(len(FEATURES)), np.ones(len(FEATURES))
+def prep(df):
+        return make_windows(scaler.transform(df[FEATURES].to_numpy()), WINDOW, HORIZON, TARGET)
+Xtr, ytr = prep(train)
+    Xva, yva = prep(val)
+    Xte, yte = prep(test)
+    tr_dl = DataLoader(TensorDataset(torch.from_numpy(Xtr), torch.from_numpy(ytr)),
+                       batch_size=256, shuffle=True)
+    va_dl = DataLoader(TensorDataset(torch.from_numpy(Xva), torch.from_numpy(yva)), batch_size=1024)
+# Benchmark only on windows (input + target) that do not touch an incident
+    clean = sliding_window_view(test["is_anomaly"].to_numpy(), WINDOW + HORIZON).max(axis=1) == 0
+    mu, sd = scaler.mean_[TARGET], scaler.std_[TARGET]
+def to_ms(z):
+        return z * sd + mu
+y_ms = to_ms(yte[clean])
+    persistence = np.repeat(Xte[clean][:, -1, TARGET][:, None], HORIZON, axis=1)
+    p_err = np.abs(to_ms(persistence) - y_ms)
+    results = {"persistence": {"mae_ms": float(p_err.mean()),
+                               "mae_per_step_ms": p_err.mean(0).round(3).tolist(), "params": 0}}
+    print(f"clean test windows: {clean.sum()} of {len(clean)}")
+for name in args.models.split(","):
+        set_seed(42)
+        model = MODELS[name]()
+        n_params = sum(p.numel() for p in model.parameters())
+        print(f"\n== training {name} ({n_params} parameters) ==")
+        t0 = time.time()
+        fit(model, tr_dl, va_dl, nn.MSELoss(), epochs=args.epochs, lr=args.lr,
+            patience=4, clip=args.clip, weight_decay=1e-5)
+        err = np.abs(to_ms(predict(model, Xte[clean])) - y_ms)
+        results[name] = {"mae_ms": float(err.mean()), "mae_per_step_ms": err.mean(0).round(3).tolist(),
+                         "params": n_params, "train_seconds": round(time.time() - t0, 1)}
+        if not args.no_scale:
+            torch.save(model.state_dict(), f"models/{name}_forecaster.pt")
+print(f"\n{'model':<12}{'params':>8}{'MAE ms':>9}  per-step MAE (t+1..t+5)")
+    for k, v in results.items():
+        print(f"{k:<12}{v['params']:>8}{v['mae_ms']:>9.2f}  {v['mae_per_step_ms']}")
+    json.dump(results, open(args.out, "w"), indent=2)
+    print(f"saved {args.out}")
+if __name__ == "__main__":
+    main()
+EOF
+	If stuck:
+	• self.rnn = nn.GRU(n_features, hidden, num_layers=layers, batch_first=True, dropout=dropout)
+	• self.head = nn.Linear(hidden, horizon)
+	• The forward is identical to the LSTM version. Remember to delete the raise lines.
+Step 3.2: Train and compare
+python train_forecast.py
+clean test windows: 3xxx of 3968
+== training lstm (51525 parameters) ==
+epoch 01 train=0.3xxx val=0.0xxx lr=2.0e-03 max_grad_norm=x.xx time=6.xs
+...
+== training gru (38725 parameters) ==
+...
+model         params   MAE ms  per-step MAE (t+1..t+5)
+persistence        0     5.xx  [5.x, 5.x, 5.x, 5.x, 5.x]
+lstm           51525     3.xx  [3.x, ...]
+gru            38725     3.xx  [3.x, ...]
+saved reports/forecast.json
+Exact losses and times vary by CPU. Both RNNs should beat persistence by roughly 25 to 35 percent. The remaining error is close to the irreducible noise injected by the generator, at about 3.7 ms MAE.
+Step 3.3: Troubleshooting experiment, training on unscaled inputs
+A common production bug is forgetting the scaler, or applying it twice. Reproduce the symptom:
+python train_forecast.py --models lstm --epochs 3 --no-scale --out reports/forecast_noscale.json
+epoch 01 train=1xxxx.xxxx val=1xxxx.xxxx ...
+...
+lstm           51525    1xx.xx  [...]
+The MAE is in the tens to hundreds of milliseconds. Raw inputs around 120 saturate the LSTM gates, and the output layer has to slowly "walk" its bias toward 120. Clipping keeps training stable, but it cannot fix poorly conditioned inputs.
+Step 3.4: Reflect (answer in reports/task3_answers.txt)
+cat <<'EOF' > reports/task3_answers.txt
+1. Why does GRU have ~3/4 of the LSTM recurrent parameters?
+   TODO
+2. Why is the error at t+5 not much larger than at t+1 for this data?
+   TODO
+3. Which line in common.fit() prevents exploding gradients and what does max_grad_norm tell you?
+   TODO
+EOF
+Hints:
+1. The GRU has 3 gate blocks; the LSTM has 4.
+2. Latency here is dominated by slow seasonality plus white noise.
+3. clip_grad_norm_ is the line to look at. max_grad_norm is the largest pre-clip norm seen in the epoch.
+Verification
+python -c "
+import json; r = json.load(open('reports/forecast.json'))
+print({k: round(v['mae_ms'], 2) for k, v in r.items()})
+assert r['gru']['params'] == 38725 and r['lstm']['params'] == 51525
+assert r['lstm']['mae_ms'] < r['persistence']['mae_ms'] and r['gru']['mae_ms'] < r['persistence']['mae_ms']
+print('Task 3 OK')"
+ls -l models/*_forecaster.pt
+{'persistence': 5.xx, 'lstm': 3.xx, 'gru': 3.xx}
+Task 3 OK
+-rw-rw-r-- 1 ... models/gru_forecaster.pt
+-rw-rw-r-- 1 ... models/lstm_forecaster.pt
+
+Task 4: LSTM Autoencoder for Unsupervised Multivariate Anomaly Detection
+Labels for incidents are rare in operations, so this model learns to reconstruct normal 60-minute windows. A window it cannot reconstruct is suspicious.
+How the detector works:
+• Score. For streaming use, each window is scored on its last 5 minutes. This localises the alert to "now" instead of keeping it raised for an hour after a spike.
+• Threshold. The threshold is a high percentile of validation scores, which were taken from a normal period.
+• Evaluation. Results are reported both point-wise and per incident. Incident-level results include detection delay and the number of false-alarm episodes, which is what on-call engineers actually experience.
+Step 4.1: Create the autoencoder script (your code: scoring and threshold)
+Specification.
+• window_scores(x, recon, last_k) returns a 1-D array with one value per window: the mean squared error over the last last_k time steps and all features.
+• choose_threshold(val_scores, q) returns the q-th percentile of val_scores as a Python float.
+cat <<'EOF' > train_lstm_ae.py
+#!/usr/bin/env python3
+"""LSTM autoencoder anomaly detector for multivariate service metrics."""
+import argparse
+import json
+import numpy as np
+import torch
+import torch.nn as nn
+from sklearn.metrics import precision_recall_fscore_support
+from torch.utils.data import DataLoader, TensorDataset
+from common import FEATURES, WINDOW, Scaler, fit, load_splits, make_windows, predict, set_seed
+LAST_K = 5
+class LSTMAutoencoder(nn.Module):
+    """Encoder LSTM -> latent vector -> repeated over time -> decoder LSTM -> features."""
+def __init__(self, n_features=4, hidden=32, latent=16, seq_len=WINDOW):
+        super().__init__()
+        self.seq_len = seq_len
+        self.encoder = nn.LSTM(n_features, hidden, batch_first=True)
+        self.to_latent = nn.Linear(hidden, latent)
+        self.decoder = nn.LSTM(latent, hidden, batch_first=True)
+        self.out = nn.Linear(hidden, n_features)
+def forward(self, x):                                  # (B, T, F)
+        _, (h, _) = self.encoder(x)                        # h: (1, B, hidden)
+        z = self.to_latent(h[-1])                          # (B, latent) bottleneck
+        z_seq = z.unsqueeze(1).repeat(1, self.seq_len, 1)  # (B, T, latent)
+        dec, _ = self.decoder(z_seq)
+        return self.out(dec)                               # (B, T, F)
+def window_scores(x, recon, last_k=LAST_K):
+    """TODO: MSE over the last `last_k` time steps and all features -> shape (N,)."""
+    raise NotImplementedError
+def choose_threshold(val_scores, q):
+    """TODO: q-th percentile of the validation scores, as a python float."""
+    raise NotImplementedError
+def flag_runs(flags):
+    runs, i = [], 0
+    while i < len(flags):
+        if flags[i]:
+            j = i
+            while j < len(flags) and flags[j]:
+                j += 1
+            runs.append((i, j))
+            i = j
+        else:
+            i += 1
+    return runs
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--epochs", type=int, default=20)
+    ap.add_argument("--q", type=float, default=99.5)
+    args = ap.parse_args()
+    set_seed(42)
+train, val, test = load_splits()
+    scaler = Scaler().fit(train[FEATURES].to_numpy())
+    scaler.save("models/scaler.json")
+    Xtr, Xva, Xte = (make_windows(scaler.transform(d[FEATURES].to_numpy()), WINDOW)
+                     for d in (train, val, test))
+    tr_dl = DataLoader(TensorDataset(torch.from_numpy(Xtr), torch.from_numpy(Xtr)),
+                       batch_size=256, shuffle=True)
+    va_dl = DataLoader(TensorDataset(torch.from_numpy(Xva), torch.from_numpy(Xva)), batch_size=1024)
+model = LSTMAutoencoder()
+    print(f"autoencoder parameters: {sum(p.numel() for p in model.parameters())}")
+    fit(model, tr_dl, va_dl, nn.MSELoss(), epochs=args.epochs, lr=2e-3, patience=4, clip=1.0)
+    torch.save(model.state_dict(), "models/lstm_ae.pt")
+val_scores = window_scores(Xva, predict(model, Xva))
+    thr = choose_threshold(val_scores, args.q)
+    test_scores = window_scores(Xte, predict(model, Xte))
+    print(f"\nval score median={np.median(val_scores):.4f}  threshold (p{args.q} of val)={thr:.4f}")
+# Window i covers test rows i..i+59 -> its score belongs to row i+59 (streaming alignment)
+    point_score = np.zeros(len(test))
+    point_score[WINDOW - 1:] = test_scores
+    flags = point_score > thr
+    y = test["is_anomaly"].to_numpy()
+    ev = slice(WINDOW - 1, None)
+    p, r, f1, _ = precision_recall_fscore_support(y[ev], flags[ev], average="binary", zero_division=0)
+    print(f"point-wise  precision={p:.3f} recall={r:.3f} f1={f1:.3f}")
+offset = int(test.index[0])
+    per_event = []
+    print(f"\n{'incident':<24}{'start':>6}{'dur':>5}  detected  delay_min  max_score")
+    for a in json.load(open("data/anomalies.json")):
+        s = a["start"] - offset
+        e = s + a["duration"]
+        hits = np.where(flags[s:e])[0]
+        det = len(hits) > 0
+        delay = int(hits[0]) if det else None
+        per_event.append({"type": a["type"], "detected": det, "delay_min": delay,
+                          "max_score": float(point_score[s:e].max())})
+        print(f"{a['type']:<24}{a['start']:>6}{a['duration']:>5}  {'yes' if det else 'NO ':<8}  "
+              f"{str(delay):>9}  {point_score[s:e].max():9.3f}")
+    false_alarms = sum(1 for s, e in flag_runs(flags) if y[s:e].sum() == 0)
+    n_det = sum(e["detected"] for e in per_event)
+    print(f"\nincidents detected: {n_det}/{len(per_event)}   false-alarm episodes: {false_alarms}")
+json.dump({"window": WINDOW, "last_k": LAST_K, "threshold": thr, "features": FEATURES},
+              open("models/ae_config.json", "w"), indent=2)
+    json.dump({"threshold": thr, "q": args.q, "precision": p, "recall": r, "f1": f1,
+               "events_detected": n_det, "events_total": len(per_event),
+               "false_alarm_episodes": false_alarms, "per_event": per_event},
+              open("reports/ae_eval.json", "w"), indent=2)
+    print("saved models/lstm_ae.pt models/ae_config.json reports/ae_eval.json")
+if __name__ == "__main__":
+    main()
+EOF
+	If stuck:
+	• return ((x[:, -last_k:, :] - recon[:, -last_k:, :]) ** 2).mean(axis=(1, 2))
+	• return float(np.percentile(val_scores, q))
+Step 4.2: Train and evaluate
+python train_lstm_ae.py
+autoencoder parameters: 11924
+epoch 01 train=0.8xxx val=0.4xxx lr=2.0e-03 max_grad_norm=... time=4.xs
+...
+val score median=0.0xxx  threshold (p99.5 of val)=0.xxxx
+point-wise  precision=0.xxx recall=0.xxx f1=0.xxx
+incident                 start  dur  detected  delay_min  max_score
+latency_spike            16400   20  yes               0     xx.xxx
+cpu_saturation           16900   30  yes               0     xx.xxx
+error_burst              17500   15  yes               0    xxx.xxx
+memory_leak              18200   60  yes              xx      x.xxx
+latency_shift            18900   45  yes               x      x.xxx
+cpu_latency_decouple     19500   30  yes               x      x.xxx
+incidents detected: 6/6   false-alarm episodes: x
+saved models/lstm_ae.pt models/ae_config.json reports/ae_eval.json
+Typical results:
+• 5 or 6 of the 6 incidents are detected.
+• Point-wise F1 is roughly 0.6 to 0.9.
+• The memory-leak ramp has the longest delay, because it starts from 0.
+• The cpu_latency_decouple incident is caught even though each metric alone stays within a plausible range. The model learned the CPU-to-latency relationship, which a per-metric static threshold cannot.
+Step 4.3: Threshold sensitivity
+cp reports/ae_eval.json reports/ae_eval_q995.json
+for q in 99.0 99.9; do
+  python train_lstm_ae.py --q $q | grep -E "threshold|point-wise|incidents detected"
+done
+python train_lstm_ae.py --q 99.5 > /dev/null    # restore the production configuration
+val score median=...  threshold (p99.0 of val)=...
+point-wise  precision=(lower) recall=(higher) ...
+incidents detected: .../6   false-alarm episodes: (more)
+val score median=...  threshold (p99.9 of val)=...
+point-wise  precision=(higher) recall=(lower) ...
+incidents detected: .../6   false-alarm episodes: (fewer)
+Training is seeded, so each rerun produces the same model and only the threshold changes. Write two sentences in reports/task4_answers.txt explaining which q you would ship to an on-call team, and why.
+Verification
+python -c "
+import json; r = json.load(open('reports/ae_eval.json')); c = json.load(open('models/ae_config.json'))
+print('detected', r['events_detected'], '/', r['events_total'], '| f1', round(r['f1'], 3), '| thr', round(c['threshold'], 4), '| q', r['q'])
+assert r['events_detected'] >= 4 and c['window'] == 60 and c['last_k'] == 5 and r['q'] == 99.5
+print('Task 4 OK')"
+detected 6 / 6 | f1 0.xxx | thr 0.xxxx | q 99.5
+Task 4 OK
+
+Task 5: DeepLog-Style LSTM for Log Anomaly Detection
+DeepLog (Du et al., 2017) treats log event IDs as a language. An LSTM over embedded event IDs learns to predict the next event from the previous h events, using normal sessions only.
+At detection time, a session is anomalous if any observed event is not among the model's top-k predictions. The lab adds a PAD token so that the start of each session can be predicted, and an EOS token so that missing endings can be detected.
+Step 5.1: Create the DeepLog script (your code: target_rank)
+Specification. target_rank(logits, y) takes logits with shape (N, VOCAB) and y with shape (N,). It returns, for each row, the number of classes whose logit is strictly greater than the logit of the true class:
+• 0 means the true event was the top-1 prediction.
+• The event is "in the top-k" if and only if its rank is less than k.
+cat <<'EOF' > deeplog.py
+#!/usr/bin/env python3
+"""DeepLog-style next-event LSTM for unsupervised log session anomaly detection."""
+import json
+import numpy as np
+import torch
+import torch.nn as nn
+from sklearn.metrics import precision_recall_fscore_support
+from torch.utils.data import DataLoader, TensorDataset
+from common import EOS, PAD, VOCAB, fit, load_sessions, set_seed
+H = 5  # history length
+def to_pairs(seqs):
+    """[e1..en] -> PAD*H + seq + EOS -> (history of H events, next event) pairs."""
+    X, y = [], []
+    for s in seqs:
+        full = [PAD] * H + list(s) + [EOS]
+        for i in range(H, len(full)):
+            X.append(full[i - H:i])
+            y.append(full[i])
+    return torch.tensor(X, dtype=torch.long), torch.tensor(y, dtype=torch.long)
+class DeepLog(nn.Module):
+    def __init__(self, vocab=VOCAB, emb=16, hidden=64, layers=2):
+        super().__init__()
+        self.emb = nn.Embedding(vocab, emb)
+        self.lstm = nn.LSTM(emb, hidden, num_layers=layers, batch_first=True)
+        self.fc = nn.Linear(hidden, vocab)
+def forward(self, x):                   # (B, H) int64
+        out, _ = self.lstm(self.emb(x))     # (B, H, hidden)
+        return self.fc(out[:, -1])          # (B, VOCAB) logits for the next event
+def target_rank(logits, y):
+    """TODO: per row, count classes whose logit is strictly greater than the true class logit."""
+    raise NotImplementedError
+@torch.no_grad()
+def session_max_rank(model, seqs):
+    model.eval()
+    out = []
+    for s in seqs:
+        X, y = to_pairs([s])
+        out.append(int(target_rank(model(X), y).max()))
+    return np.array(out)
+def prf(y_true, y_pred):
+    p, r, f, _ = precision_recall_fscore_support(y_true, y_pred, average="binary", zero_division=0)
+    return p, r, f
+def main():
+    set_seed(42)
+    tr, va, te = load_sessions()
+    tr_norm = tr[tr.label == 0]
+    Xtr, ytr = to_pairs(tr_norm.seq)
+    Xva, yva = to_pairs(va[va.label == 0].seq)
+    print(f"normal train sessions: {len(tr_norm)} -> {len(Xtr)} pairs | val pairs: {len(Xva)}")
+model = DeepLog()
+    print(f"DeepLog parameters: {sum(p.numel() for p in model.parameters())}")
+    fit(model, DataLoader(TensorDataset(Xtr, ytr), batch_size=256, shuffle=True),
+        DataLoader(TensorDataset(Xva, yva), batch_size=2048), nn.CrossEntropyLoss(),
+        epochs=12, lr=3e-3, patience=3, clip=1.0)
+    torch.save(model.state_dict(), "models/deeplog.pt")
+va_rank = session_max_rank(model, va.seq)
+    print(f"\n{'k':>2} {'prec':>6} {'rec':>6} {'f1':>6}   (validation, all sessions)")
+    best_k, best_f = None, -1.0
+    for k in range(1, 10):
+        p, r, f = prf(va.label, (va_rank >= k).astype(int))
+        print(f"{k:>2} {p:6.3f} {r:6.3f} {f:6.3f}")
+        if f > best_f:
+            best_k, best_f = k, f
+    print(f"best k on validation: {best_k}")
+te_pred = (session_max_rank(model, te.seq) >= best_k).astype(int)
+    p, r, f = prf(te.label, te_pred)
+    print(f"TEST  k={best_k} precision={p:.3f} recall={r:.3f} f1={f:.3f}")
+    te = te.assign(pred=te_pred)
+    by_kind = te[te.label == 1].groupby("kind")["pred"].mean().round(3).to_dict()
+    fp_rate = float(te[te.label == 0]["pred"].mean())
+    print("recall by anomaly kind:", by_kind, f"| false-positive rate on normal: {fp_rate:.3f}")
+    json.dump({"k": best_k, "precision": p, "recall": r, "f1": f, "recall_by_kind": by_kind,
+               "fp_rate": fp_rate}, open("reports/deeplog.json", "w"), indent=2)
+if __name__ == "__main__":
+    main()
+EOF
+	If stuck:
+	true = logits.gather(1, y.unsqueeze(1))
+return (logits > true).sum(dim=1)
+Step 5.2: Train and tune k
+python deeplog.py
+normal train sessions: 16xx -> 2xxxx pairs | val pairs: ...
+DeepLog parameters: 55406
+epoch 01 train=1.xxxx val=0.9xxx ...
+...
+ k   prec    rec     f1   (validation, all sessions)
+ 1  0.0xx  1.000  0.1xx
+ 2  0.xxx  1.000  0.xxx
+ 3  ...
+ ...
+best k on validation: x
+TEST  k=x precision=0.9xx recall=0.9xx f1=0.9xx
+recall by anomaly kind: {'auth_failure': 1.0, 'checksum': 1.0, 'disk_error': 1.0, 'out_of_order': 0.x.., 'timeout': 1.0} | false-positive rate on normal: 0.0xx
+Interpretation:
+• Validation loss. It plateaus around 0.7 to 1.0 nats rather than reaching 0. The next event in a normal session is genuinely random (read vs write, cache hit, when to commit). That irreducible entropy is exactly why DeepLog uses top-k instead of top-1.
+• Small k. Normal sessions get flagged, so precision is low.
+• Large k. Rare normal paths such as retries are accepted, but so are some anomalies.
+• Anomaly kinds. Kinds containing never-seen events (E9 to E12) are trivial to catch. out_of_order is the hard case, because every event is individually "known".
+Verification
+python -c "
+import json; r = json.load(open('reports/deeplog.json'))
+print('k', r['k'], '| test f1', round(r['f1'], 3), '| fp_rate', round(r['fp_rate'], 3))
+assert r['f1'] >= 0.8; print('Task 5 OK')"
+python -c "
+import torch; from deeplog import target_rank
+l = torch.tensor([[0.1, 2.0, 0.5], [3.0, 1.0, 2.0]]); print(target_rank(l, torch.tensor([2, 0])).tolist())"
+k x | test f1 0.9xx | fp_rate 0.0xx
+Task 5 OK
+[1, 0]
+
+Task 6: Transformer Encoder Session Classifier with Padding Masks
+When some labelled incidents exist, a supervised model can learn the anomaly patterns directly. In this task you build a small Transformer encoder that has:
+• token embeddings and learned positional embeddings
+• multi-head self-attention
+• a key-padding mask, so variable-length sessions padded to 48 tokens do not attend to padding
+• masked mean pooling
+• a class-weighted cross-entropy loss, because only 8 percent of sessions are anomalous
+You then prove the mask is correct with an invariance test: cutting off trailing padding must not change the output.
+Step 6.1: Create the Transformer script (your code: mask and pooling)
+Specification inside forward:
+• pad_mask is a boolean tensor with shape (B, L) that is True where x == PAD. PyTorch semantics: True means "ignore this key".
+• pooled is the mean of h over non-padded positions only, with shape (B, d_model). Clamp the token count to at least 1.
+cat <<'EOF' > transformer_cls.py
+#!/usr/bin/env python3
+"""Transformer encoder classifier for log sessions (supervised) + comparison with DeepLog."""
+import json
+import torch
+import torch.nn as nn
+from sklearn.metrics import precision_recall_fscore_support
+from torch.utils.data import DataLoader, TensorDataset
+from common import PAD, VOCAB, fit, load_sessions, set_seed
+MAXLEN = 48
+def encode(seqs):
+    X = torch.full((len(seqs), MAXLEN), PAD, dtype=torch.long)
+    for i, s in enumerate(seqs):
+        s = list(s)[:MAXLEN]
+        X[i, :len(s)] = torch.tensor(s, dtype=torch.long)
+    return X
+class LogTransformer(nn.Module):
+    def __init__(self, vocab=VOCAB, d_model=32, nhead=4, layers=2, maxlen=MAXLEN,
+                 n_classes=2, dropout=0.1):
+        super().__init__()
+        self.tok = nn.Embedding(vocab, d_model, padding_idx=PAD)
+        self.pos = nn.Embedding(maxlen, d_model)
+        layer = nn.TransformerEncoderLayer(d_model, nhead, dim_feedforward=64,
+                                           dropout=dropout, batch_first=True)
+        self.enc = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
+        self.head = nn.Linear(d_model, n_classes)
+def forward(self, x):                                   # x: (B, L) int64
+        pad_mask = None   # TODO 1: boolean (B, L), True where x is PAD
+        pos = torch.arange(x.size(1), device=x.device).unsqueeze(0)
+        h = self.tok(x) + self.pos(pos)                     # (B, L, d_model)
+        h = self.enc(h, src_key_padding_mask=pad_mask)
+        pooled = None     # TODO 2: mean of h over NON-pad positions -> (B, d_model)
+        return self.head(pooled)
+def main():
+    set_seed(42)
+    tr, va, te = load_sessions()
+    Xtr, Xva, Xte = encode(tr.seq), encode(va.seq), encode(te.seq)
+    ytr, yva, yte = (torch.tensor(d.label.values, dtype=torch.long) for d in (tr, va, te))
+    n_pos, n_neg = int(ytr.sum()), int((ytr == 0).sum())
+    weights = torch.tensor([1.0, n_neg / n_pos])
+    print(f"train sessions: {len(tr)} ({n_pos} anomalous) -> class weights {weights.tolist()}")
+model = LogTransformer()
+    print(f"Transformer parameters: {sum(p.numel() for p in model.parameters())}")
+    fit(model, DataLoader(TensorDataset(Xtr, ytr), batch_size=64, shuffle=True),
+        DataLoader(TensorDataset(Xva, yva), batch_size=512),
+        nn.CrossEntropyLoss(weight=weights), epochs=25, lr=1e-3, patience=5, clip=1.0,
+        weight_decay=1e-4)
+    torch.save(model.state_dict(), "models/log_transformer.pt")
+model.eval()
+    with torch.no_grad():
+        logits = model(Xte)
+        Lmax = int((Xte != PAD).sum(1).max())
+        diff = float((model(Xte[:, :Lmax]) - logits).abs().max())
+    pred = logits.argmax(1).numpy()
+    p, r, f, _ = precision_recall_fscore_support(yte.numpy(), pred, average="binary", zero_division=0)
+    te = te.assign(pred=pred)
+    by_kind = te[te.label == 1].groupby("kind")["pred"].mean().round(3).to_dict()
+    print(f"\nmask invariance: longest test session={Lmax}, max |logit diff| (48 vs {Lmax} tokens) = {diff:.2e}")
+    print(f"TEST  precision={p:.3f} recall={r:.3f} f1={f:.3f}")
+    print("recall by anomaly kind:", by_kind)
+dl = json.load(open("reports/deeplog.json"))
+    print(f"\n{'model':<22}{'labels needed':>14}{'precision':>10}{'recall':>8}{'f1':>7}")
+    print(f"{'DeepLog (LSTM, k=' + str(dl['k']) + ')':<22}{'no':>14}{dl['precision']:>10.3f}{dl['recall']:>8.3f}{dl['f1']:>7.3f}")
+    print(f"{'Transformer encoder':<22}{'yes':>14}{p:>10.3f}{r:>8.3f}{f:>7.3f}")
+    json.dump({"precision": p, "recall": r, "f1": f, "recall_by_kind": by_kind,
+               "mask_invariance_max_diff": diff}, open("reports/transformer.json", "w"), indent=2)
+if __name__ == "__main__":
+    main()
+EOF
+	If stuck:
+	• TODO 1: pad_mask = x.eq(PAD)
+	• TODO 2:
+keep = (~pad_mask).unsqueeze(-1).float()
+pooled = (h * keep).sum(1) / keep.sum(1).clamp(min=1.0)
+Step 6.2: Prove why the mask matters (before and after)
+First, temporarily break the model. Run with masking disabled by setting pad_mask = None and using plain h.mean(1) for pooling, then look at the invariance line. A reusable way to do this without editing the file:
+python - <<'EOF'
+import torch, transformer_cls as T
+from common import PAD, set_seed
+set_seed(0)
+m = T.LogTransformer().eval()
+_, _, te = T.load_sessions()
+X = T.encode(te.seq[:200]); L = int((X != PAD).sum(1).max())
+def unmasked(x):
+    pos = torch.arange(x.size(1)).unsqueeze(0)
+    return m.head(m.enc(m.tok(x) + m.pos(pos)).mean(1))
+with torch.no_grad():
+    print("WITHOUT mask, diff:", float((unmasked(X) - unmasked(X[:, :L])).abs().max()))
+    print("WITH    mask, diff:", float((m(X) - m(X[:, :L])).abs().max()))
+EOF
+WITHOUT mask, diff: 0.xxxx      (clearly non-zero: predictions depend on padding length)
+WITH    mask, diff: x.xxe-07    (numerical noise only)
+If the "WITH mask" line raises an error or shows a large difference, your TODOs are incomplete.
+Step 6.3: Train and compare
+python transformer_cls.py
+train sessions: 1800 (1xx anomalous) -> class weights [1.0, 1x.x...]
+Transformer parameters: 19138
+epoch 01 train=0.6xxx val=0.5xxx ...
+...
+mask invariance: longest test session=xx, max |logit diff| (48 vs xx tokens) = x.xxe-07
+TEST  precision=0.9xx recall=0.9xx f1=0.9xx
+recall by anomaly kind: {'auth_failure': 1.0, ..., 'out_of_order': ...}
+model                  labels needed precision  recall     f1
+DeepLog (LSTM, k=x)                no     0.9xx   0.9xx  0.9xx
+Transformer encoder               yes     0.9xx   0.9xx  0.9xx
+The supervised Transformer usually matches or beats DeepLog, including on out_of_order. Self-attention sees the whole session, so it can relate "commit" to the absence of earlier reads.
+The trade-off is that it needs labelled anomalies and only recognises the kinds it was trained on. DeepLog needs no labels and generalises to novel failure modes. In practice, many AIOps teams run both.
+Verification
+python -c "
+import json; r = json.load(open('reports/transformer.json'))
+print('f1', round(r['f1'], 3), '| mask diff', r['mask_invariance_max_diff'])
+assert r['f1'] >= 0.9 and r['mask_invariance_max_diff'] < 1e-4; print('Task 6 OK')"
+f1 0.9xx | mask diff x.xxe-07
+Task 6 OK
+
+Task 7: Export to ONNX, Verify Parity, and Serve the Detector in a Container
+The SRE team wants an HTTP scoring endpoint, not a Python notebook. In this task you:
+• export the autoencoder to ONNX with a dynamic batch dimension
+• prove the ONNX graph produces the same reconstructions and scores as PyTorch
+• package it with ONNX Runtime and FastAPI in a small container with no PyTorch, running as a non-root user
+• exercise the API with curl
+Step 7.1: Export and verify parity
+cat <<'EOF' > export_onnx.py
+#!/usr/bin/env python3
+import json
+import shutil
+import time
+import numpy as np
+import onnx
+import onnxruntime as ort
+import torch
+from common import FEATURES, WINDOW, Scaler, load_splits, make_windows, set_seed
+from train_lstm_ae import LSTMAutoencoder, window_scores
+set_seed(42)
+model = LSTMAutoencoder()
+model.load_state_dict(torch.load("models/lstm_ae.pt"))
+model.eval()
+torch.onnx.export(model, torch.zeros(1, WINDOW, len(FEATURES)), "models/lstm_ae.onnx",
+                  input_names=["window"], output_names=["reconstruction"],
+                  dynamic_axes={"window": {0: "batch"}, "reconstruction": {0: "batch"}},
+                  opset_version=17)
+onnx.checker.check_model(onnx.load("models/lstm_ae.onnx"))
+print("ONNX model is valid; ops:",
+      sorted({n.op_type for n in onnx.load("models/lstm_ae.onnx").graph.node}))
+_, _, test = load_splits()
+scaler = Scaler.load("models/scaler.json")
+X = make_windows(scaler.transform(test[FEATURES].to_numpy()), WINDOW)[:512]
+sess = ort.InferenceSession("models/lstm_ae.onnx", providers=["CPUExecutionProvider"])
+with torch.no_grad():
+    rt = model(torch.from_numpy(X)).numpy()
+t0 = time.perf_counter()
+ro = sess.run(None, {"window": X})[0]
+ms = (time.perf_counter() - t0) * 1000
+recon_diff = float(np.abs(rt - ro).max())
+score_diff = float(np.abs(window_scores(X, rt) - window_scores(X, ro)).max())
+print(f"max |reconstruction diff| = {recon_diff:.2e}   max |score diff| = {score_diff:.2e}")
+print(f"onnxruntime batch of {len(X)} windows: {ms:.1f} ms")
+json.dump({"recon_max_abs_diff": recon_diff, "score_max_abs_diff": score_diff},
+          open("reports/onnx_parity.json", "w"), indent=2)
+for f in ["models/lstm_ae.onnx", "models/scaler.json", "models/ae_config.json"]:
+    shutil.copy(f, "serve/")
+print("copied artefacts to serve/")
+EOF
+python export_onnx.py
+ls -l serve/
+ONNX model is valid; ops: ['Add', 'Concat', 'Constant', ..., 'Gemm', 'LSTM', ..., 'Tile', 'Transpose', ...]
+max |reconstruction diff| = x.xxe-07   max |score diff| = x.xxe-08
+onnxruntime batch of 512 windows: xx.x ms
+copied artefacts to serve/
+-rw-rw-r-- 1 ... ae_config.json
+-rw-rw-r-- 1 ... lstm_ae.onnx
+-rw-rw-r-- 1 ... scaler.json
+You may see a UserWarning from the exporter about LSTM and batch sizes. It is harmless here, because no initial hidden state is passed and parity is verified numerically.
+Step 7.2: Write the scoring service (your code: validation and score)
+Specification for POST /score:
+• Request body: {"window": [[cpu, mem, latency, error_rate] x 60]} in raw units.
+• Errors:
+• A ragged or non-numeric body returns HTTP 422.
+• A shape other than (60, 4) returns HTTP 422 with a message that states the expected shape.
+• Processing: scale with the training scaler, run ONNX, and compute the last-5-step MSE. This must be identical to window_scores.
+• Response: score, threshold, anomaly (bool), top_feature (the feature with the largest error contribution, for the on-call engineer), per_feature_error, and inference_ms.
+cat <<'EOF' > serve/app.py
+import json
+import time
+import numpy as np
+import onnxruntime as ort
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+CFG = json.load(open("ae_config.json"))
+SC = json.load(open("scaler.json"))
+MEAN = np.array(SC["mean"], dtype=np.float32)
+STD = np.array(SC["std"], dtype=np.float32)
+W, K, THR = CFG["window"], CFG["last_k"], float(CFG["threshold"])
+SESS = ort.InferenceSession("lstm_ae.onnx", providers=["CPUExecutionProvider"])
+app = FastAPI(title="metrics-anomaly-scorer", version="1.0")
+class ScoreRequest(BaseModel):
+    window: list[list[float]]
+@app.get("/health")
+def health():
+    return {"status": "ok", "model": "lstm_ae.onnx", "window": W, "last_k": K,
+            "features": SC["features"], "threshold": THR}
+@app.post("/score")
+def score(req: ScoreRequest):
+    try:
+        x = np.asarray(req.window, dtype=np.float32)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="window must be a rectangular numeric matrix")
+    # TODO 1: if x.shape != (W, len(MEAN)) raise HTTPException(422, f"expected shape [{W}, {len(MEAN)}], got {list(x.shape)}")
+    xs = ((x - MEAN) / STD)[None, :, :]
+    t0 = time.perf_counter()
+    rec = SESS.run(None, {"window": xs})[0]
+    infer_ms = (time.perf_counter() - t0) * 1000
+    # TODO 2: sq = squared error of the last K steps, shape (K, F)
+    #         per_feature = sq.mean(axis=0); s = float(sq.mean())
+    sq = None
+    per_feature = None
+    s = None
+    return {"score": round(s, 6), "threshold": round(THR, 6), "anomaly": s > THR,
+            "top_feature": SC["features"][int(per_feature.argmax())],
+            "per_feature_error": {f: round(float(v), 6) for f, v in zip(SC["features"], per_feature)},
+            "inference_ms": round(infer_ms, 3)}
+EOF
+	If stuck:
+	• TODO 1: if x.shape != (W, len(MEAN)): raise HTTPException(status_code=422, detail=f"expected shape [{W}, {len(MEAN)}], got {list(x.shape)}")
+	• TODO 2: sq = (rec[0, -K:] - xs[0, -K:]) ** 2, then per_feature = sq.mean(axis=0) and s = float(sq.mean())
+Step 7.3: Containerise
+cat <<'EOF' > serve/Dockerfile
+FROM python:3.10-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+RUN pip install --no-cache-dir numpy==1.26.4 onnxruntime==1.18.1 \
+        fastapi==0.110.3 pydantic==2.7.4 uvicorn==0.29.0
+COPY app.py lstm_ae.onnx scaler.json ae_config.json ./
+RUN useradd --system --uid 10001 svc && chown -R svc /app
+USER svc
+EXPOSE 8080
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1"]
+EOF
+sudo docker build -t dl2/ae-scorer:1.0 serve/
+sudo docker images dl2/ae-scorer
+...
+Successfully tagged dl2/ae-scorer:1.0      (or "naming to docker.io/dl2/ae-scorer:1.0 done")
+REPOSITORY      TAG   IMAGE ID      CREATED          SIZE
+dl2/ae-scorer   1.0   xxxxxxxxxxxx  xx seconds ago   2xxMB
+The image is far smaller than a PyTorch image, which would exceed 1 GB, because only ONNX Runtime is shipped.
+sudo docker rm -f ae-scorer 2>/dev/null
+sudo docker run -d --name ae-scorer -p 8080:8080 --memory 512m --restart unless-stopped dl2/ae-scorer:1.0
+for i in $(seq 1 20); do curl -sf localhost:8080/health >/dev/null && break; sleep 1; done
+curl -s localhost:8080/health | jq
+{
+  "status": "ok",
+  "model": "lstm_ae.onnx",
+  "window": 60,
+  "last_k": 5,
+  "features": ["cpu_pct", "mem_pct", "latency_ms", "error_rate"],
+  "threshold": 0.xxxx
+}
+Step 7.4: Build test payloads and call the API
+cat <<'EOF' > make_payloads.py
+#!/usr/bin/env python3
+import json
+import pandas as pd
+from common import FEATURES, WINDOW
+df = pd.read_csv("data/metrics.csv")
+def dump(end, path):
+    w = df.iloc[end - WINDOW + 1:end + 1][FEATURES].round(4).values.tolist()
+    json.dump({"window": w}, open(path, "w"))
+    kind = df.anomaly_type.fillna("normal").iloc[end]
+    print(f"{path}: {len(w)} rows ending at row {end} ({kind})")
+dump(16787, "serve/payload_normal.json")
+dump(16409, "serve/payload_spike.json")
+dump(17509, "serve/payload_errors.json")
+json.dump({"window": df.iloc[0:59][FEATURES].values.tolist()}, open("serve/payload_bad.json", "w"))
+print("serve/payload_bad.json: 59 rows (invalid on purpose)")
+EOF
+python make_payloads.py
+for p in normal spike errors; do
+  echo "== $p"; curl -s -X POST localhost:8080/score -H 'Content-Type: application/json' \
+    -d @serve/payload_$p.json | jq -c '{score, threshold, anomaly, top_feature}'
+done
+curl -s -o /dev/null -w 'bad payload -> HTTP %{http_code}\n' -X POST localhost:8080/score \
+  -H 'Content-Type: application/json' -d @serve/payload_bad.json
+curl -s -X POST localhost:8080/score -H 'Content-Type: application/json' -d @serve/payload_bad.json | jq -c .
+serve/payload_normal.json: 60 rows ending at row 16787 (normal)
+serve/payload_spike.json: 60 rows ending at row 16409 (latency_spike)
+serve/payload_errors.json: 60 rows ending at row 17509 (error_burst)
+serve/payload_bad.json: 59 rows (invalid on purpose)
+== normal
+{"score":0.0x,"threshold":0.xx,"anomaly":false,"top_feature":"..."}
+== spike
+{"score":xx.x,"threshold":0.xx,"anomaly":true,"top_feature":"latency_ms"}
+== errors
+{"score":xxx.x,"threshold":0.xx,"anomaly":true,"top_feature":"error_rate"}
+bad payload -> HTTP 422
+{"detail":"expected shape [60, 4], got [59, 4]"}
+Step 7.5: Measure serving latency
+for i in $(seq 1 100); do
+  curl -s -o /dev/null -w '%{time_total}\n' -X POST localhost:8080/score \
+    -H 'Content-Type: application/json' -d @serve/payload_normal.json
+done | sort -n | awk '{a[NR]=$1*1000} END {printf "requests=%d p50=%.1fms p95=%.1fms max=%.1fms\n", NR, a[int(NR*0.5)], a[int(NR*0.95)], a[NR]}'
+sudo docker stats --no-stream ae-scorer --format 'mem={{.MemUsage}} cpu={{.CPUPerc}}'
+requests=100 p50=x.xms p95=x.xms max=xx.xms
+mem=7xMiB / 512MiB cpu=0.xx%
+Verification
+python -c "import json; print(json.load(open('reports/onnx_parity.json')))"
+sudo docker ps --filter name=ae-scorer --format '{{.Names}} {{.Status}} {{.Ports}}'
+curl -s -X POST localhost:8080/score -H 'Content-Type: application/json' -d @serve/payload_spike.json | jq .anomaly
+sudo docker logs --tail 3 ae-scorer
+{'recon_max_abs_diff': x.xxe-07, 'score_max_abs_diff': x.xxe-08}
+ae-scorer Up x minutes 0.0.0.0:8080->8080/tcp
+true
+INFO:     172.17.0.1:xxxxx - "POST /score HTTP/1.1" 200 OK
+...
+
+Troubleshooting
+Symptom	Likely cause	Fix
+pip install torch downloads more than 2 GB of nvidia-* packages, or the disk fills up	Installed the default PyPI (CUDA) wheel	pip uninstall -y torch then pip install torch==2.3.1+cpu --index-url https://download.pytorch.org/whl/cpu
+A module that was compiled using NumPy 1.x cannot be run in NumPy 2.x	NumPy 2 was pulled in by another package	pip install numpy==1.26.4
+parse_logs.py reports unmatched lines greater than 0	Template regex missing, or not anchored and too strict (for example, a missing \d+)	Print the sample unmatched lines and test your regex with python -c "import re;print(re.match(r'...', 'Read 12 bytes from block blk_1234567'))"
+AssertionError: y[0] must be latency at t=60..64	make_windows target offset is off by one, or the wrong column was used	y must start at arr[window], not arr[window-1]
+RuntimeError: input.size(-1) must be equal to input_size	Window tensor is (B, F, T) instead of (B, T, F)	Transpose in make_windows with .transpose(0, 2, 1). All RNNs use batch_first=True
+UserWarning: The given NumPy array is not writable	Passing a sliding_window_view directly to torch.from_numpy	Use .astype(np.float32) (creates a copy), as specified
+Loss becomes nan or explodes	Unscaled inputs, learning rate too high, or clipping disabled (--clip 0)	Keep the scaler, use the default learning rate, and check max_grad_norm in the epoch log
+Validation loss stops improving after 2 to 3 epochs	Expected ReduceLROnPlateau and early-stopping behaviour	Look for halved lr values and the early stopping line. The best weights are restored automatically
+Training is very slow (more than 30 s per epoch)	Thread oversubscription, or another process using CPU	set_seed() sets 2 threads. Check top. Do not run two trainings in parallel
+Process Killed during training	Out of memory on a 4 GB VM	Close other workloads. Reduce batch_size in predict() calls or the DataLoader
+Autoencoder flags almost every test point	Scaler fitted on different data than the model, or threshold computed on train instead of val	Re-run train_lstm_ae.py, which rewrites the scaler, model and config together, then re-export
+Transformer output is nan	Pooling divided by 0, or a mask applied to a row that is all PAD	Use .clamp(min=1.0) in pooling. Make sure no empty sessions are encoded
+Mask invariance diff is about 0.1 instead of 1e-7	pad_mask is inverted (True for real tokens) or pooling includes PAD	True means ignore in src_key_padding_mask. Pool with ~pad_mask
+permission denied while trying to connect to the Docker daemon socket	Running docker without sudo	Use sudo docker ... as in the lab
+Bind for 0.0.0.0:8080 failed: port is already allocated	Old container or another service on port 8080	sudo docker rm -f ae-scorer, or check sudo ss -ltnp | grep 8080
+curl: (7) Failed to connect right after docker run	Uvicorn still starting, or the app crashed at import	sudo docker logs ae-scorer. A FileNotFoundError means the artefacts were not copied to serve/ before the build
+API returns HTTP 500	A TODO in app.py was left as None	Complete TODO 2, rebuild with sudo docker build -t dl2/ae-scorer:1.0 serve/ and re-run the container
+ONNX parity diff greater than 1e-4	Exported a model different from the saved weights, or the model was not in eval() mode	Re-run export_onnx.py straight after train_lstm_ae.py
+Challenge Extension
+Goal: label-free hyperparameter tuning and a canary rollout of version 1.1.
+The current autoencoder hyperparameters (hidden=32, latent=16, last_k=5, q=99.5) were chosen by hand. You must not tune on the test incidents, because that would be leakage. Instead, build a self-supervised tuning set and roll out the winner safely.
+1. Write inject.py. It takes the validation split (normal data) and injects 6 synthetic incidents of your own design, such as spikes, level shifts and ramps, with random positions and magnitudes. It writes data/val_injected.csv with labels.
+2. Install optuna==3.6.1 in the venv. Write tune_ae.py, which searches:
+• hidden in {16, 32, 64}
+• latent in {8, 16, 32}
+• lr from 5e-4 to 5e-3, log-uniform
+• last_k in {1, 3, 5, 10}
+• q in {99.0, 99.5, 99.9}
+Run 12 to 15 trials. The objective is incident-level F1 on val_injected.csv, minus 0.05 per false-alarm episode. Cap each trial at 8 epochs.
+3. Retrain the best configuration and evaluate it once on the real test split. Report the result next to the v1.0 numbers in reports/challenge.md.
+4. Export and build dl2/ae-scorer:1.1. Run it on port 8081 next to v1.0. Write a shell script that sends all 6 incident windows plus 20 random normal windows to both versions, and prints a side-by-side comparison of decisions and p95 latency.
+Acceptance criteria:
+• The test split was used exactly once.
+• Version 1.1 detects at least as many real incidents as v1.0, with no more false-alarm episodes.
+• Both containers answer /health.
+Validation Checklist
+Run this final script from ~/dl2-lab with the venv active. Every line should print PASS.
+cat <<'EOF' > validate.py
+#!/usr/bin/env python3
+"""Final validation for the Deep Learning II lab."""
+import json
+import os
+import subprocess
+import urllib.request
+import numpy as np
+import pandas as pd
+results = []
+def check(name, fn):
+    try:
+        ok, msg = bool(fn()), ""
+    except Exception as e:  # noqa: BLE001
+        ok, msg = False, f"  ({type(e).__name__}: {e})"
+    results.append(ok)
+    print(f"{'PASS' if ok else 'FAIL'}  {name}{msg}")
+def jl(p):
+    return json.load(open(p))
+def post(path):
+    req = urllib.request.Request("http://localhost:8080/score", data=open(path, "rb").read(),
+                                 headers={"Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req, timeout=5).read())
+def t1():
+    ev = pd.read_csv("data/events.csv")
+    gt = pd.read_csv("data/ground_truth_sequences.csv")
+    m = ev.merge(gt, on="session_id", suffixes=("", "_gt"))
+    return len(pd.read_csv("data/metrics.csv")) == 20160 and len(m) == 3000 and (m.events == m.events_gt).all()
+def t2():
+    from common import FEATURES, Scaler, load_splits, make_windows
+    a = np.arange(20, dtype=float).reshape(10, 2)
+    X, y = make_windows(a, 3, 2, 1)
+    tr, _, _ = load_splits()
+    s = Scaler.load("models/scaler.json")
+    return (X.shape == (6, 3, 2) and y[0].tolist() == [7.0, 9.0] and X.dtype == np.float32
+            and np.allclose(s.mean_, tr[FEATURES].to_numpy().mean(0)))
+def t3():
+    r = jl("reports/forecast.json")
+    return (r["gru"]["params"] == 38725 and r["lstm"]["mae_ms"] < r["persistence"]["mae_ms"]
+            and r["gru"]["mae_ms"] < r["persistence"]["mae_ms"])
+def t4():
+    r, c = jl("reports/ae_eval.json"), jl("models/ae_config.json")
+    return r["events_detected"] >= 4 and c["threshold"] > 0 and c["window"] == 60
+def t7_parity():
+    r = jl("reports/onnx_parity.json")
+    return os.path.exists("models/lstm_ae.onnx") and r["recon_max_abs_diff"] < 1e-4
+def t7_container():
+    out = subprocess.run(["sudo", "docker", "inspect", "-f", "{{.State.Running}}", "ae-scorer"],
+                         capture_output=True, text=True).stdout.strip()
+    h = json.loads(urllib.request.urlopen("http://localhost:8080/health", timeout=5).read())
+    return out == "true" and h["status"] == "ok"
+def t7_decisions():
+    return (post("serve/payload_spike.json")["anomaly"] is True
+            and post("serve/payload_errors.json")["top_feature"] == "error_rate"
+            and post("serve/payload_normal.json")["anomaly"] is False)
+def t7_422():
+    try:
+        post("serve/payload_bad.json")
+        return False
+    except urllib.error.HTTPError as e:
+        return e.code == 422
+check("Task 1: telemetry generated and logs parsed exactly", t1)
+check("Task 2: make_windows correct, scaler fitted on train only", t2)
+check("Task 3: LSTM and GRU beat persistence, GRU has 38725 params", t3)
+check("Task 4: LSTM-AE detects >= 4/6 incidents, config saved", t4)
+check("Task 5: DeepLog test F1 >= 0.80",
+      lambda: jl("reports/deeplog.json")["f1"] >= 0.80)
+check("Task 6: Transformer test F1 >= 0.90 and mask invariant",
+      lambda: jl("reports/transformer.json")["f1"] >= 0.90
+      and jl("reports/transformer.json")["mask_invariance_max_diff"] < 1e-4)
+check("Task 7: ONNX export valid with PyTorch parity", t7_parity)
+check("Task 7: scorer container running and healthy", t7_container)
+check("Task 7: API flags spike/errors, passes normal", t7_decisions)
+check("Task 7: API rejects malformed window with 422", t7_422)
+print(f"\n{sum(results)}/{len(results)} checks passed")
+EOF
+python validate.py
+PASS  Task 1: telemetry generated and logs parsed exactly
+PASS  Task 2: make_windows correct, scaler fitted on train only
+PASS  Task 3: LSTM and GRU beat persistence, GRU has 38725 params
+PASS  Task 4: LSTM-AE detects >= 4/6 incidents, config saved
+PASS  Task 5: DeepLog test F1 >= 0.80
+PASS  Task 6: Transformer test F1 >= 0.90 and mask invariant
+PASS  Task 7: ONNX export valid with PyTorch parity
+PASS  Task 7: scorer container running and healthy
+PASS  Task 7: API flags spike/errors, passes normal
+PASS  Task 7: API rejects malformed window with 422
+10/10 checks passed
+Cleanup
+sudo docker rm -f ae-scorer
+sudo docker rmi dl2/ae-scorer:1.0 python:3.10-slim
+deactivate 2>/dev/null || true
+# Optional: remove everything the lab created (data, models, venv about 1.5 GB)
+# rm -rf ~/dl2-lab
+# Optional: remove Docker Engine
+# sudo apt-get purge -y docker.io && sudo apt-get autoremove -y
+Summary and Key Takeaways
+• Data preparation decides model quality. Chronological splits, train-only scaling and correctly aligned sliding windows are prerequisites. A one-row offset or an unscaled input silently ruins an RNN, as the --no-scale experiment showed.
+• Recurrent networks need stabilising machinery. Gradient clipping, dropout between stacked layers, weight decay, LR scheduling and early stopping with best-weight restore are standard practice. GRUs reach similar accuracy to LSTMs with about 25 percent fewer recurrent parameters, because they have 3 gates instead of 4.
+• Always benchmark against a naive baseline. A forecaster that does not clearly beat persistence is not worth deploying.
+• Autoencoders enable label-free detection. An LSTM autoencoder trained on normal windows detects multivariate incidents, including relationship breaks that per-metric thresholds miss. The scoring design (last-k steps), the validation-based threshold and incident-level metrics with false-alarm counts matter as much as the network.
+• Log events can be modelled as a language. DeepLog uses embeddings plus next-event prediction with a top-k rule. It needs no labels and catches novel event types, but struggles with anomalies made only of familiar events.
+• Transformers need correct masking. They capture whole-session context through self-attention, but only work with correct key-padding masks and masked pooling. An invariance test is a cheap, rigorous unit test for this. Supervised models need labels and class-imbalance handling.
+• Production deployment is part of the job. Exporting to ONNX, proving numerical parity, and serving with a lightweight, non-root runtime container turns a research model into an operable AIOps service that can be tested and monitored over plain HTTP.
+ 
