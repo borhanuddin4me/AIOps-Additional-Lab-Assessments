@@ -1,0 +1,1659 @@
+Kubernetes Administrator II: Operating a Multi-Node Cluster for a Payments Platform
+Overview
+Scenario. You have joined the platform operations team of a fintech start-up as a Kubernetes administrator. The team is moving its "payments" workloads onto a self-managed Kubernetes cluster. Before go-live, you must prove that you can operate the cluster safely. That means you can:
+• Onboard a human operator with certificate-based authentication and least-privilege RBAC.
+• Govern resources with quotas and limits.
+• Place workloads on the correct nodes.
+• Provide persistent storage.
+• Lock down east-west traffic.
+• Perform node maintenance without breaking availability.
+• Back up and restore the control-plane datastore (etcd).
+• Diagnose a set of realistic failures.
+What you will build. You will build a 3-node Kubernetes v1.31 cluster (1 control plane and 2 workers) using kind (Kubernetes-in-Docker) on a single Ubuntu server. Every node runs as a Docker container and has a real kubelet, a real kubeadm-built control plane, and real etcd. This makes it ideal for practising the administrator objectives of the CKA exam, such as cluster architecture, workloads and scheduling, services and networking, storage, and troubleshooting, entirely from a terminal.
+Estimated time: 2.5 to 3 hours.
+Part	Topic	Time
+Setup	Docker, kind, kubectl, etcd tools	15 min
+Task 1	Build the cluster, explore the control plane, static pods	15 min
+Task 2	Certificate-based user, RBAC, ServiceAccount tokens	20 min
+Task 3	LimitRange, ResourceQuota, taints, tolerations, node affinity	20 min
+Task 4	StorageClasses, StatefulSet persistence, Retain reclaim policy	20 min
+Task 5	Services, DNS, zero-trust NetworkPolicies	25 min
+Task 6	PodDisruptionBudget, cordon, drain, uncordon	20 min
+Task 7	etcd snapshot and disaster-recovery restore	20 min
+Task 8	Break-fix troubleshooting with metrics-server	25 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Build a multi-node cluster and identify the control-plane components, static pods, kubeconfig contexts and certificate expiry.
+2. Issue a client certificate through the Kubernetes CertificateSigningRequest API, and bind least-privilege Roles and ClusterRoles to users, groups and ServiceAccounts.
+3. Enforce namespace resource governance with LimitRange and ResourceQuota, and diagnose quota-blocked workloads.
+4. Control pod placement with labels, taints, tolerations and required node affinity.
+5. Provision dynamic persistent storage, run a StatefulSet, and manage the PersistentVolume lifecycle under the Retain policy.
+6. Expose workloads with ClusterIP and NodePort Services, verify cluster DNS, and implement default-deny NetworkPolicies, including the DNS egress pitfall.
+7. Perform safe node maintenance with PodDisruptionBudgets, cordon, drain and uncordon, and reason about why a drain stalls.
+8. Back up etcd with etcdctl and restore it with etcdutl on a kubeadm-style control plane.
+9. Systematically troubleshoot image, scheduling, crash-loop, Service-endpoint and kubelet/node failures, using events, logs, journalctl and kubectl top.
+Prerequisites
+• Comfortable with Linux shell basics: files, permissions, systemctl, journalctl, pipes.
+• Basic Kubernetes knowledge: Pods, Deployments, Services, namespaces, and YAML manifests.
+• An Ubuntu 22.04 server (x86_64) with sudo, about 2 vCPU, at least 4 GB RAM, at least 15 GB free disk, and Internet access.
+Lab Environment Setup
+All work happens in ~/k8s-admin2.
+Step 1: Install base packages and Docker
+sudo apt-get update
+sudo apt-get install -y docker.io curl jq git bash-completion openssl
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+Group membership only applies to new logins. Log out of SSH and log back in, then verify:
+docker version --format 'Client {{.Client.Version}} / Server {{.Server.Version}}'
+docker run --rm hello-world | grep -m1 Hello
+Client 24.0.x / Server 24.0.x
+Hello from Docker!
+Step 2: Raise inotify limits
+Multi-node kind clusters run several kubelets that each need inotify watches.
+cat <<'EOF' | sudo tee /etc/sysctl.d/99-kind.conf
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+EOF
+sudo sysctl --system | grep inotify
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+Step 3: Install pinned versions of kind, kubectl and the etcd tools
+mkdir -p ~/k8s-admin2/bin && cd ~/k8s-admin2/bin
+# kind v0.24.0 (its kindnet CNI enforces NetworkPolicy)
+curl -fsSLo kind https://kind.sigs.k8s.io/dl/v0.24.0/kind-linux-amd64
+sudo install -m 0755 kind /usr/local/bin/kind
+# kubectl matching the cluster version
+curl -fsSLO https://dl.k8s.io/release/v1.31.0/bin/linux/amd64/kubectl
+sudo install -m 0755 kubectl /usr/local/bin/kubectl
+# etcdctl / etcdutl (same minor line as the etcd shipped with Kubernetes 1.31)
+ETCD_VER=v3.5.15
+curl -fsSL -o etcd.tgz https://github.com/etcd-io/etcd/releases/download/${ETCD_VER}/etcd-${ETCD_VER}-linux-amd64.tar.gz
+tar xzf etcd.tgz
+sudo install -m 0755 etcd-${ETCD_VER}-linux-amd64/etcdctl etcd-${ETCD_VER}-linux-amd64/etcdutl /usr/local/bin/
+cd ~/k8s-admin2
+Step 4: Enable shell completion and an alias
+cat <<'EOF' >> ~/.bashrc
+source <(kubectl completion bash)
+alias k=kubectl
+complete -o default -F __start_kubectl k
+EOF
+source ~/.bashrc
+Verification
+kind version
+kubectl version --client
+etcdctl version | head -1
+etcdutl version | head -1
+kind v0.24.0 go1.22.6 linux/amd64
+Client Version: v1.31.0
+Kustomize Version: v5.4.2
+etcdctl version: 3.5.15
+etcdutl version: 3.5.15
+
+Task 1: Build the Cluster and Explore the Control Plane
+Goal: Create the ops cluster, inspect how a kubeadm control plane is assembled, and practise static pods.
+Step 1: Write the cluster definition
+Port 30080 on the control-plane node is mapped to the host so that a NodePort can be tested with curl later.
+cd ~/k8s-admin2
+cat <<'EOF' > kind-ops.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: ops
+nodes:
+- role: control-plane
+  extraPortMappings:
+  - containerPort: 30080
+    hostPort: 30080
+    listenAddress: "127.0.0.1"
+    protocol: TCP
+- role: worker
+- role: worker
+EOF
+Step 2: Create the cluster
+The first run pulls a node image of roughly 1 GB.
+kind create cluster --config kind-ops.yaml --image kindest/node:v1.31.0
+kubectl wait --for=condition=Ready nodes --all --timeout=240s
+Key lines of the expected output:
+Creating cluster "ops" ...
+Set kubectl context to "kind-ops"
+node/ops-control-plane condition met
+node/ops-worker condition met
+node/ops-worker2 condition met
+Step 3: Inspect nodes, contexts and system pods
+kubectl config get-contexts
+kubectl get nodes -o wide
+kubectl get pods -n kube-system -o wide
+CURRENT   NAME       CLUSTER    AUTHINFO   NAMESPACE
+*         kind-ops   kind-ops   kind-ops
+NAME                STATUS   ROLES           AGE   VERSION   INTERNAL-IP   ...
+ops-control-plane   Ready    control-plane   2m    v1.31.0   172.18.0.x
+ops-worker          Ready    <none>          2m    v1.31.0   172.18.0.x
+ops-worker2         Ready    <none>          2m    v1.31.0   172.18.0.x
+coredns-...                                 1/1   Running
+etcd-ops-control-plane                      1/1   Running
+kindnet-xxxxx (x3)                          1/1   Running
+kube-apiserver-ops-control-plane            1/1   Running
+kube-controller-manager-ops-control-plane   1/1   Running
+kube-proxy-xxxxx (x3)                       1/1   Running
+kube-scheduler-ops-control-plane            1/1   Running
+Step 4: Look inside the control-plane node
+Each node is a container that runs systemd, the kubelet and containerd.
+docker ps --format '{{.Names}}\t{{.Image}}'
+docker exec ops-control-plane ls /etc/kubernetes/manifests
+docker exec ops-control-plane crictl ps --name 'etcd|kube-apiserver' -o table | cut -c1-90
+docker exec ops-control-plane systemctl is-active kubelet
+kubectl get --raw='/readyz?verbose' | tail -2
+ops-control-plane   kindest/node:v1.31.0
+ops-worker          kindest/node:v1.31.0
+ops-worker2         kindest/node:v1.31.0
+etcd.yaml
+kube-apiserver.yaml
+kube-controller-manager.yaml
+kube-scheduler.yaml
+CONTAINER   IMAGE   CREATED   STATE     NAME             ...
+...                           Running   kube-apiserver
+...                           Running   etcd
+active
+[+]shutdown ok
+readyz check passed
+	The four control-plane components are static pods. The kubelet reads them from /etc/kubernetes/manifests and runs them directly. The kube-system pods you saw are read-only "mirror pods" that the kubelet publishes to the API server.
+Step 5: Check certificate expiry
+On a kubeadm cluster this is a classic administrator check.
+docker exec ops-control-plane kubeadm certs check-expiration | head -12
+CERTIFICATE                EXPIRES                  RESIDUAL TIME   CERTIFICATE AUTHORITY   EXTERNALLY MANAGED
+admin.conf                 <date one year ahead>    364d            ca                      no
+apiserver                  ...                      364d            ca                      no
+apiserver-etcd-client      ...                      364d            etcd-ca                 no
+...
+Step 6: Create a static pod on a worker
+docker exec ops-worker grep staticPodPath /var/lib/kubelet/config.yaml
+docker exec ops-worker mkdir -p /etc/kubernetes/manifests
+docker exec -i ops-worker sh -c 'cat > /etc/kubernetes/manifests/static-web.yaml' <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: static-web
+  labels:
+    app: static-web
+spec:
+  containers:
+  - name: web
+    image: nginx:1.27-alpine
+    ports:
+    - containerPort: 80
+EOF
+sleep 20
+kubectl get pods -A -o wide | grep static-web
+staticPodPath: /etc/kubernetes/manifests
+default   static-web-ops-worker   1/1   Running   0   15s   10.244.x.x   ops-worker
+The pod name is suffixed with the node name. Try to delete the mirror pod and watch the kubelet recreate it:
+kubectl delete pod static-web-ops-worker
+sleep 5; kubectl get pod static-web-ops-worker
+pod "static-web-ops-worker" deleted
+NAME                    READY   STATUS    RESTARTS   AGE
+static-web-ops-worker   1/1     Running   0          4s
+The only way to remove a static pod is to remove its manifest from the node:
+docker exec ops-worker rm /etc/kubernetes/manifests/static-web.yaml
+sleep 15; kubectl get pods -A | grep -c static-web
+0
+Verification
+kubectl get nodes --no-headers | awk '{print $1, $2}'
+kubectl -n kube-system get pods --field-selector=status.phase!=Running --no-headers | wc -l
+kubectl get pods -A --no-headers | grep -c static-web
+ops-control-plane Ready
+ops-worker Ready
+ops-worker2 Ready
+0
+0
+
+Task 2: Onboard an Operator with Certificates and RBAC
+Goal: Create user dana, a member of group ops-team, who can manage Deployments in namespace payments and view nodes cluster-wide, but nothing else. Then create a CI ServiceAccount ci-bot that may only read pods, and call the API with its token using curl.
+Step 1: Create the namespace, then generate a key and CSR for dana
+In the X.509 subject, CN becomes the Kubernetes username and O becomes the group.
+cd ~/k8s-admin2 && mkdir -p users && cd users
+kubectl create namespace payments
+openssl req -new -newkey rsa:2048 -nodes \
+  -keyout dana.key -out dana.csr -subj "/CN=dana/O=ops-team"
+openssl req -in dana.csr -noout -subject
+namespace/payments created
+subject=CN = dana, O = ops-team
+Step 2: Submit the CSR to Kubernetes
+The heredoc below is deliberately unquoted so that ${CSR_B64} expands.
+CSR_B64=$(base64 -w0 < dana.csr)
+cat <<EOF > dana-csr.yaml
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: dana
+spec:
+  request: ${CSR_B64}
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 86400
+  usages:
+  - client auth
+EOF
+kubectl apply -f dana-csr.yaml
+kubectl get csr dana
+certificatesigningrequest.certificates.k8s.io/dana created
+NAME   AGE   SIGNERNAME                            REQUESTOR          REQUESTEDDURATION   CONDITION
+dana   2s    kubernetes.io/kube-apiserver-client   kubernetes-admin   24h                 Pending
+Step 3: Approve the CSR and extract the signed certificate
+kubectl certificate approve dana
+kubectl get csr dana -o jsonpath='{.status.certificate}' | base64 -d > dana.crt
+openssl x509 -in dana.crt -noout -subject -issuer -enddate
+certificatesigningrequest.certificates.k8s.io/dana approved
+subject=O = ops-team, CN = dana
+issuer=CN = kubernetes
+notAfter=<24h from now>
+Step 4: Add dana to your kubeconfig
+kubectl config set-credentials dana --client-certificate=dana.crt --client-key=dana.key --embed-certs=true
+kubectl config set-context dana@ops --cluster=kind-ops --user=dana --namespace=payments
+kubectl --context dana@ops auth whoami
+kubectl --context dana@ops get pods
+ATTRIBUTE   VALUE
+Username    dana
+Groups      [ops-team system:authenticated]
+Error from server (Forbidden): pods is forbidden: User "dana" cannot list resource "pods" in API group "" in the namespace "payments"
+Authentication works, but there is no authorization yet. That is the correct default.
+Step 5: Write dana's Role and RoleBinding (your work)
+Specification for Role deployer in namespace payments:
+API group	Resource	Verbs
+apps	deployments	get, list, watch, create, update, patch, delete
+apps	deployments/scale	get, update, patch
+"" (core)	pods	get, list, watch
+"" (core)	pods/log	get
+RoleBinding deployer-dana must bind the Role to User dana.
+cat <<'EOF' > rbac-dana.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: deployer
+  namespace: payments
+rules:
+# TODO 1: rule for deployments in API group "apps" (7 verbs, see table)
+# TODO 2: rule for deployments/scale in API group "apps"
+# TODO 3: rule for pods (core group "") - read only
+# TODO 4: rule for pods/log (core group "") - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: deployer-dana
+  namespace: payments
+subjects:
+# TODO 5: a subject of kind User, name dana, apiGroup rbac.authorization.k8s.io
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: deployer
+EOF
+Edit the file with nano rbac-dana.yaml or vi rbac-dana.yaml, then apply it with kubectl apply -f rbac-dana.yaml.
+Reference solution (use it only to check your work):
+cat <<'EOF' > rbac-dana.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: deployer
+  namespace: payments
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["apps"]
+  resources: ["deployments/scale"]
+  verbs: ["get", "update", "patch"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["pods/log"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: deployer-dana
+  namespace: payments
+subjects:
+- kind: User
+  name: dana
+  apiGroup: rbac.authorization.k8s.io
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: deployer
+EOF
+kubectl apply -f rbac-dana.yaml
+Step 6: Grant cluster-wide node visibility to the group
+kubectl create clusterrole node-viewer --verb=get,list,watch --resource=nodes
+kubectl create clusterrolebinding ops-team-node-viewer --clusterrole=node-viewer --group=ops-team
+Step 7: Create the CI ServiceAccount with read-only pod access
+kubectl -n payments create serviceaccount ci-bot
+kubectl -n payments create role pod-reader --verb=get,list,watch --resource=pods
+kubectl -n payments create rolebinding ci-bot-pod-reader --role=pod-reader --serviceaccount=payments:ci-bot
+Step 8: Call the API directly with a short-lived token
+TOKEN=$(kubectl -n payments create token ci-bot --duration=1h)
+SERVER=$(kubectl config view --minify --context kind-ops -o jsonpath='{.clusters[0].cluster.server}')
+echo "$SERVER"
+curl -sk -H "Authorization: Bearer $TOKEN" "$SERVER/api/v1/namespaces/payments/pods" | jq -r '.kind'
+curl -sk -H "Authorization: Bearer $TOKEN" "$SERVER/api/v1/namespaces/payments/secrets" | jq -r '.code, .message'
+https://127.0.0.1:4xxxx
+PodList
+403
+secrets is forbidden: User "system:serviceaccount:payments:ci-bot" cannot list resource "secrets" in API group "" in the namespace "payments"
+	-k skips TLS verification for brevity. In production you would pass --cacert with the cluster CA.
+Verification
+for check in "create deployments" "patch deployments/scale" "delete pods" "list secrets"; do
+  printf '%-26s %s\n' "$check" "$(kubectl --context dana@ops auth can-i $check -n payments)"
+done
+printf '%-26s %s\n' "get pods/log" "$(kubectl --context dana@ops auth can-i get pods --subresource=log -n payments)"
+printf '%-26s %s\n' "create deploy in default" "$(kubectl --context dana@ops auth can-i create deployments -n default)"
+printf '%-26s %s\n' "list nodes (via group)" "$(kubectl --context dana@ops auth can-i list nodes)"
+printf '%-26s %s\n' "ci-bot list pods" "$(kubectl auth can-i list pods -n payments --as=system:serviceaccount:payments:ci-bot)"
+printf '%-26s %s\n' "ci-bot delete pods" "$(kubectl auth can-i delete pods -n payments --as=system:serviceaccount:payments:ci-bot)"
+create deployments         yes
+patch deployments/scale    yes
+delete pods                no
+list secrets               no
+get pods/log               yes
+create deploy in default   no
+list nodes (via group)     yes
+ci-bot list pods           yes
+ci-bot delete pods         no
+
+Task 3: Resource Governance and Workload Placement
+Goal: Protect the payments namespace with defaults and a quota. Dedicate ops-worker2 to data services. Deploy the api tier as dana and the cache tier on the dedicated node.
+Step 1: Apply a LimitRange and a ResourceQuota (as admin)
+cd ~/k8s-admin2 && mkdir -p manifests && cd manifests
+cat <<'EOF' > governance.yaml
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: payments-defaults
+  namespace: payments
+spec:
+  limits:
+  - type: Container
+    defaultRequest:
+      cpu: 100m
+      memory: 64Mi
+    default:
+      cpu: 200m
+      memory: 128Mi
+    max:
+      cpu: "1"
+      memory: 512Mi
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: payments-quota
+  namespace: payments
+spec:
+  hard:
+    pods: "15"
+    requests.cpu: "2"
+    requests.memory: 2Gi
+    limits.cpu: "4"
+    limits.memory: 4Gi
+    persistentvolumeclaims: "5"
+    requests.storage: 5Gi
+EOF
+kubectl apply -f governance.yaml
+kubectl describe quota payments-quota -n payments
+Name:                   payments-quota
+Namespace:              payments
+Resource                Used  Hard
+--------                ----  ----
+limits.cpu              0     4
+limits.memory           0     4Gi
+persistentvolumeclaims  0     5
+pods                    0     15
+requests.cpu            0     2
+...
+Step 2: Label and taint the nodes
+kubectl label node ops-worker tier=general
+kubectl label node ops-worker2 tier=data
+kubectl taint node ops-worker2 dedicated=data:NoSchedule
+kubectl get nodes -L tier
+kubectl describe node ops-worker2 | grep -A1 Taints
+NAME                STATUS   ROLES           AGE   VERSION   TIER
+ops-control-plane   Ready    control-plane   10m   v1.31.0
+ops-worker          Ready    <none>          10m   v1.31.0   general
+ops-worker2         Ready    <none>          10m   v1.31.0   data
+Taints:             dedicated=data:NoSchedule
+Step 3: Deploy the api tier as dana
+The manifest declares no resources. The LimitRange injects them.
+cat <<'EOF' > api.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: payments
+  labels:
+    app: api
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      containers:
+      - name: web
+        image: nginx:1.27-alpine
+        ports:
+        - containerPort: 80
+EOF
+kubectl --context dana@ops apply -f api.yaml
+kubectl --context dana@ops rollout status deploy/api --timeout=120s
+kubectl get pods -n payments -l app=api -o wide
+kubectl get pod -n payments -l app=api -o jsonpath='{.items[0].spec.containers[0].resources}{"\n"}'
+deployment.apps/api created
+deployment "api" successfully rolled out
+NAME        READY   STATUS    ...   NODE
+api-xxxx    1/1     Running   ...   ops-worker
+api-yyyy    1/1     Running   ...   ops-worker
+api-zzzz    1/1     Running   ...   ops-worker
+{"limits":{"cpu":"200m","memory":"128Mi"},"requests":{"cpu":"100m","memory":"64Mi"}}
+All api pods land on ops-worker. The control plane and ops-worker2 are both tainted and the api pods tolerate neither taint.
+Step 4: Place the cache on the data node (your work)
+First apply the starter as is and observe the problem:
+cat <<'EOF' > cache.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cache
+  namespace: payments
+  labels:
+    app: cache
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cache
+  template:
+    metadata:
+      labels:
+        app: cache
+    spec:
+      # TODO 1: tolerations - tolerate key "dedicated", value "data", effect NoSchedule
+      # TODO 2: affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution
+      #         so the pod may ONLY run on nodes labelled tier=data
+      containers:
+      - name: redis
+        image: redis:7.2-alpine
+        ports:
+        - containerPort: 6379
+        resources:
+          requests:
+            cpu: 100m
+            memory: 64Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+EOF
+kubectl apply -f cache.yaml
+kubectl rollout status deploy/cache -n payments --timeout=90s
+kubectl get pod -n payments -l app=cache -o wide | awk '{print $1, $3, $7}'
+cache-xxxx Running ops-worker
+The cache runs on the wrong node. Now consider why a toleration alone is not enough. A toleration only permits scheduling onto the tainted node; it does not attract the pod there. You need both:
+• the toleration, so the pod is allowed onto ops-worker2, and
+• required node affinity, so the pod must go there.
+Complete the TODOs and re-apply. Reference solution for the spec.template.spec section:
+cat <<'EOF' > cache.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cache
+  namespace: payments
+  labels:
+    app: cache
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cache
+  template:
+    metadata:
+      labels:
+        app: cache
+    spec:
+      tolerations:
+      - key: dedicated
+        operator: Equal
+        value: data
+        effect: NoSchedule
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: tier
+                operator: In
+                values: ["data"]
+      containers:
+      - name: redis
+        image: redis:7.2-alpine
+        ports:
+        - containerPort: 6379
+        resources:
+          requests:
+            cpu: 100m
+            memory: 64Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+EOF
+kubectl apply -f cache.yaml
+kubectl rollout status deploy/cache -n payments --timeout=90s
+kubectl get pod -n payments -l app=cache -o wide | awk '{print $1, $3, $7}'
+cache-yyyy Running ops-worker2
+Step 5: Hit the quota and diagnose it
+kubectl scale deploy api -n payments --replicas=20
+sleep 15
+kubectl get deploy api -n payments
+kubectl get events -n payments --field-selector reason=FailedCreate --sort-by=.lastTimestamp | tail -1
+kubectl describe quota payments-quota -n payments | grep -E '^pods|requests.cpu'
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+api    14/20   14           14          5m
+... Error creating: pods "api-xxxx-yyyy" is forbidden: exceeded quota: payments-quota, requested: pods=1, used: pods=15, limited: pods=15
+pods          15    15
+requests.cpu  1500m 2
+Note that the Deployment itself raises no error. Only the ReplicaSet's events reveal the cause. Scale back:
+kubectl scale deploy api -n payments --replicas=3
+kubectl rollout status deploy/api -n payments
+Verification
+kubectl get limitrange,resourcequota -n payments --no-headers | awk '{print $1}'
+kubectl get node ops-worker2 -o jsonpath='{range .spec.taints[*]}{.key}={.value}:{.effect}{"\n"}{end}'
+kubectl get pod -n payments -l app=cache -o jsonpath='{.items[0].spec.nodeName}{"\n"}'
+kubectl get deploy api -n payments -o jsonpath='{.status.readyReplicas}{"\n"}'
+limitrange/payments-defaults
+resourcequota/payments-quota
+dedicated=data:NoSchedule
+ops-worker2
+3
+
+Task 4: Persistent Storage for a Ledger Service
+Goal: Run a 2-replica StatefulSet ledger with per-replica volumes from a custom StorageClass that retains data. Prove data survives pod deletion, and practise the PV reclaim workflow.
+Step 1: Inspect the default storage and create a Retain class
+cd ~/k8s-admin2/manifests
+kubectl get storageclass
+cat <<'EOF' > sc-retain.yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: retain-local
+provisioner: rancher.io/local-path
+reclaimPolicy: Retain
+volumeBindingMode: WaitForFirstConsumer
+EOF
+kubectl apply -f sc-retain.yaml
+kubectl get storageclass
+NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+retain-local         rancher.io/local-path   Retain          WaitForFirstConsumer   false                  1s
+standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  20m
+Step 2: Deploy the StatefulSet with a headless Service
+Each replica appends a "started" line to its own journal every time its container starts.
+cat <<'EOF' > ledger.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledger
+  namespace: payments
+spec:
+  clusterIP: None
+  selector:
+    app: ledger
+  ports:
+  - port: 8080
+    name: placeholder
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ledger
+  namespace: payments
+spec:
+  serviceName: ledger
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ledger
+  template:
+    metadata:
+      labels:
+        app: ledger
+    spec:
+      containers:
+      - name: ledger
+        image: busybox:1.36
+        command:
+        - sh
+        - -c
+        - |
+          echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) started on ${HOSTNAME}" >> /data/journal.log
+          while true; do sleep 3600; done
+        volumeMounts:
+        - name: data
+          mountPath: /data
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: retain-local
+      resources:
+        requests:
+          storage: 200Mi
+EOF
+kubectl apply -f ledger.yaml
+kubectl rollout status sts/ledger -n payments --timeout=180s
+kubectl get pods,pvc -n payments -l app=ledger -o wide
+kubectl get pvc -n payments
+statefulset rolling update complete 2 pods at revision ledger-xxxx...
+NAME           READY   STATUS    ...   NODE
+pod/ledger-0   1/1     Running   ...   ops-worker
+pod/ledger-1   1/1     Running   ...   ops-worker
+NAME            STATUS   VOLUME        CAPACITY   ACCESS MODES   STORAGECLASS
+data-ledger-0   Bound    pvc-...       200Mi      RWO            retain-local
+data-ledger-1   Bound    pvc-...       200Mi      RWO            retain-local
+Step 3: Write a business record and prove persistence
+kubectl exec -n payments ledger-0 -- sh -c 'echo "txn-0001 amount=42.00 EUR" >> /data/journal.log'
+kubectl delete pod ledger-0 -n payments
+kubectl wait --for=condition=Ready pod/ledger-0 -n payments --timeout=120s
+kubectl exec -n payments ledger-0 -- cat /data/journal.log
+2024-..Z started on ledger-0
+txn-0001 amount=42.00 EUR
+2024-..Z started on ledger-0
+Step 4: Explore the Retain lifecycle with a scratch claim
+cat <<'EOF' > scratch.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: scratch
+  namespace: payments
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: retain-local
+  resources:
+    requests:
+      storage: 100Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: scratch-writer
+  namespace: payments
+spec:
+  restartPolicy: Never
+  containers:
+  - name: w
+    image: busybox:1.36
+    command: ["sh", "-c", "echo important > /mnt/file.txt"]
+    volumeMounts:
+    - name: v
+      mountPath: /mnt
+  volumes:
+  - name: v
+    persistentVolumeClaim:
+      claimName: scratch
+EOF
+kubectl apply -f scratch.yaml
+kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/scratch-writer -n payments --timeout=120s
+PV=$(kubectl get pvc scratch -n payments -o jsonpath='{.spec.volumeName}'); echo "$PV"
+kubectl delete pod scratch-writer -n payments
+kubectl delete pvc scratch -n payments
+kubectl get pv "$PV"
+pvc-1234abcd-...
+NAME            CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS     CLAIM              STORAGECLASS
+pvc-1234abcd-.. 100Mi      RWO            Retain           Released   payments/scratch   retain-local
+The PV is Released: the data is kept, but no new claim can bind it because claimRef still points at the deleted claim. An administrator decides what happens next.
+docker exec ops-worker sh -c 'ls /var/local-path-provisioner/ | grep scratch'
+kubectl patch pv "$PV" --type=json -p='[{"op":"remove","path":"/spec/claimRef"}]'
+kubectl get pv "$PV" -o jsonpath='{.status.phase}{"\n"}'
+pvc-1234abcd-..._payments_scratch
+Available
+The volume could now be re-bound. For this lab, decommission it completely. Deleting a Retain PV does not delete the data, so remove the directory on the node by hand:
+kubectl delete pv "$PV"
+docker exec ops-worker sh -c "rm -rf /var/local-path-provisioner/${PV}_payments_scratch"
+Verification
+kubectl get sc retain-local -o jsonpath='{.reclaimPolicy}{"\n"}'
+kubectl get pvc -n payments --no-headers | awk '{print $1, $2}'
+kubectl exec -n payments ledger-0 -- grep -c started /data/journal.log
+kubectl get pv --no-headers | grep -c Released
+Retain
+data-ledger-0 Bound
+data-ledger-1 Bound
+2
+0
+
+Task 5: Services, DNS and Zero-Trust Network Policies
+Goal: Expose the tiers with Services, verify DNS, then lock the namespace down with the following rules:
+• Only pods labelled role=frontend may call the api on port 80.
+• Only pods labelled cache-access=true may reach Redis on port 6379.
+• Everything else is denied in both directions, except DNS.
+Step 1: Create Services and three test clients
+cd ~/k8s-admin2/manifests
+cat <<'EOF' > services.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: payments
+spec:
+  selector:
+    app: api
+  ports:
+  - port: 80
+    targetPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-public
+  namespace: payments
+spec:
+  type: NodePort
+  selector:
+    app: api
+  ports:
+  - port: 80
+    targetPort: 80
+    nodePort: 30080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cache
+  namespace: payments
+spec:
+  selector:
+    app: cache
+  ports:
+  - port: 6379
+    targetPort: 6379
+EOF
+cat <<'EOF' > clients.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: payments
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: frontend}
+  template:
+    metadata:
+      labels: {app: frontend, role: frontend}
+    spec:
+      containers:
+      - name: c
+        image: busybox:1.36
+        command: ["sh", "-c", "while true; do sleep 3600; done"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: intruder
+  namespace: payments
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: intruder}
+  template:
+    metadata:
+      labels: {app: intruder}
+    spec:
+      containers:
+      - name: c
+        image: busybox:1.36
+        command: ["sh", "-c", "while true; do sleep 3600; done"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: probe
+  namespace: payments
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: probe}
+  template:
+    metadata:
+      labels: {app: probe, cache-access: "true"}
+    spec:
+      containers:
+      - name: c
+        image: busybox:1.36
+        command: ["sh", "-c", "while true; do sleep 3600; done"]
+EOF
+kubectl apply -f services.yaml -f clients.yaml
+kubectl rollout status deploy/frontend -n payments
+kubectl rollout status deploy/intruder -n payments
+kubectl rollout status deploy/probe -n payments
+kubectl get svc,endpoints -n payments
+NAME                 TYPE        CLUSTER-IP     PORT(S)        AGE
+service/api          ClusterIP   10.96.x.x      80/TCP
+service/api-public   NodePort    10.96.x.x      80:30080/TCP
+service/cache        ClusterIP   10.96.x.x      6379/TCP
+service/ledger       ClusterIP   None           8080/TCP
+NAME                   ENDPOINTS
+endpoints/api          10.244.1.x:80,10.244.1.y:80,10.244.1.z:80
+endpoints/cache        10.244.2.x:6379
+...
+Step 2: Baseline connectivity tests (no policies yet)
+kubectl exec -n payments deploy/intruder -- nslookup api.payments.svc.cluster.local | grep -A1 'Name:'
+kubectl exec -n payments deploy/intruder -- wget -qO- -T 3 http://api | grep -o '<title>.*</title>'
+kubectl exec -n payments deploy/intruder -- sh -c 'printf "PING\r\n" | nc -w 3 cache 6379'
+curl -s http://127.0.0.1:30080 | grep -o '<title>.*</title>'
+Name:	api.payments.svc.cluster.local
+Address: 10.96.x.x
+<title>Welcome to nginx!</title>
++PONG
+<title>Welcome to nginx!</title>
+The NodePort test proves that external traffic reaches pods across nodes. That exposure is not wanted in the zero-trust design, so remove it:
+kubectl delete svc api-public -n payments
+Step 3: Default deny in both directions
+cat <<'EOF' > np-default-deny.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: payments
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+EOF
+kubectl apply -f np-default-deny.yaml
+timeout 15 kubectl exec -n payments deploy/frontend -- nslookup api; echo "exit=$?"
+;; connection timed out; no servers could be reached
+command terminated with exit code 1
+exit=1
+Depending on timing, you may instead see only exit=124, meaning the host timeout fired. Either result proves the block. Troubleshooting lesson: a default egress deny also blocks DNS. Every application in the namespace now fails on name resolution, which often looks like an unrelated application bug.
+Step 4: Allow DNS, then frontend-to-api traffic
+cat <<'EOF' > np-allow-dns.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: payments
+spec:
+  podSelector: {}
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
+EOF
+cat <<'EOF' > np-api.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-frontend-to-api
+  namespace: payments
+spec:
+  podSelector:
+    matchLabels:
+      app: api
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          role: frontend
+    ports:
+    - protocol: TCP
+      port: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-frontend-egress-to-api
+  namespace: payments
+spec:
+  podSelector:
+    matchLabels:
+      role: frontend
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          app: api
+    ports:
+    - protocol: TCP
+      port: 80
+EOF
+kubectl apply -f np-allow-dns.yaml -f np-api.yaml
+kubectl exec -n payments deploy/frontend -- nslookup api.payments.svc.cluster.local | grep -A1 'Name:'
+kubectl exec -n payments deploy/frontend -- wget -qO- -T 3 http://api | grep -o '<title>.*</title>'
+timeout 10 kubectl exec -n payments deploy/intruder -- wget -qO- -T 3 http://api; echo "exit=$?"
+Name:	api.payments.svc.cluster.local
+Address: 10.96.x.x
+<title>Welcome to nginx!</title>
+wget: download timed out
+command terminated with exit code 1
+exit=1
+Policies are evaluated against the backend pod after the Service virtual IP is translated. That is why the egress rule selects app: api pods rather than the Service.
+Step 5: Write the cache policies (your work)
+Specification:
+• NetworkPolicy allow-cache-ingress selects pods app=cache and allows Ingress on TCP 6379 only from pods labelled cache-access: "true" in the same namespace.
+• NetworkPolicy allow-cache-client-egress selects pods cache-access: "true" and allows Egress on TCP 6379 only to pods app=cache.
+cat <<'EOF' > np-cache.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-cache-ingress
+  namespace: payments
+spec:
+  podSelector:
+    matchLabels:
+      app: cache
+  policyTypes:
+  - Ingress
+  ingress:
+  # TODO 1: one rule - from podSelector cache-access: "true", port TCP 6379
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-cache-client-egress
+  namespace: payments
+spec:
+  podSelector:
+    matchLabels:
+      cache-access: "true"
+  policyTypes:
+  - Egress
+  egress:
+  # TODO 2: one rule - to podSelector app: cache, port TCP 6379
+EOF
+Complete the TODOs, then apply the file with kubectl apply -f np-cache.yaml.
+Reference solution:
+cat <<'EOF' > np-cache.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-cache-ingress
+  namespace: payments
+spec:
+  podSelector:
+    matchLabels:
+      app: cache
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          cache-access: "true"
+    ports:
+    - protocol: TCP
+      port: 6379
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-cache-client-egress
+  namespace: payments
+spec:
+  podSelector:
+    matchLabels:
+      cache-access: "true"
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          app: cache
+    ports:
+    - protocol: TCP
+      port: 6379
+EOF
+kubectl apply -f np-cache.yaml
+Verification
+kubectl get networkpolicy -n payments
+echo "--- frontend -> api (expect title)"
+kubectl exec -n payments deploy/frontend -- wget -qO- -T 3 http://api | grep -o '<title>.*</title>'
+echo "--- intruder -> api (expect failure)"
+timeout 10 kubectl exec -n payments deploy/intruder -- wget -qO- -T 3 http://api >/dev/null 2>&1; echo "exit=$?"
+echo "--- probe -> cache (expect +PONG)"
+timeout 10 kubectl exec -n payments deploy/probe -- sh -c 'printf "PING\r\n" | nc -w 3 cache 6379'
+echo "--- frontend -> cache (expect no PONG)"
+timeout 10 kubectl exec -n payments deploy/frontend -- sh -c 'printf "PING\r\n" | nc -w 3 cache 6379'; echo "exit=$?"
+NAME                           POD-SELECTOR         AGE
+allow-cache-client-egress      cache-access=true    ...
+allow-cache-ingress            app=cache            ...
+allow-dns-egress               <none>               ...
+allow-frontend-egress-to-api   role=frontend        ...
+allow-frontend-to-api          app=api              ...
+default-deny-all               <none>               ...
+--- frontend -> api (expect title)
+<title>Welcome to nginx!</title>
+--- intruder -> api (expect failure)
+exit=1
+--- probe -> cache (expect +PONG)
++PONG
+--- frontend -> cache (expect no PONG)
+exit=1
+An exit code of 124 instead of 1 is equally valid for the blocked cases.
+
+Task 6: Safe Node Maintenance with Disruption Budgets
+Goal: ops-worker needs maintenance, such as a kernel patch. You must drain it while keeping at least 2 api replicas serving. You will find that the drain stalls, work out why, and resolve it like an operator.
+Step 1: Protect the api with a PodDisruptionBudget
+cd ~/k8s-admin2/manifests
+cat <<'EOF' > pdb-api.yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api-pdb
+  namespace: payments
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: api
+EOF
+kubectl apply -f pdb-api.yaml
+kubectl get pdb -n payments
+kubectl get pods -n payments -o wide --no-headers | awk '{print $1, $7}'
+NAME      MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+api-pdb   2               N/A               1                     2s
+api-...       ops-worker
+cache-...     ops-worker2
+frontend-...  ops-worker
+intruder-...  ops-worker
+ledger-0      ops-worker
+ledger-1      ops-worker
+probe-...     ops-worker
+Step 2: Attempt the drain
+kubectl drain ops-worker --ignore-daemonsets --delete-emptydir-data --timeout=90s; echo "exit=$?"
+Key lines (pod names and ordering will differ):
+node/ops-worker cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/kindnet-xxxxx, kube-system/kube-proxy-xxxxx
+evicting pod payments/api-...
+evicting pod payments/ledger-0
+...
+error when evicting pods/"api-..." -n "payments" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+...
+error: unable to drain node "ops-worker" due to error: ... global timeout reached: 1m30s ...
+exit=1
+Step 3: Diagnose
+kubectl get nodes
+kubectl get pdb api-pdb -n payments
+kubectl get pods -n payments --field-selector=status.phase=Pending
+kubectl describe pod -n payments $(kubectl get pods -n payments -l app=api --field-selector=status.phase=Pending -o name | head -1 | cut -d/ -f2) | grep -A3 Events: | tail -1
+ops-worker          Ready,SchedulingDisabled   <none>   ...
+api-pdb   2   N/A   0   ...
+... several Pending pods ...
+Warning  FailedScheduling  ... 0/3 nodes are available: 1 node(s) had untolerated taint {dedicated: data}, 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, 1 node(s) were unschedulable. ...
+Analysis:
+1. The first api eviction was allowed (3 to 2 available).
+2. The replacement pod cannot be scheduled anywhere: the only other worker is dedicated to data, and the control plane is tainted.
+3. ALLOWED DISRUPTIONS is now 0, so the PDB blocks every further eviction.
+The PDB is doing its job. The real problem is insufficient spare capacity for maintenance.
+Step 4: Resolve it by temporarily opening the data node
+Operations decides to temporarily lift the dedication taint during the maintenance window.
+kubectl taint node ops-worker2 dedicated=data:NoSchedule-
+kubectl rollout status deploy/api -n payments --timeout=120s
+kubectl get pdb api-pdb -n payments
+kubectl drain ops-worker --ignore-daemonsets --delete-emptydir-data --timeout=120s
+node/ops-worker2 untainted
+deployment "api" successfully rolled out
+api-pdb   2   N/A   1   ...
+node/ops-worker already cordoned
+...
+node/ops-worker drained
+Step 5: Notice what did not move
+kubectl get pods -n payments -l app=ledger
+kubectl describe pod ledger-0 -n payments | grep FailedScheduling | tail -1
+NAME       READY   STATUS    RESTARTS   AGE
+ledger-0   0/1     Pending   0          2m
+ledger-1   0/1     Pending   0          2m
+... 1 node(s) had volume node affinity conflict ...
+Local volumes are bound to the node that holds the data. Stateful pods on local storage cannot float. This is a key design consideration: replicated application storage, or network storage, is required if such pods must survive node maintenance.
+Step 6: Finish maintenance and restore the intended layout
+kubectl uncordon ops-worker
+kubectl taint node ops-worker2 dedicated=data:NoSchedule
+kubectl rollout status sts/ledger -n payments --timeout=180s
+kubectl rollout restart deploy/api deploy/frontend deploy/intruder deploy/probe -n payments
+for d in api frontend intruder probe; do kubectl rollout status deploy/$d -n payments --timeout=180s; done
+kubectl get pods -n payments -o wide --no-headers | awk '{print $1, $3, $7}'
+node/ops-worker uncordoned
+node/ops-worker2 tainted
+...
+api-...       Running ops-worker
+cache-...     Running ops-worker2
+frontend-...  Running ops-worker
+intruder-...  Running ops-worker
+ledger-0      Running ops-worker
+ledger-1      Running ops-worker
+probe-...     Running ops-worker
+The NoSchedule effect does not evict existing pods. The rollout restart was needed to move the stateless pods back off the data node.
+Verification
+kubectl get node ops-worker -o jsonpath='{.spec.unschedulable}{"\n"}'
+kubectl get pods -n payments -o wide --no-headers | awk '$7=="ops-worker2"{print $1}'
+kubectl exec -n payments ledger-0 -- grep -c started /data/journal.log
+kubectl get pdb api-pdb -n payments -o jsonpath='{.status.currentHealthy}/{.status.desiredHealthy}{"\n"}'
+
+cache-xxxxxxxx-yyyyy
+3
+3/2
+The first line is empty because unschedulable is no longer set. The journal now shows three starts, and the data survived the drain.
+
+Task 7: etcd Backup and Disaster Recovery
+Goal: Take an etcd snapshot, simulate an operator mistake, and restore the cluster state to the snapshot point.
+Step 1: Copy the etcd tools into the control-plane node and define a helper
+cd ~/k8s-admin2 && mkdir -p backup
+docker cp /usr/local/bin/etcdctl ops-control-plane:/usr/local/bin/etcdctl
+docker cp /usr/local/bin/etcdutl ops-control-plane:/usr/local/bin/etcdutl
+ectl() {
+  docker exec \
+    -e ETCDCTL_API=3 \
+    -e ETCDCTL_ENDPOINTS=https://127.0.0.1:2379 \
+    -e ETCDCTL_CACERT=/etc/kubernetes/pki/etcd/ca.crt \
+    -e ETCDCTL_CERT=/etc/kubernetes/pki/etcd/server.crt \
+    -e ETCDCTL_KEY=/etc/kubernetes/pki/etcd/server.key \
+    ops-control-plane etcdctl "$@"
+}
+kubectl -n kube-system get pod etcd-ops-control-plane -o jsonpath='{.spec.containers[0].image}{"\n"}'
+ectl endpoint health
+ectl member list -w table
+registry.k8s.io/etcd:3.5.15-0
+https://127.0.0.1:2379 is healthy: successfully committed proposal: took = 8.5ms
++------------------+---------+-------------------+-------------------------+-------------------------+------------+
+|        ID        | STATUS  |       NAME        |       PEER ADDRS        |      CLIENT ADDRS       | IS LEARNER |
++------------------+---------+-------------------+-------------------------+-------------------------+------------+
+| ...              | started | ops-control-plane | https://172.18.0.x:2380 | https://172.18.0.x:2379 |      false |
++------------------+---------+-------------------+-------------------------+-------------------------+------------+
+The certificate paths come from the etcd static pod manifest. You can confirm them with docker exec ops-control-plane grep -E 'cert|key|trusted' /etc/kubernetes/manifests/etcd.yaml.
+Step 2: Create a marker object and take the snapshot
+kubectl create configmap release-info -n payments --from-literal=version=2024.10-r1
+ectl get /registry/configmaps/payments/release-info --keys-only
+ectl snapshot save /root/etcd-snap.db
+docker exec ops-control-plane etcdutl --write-out=table snapshot status /root/etcd-snap.db
+docker cp ops-control-plane:/root/etcd-snap.db backup/etcd-snap.db
+ls -lh backup/
+configmap/release-info created
+/registry/configmaps/payments/release-info
+... "msg":"saved" ...
+Snapshot saved at /root/etcd-snap.db
++----------+----------+------------+------------+---------+
+|   HASH   | REVISION | TOTAL KEYS | TOTAL SIZE | VERSION |
++----------+----------+------------+------------+---------+
+| 5f3a...  |    12345 |       1100 |     5.1 MB |   3.5.0 |
++----------+----------+------------+------------+---------+
+-rw------- 1 student student 5.1M ... etcd-snap.db
+The off-node copy in ~/k8s-admin2/backup is what you would ship to backup storage.
+Step 3: Simulate the incident
+kubectl delete deployment api -n payments
+kubectl delete configmap release-info -n payments
+kubectl create configmap post-backup -n payments --from-literal=note=created-after-snapshot
+kubectl get deploy,cm -n payments
+deployment.apps "api" deleted
+configmap "release-info" deleted
+configmap/post-backup created
+NAME                       READY   UP-TO-DATE   AVAILABLE
+deployment.apps/cache      1/1     ...
+deployment.apps/frontend   1/1     ...
+...
+NAME                         DATA   AGE
+configmap/kube-root-ca.crt   1      ...
+configmap/post-backup        1      ...
+Step 4: Stop the control plane
+Moving the static pod manifests out makes the kubelet stop them. This ensures nothing writes to etcd during the restore.
+docker exec ops-control-plane sh -c 'mkdir -p /root/manifests-stopped && mv /etc/kubernetes/manifests/*.yaml /root/manifests-stopped/'
+until [ -z "$(docker exec ops-control-plane crictl ps -q --name 'etcd|kube-apiserver')" ]; do sleep 3; done
+echo "control plane stopped"
+kubectl get nodes 2>&1 | head -1
+control plane stopped
+The connection to the server 127.0.0.1:4xxxx was refused - did you specify the right host or port?
+Step 5: Restore the snapshot into a new data directory
+The cluster identity is reused from the existing manifest.
+ETCD_NAME=$(docker exec ops-control-plane sed -n 's/.*--name=//p' /root/manifests-stopped/etcd.yaml)
+ETCD_PEER=$(docker exec ops-control-plane sed -n 's/.*--initial-advertise-peer-urls=//p' /root/manifests-stopped/etcd.yaml)
+echo "name=$ETCD_NAME peer=$ETCD_PEER"
+docker exec ops-control-plane etcdutl snapshot restore /root/etcd-snap.db \
+  --data-dir /var/lib/etcd-restore \
+  --name "$ETCD_NAME" \
+  --initial-cluster "${ETCD_NAME}=${ETCD_PEER}" \
+  --initial-advertise-peer-urls "$ETCD_PEER"
+docker exec ops-control-plane ls /var/lib/etcd-restore
+name=ops-control-plane peer=https://172.18.0.x:2380
+... "msg":"restored snapshot" ...
+member
+Step 6: Point etcd at the restored data and restart the control plane
+Only the hostPath of volume etcd-data changes. The container still sees /var/lib/etcd, so --data-dir stays untouched.
+docker exec ops-control-plane sed -i 's#^\(\s*\)path: /var/lib/etcd$#\1path: /var/lib/etcd-restore#' /root/manifests-stopped/etcd.yaml
+docker exec ops-control-plane grep -n -B1 -A2 'etcd-restore' /root/manifests-stopped/etcd.yaml
+docker exec ops-control-plane sh -c 'mv /root/manifests-stopped/*.yaml /etc/kubernetes/manifests/'
+until kubectl get --raw=/readyz >/dev/null 2>&1; do sleep 5; done; echo "API server is back"
+kubectl -n kube-system get pods -l tier=control-plane
+NN-  - hostPath:
+NN:      path: /var/lib/etcd-restore
+NN-      type: DirectoryOrCreate
+NN-    name: etcd-data
+API server is back
+NAME                                        READY   STATUS    RESTARTS   AGE
+etcd-ops-control-plane                      1/1     Running   0          30s
+kube-apiserver-ops-control-plane            1/1     Running   0          30s
+kube-controller-manager-ops-control-plane   1/1     Running   ...
+kube-scheduler-ops-control-plane            1/1     Running   ...
+NN stands for line numbers, which will vary.
+Step 7: Confirm the point-in-time recovery
+kubectl get nodes
+kubectl rollout status deploy/api -n payments --timeout=180s
+kubectl get cm -n payments
+ops-control-plane   Ready ...
+ops-worker          Ready ...
+ops-worker2         Ready ...
+deployment "api" successfully rolled out
+NAME               DATA   AGE
+kube-root-ca.crt   1      ...
+release-info       1      ...
+release-info and the api Deployment are back. post-backup is gone, because it did not exist at snapshot time. A restore is always a rollback of all cluster state, so communicate this before restoring in production.
+Verification
+kubectl get cm release-info -n payments -o jsonpath='{.data.version}{"\n"}'
+kubectl get cm post-backup -n payments 2>&1 | grep -o NotFound
+docker exec ops-control-plane grep -c 'path: /var/lib/etcd-restore' /etc/kubernetes/manifests/etcd.yaml
+ectl endpoint health
+kubectl get deploy api -n payments -o jsonpath='{.status.readyReplicas}{"\n"}'
+2024.10-r1
+NotFound
+1
+https://127.0.0.1:2379 is healthy: successfully committed proposal: took = ...
+3
+
+Task 8: Break-Fix Troubleshooting
+Goal: A colleague deployed a reporting stack into namespace ops-debug, and a worker node has a problem. Use metrics, events, logs and node-level tools to find and fix five faults.
+Step 1: Install metrics-server for resource observability
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.2/components.yaml
+kubectl -n kube-system patch deployment metrics-server --type=json \
+  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+kubectl -n kube-system rollout status deploy/metrics-server --timeout=180s
+sleep 45
+kubectl top nodes
+kubectl top pods -n payments --sort-by=memory
+NAME                CPU(cores)   CPU%   MEMORY(bytes)   MEMORY%
+ops-control-plane   180m         9%     700Mi           ...
+ops-worker          60m          3%     350Mi           ...
+ops-worker2         30m          1%     200Mi           ...
+NAME          CPU(cores)   MEMORY(bytes)
+cache-...     2m           3Mi
+...
+--kubelet-insecure-tls is needed because kind kubelets serve self-signed certificates.
+Step 2: Inject the faults
+cd ~/k8s-admin2
+cat <<'EOF' > break-cluster.sh
+#!/usr/bin/env bash
+set -euo pipefail
+kubectl create namespace ops-debug --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -f - <<'YAML'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reports
+  namespace: ops-debug
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: reports}
+  template:
+    metadata:
+      labels: {app: reports}
+    spec:
+      containers:
+      - name: web
+        image: nginx:1.27-alpne
+        ports:
+        - containerPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: reports
+  namespace: ops-debug
+spec:
+  selector: {app: report}
+  ports:
+  - port: 80
+    targetPort: 80
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  namespace: ops-debug
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: worker}
+  template:
+    metadata:
+      labels: {app: worker}
+    spec:
+      containers:
+      - name: w
+        image: busybox:1.36
+        command: ["sh", "-c", "while true; do sleep 3600; done"]
+        resources:
+          requests: {memory: 64Gi, cpu: 50m}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crashy
+  namespace: ops-debug
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: crashy}
+  template:
+    metadata:
+      labels: {app: crashy}
+    spec:
+      containers:
+      - name: app
+        image: busybox:1.36
+        command:
+        - sh
+        - -c
+        - |
+          echo "booting reports worker..."
+          test -n "$APP_MODE" || { echo "FATAL: APP_MODE not set"; exit 1; }
+          echo "running in mode $APP_MODE"
+          while true; do sleep 3600; done
+YAML
+docker exec ops-worker2 sh -c 'mv /var/lib/kubelet/config.yaml /var/lib/kubelet/config.yaml.bak && systemctl restart kubelet'
+echo "Faults injected. Good luck."
+EOF
+chmod +x break-cluster.sh
+./break-cluster.sh
+namespace/ops-debug created
+deployment.apps/reports created
+service/reports created
+deployment.apps/worker created
+deployment.apps/crashy created
+Faults injected. Good luck.
+Step 3: Investigate (your work)
+Wait about 60 seconds, then work through the symptoms. Use this methodology, then write down each fault's symptom, root cause and fix before you look at the reference fixes.
+# Cluster-level view
+kubectl get nodes
+kubectl describe node ops-worker2 | sed -n '/Conditions:/,/Addresses:/p'
+# Node-level view (the node is a container; kubelet is a systemd unit)
+docker exec ops-worker2 systemctl status kubelet --no-pager | head -5
+docker exec ops-worker2 journalctl -u kubelet --no-pager -n 20
+# Workload-level view
+kubectl get pods -n ops-debug -o wide
+kubectl get events -n ops-debug --sort-by=.lastTimestamp | tail -15
+kubectl describe pod -n ops-debug -l app=worker | grep -A5 Events:
+kubectl logs -n ops-debug deploy/crashy --previous
+kubectl get endpoints reports -n ops-debug
+kubectl get svc reports -n ops-debug -o jsonpath='{.spec.selector}{"\n"}'
+kubectl get pods -n ops-debug --show-labels
+Typical symptoms you should observe:
+ops-worker2   NotReady   <none>   ...
+  Ready   Unknown   ...   NodeStatusUnknown   Kubelet stopped posting node status.
+... "command failed" err="failed to load kubelet config file, path: /var/lib/kubelet/config.yaml, error: ... no such file or directory"
+crashy-...    0/1   CrashLoopBackOff
+reports-...   0/1   ImagePullBackOff     (or ErrImagePull)
+worker-...    0/1   Pending
+Warning  FailedScheduling  ... 0/3 nodes are available: 1 Insufficient memory, ...
+booting reports worker...
+FATAL: APP_MODE not set
+NAME      ENDPOINTS   AGE
+reports   <none>      1m
+{"app":"report"}
+Step 4: Apply the fixes
+Fix all five faults. Fix the node first, because other diagnoses become clearer once it is healthy. Reference fixes:
+# Fault 1: kubelet on ops-worker2 cannot start (config file missing)
+docker exec ops-worker2 mv /var/lib/kubelet/config.yaml.bak /var/lib/kubelet/config.yaml
+docker exec ops-worker2 systemctl restart kubelet
+kubectl wait --for=condition=Ready node/ops-worker2 --timeout=120s
+# Fault 2: image tag typo -> ImagePullBackOff
+kubectl -n ops-debug set image deploy/reports web=nginx:1.27-alpine
+# Fault 3: Service selector does not match the pod labels -> no endpoints
+kubectl -n ops-debug patch svc reports -p '{"spec":{"selector":{"app":"reports"}}}'
+# Fault 4: request larger than any node -> Pending (Insufficient memory)
+kubectl -n ops-debug set resources deploy/worker --requests=cpu=50m,memory=64Mi --limits=memory=128Mi
+# Fault 5: missing configuration -> CrashLoopBackOff
+kubectl -n ops-debug set env deploy/crashy APP_MODE=prod
+for d in reports worker crashy; do kubectl -n ops-debug rollout status deploy/$d --timeout=180s; done
+node/ops-worker2 condition met
+deployment.apps/reports image updated
+service/reports patched
+deployment.apps/worker resource requirements updated
+deployment.apps/crashy env updated
+deployment "reports" successfully rolled out
+deployment "worker" successfully rolled out
+deployment "crashy" successfully rolled out
+After a few minutes of NotReady, Kubernetes adds node.kubernetes.io/unreachable:NoExecute, and pods without a long enough toleration are evicted. If the cache pod was evicted, it reschedules onto ops-worker2 once the node is Ready. Confirm with kubectl get pods -n payments -l app=cache -o wide.
+Verification
+kubectl get nodes --no-headers | awk '{print $1, $2}'
+kubectl get deploy -n ops-debug
+kubectl get endpoints reports -n ops-debug
+kubectl logs -n ops-debug deploy/crashy | tail -1
+kubectl run curltest -n ops-debug --rm -i --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://reports | grep -o '<title>.*</title>'
+kubectl get pod -n payments -l app=cache -o jsonpath='{.items[0].spec.nodeName} {.items[0].status.phase}{"\n"}'
+ops-control-plane Ready
+ops-worker Ready
+ops-worker2 Ready
+NAME      READY   UP-TO-DATE   AVAILABLE   AGE
+crashy    1/1     1            1           6m
+reports   2/2     2            2           6m
+worker    1/1     1            1           6m
+NAME      ENDPOINTS                     AGE
+reports   10.244.1.x:80,10.244.1.y:80   6m
+running in mode prod
+<title>Welcome to nginx!</title>
+ops-worker2 Running
+kubectl run --rm may also print pod "curltest" deleted.
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	The new docker group membership is not active in the current session.	Log out of SSH and back in, then check id | grep docker.
+kind create cluster fails with too many open files, or kubelets crash-loop	inotify limits are too low.	Re-run the setup sysctl step and check with sysctl fs.inotify.
+ErrImagePull with toomanyrequests	Docker Hub anonymous pull rate limit.	Wait, or docker login with a free Docker Hub account. Pre-pull images with docker pull and then kind load docker-image <img> --name ops.
+kubectl get csr dana shows Approved but dana.crt is empty	The certificate was extracted before it was issued, or the wrong signerName was used.	Re-run the jsonpath extraction. Confirm signerName: kubernetes.io/kube-apiserver-client.
+dana gets Forbidden for kubectl scale	The Role lacks deployments/scale.	Add the subresource rule from the specification.
+pods "..." is forbidden: failed quota: must specify limits.cpu	A quota on limits exists but there is no LimitRange defaults.	Apply payments-defaults, or specify resources in the pod spec.
+ReplicaSet does not reach its replica count, Deployment shows no error	ResourceQuota is exhausted.	kubectl get events -n payments --field-selector reason=FailedCreate and kubectl describe quota.
+PVC stays Pending	WaitForFirstConsumer waits until a pod uses the claim.	Create the consuming pod. Check kubectl describe pvc.
+NetworkPolicies seem to have no effect	A CNI without policy support (for example an older kind release).	kind version must be v0.24.0 or newer. Check with kubectl -n kube-system get ds kindnet -o jsonpath='{..image}'. Recreate the cluster with the pinned version.
+All connections in payments fail, including to the api, after default-deny	DNS egress is blocked.	Apply allow-dns-egress. Test with nslookup before testing HTTP.
+kubectl drain loops with would violate the pod's disruption budget	Replacement pods cannot be scheduled, so the PDB cannot be satisfied.	Find the Pending pods and their FailedScheduling reason, and add capacity, as with the taint removal in Task 6. Do not delete the PDB as a reflex.
+drain refuses with cannot delete Pods declare no controller	Bare pods, which would be lost.	Use controllers (Deployments). Only use --force if losing them is acceptable.
+API server never returns after an etcd restore	Wrong hostPath edit, missing restore dir, or manifests still out of the directory.	docker exec ops-control-plane ls /etc/kubernetes/manifests, crictl ps -a, crictl logs <etcd-container-id>. Check path: /var/lib/etcd-restore and that /var/lib/etcd-restore/member exists.
+etcdutl snapshot restore fails with data-dir ... exists	A previous restore attempt left the directory behind.	Restore into a new directory name (for example /var/lib/etcd-restore2) and adjust the hostPath.
+kubectl top returns Metrics API not available	metrics-server has not scraped yet, or is not patched with --kubelet-insecure-tls.	Wait 60 s. Check kubectl -n kube-system logs deploy/metrics-server.
+Node NotReady and kubelet keeps restarting	Kubelet configuration or certificate problem.	docker exec <node> journalctl -u kubelet -n 50 --no-pager, then fix the file it complains about and systemctl restart kubelet.
+Cluster unreachable after the server rebooted	The kind node containers are stopped.	docker start ops-control-plane ops-worker ops-worker2, then wait for nodes to be Ready.
+Challenge Extension
+Automated etcd backups as a Kubernetes CronJob. Manual snapshots are not a backup strategy. Create a CronJob that snapshots etcd every 5 minutes onto the control-plane node's disk.
+Specification:
+• Name etcd-backup, namespace kube-system, schedule */5 * * * *, concurrencyPolicy: Forbid.
+• Must run on the control-plane node. Use a nodeSelector on node-role.kubernetes.io/control-plane: "" and a toleration for the node-role.kubernetes.io/control-plane NoSchedule taint.
+• hostNetwork: true, because etcd listens on the node's 127.0.0.1:2379.
+• Image: exactly the etcd image used by the cluster (see Task 7, step 1). This image is distroless and has no shell, so call etcdctl directly.
+• Mount the hostPath /etc/kubernetes/pki/etcd read-only at the same path. Mount the hostPath /var/backups/etcd (type DirectoryOrCreate) at /backup.
+• Command: save the snapshot to /backup/etcd-latest.db using the same endpoint and certificate flags as Task 7.
+Starter:
+cat <<'EOF' > ~/k8s-admin2/manifests/etcd-backup-cronjob.yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: etcd-backup
+  namespace: kube-system
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          hostNetwork: true
+          # TODO 1: nodeSelector for the control-plane node
+          # TODO 2: toleration for node-role.kubernetes.io/control-plane:NoSchedule
+          containers:
+          - name: backup
+            image: registry.k8s.io/etcd:3.5.15-0   # TODO 3: confirm this matches your cluster
+            command:
+            - etcdctl
+            # TODO 4: --endpoints, --cacert, --cert, --key flags
+            - snapshot
+            - save
+            - /backup/etcd-latest.db
+            env:
+            - name: ETCDCTL_API
+              value: "3"
+            volumeMounts:
+            # TODO 5: mount pki (read-only) and backup directories
+          volumes:
+          # TODO 6: hostPath volumes for /etc/kubernetes/pki/etcd and /var/backups/etcd
+EOF
+Verify without waiting for the schedule:
+kubectl apply -f ~/k8s-admin2/manifests/etcd-backup-cronjob.yaml
+kubectl create job --from=cronjob/etcd-backup etcd-backup-manual -n kube-system
+kubectl wait --for=condition=complete job/etcd-backup-manual -n kube-system --timeout=120s
+kubectl logs -n kube-system job/etcd-backup-manual | tail -1
+docker exec ops-control-plane etcdutl --write-out=table snapshot status /var/backups/etcd/etcd-latest.db
+Expected result:
+job.batch/etcd-backup-manual condition met
+Snapshot saved at /backup/etcd-latest.db
++----------+----------+------------+------------+---------+
+|   HASH   | REVISION | TOTAL KEYS | TOTAL SIZE | VERSION |
++----------+----------+------------+------------+---------+
+|   ...    |   ...    |    ...     |   ~5 MB    |  3.5.0  |
++----------+----------+------------+------------+---------+
+Stretch goal: explain why a backup stored only on the control-plane node is insufficient. Propose how you would copy it off-node using only open-source tooling, for example a sidecar that pushes to a MinIO bucket.
+Validation Checklist
+Run this script after completing all tasks. Every line should report [PASS].
+cat <<'EOF' > ~/k8s-admin2/validate-lab.sh
+#!/usr/bin/env bash
+NS=payments
+pass=0; fail=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "[PASS] $desc"; pass=$((pass+1));
+  else echo "[FAIL] $desc"; fail=$((fail+1)); fi
+}
+t1_nodes()        { [ "$(kubectl get nodes --no-headers | awk '$2=="Ready"' | wc -l)" -eq 3 ]; }
+t1_static()       { ! kubectl get pods -A --no-headers | grep -q static-web; }
+t2_dana_deploy()  { kubectl --context dana@ops auth can-i create deployments -n $NS; }
+t2_dana_nodel()   { ! kubectl --context dana@ops auth can-i delete pods -n $NS; }
+t2_dana_nodes()   { kubectl --context dana@ops get nodes; }
+t2_cibot_pods()   { kubectl auth can-i list pods -n $NS --as=system:serviceaccount:$NS:ci-bot; }
+t2_cibot_sec()    { ! kubectl auth can-i list secrets -n $NS --as=system:serviceaccount:$NS:ci-bot; }
+t3_gov()          { kubectl get resourcequota payments-quota -n $NS && kubectl get limitrange payments-defaults -n $NS; }
+t3_taint()        { kubectl get node ops-worker2 -o jsonpath='{range .spec.taints[*]}{.key}={.value}:{.effect}{"\n"}{end}' | grep -qx 'dedicated=data:NoSchedule'; }
+t3_cache()        { [ "$(kubectl get pods -n $NS -l app=cache --field-selector=status.phase=Running -o jsonpath='{.items[0].spec.nodeName}')" = "ops-worker2" ]; }
+t3_api()          { [ "$(kubectl get deploy api -n $NS -o jsonpath='{.status.readyReplicas}')" = "3" ]; }
+t4_sc()           { [ "$(kubectl get sc retain-local -o jsonpath='{.reclaimPolicy}')" = "Retain" ]; }
+t4_pvc()          { [ "$(kubectl get pvc -n $NS --no-headers | grep '^data-ledger-' | grep -c Bound)" -eq 2 ]; }
+t4_journal()      { [ "$(kubectl exec -n $NS ledger-0 -- sh -c 'grep -c started /data/journal.log')" -ge 3 ]; }
+t5_np()           { [ "$(kubectl get networkpolicy -n $NS --no-headers | wc -l)" -ge 6 ]; }
+t5_front()        { kubectl exec -n $NS deploy/frontend -- wget -qO- -T 3 http://api | grep -q 'Welcome to nginx'; }
+t5_intruder()     { kubectl get deploy intruder -n $NS && ! timeout 10 kubectl exec -n $NS deploy/intruder -- wget -qO- -T 3 http://api; }
+t5_cache()        { timeout 10 kubectl exec -n $NS deploy/probe -- sh -c 'printf "PING\r\n" | nc -w 3 cache 6379' | grep -q PONG; }
+t5_cache_block()  { ! timeout 10 kubectl exec -n $NS deploy/frontend -- sh -c 'printf "PING\r\n" | nc -w 3 cache 6379' | grep -q PONG; }
+t6_pdb()          { [ "$(kubectl get pdb api-pdb -n $NS -o jsonpath='{.spec.minAvailable}')" = "2" ]; }
+t6_sched()        { [ -z "$(kubectl get node ops-worker -o jsonpath='{.spec.unschedulable}')" ]; }
+t7_restore()      { kubectl get cm release-info -n $NS && ! kubectl get cm post-backup -n $NS; }
+t7_manifest()     { docker exec ops-control-plane grep -q 'path: /var/lib/etcd-restore' /etc/kubernetes/manifests/etcd.yaml; }
+t7_snapshot()     { [ -s "$HOME/k8s-admin2/backup/etcd-snap.db" ]; }
+t8_deploys()      { for d in reports worker crashy; do
+                      [ "$(kubectl get deploy $d -n ops-debug -o jsonpath='{.status.availableReplicas}')" = \
+                        "$(kubectl get deploy $d -n ops-debug -o jsonpath='{.spec.replicas}')" ] || return 1; done; }
+t8_endpoints()    { [ -n "$(kubectl get endpoints reports -n ops-debug -o jsonpath='{.subsets[*].addresses[*].ip}')" ]; }
+t8_kubelet()      { docker exec ops-worker2 test -f /var/lib/kubelet/config.yaml; }
+t8_top()          { kubectl top nodes; }
+check "T1  three nodes Ready and schedulable"            t1_nodes
+check "T1  static pod removed"                            t1_static
+check "T2  dana can create deployments in payments"       t2_dana_deploy
+check "T2  dana cannot delete pods"                       t2_dana_nodel
+check "T2  dana can list nodes via group ops-team"        t2_dana_nodes
+check "T2  ci-bot can list pods"                          t2_cibot_pods
+check "T2  ci-bot cannot list secrets"                    t2_cibot_sec
+check "T3  LimitRange and ResourceQuota present"          t3_gov
+check "T3  ops-worker2 tainted dedicated=data:NoSchedule" t3_taint
+check "T3  cache running on ops-worker2"                  t3_cache
+check "T3  api has 3 ready replicas"                      t3_api
+check "T4  StorageClass retain-local uses Retain"         t4_sc
+check "T4  two ledger PVCs Bound"                         t4_pvc
+check "T4  ledger journal persisted across restarts"      t4_journal
+check "T5  at least six NetworkPolicies"                  t5_np
+check "T5  frontend can reach api"                        t5_front
+check "T5  intruder blocked from api"                     t5_intruder
+check "T5  probe can reach cache"                         t5_cache
+check "T5  frontend blocked from cache"                   t5_cache_block
+check "T6  PDB api-pdb minAvailable=2"                    t6_pdb
+check "T6  ops-worker uncordoned"                         t6_sched
+check "T7  point-in-time restore confirmed"               t7_restore
+check "T7  etcd manifest uses restored data dir"          t7_manifest
+check "T7  off-node snapshot copy exists"                 t7_snapshot
+check "T8  ops-debug deployments fully available"         t8_deploys
+check "T8  reports Service has endpoints"                 t8_endpoints
+check "T8  kubelet config restored on ops-worker2"        t8_kubelet
+check "T8  metrics API serving (kubectl top)"             t8_top
+echo "----------------------------------------"
+echo "PASSED: $pass   FAILED: $fail"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x ~/k8s-admin2/validate-lab.sh
+~/k8s-admin2/validate-lab.sh
+Expected output (last lines):
+[PASS] T8  kubelet config restored on ops-worker2
+[PASS] T8  metrics API serving (kubectl top)
+----------------------------------------
+PASSED: 28   FAILED: 0
+Cleanup
+kind delete cluster --name ops
+kubectl config delete-context dana@ops
+kubectl config delete-user dana
+rm -rf ~/k8s-admin2
+docker image prune -f
+Deleting cluster "ops" ...
+Deleted nodes: ["ops-worker" "ops-control-plane" "ops-worker2"]
+deleted context dana@ops from /home/<user>/.kube/config
+deleted user dana from /home/<user>/.kube/config
+Optional: remove the tools and the kernel tuning.
+sudo rm -f /usr/local/bin/kind /usr/local/bin/kubectl /usr/local/bin/etcdctl /usr/local/bin/etcdutl
+sudo rm -f /etc/sysctl.d/99-kind.conf && sudo sysctl --system >/dev/null
+Summary and Key Takeaways
+• The control plane is just static pods. The kubelet runs whatever is in /etc/kubernetes/manifests. Editing those files (as in the etcd restore) is how you reconfigure or stop control-plane components on kubeadm clusters, and mirror pods cannot be deleted through the API.
+• Identity and authorization are separate.
+• The CSR API issues client certificates: CN becomes the user and O becomes the group.
+• RBAC grants permissions. Prefer namespaced Roles, bind groups rather than individuals where possible, and remember subresources such as deployments/scale and pods/log.
+• ServiceAccounts with short-lived kubectl create token tokens are the right identity for automation.
+• Governance fails quietly. Quota rejections appear as ReplicaSet FailedCreate events, not Deployment errors. A quota on limits requires a LimitRange or explicit resources.
+• Placement needs both a push and a pull. Taints repel and tolerations permit. Only node affinity (or nodeSelector) attracts a pod to specific nodes.
+• Storage has a lifecycle. WaitForFirstConsumer delays binding until scheduling. Retain keeps data after claim deletion, and an administrator must clear claimRef or delete the PV and its data. Local volumes pin stateful pods to a node.
+• Zero-trust networking starts with default deny, and the first thing it breaks is DNS. Policies select the backend pods, not Services, and must allow both egress at the client and ingress at the server.
+• PDBs protect availability but do not create capacity. A stalled drain is a capacity or placement problem to solve, not a PDB to delete.
+• etcd is the cluster. Snapshot it regularly and store copies off-node. Practise the restore: stop the control plane, restore to a new data directory, repoint the hostPath, and restart. A restore rolls back all state to the snapshot point.
+• Troubleshoot top-down. Work from nodes to pods, events and logs. When the API layer cannot explain a problem, go to the node with systemctl and journalctl -u kubelet. Use kubectl top for resource signals.
+
+ 
