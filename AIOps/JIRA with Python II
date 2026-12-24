@@ -1,0 +1,1589 @@
+Automating Incident Ticket Workflows with Python against a Jira-Compatible REST API
+Overview
+Scenario. You are an AIOps engineer at a mid-sized e-commerce company. The operations team tracks every production incident in a Jira project called OPS. Alerts from the monitoring stack arrive as Alertmanager-style webhook payloads. Today, engineers copy them into Jira by hand, which causes three problems:
+• duplicate tickets,
+• forgotten resolutions,
+• no reliable SLA reporting.
+Your task is to automate the whole ticket lifecycle in Python. This means creating, deduplicating, commenting on, transitioning, reporting on and escalating incidents. The code must be resilient to API failures and covered by automated tests.
+You do not have a real Jira instance, so you will build a Jira-compatible mock REST server with FastAPI. It implements the subset of the Jira REST API v2 that your automation uses:
+• Basic authentication
+• Issue create, read and update
+• Comments
+• Workflow transitions
+• JQL search with server-enforced pagination
+You will also use WireMock in Docker to inject faults such as 503, 429 with Retry-After, slow responses and permanent outages, so you can prove your retry and timeout logic works.
+What you will build
+Component	File	Purpose
+Mock Jira REST API	mockjira/app.py	Local stand-in for Jira Server /rest/api/2
+Raw REST client	jira_client.py	requests-based client with structured error handling and pagination
+Lifecycle script	triage.py	Incident lifecycle with the official jira Python library
+Alert processor	alert_processor.py	Alert-to-ticket automation with deduplication
+Resilience layer	resilience.py	Retry, backoff and Retry-After handling, exercised against WireMock
+Test suite	tests/	pytest with responses and a hand-written fake
+Reporting	report.py	pandas SLA/MTTR report plus automated escalation of stale incidents
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Describe and call the core Jira REST API v2 resources: serverInfo, issue, comment, transitions and search. You will use curl and jq for this.
+2. Build a requests-based Jira client with:
+• authentication,
+• timeouts,
+• structured error handling for 400, 401 and 404 responses,
+• pagination with startAt and maxResults.
+3. Use the jira Python library to create issues, add comments, discover and execute workflow transitions, and update fields.
+4. Implement idempotent alert-to-ticket automation using JQL-based deduplication on fingerprint labels.
+5. Make API clients resilient with urllib3 Retry, exponential backoff, Retry-After handling and timeouts. You will also explain why POST should not be blindly retried.
+6. Write fast, isolated unit tests for API code using responses and dependency-injected fakes.
+7. Produce SLA and MTTR reports with pandas and automatically escalate incidents that have breached their SLA.
+Prerequisites
+You should already be comfortable with the following:
+• Linux shell: files, processes, environment variables.
+• Python 3: functions, classes, exceptions, virtual environments.
+• HTTP and REST: methods, status codes, JSON, Basic authentication.
+• Jira concepts: projects, issues, issue types, priorities, labels, workflows and transitions, JQL.
+• Basics of pytest.
+Lab Environment Setup
+Step 1: Install system packages
+sudo apt-get update
+sudo apt-get install -y python3-venv python3-pip jq curl git docker.io
+python3 --version
+jq --version
+docker --version
+Expected output (versions may differ slightly):
+Python 3.10.12
+jq-1.6
+Docker version 24.0.7, build 24.0.7-0ubuntu2~22.04.1
+Step 2: Allow your user to run Docker
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+Log out of SSH and log back in so the new group membership applies. Then confirm Docker works without sudo:
+docker run --rm hello-world | grep "Hello from Docker"
+Hello from Docker!
+Step 3: Create the project directory and Python virtual environment
+mkdir -p ~/aiops-jira-lab/{mockjira,data,tests,solutions,wiremock/mappings,wiremock/__files,reports}
+cd ~/aiops-jira-lab
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+Step 4: Pin and install Python dependencies
+cat <<'EOF' > requirements.txt
+fastapi==0.110.0
+uvicorn==0.29.0
+requests==2.31.0
+urllib3==2.2.1
+jira==3.8.0
+pytest==8.1.1
+responses==0.25.0
+pandas==2.2.2
+numpy==1.26.4
+EOF
+pip install -r requirements.txt
+Check that the key libraries import and report the expected versions:
+python -c "import jira, fastapi, pandas, requests, urllib3, responses; print('jira', jira.__version__, '| fastapi', fastapi.__version__, '| pandas', pandas.__version__, '| requests', requests.__version__, '| urllib3', urllib3.__version__)"
+jira 3.8.0 | fastapi 0.110.0 | pandas 2.2.2 | requests 2.31.0 | urllib3 2.2.1
+Step 5: Store connection settings as environment variables
+Credentials are kept out of the code. Real Jira Cloud would use an API token here; the mock accepts this fixed token.
+cat <<'EOF' > .env
+export JIRA_URL=http://127.0.0.1:8000
+export JIRA_USER=aiops-bot
+export JIRA_TOKEN=s3cr3t-token
+EOF
+chmod 600 .env
+source .env
+echo "$JIRA_URL as $JIRA_USER"
+http://127.0.0.1:8000 as aiops-bot
+	Every new SSH session: run cd ~/aiops-jira-lab && source .venv/bin/activate && source .env before continuing.
+
+Task 1: Build and Explore a Jira-Compatible Mock REST API
+The mock server implements the parts of Jira Server's /rest/api/2 that the rest of the lab depends on.
+Workflow
+From status	Available transitions
+Open	Start Progress (id 11), Resolve (id 31)
+In Progress	Stop Progress (id 21), Resolve (id 31)
+Resolved	Close (id 41), Reopen (id 51)
+Closed	Reopen (id 51)
+Behaviour that matches real Jira
+• Every /rest/api/2 endpoint except serverInfo requires HTTP Basic authentication.
+• Errors are returned in the real Jira shape: {"errorMessages": [...], "errors": {...}}.
+• Search results are capped at 20 issues per page, just as real Jira caps maxResults.
+JQL subset supported
+• Fields: project, key, status, priority, issuetype, labels.
+• Operators: =, !=, in, not in.
+• Clauses joined with AND.
+• Optional ORDER BY created|updated|key|priority [ASC|DESC].
+Lab-only helper endpoints (not part of Jira): /_mock/reset and /_mock/seed. They give you a repeatable starting state.
+Step 1: Create the mock server
+touch mockjira/__init__.py
+cat <<'EOF' > mockjira/app.py
+"""Minimal Jira-compatible REST API (subset of Jira Server /rest/api/2) for lab use."""
+import base64
+import datetime as dt
+import re
+from typing import Any, Optional
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
+USERS = {"aiops-bot": "s3cr3t-token"}
+PROJECTS = {"OPS": {"id": "10000", "key": "OPS", "name": "Operations"}}
+ISSUE_TYPES = {"Incident": "10002", "Task": "10003"}
+PRIORITIES = {"Highest": "1", "High": "2", "Medium": "3", "Low": "4", "Lowest": "5"}
+STATUSES = {"Open": "1", "In Progress": "3", "Resolved": "5", "Closed": "6"}
+TRANSITIONS = {
+    "11": ("Start Progress", "In Progress"),
+    "21": ("Stop Progress", "Open"),
+    "31": ("Resolve", "Resolved"),
+    "41": ("Close", "Closed"),
+    "51": ("Reopen", "Open"),
+}
+WORKFLOW = {
+    "Open": ["11", "31"],
+    "In Progress": ["21", "31"],
+    "Resolved": ["41", "51"],
+    "Closed": ["51"],
+}
+MAX_RESULTS_CAP = 20
+app = FastAPI(title="Mock Jira", version="1.0")
+STATE: dict[str, Any] = {}
+def reset_state() -> None:
+    STATE.clear()
+    STATE.update({"issues": {}, "next_id": 10001, "next_num": 1, "next_comment": 20001})
+reset_state()
+def ts(t: Optional[dt.datetime] = None) -> str:
+    t = t or dt.datetime.now(dt.timezone.utc)
+    return t.strftime("%Y-%m-%dT%H:%M:%S.000+0000")
+def err(status: int, messages=None, errors=None) -> JSONResponse:
+    return JSONResponse(status_code=status,
+                        content={"errorMessages": messages or [], "errors": errors or {}})
+def base(request: Request) -> str:
+    return str(request.base_url).rstrip("/")
+def name_of(value, key="name"):
+    return value.get(key) if isinstance(value, dict) else None
+@app.middleware("http")
+async def basic_auth(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/rest/api/2/") and path != "/rest/api/2/serverInfo":
+        header = request.headers.get("authorization", "")
+        ok = False
+        if header.lower().startswith("basic "):
+            try:
+                user, _, pwd = base64.b64decode(header[6:]).decode().partition(":")
+                ok = USERS.get(user) == pwd
+            except Exception:
+                ok = False
+        if not ok:
+            return err(401, ["You are not authenticated. Authentication required to perform this operation."])
+    return await call_next(request)
+# ---------- internal helpers ----------
+def new_issue(summary, description, priority, labels, issuetype="Incident",
+              created=None, status="Open", resolved=None) -> dict:
+    iid = str(STATE["next_id"])
+    key = f"OPS-{STATE['next_num']}"
+    STATE["next_id"] += 1
+    STATE["next_num"] += 1
+    created_s = ts(created)
+    fields = {
+        "project": dict(PROJECTS["OPS"]),
+        "issuetype": {"id": ISSUE_TYPES[issuetype], "name": issuetype},
+        "summary": summary,
+        "description": description,
+        "priority": {"id": PRIORITIES[priority], "name": priority},
+        "labels": list(labels),
+        "status": {"id": STATUSES[status], "name": status},
+        "resolution": {"name": "Done"} if resolved else None,
+        "resolutiondate": ts(resolved) if resolved else None,
+        "created": created_s,
+        "updated": ts(resolved) if resolved else created_s,
+        "reporter": {"name": "aiops-bot", "displayName": "AIOps Bot"},
+    }
+    issue = {"id": iid, "key": key, "fields": fields, "comments": []}
+    STATE["issues"][key] = issue
+    return issue
+def find_issue(key_or_id: str) -> Optional[dict]:
+    if key_or_id in STATE["issues"]:
+        return STATE["issues"][key_or_id]
+    for issue in STATE["issues"].values():
+        if issue["id"] == key_or_id:
+            return issue
+    return None
+def add_comment_internal(issue: dict, body: str) -> dict:
+    comment = {"id": str(STATE["next_comment"]), "body": body,
+               "author": {"name": "aiops-bot", "displayName": "AIOps Bot"},
+               "created": ts(), "updated": ts()}
+    STATE["next_comment"] += 1
+    issue["comments"].append(comment)
+    issue["fields"]["updated"] = ts()
+    return comment
+def render_comment(issue: dict, c: dict, b: str) -> dict:
+    return dict(c, self=f"{b}/rest/api/2/issue/{issue['id']}/comment/{c['id']}")
+def render(issue: dict, request: Request) -> dict:
+    b = base(request)
+    fields = dict(issue["fields"])
+    comments = [render_comment(issue, c, b) for c in issue["comments"]]
+    fields["comment"] = {"comments": comments, "maxResults": len(comments),
+                         "total": len(comments), "startAt": 0}
+    return {"id": issue["id"], "key": issue["key"],
+            "self": f"{b}/rest/api/2/issue/{issue['id']}", "fields": fields}
+def set_status(issue: dict, to: str) -> None:
+    f = issue["fields"]
+    f["status"] = {"id": STATUSES[to], "name": to}
+    if to == "Resolved":
+        f["resolution"] = {"name": "Done"}
+        f["resolutiondate"] = ts()
+    elif to == "Open":
+        f["resolution"] = None
+        f["resolutiondate"] = None
+    elif to == "Closed" and not f.get("resolutiondate"):
+        f["resolution"] = {"name": "Done"}
+        f["resolutiondate"] = ts()
+    f["updated"] = ts()
+# ---------- tiny JQL engine ----------
+class JQLError(ValueError):
+    pass
+FIELD_GETTERS = {
+    "project": lambda i: [i["fields"]["project"]["key"]],
+    "key": lambda i: [i["key"]],
+    "status": lambda i: [i["fields"]["status"]["name"]],
+    "priority": lambda i: [i["fields"]["priority"]["name"]],
+    "issuetype": lambda i: [i["fields"]["issuetype"]["name"]],
+    "labels": lambda i: i["fields"]["labels"],
+}
+SORT_KEYS = {
+    "created": lambda i: i["fields"]["created"],
+    "updated": lambda i: i["fields"]["updated"],
+    "key": lambda i: int(i["key"].split("-")[1]),
+    "priority": lambda i: int(i["fields"]["priority"]["id"]),
+}
+ORDER_RE = re.compile(r"\s*ORDER\s+BY\s+(\w+)(?:\s+(ASC|DESC))?\s*$", re.I)
+CLAUSE_RE = re.compile(r"^(\w+)\s*(?:(!=|=)|\s(not\s+in|in)\s)\s*(.+)$", re.I)
+def _values(raw: str) -> list:
+    raw = raw.strip()
+    parts = [p for p in raw[1:-1].split(",")] if raw.startswith("(") and raw.endswith(")") else [raw]
+    return [p.strip().strip('"').strip("'").lower() for p in parts if p.strip()]
+def run_jql(jql: str) -> list:
+    jql = (jql or "").strip()
+    order_field, order_dir = "created", "ASC"
+    m = ORDER_RE.search(jql)
+    if m:
+        order_field, order_dir = m.group(1).lower(), (m.group(2) or "ASC").upper()
+        jql = jql[:m.start()].strip()
+    preds = []
+    if jql:
+        for clause in re.split(r"\s+AND\s+", jql, flags=re.I):
+            cm = CLAUSE_RE.match(clause.strip())
+            if not cm:
+                raise JQLError(f"Error in the JQL Query: unable to parse '{clause.strip()}'.")
+            field = cm.group(1).lower()
+            if field not in FIELD_GETTERS:
+                raise JQLError(f"Field '{cm.group(1)}' does not exist or you do not have permission to view it.")
+            op = re.sub(r"\s+", " ", (cm.group(2) or cm.group(3)).lower())
+            preds.append((field, op, _values(cm.group(4))))
+    if order_field not in SORT_KEYS:
+        raise JQLError(f"Not able to sort using field '{order_field}'.")
+def match(issue) -> bool:
+        for field, op, vals in preds:
+            have = [str(v).lower() for v in FIELD_GETTERS[field](issue)]
+            hit = any(h in vals for h in have)
+            if op in ("=", "in") and not hit:
+                return False
+            if op in ("!=", "not in") and hit:
+                return False
+        return True
+result = [i for i in STATE["issues"].values() if match(i)]
+    result.sort(key=SORT_KEYS[order_field], reverse=(order_dir == "DESC"))
+    return result
+# ---------- Jira REST endpoints ----------
+@app.get("/rest/api/2/serverInfo")
+async def server_info(request: Request):
+    return {"baseUrl": base(request), "version": "9.12.0", "versionNumbers": [9, 12, 0],
+            "deploymentType": "Server", "buildNumber": 9120000,
+            "serverTitle": "Mock Jira (AIOps Lab)"}
+@app.get("/rest/api/2/myself")
+async def myself():
+    return {"name": "aiops-bot", "displayName": "AIOps Bot", "active": True}
+@app.post("/rest/api/2/issue")
+async def create_issue(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        return err(400, ["Invalid JSON body."])
+    f = body.get("fields") if isinstance(body, dict) else None
+    if not isinstance(f, dict):
+        return err(400, ["Request body must contain a 'fields' object."])
+    errors = {}
+    if name_of(f.get("project"), "key") not in PROJECTS:
+        errors["project"] = "valid project is required"
+    if not str(f.get("summary") or "").strip():
+        errors["summary"] = "You must specify a summary of the issue."
+    itype = name_of(f.get("issuetype"))
+    if itype not in ISSUE_TYPES:
+        errors["issuetype"] = "valid issue type is required"
+    prio = name_of(f.get("priority")) or "Medium"
+    if prio not in PRIORITIES:
+        errors["priority"] = f"Priority name '{prio}' is not valid"
+    labels = f.get("labels", [])
+    if not isinstance(labels, list) or any(" " in str(x) for x in labels):
+        errors["labels"] = "Labels must be a list of strings without spaces."
+    if errors:
+        return err(400, [], errors)
+    issue = new_issue(f["summary"], f.get("description"), prio, labels, issuetype=itype)
+    return JSONResponse(status_code=201, content={
+        "id": issue["id"], "key": issue["key"],
+        "self": f"{base(request)}/rest/api/2/issue/{issue['id']}"})
+@app.get("/rest/api/2/issue/{key}")
+async def get_issue(key: str, request: Request):
+    issue = find_issue(key)
+    if issue is None:
+        return err(404, ["Issue Does Not Exist"])
+    return render(issue, request)
+@app.put("/rest/api/2/issue/{key}")
+async def update_issue(key: str, request: Request):
+    issue = find_issue(key)
+    if issue is None:
+        return err(404, ["Issue Does Not Exist"])
+    try:
+        body = await request.json()
+    except Exception:
+        return err(400, ["Invalid JSON body."])
+    f = body.get("fields") or {}
+    upd = body.get("update") or {}
+    fields = issue["fields"]
+    for simple in ("summary", "description"):
+        if simple in f:
+            fields[simple] = f[simple]
+    if "labels" in f:
+        if not isinstance(f["labels"], list) or any(" " in str(x) for x in f["labels"]):
+            return err(400, [], {"labels": "Labels must be a list of strings without spaces."})
+        fields["labels"] = list(f["labels"])
+    if "priority" in f:
+        prio = name_of(f["priority"])
+        if prio not in PRIORITIES:
+            return err(400, [], {"priority": f"Priority name '{prio}' is not valid"})
+        fields["priority"] = {"id": PRIORITIES[prio], "name": prio}
+    for op in upd.get("labels", []):
+        if "add" in op and op["add"] not in fields["labels"]:
+            fields["labels"].append(op["add"])
+        if "remove" in op and op["remove"] in fields["labels"]:
+            fields["labels"].remove(op["remove"])
+    for op in upd.get("comment", []):
+        if "add" in op:
+            add_comment_internal(issue, op["add"].get("body", ""))
+    fields["updated"] = ts()
+    return Response(status_code=204)
+@app.get("/rest/api/2/issue/{key}/transitions")
+async def list_transitions(key: str):
+    issue = find_issue(key)
+    if issue is None:
+        return err(404, ["Issue Does Not Exist"])
+    current = issue["fields"]["status"]["name"]
+    out = []
+    for tid in WORKFLOW[current]:
+        name, to = TRANSITIONS[tid]
+        out.append({"id": tid, "name": name, "to": {"id": STATUSES[to], "name": to}})
+    return {"expand": "transitions", "transitions": out}
+@app.post("/rest/api/2/issue/{key}/transitions")
+async def do_transition(key: str, request: Request):
+    issue = find_issue(key)
+    if issue is None:
+        return err(404, ["Issue Does Not Exist"])
+    try:
+        body = await request.json()
+    except Exception:
+        return err(400, ["Invalid JSON body."])
+    body = body if isinstance(body, dict) else {}
+    tid = str((body.get("transition") or {}).get("id", ""))
+    current = issue["fields"]["status"]["name"]
+    if tid not in WORKFLOW[current]:
+        return err(400, [f"Transition id '{tid}' is not valid for this issue."])
+    set_status(issue, TRANSITIONS[tid][1])
+    for op in (body.get("update") or {}).get("comment", []):
+        if "add" in op:
+            add_comment_internal(issue, op["add"].get("body", ""))
+    return Response(status_code=204)
+@app.post("/rest/api/2/issue/{key}/comment")
+async def post_comment(key: str, request: Request):
+    issue = find_issue(key)
+    if issue is None:
+        return err(404, ["Issue Does Not Exist"])
+    try:
+        body = await request.json()
+    except Exception:
+        return err(400, ["Invalid JSON body."])
+    text = body.get("body") if isinstance(body, dict) else None
+    if not text:
+        return err(400, [], {"comment": "Comment body can not be empty!"})
+    c = add_comment_internal(issue, text)
+    return JSONResponse(status_code=201, content=render_comment(issue, c, base(request)))
+@app.get("/rest/api/2/issue/{key}/comment")
+async def get_comments(key: str, request: Request):
+    issue = find_issue(key)
+    if issue is None:
+        return err(404, ["Issue Does Not Exist"])
+    cs = [render_comment(issue, c, base(request)) for c in issue["comments"]]
+    return {"startAt": 0, "maxResults": len(cs), "total": len(cs), "comments": cs}
+@app.get("/rest/api/2/search")
+async def search(request: Request, jql: str = "", startAt: int = 0, maxResults: int = 50):
+    try:
+        matches = run_jql(jql)
+    except JQLError as exc:
+        return err(400, [str(exc)])
+    page_size = max(0, min(maxResults, MAX_RESULTS_CAP))
+    page = matches[startAt:startAt + page_size]
+    return {"expand": "schema,names", "startAt": startAt, "maxResults": page_size,
+            "total": len(matches), "isLast": startAt + page_size >= len(matches),
+            "issues": [render(i, request) for i in page]}
+# ---------- lab-only helpers (NOT part of Jira) ----------
+@app.post("/_mock/reset")
+async def mock_reset():
+    reset_state()
+    return {"reset": True}
+@app.post("/_mock/seed")
+async def mock_seed(count: int = 40):
+    """Deterministic incident history used by the reporting task."""
+    reset_state()
+    start = dt.datetime(2024, 5, 1, tzinfo=dt.timezone.utc)
+    prios = ["Highest", "High", "Medium", "Low"]
+    base_hours = {"Highest": 2, "High": 5, "Medium": 18, "Low": 60}
+    services = ["payments", "checkout", "search", "auth", "catalog"]
+    for i in range(count):
+        p, svc = prios[i % 4], services[i % 5]
+        created = start + dt.timedelta(hours=6 * i)
+        if i % 5 == 0:
+            status, resolved = ("Open" if i % 10 == 0 else "In Progress"), None
+        else:
+            status = "Resolved"
+            resolved = created + dt.timedelta(hours=base_hours[p] + 3 * (i % 3))
+        new_issue(f"[{svc}] synthetic incident {i + 1}", "Seeded by the lab", p,
+                  [f"service-{svc}", "seeded"], created=created, status=status, resolved=resolved)
+    return {"seeded": count}
+EOF
+Step 2: Start the server in the background
+The server's access log is written to mockjira.log.
+nohup uvicorn mockjira.app:app --host 127.0.0.1 --port 8000 > mockjira.log 2>&1 &
+echo $! > mockjira.pid
+sleep 2
+tail -n 3 mockjira.log
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+Step 3: Explore the API with curl and jq
+Start with the anonymous endpoint, then compare an unauthenticated and an authenticated call:
+curl -s "$JIRA_URL/rest/api/2/serverInfo" | jq '{version, deploymentType, serverTitle}'
+curl -s -o /dev/null -w "no auth -> HTTP %{http_code}\n" "$JIRA_URL/rest/api/2/myself"
+curl -s -u "$JIRA_USER:$JIRA_TOKEN" "$JIRA_URL/rest/api/2/myself" | jq -c .
+{
+  "version": "9.12.0",
+  "deploymentType": "Server",
+  "serverTitle": "Mock Jira (AIOps Lab)"
+}
+no auth -> HTTP 401
+{"name":"aiops-bot","displayName":"AIOps Bot","active":true}
+Create an issue, list its available transitions, then move it into progress:
+curl -s -u "$JIRA_USER:$JIRA_TOKEN" -H 'Content-Type: application/json' \
+  -X POST "$JIRA_URL/rest/api/2/issue" \
+  -d '{"fields":{"project":{"key":"OPS"},"issuetype":{"name":"Incident"},"summary":"Smoke test from curl","priority":{"name":"Low"},"labels":["smoke"]}}' | jq .
+curl -s -u "$JIRA_USER:$JIRA_TOKEN" "$JIRA_URL/rest/api/2/issue/OPS-1/transitions" \
+  | jq -r '.transitions[] | "\(.id)\t\(.name) -> \(.to.name)"'
+curl -s -u "$JIRA_USER:$JIRA_TOKEN" -H 'Content-Type: application/json' \
+  -X POST "$JIRA_URL/rest/api/2/issue/OPS-1/transitions" -d '{"transition":{"id":"11"}}' \
+  -w "transition -> HTTP %{http_code}\n"
+curl -s -u "$JIRA_USER:$JIRA_TOKEN" "$JIRA_URL/rest/api/2/issue/OPS-1" | jq -r '.fields.status.name'
+{
+  "id": "10001",
+  "key": "OPS-1",
+  "self": "http://127.0.0.1:8000/rest/api/2/issue/10001"
+}
+11	Start Progress -> In Progress
+31	Resolve -> Resolved
+transition -> HTTP 204
+In Progress
+Step 4: Observe server-side pagination
+Seed 40 historical incidents, then ask for 100 at once. Use -G --data-urlencode so curl encodes the JQL safely.
+curl -s -X POST "$JIRA_URL/_mock/seed" | jq -c .
+curl -s -G -u "$JIRA_USER:$JIRA_TOKEN" "$JIRA_URL/rest/api/2/search" \
+  --data-urlencode 'jql=project = OPS AND priority = Highest ORDER BY created DESC' \
+  --data-urlencode 'maxResults=100' \
+  | jq '{startAt, maxResults, total, isLast, first: .issues[0].key}'
+{"seeded":40}
+{
+  "startAt": 0,
+  "maxResults": 20,
+  "total": 10,
+  "isLast": true,
+  "first": "OPS-37"
+}
+Run the same search across all issues:
+curl -s -G -u "$JIRA_USER:$JIRA_TOKEN" "$JIRA_URL/rest/api/2/search" \
+  --data-urlencode 'jql=project = OPS' --data-urlencode 'maxResults=100' \
+  | jq '{maxResults, total, isLast, returned: (.issues | length)}'
+{
+  "maxResults": 20,
+  "total": 40,
+  "isLast": false,
+  "returned": 20
+}
+You asked for 100 issues but received 20. The server reports this through maxResults, total and isLast. Any client that ignores these fields will silently lose data, which is a classic Jira automation bug.
+Verification
+curl -s -X POST "$JIRA_URL/_mock/reset" | jq -c .
+curl -s "$JIRA_URL/rest/api/2/serverInfo" | jq -e '.versionNumbers == [9,12,0]'
+curl -s -G -u "$JIRA_USER:$JIRA_TOKEN" "$JIRA_URL/rest/api/2/search" --data-urlencode 'jql=projct = OPS' | jq -c .
+{"reset":true}
+true
+{"errorMessages":["Field 'projct' does not exist or you do not have permission to view it."],"errors":{}}
+
+Task 2: A requests-Based Jira Client with Structured Error Handling
+Libraries hide HTTP details. A thin client of your own makes those details visible and is easy to test.
+This client will:
+• convert Jira error bodies into a single exception type,
+• always use timeouts,
+• paginate searches correctly,
+• resolve workflow transitions by name rather than by hard-coded ID. Transition IDs differ between Jira instances.
+Step 1: Create the client
+cat <<'EOF' > jira_client.py
+"""A small, explicit Jira REST API v2 client built directly on requests."""
+from __future__ import annotations
+import os
+from typing import Any, Iterator, Optional
+import requests
+class JiraAPIError(Exception):
+    """Raised for any HTTP 4xx/5xx answer from Jira, carrying Jira's error details."""
+def __init__(self, status: int, messages: list, errors: Optional[dict] = None):
+        self.status = status
+        self.messages = list(messages)
+        self.errors = errors or {}
+        parts = self.messages + [f"{k}: {v}" for k, v in self.errors.items()]
+        super().__init__(f"HTTP {status}: {'; '.join(parts) or 'no details'}")
+class JiraClient:
+    def __init__(self, base_url: str, user: str, token: str,
+                 session: Optional[requests.Session] = None, timeout: float = 10.0):
+        self.base_url = base_url.rstrip("/")
+        self.api = f"{self.base_url}/rest/api/2"
+        self.timeout = timeout
+        self.session = session or requests.Session()
+        self.session.auth = (user, token)
+        self.session.headers.update({"Accept": "application/json",
+                                     "Content-Type": "application/json"})
+@classmethod
+    def from_env(cls, **kwargs) -> "JiraClient":
+        return cls(os.environ["JIRA_URL"], os.environ["JIRA_USER"], os.environ["JIRA_TOKEN"], **kwargs)
+# ----- transport -----
+    def _request(self, method: str, path: str, **kwargs) -> Any:
+        kwargs.setdefault("timeout", self.timeout)          # never call an API without a timeout
+        resp = self.session.request(method, self.api + path, **kwargs)
+        if resp.status_code >= 400:
+            try:
+                body = resp.json()
+            except ValueError:
+                body = {}
+            if not isinstance(body, dict):
+                body = {}
+            messages = body.get("errorMessages") or []
+            errors = body.get("errors") or {}
+            if not messages and not errors:
+                messages = [resp.reason or "Unknown error"]
+            raise JiraAPIError(resp.status_code, messages, errors)
+        if resp.status_code == 204 or not resp.content:
+            return None
+        return resp.json()
+# ----- resources -----
+    def server_info(self) -> dict:
+        return self._request("GET", "/serverInfo")
+def get_issue(self, key: str) -> dict:
+        return self._request("GET", f"/issue/{key}")
+def create_issue(self, summary: str, description: str, priority: str = "Medium",
+                     labels: Optional[list] = None, issuetype: str = "Incident",
+                     project: str = "OPS") -> dict:
+        payload = {"fields": {
+            "project": {"key": project},
+            "issuetype": {"name": issuetype},
+            "summary": summary,
+            "description": description,
+            "priority": {"name": priority},
+            "labels": labels or [],
+        }}
+        return self._request("POST", "/issue", json=payload)
+def add_comment(self, key: str, body: str) -> dict:
+        return self._request("POST", f"/issue/{key}/comment", json={"body": body})
+def transitions(self, key: str) -> list:
+        return self._request("GET", f"/issue/{key}/transitions")["transitions"]
+def transition(self, key: str, name: str, comment: Optional[str] = None) -> None:
+        """Execute a workflow transition by its human-readable name."""
+        available = {t["name"].lower(): t["id"] for t in self.transitions(key)}
+        tid = available.get(name.lower())
+        if tid is None:
+            raise ValueError(f"Transition '{name}' not available for {key}; choose from {sorted(available)}")
+        payload: dict = {"transition": {"id": tid}}
+        if comment:
+            payload["update"] = {"comment": [{"add": {"body": comment}}]}
+        self._request("POST", f"/issue/{key}/transitions", json=payload)
+def search(self, jql: str, page_size: int = 50) -> Iterator[dict]:
+        """Yield every issue matching jql, following startAt/total pagination."""
+        start = 0
+        while True:
+            page = self._request("GET", "/search",
+                                 params={"jql": jql, "startAt": start, "maxResults": page_size})
+            issues = page.get("issues", [])
+            yield from issues
+            start += len(issues)              # advance by what we actually got, not what we asked for
+            if not issues or start >= page.get("total", 0):
+                break
+EOF
+Step 2: Exercise the client, including the failure paths
+cat <<'EOF' > client_demo.py
+#!/usr/bin/env python3
+import os
+from jira_client import JiraAPIError, JiraClient
+c = JiraClient.from_env()
+print("Server:", c.server_info()["version"])
+created = c.create_issue("Disk usage 91% on db-01", "Raised by client_demo.py",
+                         priority="High", labels=["demo", "host-db-01"])
+key = created["key"]
+print("Created:", key)
+issue = c.get_issue(key)
+print("Status:", issue["fields"]["status"]["name"], "| Priority:", issue["fields"]["priority"]["name"])
+c.add_comment(key, "Investigating: log rotation suspected.")
+c.transition(key, "Start Progress")
+print("After transition:", c.get_issue(key)["fields"]["status"]["name"])
+print("Search hits:", [i["key"] for i in c.search("project = OPS AND labels = demo")])
+checks = [
+    ("404", lambda: c.get_issue("OPS-9999")),
+    ("400", lambda: c.create_issue("", "no summary")),
+    ("401", lambda: JiraClient(os.environ["JIRA_URL"], "aiops-bot", "wrong").get_issue(key)),
+    ("JQL", lambda: list(c.search("projct = OPS"))),
+]
+for label, call in checks:
+    try:
+        call()
+        print(label, "unexpectedly succeeded")
+    except JiraAPIError as exc:
+        print(f"{label} -> {exc}")
+try:
+    c.transition(key, "Close")
+except ValueError as exc:
+    print("Workflow ->", exc)
+EOF
+curl -s -X POST "$JIRA_URL/_mock/reset" > /dev/null
+python client_demo.py
+Server: 9.12.0
+Created: OPS-1
+Status: Open | Priority: High
+After transition: In Progress
+Search hits: ['OPS-1']
+404 -> HTTP 404: Issue Does Not Exist
+400 -> HTTP 400: summary: You must specify a summary of the issue.
+401 -> HTTP 401: You are not authenticated. Authentication required to perform this operation.
+JQL -> HTTP 400: Field 'projct' does not exist or you do not have permission to view it.
+Workflow -> Transition 'Close' not available for OPS-1; choose from ['resolve', 'stop progress']
+Points to note
+• The 400 message comes from the errors field map. The 401 and 404 messages come from errorMessages. Your exception handles both shapes.
+• Close is a valid transition elsewhere in the workflow, but not from In Progress. Workflow rules are enforced by the server, so your automation must discover the available transitions rather than assume them.
+Step 3 (independent work): Prove pagination works
+Seed 40 issues and count them through the client. The server caps pages at 20, so a correct client must make two requests.
+curl -s -X POST "$JIRA_URL/_mock/seed" > /dev/null
+python -c "
+from jira_client import JiraClient
+c = JiraClient.from_env()
+print('client total:', sum(1 for _ in c.search('project = OPS', page_size=100)))
+"
+grep -c 'GET /rest/api/2/search' mockjira.log
+client total: 40
+The grep count increases by 2 for this run. Think about the following: if search() advanced start by page_size instead of by len(issues), which issues would be skipped?
+Verification
+curl -s -X POST "$JIRA_URL/_mock/reset" > /dev/null
+python client_demo.py | grep -E "^(Created|After transition|401)"
+Created: OPS-1
+After transition: In Progress
+401 -> HTTP 401: You are not authenticated. Authentication required to perform this operation.
+
+Task 3: Incident Lifecycle with the jira Python Library
+The jira package is the de-facto standard client used in Jira automation courses and in industry. In this task you will drive a complete incident lifecycle with it and watch, in the server log, which HTTP calls each library method makes.
+Step 1: Write the lifecycle script
+cat <<'EOF' > triage.py
+#!/usr/bin/env python3
+"""Full incident lifecycle using the official jira library."""
+import os
+from jira import JIRA, JIRAError
+jira = JIRA(server=os.environ["JIRA_URL"],
+            basic_auth=(os.environ["JIRA_USER"], os.environ["JIRA_TOKEN"]))
+info = jira.server_info()
+print(f"Connected to {info['serverTitle']} {info['version']} ({info['deploymentType']})")
+# Pass project/issuetype/priority as dicts so the library sends them as-is
+issue = jira.create_issue(fields={
+    "project": {"key": "OPS"},
+    "issuetype": {"name": "Incident"},
+    "summary": "API 5xx rate above 5% on checkout",
+    "description": "Error rate breached threshold at 14:02 UTC.",
+    "priority": {"name": "Highest"},
+    "labels": ["service-checkout", "sev1"],
+})
+print("Created", issue.key, "status:", issue.fields.status.name,
+      "priority:", issue.fields.priority.name)
+print("Available transitions:", [t["name"] for t in jira.transitions(issue.key)])
+jira.add_comment(issue.key, "Paged on-call engineer.")
+jira.transition_issue(issue.key, "Start Progress")
+jira.transition_issue(issue.key, "Resolve",
+                      comment="Rolled back release 2024.05.3; error rate normal.")
+issue = jira.issue(issue.key)
+print("Final status:", issue.fields.status.name, "| resolution:", issue.fields.resolution.name)
+print("Comments:")
+for c in jira.comments(issue.key):
+    print(" -", c.body)
+# Field update through the Issue resource (PUT /issue/{id})
+issue.update(fields={"labels": issue.fields.labels + ["postmortem-required"]})
+print("Labels:", jira.issue(issue.key).fields.labels)
+try:
+    jira.transition_issue(issue.key, "Start Progress")
+except JIRAError as exc:
+    print("Expected failure:", exc.text)
+EOF
+curl -s -X POST "$JIRA_URL/_mock/reset" > /dev/null
+python triage.py
+Connected to Mock Jira (AIOps Lab) 9.12.0 (Server)
+Created OPS-1 status: Open priority: Highest
+Available transitions: ['Start Progress', 'Resolve']
+Final status: Resolved | resolution: Done
+Comments:
+ - Paged on-call engineer.
+ - Rolled back release 2024.05.3; error rate normal.
+Labels: ['service-checkout', 'sev1', 'postmortem-required']
+Expected failure: Invalid transition name. Start Progress
+Step 2: See what the library actually sent
+grep -E '"(GET|POST|PUT) /rest/api/2' mockjira.log | tail -n 16 | sed 's/.*"\(.*\) HTTP.*" \([0-9]*\).*/\2 \1/'
+Expected key lines, in order:
+200 GET /rest/api/2/serverInfo
+201 POST /rest/api/2/issue
+200 GET /rest/api/2/issue/OPS-1
+200 GET /rest/api/2/issue/OPS-1/transitions
+201 POST /rest/api/2/issue/OPS-1/comment
+200 GET /rest/api/2/issue/OPS-1/transitions
+204 POST /rest/api/2/issue/OPS-1/transitions
+...
+204 PUT /rest/api/2/issue/10001
+200 GET /rest/api/2/issue/10001
+...
+Points to note
+• create_issue() makes two calls: POST to create, then GET to fetch the full issue. You can avoid the second call with prefetch=False.
+• transition_issue() with a name always fetches transitions first, then posts the ID it found.
+• issue.update() uses the issue's self URL, which contains the numeric ID rather than the key. It then reloads the issue.
+Understanding these hidden calls matters when you run automation at scale against Jira rate limits.
+Verification
+curl -s -u "$JIRA_USER:$JIRA_TOKEN" "$JIRA_URL/rest/api/2/issue/OPS-1" \
+  | jq -c '{status: .fields.status.name, resolution: .fields.resolution.name, comments: .fields.comment.total, labels: .fields.labels}'
+{"status":"Resolved","resolution":"Done","comments":2,"labels":["service-checkout","sev1","postmortem-required"]}
+
+Task 4: Alert-to-Ticket Automation with Deduplication
+Monitoring systems re-send the same alert repeatedly. Your processor must open one ticket per alert fingerprint and comment on it when the alert re-fires. It must resolve the ticket when the alert clears and ignore noise.
+This is the core AIOps pattern. You will write the decision logic yourself.
+Step 1: Generate sample alert data
+The payload follows the Alertmanager webhook format.
+cat <<'EOF' > data/alerts.json
+{
+  "receiver": "jira-ops",
+  "status": "firing",
+  "alerts": [
+    {"status": "firing", "fingerprint": "a1b2c3d4", "startsAt": "2024-06-03T08:00:00Z", "endsAt": "0001-01-01T00:00:00Z",
+     "labels": {"alertname": "HighCPU", "severity": "warning", "service": "checkout", "instance": "web-01"},
+     "annotations": {"summary": "CPU above 90% for 10m on web-01"}},
+    {"status": "firing", "fingerprint": "b2c3d4e5", "startsAt": "2024-06-03T08:02:00Z", "endsAt": "0001-01-01T00:00:00Z",
+     "labels": {"alertname": "DiskFull", "severity": "critical", "service": "payments", "instance": "db-01"},
+     "annotations": {"summary": "Root filesystem 95% full on db-01"}},
+    {"status": "firing", "fingerprint": "a1b2c3d4", "startsAt": "2024-06-03T08:15:00Z", "endsAt": "0001-01-01T00:00:00Z",
+     "labels": {"alertname": "HighCPU", "severity": "warning", "service": "checkout", "instance": "web-01"},
+     "annotations": {"summary": "CPU above 90% for 25m on web-01"}},
+    {"status": "firing", "fingerprint": "c3d4e5f6", "startsAt": "2024-06-03T08:20:00Z", "endsAt": "0001-01-01T00:00:00Z",
+     "labels": {"alertname": "PaymentLatency", "severity": "critical", "service": "payments", "instance": "api-gw"},
+     "annotations": {"summary": "p99 latency above 2s on /pay"}},
+    {"status": "resolved", "fingerprint": "b2c3d4e5", "startsAt": "2024-06-03T08:02:00Z", "endsAt": "2024-06-03T08:40:00Z",
+     "labels": {"alertname": "DiskFull", "severity": "critical", "service": "payments", "instance": "db-01"},
+     "annotations": {"summary": "Root filesystem 95% full on db-01"}},
+    {"status": "firing", "fingerprint": "d4e5f6a7", "startsAt": "2024-06-03T08:30:00Z", "endsAt": "0001-01-01T00:00:00Z",
+     "labels": {"alertname": "Heartbeat", "severity": "info", "service": "monitoring", "instance": "prom-01"},
+     "annotations": {"summary": "Watchdog heartbeat"}},
+    {"status": "resolved", "fingerprint": "e5f6a7b8", "startsAt": "2024-06-03T07:00:00Z", "endsAt": "2024-06-03T08:45:00Z",
+     "labels": {"alertname": "NodeDown", "severity": "critical", "service": "search", "instance": "web-07"},
+     "annotations": {"summary": "Node web-07 unreachable"}}
+  ]
+}
+EOF
+jq -r '.alerts[] | "\(.status)\t\(.fingerprint)\t\(.labels.severity)\t\(.labels.alertname)"' data/alerts.json
+firing	a1b2c3d4	warning	HighCPU
+firing	b2c3d4e5	critical	DiskFull
+firing	a1b2c3d4	warning	HighCPU
+firing	c3d4e5f6	critical	PaymentLatency
+resolved	b2c3d4e5	critical	DiskFull
+firing	d4e5f6a7	info	Heartbeat
+resolved	e5f6a7b8	critical	NodeDown
+Step 2: Specification
+Implement find_open_ticket() and the decision part of process_alert() in the starter file below.
+find_open_ticket(jira, label)
+1. Build this JQL exactly, with the label in double quotes:
+project = OPS AND labels = "<label>" AND status not in (Resolved, Closed)
+2. Call jira.search_issues(jql, maxResults=1).
+3. Return the first issue's .key, or None if nothing matched.
+process_alert(jira, alert) returns a tuple (action, key), where action is one of CREATE, COMMENT, RESOLVE or SKIP.
+The severity filter and the open-ticket lookup are already written for you. They skip alerts whose severity is not in SEVERITY_TO_PRIORITY and set existing to the open ticket's key (or None). You implement the decision table:
+Alert status	Open ticket exists?	Action	Call to make
+firing	No	CREATE	jira.create_issue(fields=build_fields(alert))
+firing	Yes	COMMENT	jira.add_comment(existing, ...)
+resolved	Yes	RESOLVE	jira.transition_issue(existing, "Resolve", comment=...)
+any other case		SKIP	none
+Use exactly these call signatures. The unit tests in Task 6 depend on them.
+Step 3: Create the starter file
+cat <<'EOF' > alert_processor.py
+#!/usr/bin/env python3
+"""Turn Alertmanager-style webhook payloads into deduplicated Jira incidents."""
+import json
+import os
+import sys
+from jira import JIRA
+SEVERITY_TO_PRIORITY = {"critical": "Highest", "warning": "High", "minor": "Medium"}
+OPEN_EXCLUDE = "(Resolved, Closed)"
+def fingerprint_label(alert: dict) -> str:
+    return f"alert-{alert['fingerprint']}"
+def find_open_ticket(jira, label: str):
+    """Return the key of the open incident carrying `label`, or None."""
+    # TODO 1: build the JQL from the specification (label in double quotes,
+    #         exclude statuses OPEN_EXCLUDE), call jira.search_issues(jql, maxResults=1)
+    #         and return the first issue's .key or None.
+    raise NotImplementedError("TODO 1")
+def build_fields(alert: dict) -> dict:
+    labels = alert.get("labels", {})
+    ann = alert.get("annotations", {})
+    detail = "\n".join(f"{k}: {v}" for k, v in sorted(labels.items()))
+    return {
+        "project": {"key": "OPS"},
+        "issuetype": {"name": "Incident"},
+        "summary": f"[{labels.get('alertname', 'UnknownAlert')}] {ann.get('summary', 'no summary')}",
+        "description": f"Auto-created from alert {alert['fingerprint']} starting {alert.get('startsAt')}\n\n{detail}",
+        "priority": {"name": SEVERITY_TO_PRIORITY[labels["severity"].lower()]},
+        "labels": [fingerprint_label(alert), f"service-{labels.get('service', 'unknown')}", "auto-created"],
+    }
+def process_alert(jira, alert: dict):
+    """Return (action, key) with action in CREATE, COMMENT, RESOLVE, SKIP."""
+    labels = alert.get("labels", {})
+    if labels.get("severity", "").lower() not in SEVERITY_TO_PRIORITY:
+        return "SKIP", None                       # noise filter: never touch Jira
+    name = labels.get("alertname", "UnknownAlert")
+    summary = alert.get("annotations", {}).get("summary", "")
+    existing = find_open_ticket(jira, fingerprint_label(alert))
+    status = alert.get("status")
+    # TODO 2: firing + no existing  -> create via jira.create_issue(fields=build_fields(alert)),
+    #         return ("CREATE", new_issue.key)
+    # TODO 3: firing + existing     -> jira.add_comment(existing, f"Alert {name} re-fired at {alert.get('startsAt')}: {summary}")
+    #         return ("COMMENT", existing)
+    # TODO 4: resolved + existing   -> jira.transition_issue(existing, "Resolve",
+    #             comment=f"Alert cleared at {alert.get('endsAt')}. Auto-resolved by alert_processor.")
+    #         return ("RESOLVE", existing)
+    # TODO 5: everything else       -> return ("SKIP", None)
+    raise NotImplementedError("TODO 2-5")
+def process_alerts(jira, alerts: list) -> dict:
+    counts = {"created": 0, "commented": 0, "resolved": 0, "skipped": 0}
+    bucket = {"CREATE": "created", "COMMENT": "commented", "RESOLVE": "resolved", "SKIP": "skipped"}
+    for alert in alerts:
+        action, key = process_alert(jira, alert)
+        counts[bucket[action]] += 1
+        print(f"{action:<8} {fingerprint_label(alert):<16} {key or '-':<6} "
+              f"{alert.get('labels', {}).get('alertname', '?')}")
+    return counts
+def main() -> None:
+    path = sys.argv[1] if len(sys.argv) > 1 else "data/alerts.json"
+    with open(path, encoding="utf-8") as fh:
+        payload = json.load(fh)
+    jira = JIRA(server=os.environ["JIRA_URL"],
+                basic_auth=(os.environ["JIRA_USER"], os.environ["JIRA_TOKEN"]))
+    counts = process_alerts(jira, payload.get("alerts", []))
+    print("Summary:", counts)
+if __name__ == "__main__":
+    main()
+EOF
+Step 4: Implement the TODOs
+Edit alert_processor.py with your editor of choice, for example nano alert_processor.py.
+A reference solution is provided below for checking your work. Write your own implementation first.
+cat <<'EOF' > solutions/alert_processor_todos.py
+# Reference implementations for TODO 1-5 (copy into alert_processor.py if stuck)
+def find_open_ticket(jira, label: str):
+    jql = f'project = OPS AND labels = "{label}" AND status not in {OPEN_EXCLUDE}'
+    found = jira.search_issues(jql, maxResults=1)
+    return found[0].key if found else None
+# inside process_alert(), replacing the TODO 2-5 block:
+#    if status == "firing" and existing is None:
+#        new_issue = jira.create_issue(fields=build_fields(alert))
+#        return "CREATE", new_issue.key
+#    if status == "firing":
+#        jira.add_comment(existing, f"Alert {name} re-fired at {alert.get('startsAt')}: {summary}")
+#        return "COMMENT", existing
+#    if status == "resolved" and existing:
+#        jira.transition_issue(existing, "Resolve",
+#                              comment=f"Alert cleared at {alert.get('endsAt')}. Auto-resolved by alert_processor.")
+#        return "RESOLVE", existing
+#    return "SKIP", None
+EOF
+Step 5: Run against a clean project
+curl -s -X POST "$JIRA_URL/_mock/reset" > /dev/null
+python alert_processor.py
+CREATE   alert-a1b2c3d4   OPS-1  HighCPU
+CREATE   alert-b2c3d4e5   OPS-2  DiskFull
+COMMENT  alert-a1b2c3d4   OPS-1  HighCPU
+CREATE   alert-c3d4e5f6   OPS-3  PaymentLatency
+RESOLVE  alert-b2c3d4e5   OPS-2  DiskFull
+SKIP     alert-d4e5f6a7   -      Heartbeat
+SKIP     alert-e5f6a7b8   -      NodeDown
+Summary: {'created': 3, 'commented': 1, 'resolved': 1, 'skipped': 2}
+Step 6: Re-run without resetting to test idempotency
+python alert_processor.py
+COMMENT  alert-a1b2c3d4   OPS-1  HighCPU
+CREATE   alert-b2c3d4e5   OPS-4  DiskFull
+COMMENT  alert-a1b2c3d4   OPS-1  HighCPU
+COMMENT  alert-c3d4e5f6   OPS-3  PaymentLatency
+RESOLVE  alert-b2c3d4e5   OPS-4  DiskFull
+SKIP     alert-d4e5f6a7   -      Heartbeat
+SKIP     alert-e5f6a7b8   -      NodeDown
+Summary: {'created': 1, 'commented': 3, 'resolved': 1, 'skipped': 2}
+Analyse this second run:
+• HighCPU and PaymentLatency were deduplicated correctly.
+• DiskFull produced a new ticket, OPS-4, because OPS-2 was already resolved. Treating a re-fire after resolution as a new incident is a deliberate design choice. The Challenge Extension explores the alternative: reopening flapping alerts.
+Verification
+curl -s -X POST "$JIRA_URL/_mock/reset" > /dev/null
+python alert_processor.py | tail -n 1
+curl -s -G -u "$JIRA_USER:$JIRA_TOKEN" "$JIRA_URL/rest/api/2/search" \
+  --data-urlencode 'jql=project = OPS AND labels = auto-created' \
+  | jq -r '.issues[] | "\(.key) \(.fields.status.name) \(.fields.priority.name) comments=\(.fields.comment.total)"'
+Summary: {'created': 3, 'commented': 1, 'resolved': 1, 'skipped': 2}
+OPS-1 Open High comments=1
+OPS-2 Resolved Highest comments=1
+OPS-3 Open Highest comments=0
+
+Task 5: Resilience with Retries, Backoff, Retry-After and Timeouts (WireMock)
+Real Jira returns:
+• 429 Too Many Requests with a Retry-After header when you hit rate limits,
+• 503 during upgrades or node restarts,
+• slow responses under load.
+In this task you will use WireMock to replay these conditions deterministically. Its scenarios feature lets you define a stateful sequence of responses, for example 503, then 429, then 200.
+Step 1: Create the WireMock stub mappings
+The first three mappings form a scenario: the first call returns 503, the second 429 with Retry-After: 1, and every later call returns 200. Two more mappings provide a slow endpoint and a permanently broken one.
+cat <<'EOF' > wiremock/mappings/flaky-1-503.json
+{
+  "scenarioName": "flaky-issue",
+  "requiredScenarioState": "Started",
+  "newScenarioState": "rate-limited",
+  "request": {"method": "GET", "url": "/rest/api/2/issue/OPS-99"},
+  "response": {"status": 503, "headers": {"Content-Type": "application/json"},
+               "jsonBody": {"errorMessages": ["Service Unavailable"], "errors": {}}}
+}
+EOF
+cat <<'EOF' > wiremock/mappings/flaky-2-429.json
+{
+  "scenarioName": "flaky-issue",
+  "requiredScenarioState": "rate-limited",
+  "newScenarioState": "healthy",
+  "request": {"method": "GET", "url": "/rest/api/2/issue/OPS-99"},
+  "response": {"status": 429, "headers": {"Content-Type": "application/json", "Retry-After": "1"},
+               "jsonBody": {"errorMessages": ["Rate limit exceeded."], "errors": {}}}
+}
+EOF
+cat <<'EOF' > wiremock/mappings/flaky-3-200.json
+{
+  "scenarioName": "flaky-issue",
+  "requiredScenarioState": "healthy",
+  "request": {"method": "GET", "url": "/rest/api/2/issue/OPS-99"},
+  "response": {"status": 200, "headers": {"Content-Type": "application/json"},
+               "jsonBody": {"id": "10099", "key": "OPS-99",
+                            "fields": {"summary": "Flaky lookup succeeded", "status": {"name": "Open"}}}}
+}
+EOF
+cat <<'EOF' > wiremock/mappings/slow.json
+{
+  "request": {"method": "GET", "url": "/rest/api/2/issue/OPS-SLOW"},
+  "response": {"status": 200, "fixedDelayMilliseconds": 5000,
+               "headers": {"Content-Type": "application/json"},
+               "jsonBody": {"id": "10100", "key": "OPS-SLOW", "fields": {"summary": "too late"}}}
+}
+EOF
+cat <<'EOF' > wiremock/mappings/down.json
+{
+  "request": {"method": "GET", "url": "/rest/api/2/issue/OPS-DOWN"},
+  "response": {"status": 503, "headers": {"Content-Type": "application/json"},
+               "jsonBody": {"errorMessages": ["Service Unavailable"], "errors": {}}}
+}
+EOF
+Step 2: Start WireMock and check the mappings loaded
+docker run -d --name wiremock -p 127.0.0.1:8080:8080 \
+  -v "$PWD/wiremock:/home/wiremock" wiremock/wiremock:3.5.4 --verbose
+sleep 6
+curl -s http://127.0.0.1:8080/__admin/mappings | jq '.meta.total'
+curl -s -o /dev/null -w "first call -> %{http_code}\n" http://127.0.0.1:8080/rest/api/2/issue/OPS-99
+curl -s -o /dev/null -w "second call -> %{http_code}\n" http://127.0.0.1:8080/rest/api/2/issue/OPS-99
+curl -s -o /dev/null -w "third call -> %{http_code}\n" http://127.0.0.1:8080/rest/api/2/issue/OPS-99
+curl -s -X POST http://127.0.0.1:8080/__admin/scenarios/reset -w "scenario reset -> %{http_code}\n"
+5
+first call -> 503
+second call -> 429
+third call -> 200
+scenario reset -> 200
+Step 3: Build a resilient session
+Only idempotent methods are retried. A POST /issue that timed out may still have created the ticket on the server. Retrying it blindly creates duplicates. For creates, rely on the JQL deduplication from Task 4 instead.
+cat <<'EOF' > resilience.py
+"""Retry/backoff configuration for Jira API sessions."""
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+RETRY_STATUSES = (429, 500, 502, 503, 504)
+IDEMPOTENT = ("GET", "HEAD", "PUT", "DELETE", "OPTIONS")
+def build_resilient_session(total: int = 4, backoff_factor: float = 0.5,
+                            allowed_methods=IDEMPOTENT) -> requests.Session:
+    retry = Retry(
+        total=total,
+        connect=total,
+        read=total,
+        status=total,
+        backoff_factor=backoff_factor,           # 0, 1s, 2s, 4s ... between attempts
+        status_forcelist=RETRY_STATUSES,
+        allowed_methods=frozenset(allowed_methods),
+        respect_retry_after_header=True,         # honour Jira's Retry-After on 429/503
+        raise_on_status=True,
+    )
+    session = requests.Session()
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+EOF
+Step 4: Demonstrate each failure mode
+The demo script resets the WireMock scenario and request journal before each case. It then asks WireMock how many attempts actually reached it.
+cat <<'EOF' > resilience_demo.py
+#!/usr/bin/env python3
+import time
+import requests
+from jira_client import JiraAPIError, JiraClient
+from resilience import build_resilient_session
+WM = "http://127.0.0.1:8080"
+ADMIN = f"{WM}/__admin"
+USER, TOKEN = "aiops-bot", "s3cr3t-token"
+def reset() -> None:
+    requests.post(f"{ADMIN}/scenarios/reset", timeout=5).raise_for_status()
+    requests.delete(f"{ADMIN}/requests", timeout=5).raise_for_status()
+def attempts(path: str) -> int:
+    r = requests.post(f"{ADMIN}/requests/count", json={"method": "GET", "url": path}, timeout=5)
+    r.raise_for_status()
+    return r.json()["count"]
+reset()
+plain = JiraClient(WM, USER, TOKEN)
+try:
+    plain.get_issue("OPS-99")
+    print("[1] plain session      -> unexpected success")
+except JiraAPIError as exc:
+    print(f"[1] plain session      -> JiraAPIError: {exc}")
+print(f"    attempts seen by server: {attempts('/rest/api/2/issue/OPS-99')}")
+reset()
+resilient = JiraClient(WM, USER, TOKEN, session=build_resilient_session())
+t0 = time.monotonic()
+issue = resilient.get_issue("OPS-99")
+print(f"[2] resilient session  -> {issue['key']} '{issue['fields']['summary']}' "
+      f"after {attempts('/rest/api/2/issue/OPS-99')} attempts in {time.monotonic() - t0:.1f}s")
+t0 = time.monotonic()
+try:
+    JiraClient(WM, USER, TOKEN, timeout=2).get_issue("OPS-SLOW")
+except requests.exceptions.ReadTimeout:
+    print(f"[3] timeout            -> ReadTimeout after {time.monotonic() - t0:.1f}s")
+reset()
+t0 = time.monotonic()
+try:
+    resilient.get_issue("OPS-DOWN")
+except requests.exceptions.RetryError:
+    print(f"[4] always down        -> RetryError after {attempts('/rest/api/2/issue/OPS-DOWN')} "
+          f"attempts in {time.monotonic() - t0:.1f}s")
+EOF
+python resilience_demo.py
+Expected output (timings vary by about 0.1 s):
+[1] plain session      -> JiraAPIError: HTTP 503: Service Unavailable
+    attempts seen by server: 1
+[2] resilient session  -> OPS-99 'Flaky lookup succeeded' after 3 attempts in 1.0s
+[3] timeout            -> ReadTimeout after 2.0s
+[4] always down        -> RetryError after 5 attempts in 7.0s
+How to read this
+• Case 2: the first retry after the 503 is immediate, because urllib3 applies no backoff to the first retry. The 429 then forces a 1-second wait because of Retry-After. The total is therefore about 1 second.
+• Case 4: this is 1 original attempt plus 4 retries. The backoff waits are 0 + 1 + 2 + 4 = 7 seconds.
+• Case 3: without a timeout, this call would have blocked for the full 5-second delay. With no upper bound on the delay, a hung Jira would freeze your automation indefinitely.
+Step 5 (independent work): Predict, then check
+Change the call in case 4 to use build_resilient_session(total=2). Predict the attempt count and the duration before running the script, then run it to confirm:
+sed -i 's/resilient.get_issue("OPS-DOWN")/JiraClient(WM, USER, TOKEN, session=build_resilient_session(total=2)).get_issue("OPS-DOWN")/' resilience_demo.py
+python resilience_demo.py | tail -n 1
+[4] always down        -> RetryError after 3 attempts in 1.0s
+Verification
+docker inspect -f '{{.State.Running}}' wiremock
+python resilience_demo.py | grep -c -E "after (3|1) attempts|ReadTimeout|RetryError"
+true
+3
+
+Task 6: Automated Tests with pytest, responses and Fakes
+API automation that is only tested against a live server is fragile and slow. In this task you will use two techniques:
+• responses intercepts requests calls. Use it to test the HTTP contract of jira_client.py: URL, payload, authentication, pagination and error mapping.
+• A hand-written fake. process_alert() accepts the Jira object as a parameter (dependency injection). You can therefore test the business rules without any HTTP at all.
+Step 1: Configure pytest
+cat <<'EOF' > pytest.ini
+[pytest]
+pythonpath = .
+testpaths = tests
+EOF
+Step 2: Write the client contract tests
+cat <<'EOF' > tests/test_jira_client.py
+import json
+import pytest
+import responses
+from responses import matchers
+from jira_client import JiraAPIError, JiraClient
+BASE = "http://jira.test"
+API = f"{BASE}/rest/api/2"
+@pytest.fixture
+def client():
+    return JiraClient(BASE, "bot", "tok")
+@responses.activate
+def test_create_issue_sends_expected_payload(client):
+    responses.add(responses.POST, f"{API}/issue", status=201,
+                  json={"id": "10007", "key": "OPS-7", "self": f"{API}/issue/10007"})
+    result = client.create_issue("Disk full", "details", priority="High", labels=["host-db-01"])
+    assert result["key"] == "OPS-7"
+    sent = json.loads(responses.calls[0].request.body)
+    assert sent["fields"]["project"] == {"key": "OPS"}
+    assert sent["fields"]["priority"] == {"name": "High"}
+    assert sent["fields"]["labels"] == ["host-db-01"]
+    assert responses.calls[0].request.headers["Authorization"].startswith("Basic ")
+@responses.activate
+def test_field_errors_are_exposed(client):
+    responses.add(responses.POST, f"{API}/issue", status=400,
+                  json={"errorMessages": [], "errors": {"summary": "You must specify a summary of the issue."}})
+    with pytest.raises(JiraAPIError) as exc:
+        client.create_issue("", "x")
+    assert exc.value.status == 400
+    assert "summary" in exc.value.errors
+@responses.activate
+def test_401_message_is_readable(client):
+    responses.add(responses.GET, f"{API}/issue/OPS-1", status=401,
+                  json={"errorMessages": ["You are not authenticated."], "errors": {}})
+    with pytest.raises(JiraAPIError, match="HTTP 401: You are not authenticated"):
+        client.get_issue("OPS-1")
+@responses.activate
+def test_search_follows_pagination(client):
+    jql = "project = OPS"
+    responses.add(responses.GET, f"{API}/search",
+                  json={"startAt": 0, "maxResults": 2, "total": 3, "issues": [{"key": "OPS-1"}, {"key": "OPS-2"}]},
+                  match=[matchers.query_param_matcher({"jql": jql, "startAt": "0", "maxResults": "2"})])
+    responses.add(responses.GET, f"{API}/search",
+                  json={"startAt": 2, "maxResults": 2, "total": 3, "issues": [{"key": "OPS-3"}]},
+                  match=[matchers.query_param_matcher({"jql": jql, "startAt": "2", "maxResults": "2"})])
+    keys = [i["key"] for i in client.search(jql, page_size=2)]
+    assert keys == ["OPS-1", "OPS-2", "OPS-3"]
+    assert len(responses.calls) == 2
+@responses.activate
+def test_transition_by_name_posts_discovered_id(client):
+    responses.add(responses.GET, f"{API}/issue/OPS-5/transitions",
+                  json={"transitions": [{"id": "11", "name": "Start Progress"}, {"id": "31", "name": "Resolve"}]})
+    responses.add(responses.POST, f"{API}/issue/OPS-5/transitions", status=204,
+                  match=[matchers.json_params_matcher({"transition": {"id": "31"}})])
+    client.transition("OPS-5", "resolve")
+    assert responses.calls[1].request.method == "POST"
+@responses.activate
+def test_unknown_transition_raises_value_error(client):
+    responses.add(responses.GET, f"{API}/issue/OPS-5/transitions",
+                  json={"transitions": [{"id": "11", "name": "Start Progress"}]})
+    with pytest.raises(ValueError, match="not available"):
+        client.transition("OPS-5", "Fly to the moon")
+EOF
+Step 3: Write the resilience configuration test
+cat <<'EOF' > tests/test_resilience.py
+from resilience import build_resilient_session
+def test_resilient_session_retries_idempotent_methods_only():
+    session = build_resilient_session(total=4)
+    retry = session.get_adapter("http://example.test").max_retries
+    assert retry.total == 4
+    assert {429, 503}.issubset(set(retry.status_forcelist))
+    assert "GET" in retry.allowed_methods
+    assert "POST" not in retry.allowed_methods
+    assert retry.respect_retry_after_header is True
+EOF
+Step 4: Write the business-rule tests using a fake
+cat <<'EOF' > tests/test_alert_processor.py
+from alert_processor import process_alert
+class FakeIssue:
+    def __init__(self, key):
+        self.key = key
+class FakeJira:
+    """Records calls; pretends tickets in `open_tickets` (label -> key) are open."""
+def __init__(self, open_tickets=None):
+        self.open_tickets = open_tickets or {}
+        self.calls = []
+def search_issues(self, jql, maxResults=50, **kwargs):
+        self.calls.append(("search", jql))
+        for label, key in self.open_tickets.items():
+            if f'"{label}"' in jql:
+                return [FakeIssue(key)]
+        return []
+def create_issue(self, fields):
+        self.calls.append(("create", fields))
+        return FakeIssue("OPS-100")
+def add_comment(self, key, body):
+        self.calls.append(("comment", key, body))
+def transition_issue(self, key, transition, comment=None):
+        self.calls.append(("transition", key, transition, comment))
+def alert(status="firing", severity="critical", fp="ff00"):
+    return {"status": status, "fingerprint": fp, "startsAt": "2024-06-03T08:00:00Z",
+            "endsAt": "2024-06-03T09:00:00Z",
+            "labels": {"alertname": "DiskFull", "severity": severity, "service": "payments"},
+            "annotations": {"summary": "disk 95%"}}
+def test_new_critical_alert_creates_highest_priority_ticket():
+    jira = FakeJira()
+    assert process_alert(jira, alert()) == ("CREATE", "OPS-100")
+    search, create = jira.calls
+    assert 'labels = "alert-ff00"' in search[1]
+    assert "not in (Resolved, Closed)" in search[1]
+    fields = create[1]
+    assert fields["priority"] == {"name": "Highest"}
+    assert {"alert-ff00", "service-payments", "auto-created"} <= set(fields["labels"])
+    assert fields["summary"].startswith("[DiskFull]")
+def test_refiring_alert_comments_on_existing_ticket():
+    jira = FakeJira({"alert-ff00": "OPS-9"})
+    assert process_alert(jira, alert()) == ("COMMENT", "OPS-9")
+    assert jira.calls[-1][0:2] == ("comment", "OPS-9")
+def test_resolved_alert_resolves_existing_ticket():
+    jira = FakeJira({"alert-ff00": "OPS-9"})
+    assert process_alert(jira, alert(status="resolved")) == ("RESOLVE", "OPS-9")
+    kind, key, transition, comment = jira.calls[-1]
+    assert (kind, key, transition) == ("transition", "OPS-9", "Resolve")
+    assert "2024-06-03T09:00:00Z" in comment
+def test_info_alert_is_skipped_without_any_api_call():
+    jira = FakeJira()
+    assert process_alert(jira, alert(severity="info")) == ("SKIP", None)
+    assert jira.calls == []
+def test_resolved_alert_without_ticket_is_skipped():
+    jira = FakeJira()
+    assert process_alert(jira, alert(status="resolved")) == ("SKIP", None)
+    assert [c[0] for c in jira.calls] == ["search"]
+EOF
+Step 5: Run the suite
+pytest -v
+Expected key lines:
+tests/test_alert_processor.py::test_new_critical_alert_creates_highest_priority_ticket PASSED
+tests/test_alert_processor.py::test_refiring_alert_comments_on_existing_ticket PASSED
+tests/test_alert_processor.py::test_resolved_alert_resolves_existing_ticket PASSED
+tests/test_alert_processor.py::test_info_alert_is_skipped_without_any_api_call PASSED
+tests/test_alert_processor.py::test_resolved_alert_without_ticket_is_skipped PASSED
+tests/test_jira_client.py::test_create_issue_sends_expected_payload PASSED
+...
+tests/test_resilience.py::test_resilient_session_retries_idempotent_methods_only PASSED
+============================== 12 passed in 0.xxs ==============================
+If an alert-processor test fails, the assertion message shows which rule in your Task 4 implementation differs from the specification. Fix alert_processor.py, not the test.
+Step 6 (independent work): Prove the tests catch a bug
+Introduce a deliberate pagination bug, confirm a test catches it, then restore the file:
+cp jira_client.py /tmp/jira_client.bak
+sed -i 's/start += len(issues)/start += page_size/' jira_client.py
+pytest -q tests/test_jira_client.py::test_search_follows_pagination 2>&1 | tail -n 1
+cp /tmp/jira_client.bak jira_client.py
+pytest -q 2>&1 | tail -n 1
+1 failed in 0.xxs
+12 passed in 0.xxs
+Explain to yourself why the test fails. With start += page_size, the second request uses startAt=2, which still matches. So the failure is not caused by a skipped page. Look at the responses error, which reports an unmatched request. Work out which request had no registered response.
+Verification
+pytest -q 2>&1 | tail -n 1
+12 passed in 0.xxs
+
+Task 7: SLA Reporting and Automated Escalation with pandas
+Operations management wants three things:
+• MTTR (mean time to resolve) per priority,
+• SLA breach counts,
+• a view of which services have open incidents.
+Any open incident that has exceeded its SLA must also be labelled sla-breached and receive a comment. The escalation must be idempotent: running the report twice must not escalate the same ticket twice.
+SLA targets: Highest 4 h, High 8 h, Medium 24 h, Low 72 h. Breach means resolution time is strictly greater than the target.
+Step 1: Seed deterministic incident history
+curl -s -X POST "$JIRA_URL/_mock/seed?count=40" | jq -c .
+{"seeded":40}
+Step 2: Specification
+Complete the three TODO functions in the starter file below. fetch_incidents() is already written and returns a DataFrame with these columns:
+key, priority, status, service, labels(list), created(UTC datetime), resolved(UTC datetime or NaT),
+sla_hours, resolution_hours(float or NaN), breached(bool)
+TODO A: mttr_by_priority(df)
+Use resolved incidents only (where resolved is not null). Return one row per priority, in the order of PRIORITY_ORDER. The columns must be exactly:
+Column	Content
+priority	Priority name
+resolved	Count of resolved incidents
+mttr_hours	Mean of resolution_hours, rounded to 2 decimals
+sla_hours	SLA target for the priority
+breaches	Integer count of breached incidents
+TODO B: open_by_service(df)
+Use incidents whose status is in OPEN_STATUSES. Return the columns service, open_incidents (count) and oldest_created (minimum created), sorted by open_incidents in descending order.
+TODO C: escalate_stale(jira, df, now)
+For each open incident where:
+• age in hours (now - created) is greater than sla_hours, and
+• ESCALATION_LABEL is not already in labels,
+do the following:
+1. Load the issue with jira.issue(key).
+2. Call issue.update(fields={"labels": existing_labels + [ESCALATION_LABEL]}).
+3. Call jira.add_comment(key, ...) with a short explanation.
+Return the list of escalated keys in ascending creation order.
+Step 3: Create the starter file
+cat <<'EOF' > report.py
+#!/usr/bin/env python3
+"""Incident SLA/MTTR report and stale-incident escalation."""
+import os
+from pathlib import Path
+import pandas as pd
+from jira import JIRA
+SLA_HOURS = {"Highest": 4, "High": 8, "Medium": 24, "Low": 72}
+PRIORITY_ORDER = ["Highest", "High", "Medium", "Low"]
+OPEN_STATUSES = {"Open", "In Progress"}
+ESCALATION_LABEL = "sla-breached"
+JIRA_TS = "%Y-%m-%dT%H:%M:%S.%f%z"
+OUT = Path("reports")
+def connect() -> JIRA:
+    return JIRA(server=os.environ["JIRA_URL"],
+                basic_auth=(os.environ["JIRA_USER"], os.environ["JIRA_TOKEN"]))
+def fetch_incidents(jira: JIRA) -> pd.DataFrame:
+    # maxResults=False -> the library pages through ALL results using the server's page size
+    issues = jira.search_issues("project = OPS AND issuetype = Incident ORDER BY created ASC",
+                                maxResults=False)
+    rows = []
+    for i in issues:
+        labels = list(i.fields.labels or [])
+        service = next((x.split("-", 1)[1] for x in labels if x.startswith("service-")), "unknown")
+        rows.append({"key": i.key, "priority": i.fields.priority.name, "status": i.fields.status.name,
+                     "service": service, "labels": labels,
+                     "created": i.fields.created, "resolved": i.fields.resolutiondate})
+    df = pd.DataFrame(rows)
+    df["created"] = pd.to_datetime(df["created"], format=JIRA_TS, utc=True)
+    df["resolved"] = pd.to_datetime(df["resolved"], format=JIRA_TS, utc=True)
+    df["sla_hours"] = df["priority"].map(SLA_HOURS)
+    df["resolution_hours"] = (df["resolved"] - df["created"]).dt.total_seconds() / 3600
+    df["breached"] = df["resolution_hours"] > df["sla_hours"]
+    return df
+def mttr_by_priority(df: pd.DataFrame) -> pd.DataFrame:
+    # TODO A: see specification
+    raise NotImplementedError("TODO A")
+def open_by_service(df: pd.DataFrame) -> pd.DataFrame:
+    # TODO B: see specification
+    raise NotImplementedError("TODO B")
+def escalate_stale(jira: JIRA, df: pd.DataFrame, now: pd.Timestamp) -> list:
+    # TODO C: see specification (must be idempotent)
+    raise NotImplementedError("TODO C")
+def main() -> None:
+    OUT.mkdir(exist_ok=True)
+    jira = connect()
+    df = fetch_incidents(jira)
+    print(f"Fetched {len(df)} incidents")
+mttr = mttr_by_priority(df)
+    print("=== MTTR by priority (resolved incidents) ===")
+    print(mttr.to_string(index=False))
+    resolved = int(mttr["resolved"].sum())
+    within = resolved - int(mttr["breaches"].sum())
+    print(f"Resolved within SLA: {within}/{resolved} ({100 * within / resolved:.1f}%)")
+obs = open_by_service(df)
+    print("=== Open incidents by service ===")
+    print(obs.to_string(index=False))
+escalated = escalate_stale(jira, df, pd.Timestamp.now(tz="UTC"))
+    print(f"Escalated {len(escalated)} stale incident(s): {', '.join(escalated) or '-'}")
+df.assign(labels=df["labels"].str.join(";")).to_csv(OUT / "incidents.csv", index=False)
+    mttr.to_csv(OUT / "mttr_by_priority.csv", index=False)
+    obs.to_csv(OUT / "open_by_service.csv", index=False)
+    print("Wrote reports/incidents.csv, reports/mttr_by_priority.csv, reports/open_by_service.csv")
+if __name__ == "__main__":
+    main()
+EOF
+Step 4: Implement the TODOs
+A reference implementation is provided for checking your work afterwards. You can apply it with the Python one-liner below, but try writing your own first.
+cat <<'EOF' > solutions/report_todos.py
+import pandas as pd
+def mttr_by_priority(df):
+    resolved = df[df["resolved"].notna()]
+    table = (resolved.groupby("priority")
+             .agg(resolved=("key", "count"),
+                  mttr_hours=("resolution_hours", "mean"),
+                  breaches=("breached", "sum"))
+             .reindex(PRIORITY_ORDER)
+             .reset_index())
+    table["mttr_hours"] = table["mttr_hours"].round(2)
+    table["breaches"] = table["breaches"].astype(int)
+    table.insert(3, "sla_hours", table["priority"].map(SLA_HOURS))
+    return table
+def open_by_service(df):
+    open_df = df[df["status"].isin(OPEN_STATUSES)]
+    return (open_df.groupby("service")
+            .agg(open_incidents=("key", "count"), oldest_created=("created", "min"))
+            .reset_index()
+            .sort_values("open_incidents", ascending=False))
+def escalate_stale(jira, df, now):
+    open_df = df[df["status"].isin(OPEN_STATUSES)].copy()
+    age_hours = (now - open_df["created"]).dt.total_seconds() / 3600
+    already = open_df["labels"].apply(lambda labels: ESCALATION_LABEL in labels)
+    stale = open_df[(age_hours > open_df["sla_hours"]) & ~already].sort_values("created")
+    escalated = []
+    for key in stale["key"]:
+        issue = jira.issue(key)
+        issue.update(fields={"labels": list(issue.fields.labels) + [ESCALATION_LABEL]})
+        jira.add_comment(key, f"SLA of {SLA_HOURS[issue.fields.priority.name]}h breached; "
+                              "escalated automatically by report.py.")
+        escalated.append(key)
+    return escalated
+EOF
+To apply the reference implementation, run:
+python - <<'EOF'
+import re
+src = open("report.py").read()
+sol = open("solutions/report_todos.py").read().replace("import pandas as pd\n", "")
+src = re.sub(r"def mttr_by_priority.*?raise NotImplementedError\(\"TODO C\"\)\n", sol.lstrip(), src, flags=re.S)
+open("report.py", "w").write(src)
+EOF
+Step 5: Run the report
+python report.py
+Expected output. Column spacing may differ slightly; the numbers must match exactly.
+Fetched 40 incidents
+=== MTTR by priority (resolved incidents) ===
+priority  resolved  mttr_hours  sla_hours  breaches
+ Highest         8        4.62          4         5
+    High         8        7.62          8         2
+  Medium         8       21.75         24         0
+     Low         8       62.62         72         0
+Resolved within SLA: 25/32 (78.1%)
+=== Open incidents by service ===
+ service  open_incidents            oldest_created
+payments               8 2024-05-01 00:00:00+00:00
+Escalated 8 stale incident(s): OPS-1, OPS-6, OPS-11, OPS-16, OPS-21, OPS-26, OPS-31, OPS-36
+Wrote reports/incidents.csv, reports/mttr_by_priority.csv, reports/open_by_service.csv
+If you also see a log line from the jira library about the batch size being reduced, it is harmless. It confirms the library adapted to the server's 20-issue page cap.
+Insight to report to management: every open incident belongs to payments, and Highest-priority incidents breach their SLA 5 times out of 8. That is where the on-call process needs attention.
+Step 6: Prove the escalation is idempotent
+python report.py | grep Escalated
+curl -s -G -u "$JIRA_USER:$JIRA_TOKEN" "$JIRA_URL/rest/api/2/search" \
+  --data-urlencode 'jql=project = OPS AND labels = sla-breached' | jq '.total'
+curl -s -u "$JIRA_USER:$JIRA_TOKEN" "$JIRA_URL/rest/api/2/issue/OPS-1/comment" | jq '.total'
+Escalated 0 stale incident(s): -
+8
+1
+Verification
+cat reports/mttr_by_priority.csv
+wc -l < reports/incidents.csv
+priority,resolved,mttr_hours,sla_hours,breaches
+Highest,8,4.62,4,5
+High,8,7.62,8,2
+Medium,8,21.75,24,0
+Low,8,62.62,72,0
+41
+
+Troubleshooting
+Symptom	Likely cause	Fix
+curl: (7) Failed to connect to 127.0.0.1 port 8000	Mock server not running, for example after a new SSH session	cd ~/aiops-jira-lab && source .venv/bin/activate && nohup uvicorn mockjira.app:app --host 127.0.0.1 --port 8000 > mockjira.log 2>&1 & echo $! > mockjira.pid
+ERROR: [Errno 98] address already in use in mockjira.log	An earlier uvicorn is still running	pkill -f "uvicorn mockjira.app:app", then start again
+KeyError: 'JIRA_URL'	.env not sourced in this shell	source .env
+Every call returns HTTP 401	Wrong user or token, or JIRA_TOKEN empty	echo "$JIRA_USER:$JIRA_TOKEN" should print aiops-bot:s3cr3t-token
+JIRAError ... valid issue type is required from create_issue	issuetype passed as a string, so the library looks it up by ID	Pass dicts: {"issuetype": {"name": "Incident"}}
+Keys are OPS-4 instead of OPS-1	State left over from previous runs	curl -s -X POST "$JIRA_URL/_mock/reset" before the step
+JQL 400: unable to parse	Unsupported syntax in the mock, for example ~, OR or a quoted value containing AND	Use only =, !=, in and not in joined by AND
+Only 20 issues returned when more exist	Pagination ignored	Loop on startAt and total (Task 2), or use maxResults=False with the jira library
+permission denied while trying to connect to the Docker daemon socket	Docker group membership not yet active	Log out and SSH back in, then check with id -nG that it lists docker
+docker: Error response ... port is already allocated on 8080	A previous WireMock container exists	docker rm -f wiremock
+WireMock .meta.total is 0	Mappings not mounted, because the -v path was wrong or the command was run from another directory	Run docker run from ~/aiops-jira-lab, then docker logs wiremock
+Resilient case reports 1 attempt or fails	Scenario not reset, or a typo in requiredScenarioState	curl -X POST localhost:8080/__admin/scenarios/reset, then check the state names in the JSON files
+numpy.dtype size changed on import pandas	numpy and pandas binary mismatch	pip install numpy==1.26.4 pandas==2.2.2
+NotImplementedError: TODO ...	Starter code not completed	Implement the TODOs or apply the reference in solutions/
+responses error: Connection refused by Responses - the call doesn't match any registered mock	Query params or JSON body differ from what the matcher expects	Print responses.calls[-1].request.url and compare with the matcher
+Challenge Extension
+Flapping-alert handling: reopen instead of create.
+In Task 4, an alert that re-fires shortly after resolution creates a brand-new ticket. Change the processor as follows:
+1. If an alert fires, has no open ticket, and a ticket with the same fingerprint label was resolved less than 30 minutes before the alert's startsAt, transition that ticket with Reopen. Add a comment "Flapping: re-fired N minutes after resolution" and return ("REOPEN", key).
+2. Find the most recent resolved ticket with this JQL:
+project = OPS AND labels = "<label>" AND status in (Resolved, Closed) ORDER BY updated DESC
+
+Read fields.resolutiondate, then parse it and startsAt as timezone-aware datetimes.
+3. Add "reopened" to the summary counts.
+4. Add at least two unit tests to tests/test_alert_processor.py:
+• inside the window, the result is REOPEN;
+• outside the window, the result is CREATE.
+Extend FakeJira so it can return a resolved issue with a configurable resolutiondate. Use a tiny object with .key and .fields.resolutiondate.
+5. Prove it end-to-end. Generate an alerts file in which DiskFull resolves at T and re-fires at T+10m, then confirm OPS-2 returns to Open and no OPS-4 is created.
+Note: the mock sets resolutiondate to the real current time. Generate startsAt dynamically with date -u +%Y-%m-%dT%H:%M:%SZ.
+Validation Checklist
+Run this script to check every task in one go. It resets and reseeds the mock server as it goes, and must print 0 FAIL.
+cat <<'EOF' > check_lab.sh
+#!/usr/bin/env bash
+set -u
+cd ~/aiops-jira-lab || exit 1
+source .venv/bin/activate
+source .env
+pass=0; fail=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "PASS  $desc"; pass=$((pass+1)); else echo "FAIL  $desc"; fail=$((fail+1)); fi
+}
+reset() { curl -sf -X POST "$JIRA_URL/_mock/reset" >/dev/null; }
+check "T1 mock Jira reports version 9.12.0" \
+  bash -c 'curl -sf "$JIRA_URL/rest/api/2/serverInfo" | jq -e ".version == \"9.12.0\""'
+check "T1 unauthenticated request rejected with 401" \
+  bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" "$JIRA_URL/rest/api/2/myself")" = "401" ]'
+reset
+check "T2 requests client: create/transition/errors" \
+  bash -c 'out=$(python client_demo.py) && grep -q "After transition: In Progress" <<<"$out" && grep -q "404 -> HTTP 404" <<<"$out" && grep -q "401 -> HTTP 401" <<<"$out"'
+reset
+check "T3 jira library lifecycle reaches Resolved" \
+  bash -c 'python triage.py | grep -q "Final status: Resolved | resolution: Done"'
+reset
+check "T4 alert processor creates/comments/resolves/skips correctly" \
+  bash -c "python alert_processor.py | grep -qF \"Summary: {'created': 3, 'commented': 1, 'resolved': 1, 'skipped': 2}\""
+check "T4 dedup: second run creates only 1 ticket" \
+  bash -c "python alert_processor.py | grep -qF \"'created': 1, 'commented': 3\""
+check "T5 WireMock container running with 5 mappings" \
+  bash -c '[ "$(docker inspect -f "{{.State.Running}}" wiremock)" = "true" ] && [ "$(curl -s localhost:8080/__admin/mappings | jq .meta.total)" = "5" ]'
+check "T5 resilient session survives 503 + 429" \
+  bash -c 'python resilience_demo.py | grep -q "after 3 attempts"'
+check "T6 pytest suite green (12 tests)" \
+  bash -c 'pytest -q 2>&1 | tail -n 1 | grep -q "12 passed"'
+curl -sf -X POST "$JIRA_URL/_mock/seed?count=40" >/dev/null
+check "T7 report escalates 8 stale incidents" \
+  bash -c 'python report.py | grep -q "Escalated 8 stale"'
+check "T7 MTTR/breach figures correct" \
+  bash -c 'grep -qx "Highest,8,4.62,4,5" reports/mttr_by_priority.csv && grep -qx "High,8,7.62,8,2" reports/mttr_by_priority.csv'
+check "T7 escalation is idempotent" \
+  bash -c 'python report.py | grep -q "Escalated 0 stale"'
+echo "-----------------------------------"
+echo "PASS: $pass   FAIL: $fail"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x check_lab.sh
+./check_lab.sh
+PASS  T1 mock Jira reports version 9.12.0
+PASS  T1 unauthenticated request rejected with 401
+PASS  T2 requests client: create/transition/errors
+PASS  T3 jira library lifecycle reaches Resolved
+PASS  T4 alert processor creates/comments/resolves/skips correctly
+PASS  T4 dedup: second run creates only 1 ticket
+PASS  T5 WireMock container running with 5 mappings
+PASS  T5 resilient session survives 503 + 429
+PASS  T6 pytest suite green (12 tests)
+PASS  T7 report escalates 8 stale incidents
+PASS  T7 MTTR/breach figures correct
+PASS  T7 escalation is idempotent
+-----------------------------------
+PASS: 12   FAIL: 0
+The full run takes about 20 seconds, mainly because of the deliberate WireMock delays.
+Cleanup
+cd ~/aiops-jira-lab
+kill "$(cat mockjira.pid)" 2>/dev/null || pkill -f "uvicorn mockjira.app:app"
+docker rm -f wiremock
+docker rmi wiremock/wiremock:3.5.4
+deactivate 2>/dev/null || true
+cd ~
+# Optional: remove all lab files
+rm -rf ~/aiops-jira-lab
+Check that nothing is left running:
+pgrep -f "uvicorn mockjira.app:app" || echo "mock server stopped"
+docker ps -a --filter name=wiremock --format '{{.Names}}' | grep -q wiremock || echo "wiremock removed"
+mock server stopped
+wiremock removed
+Summary and Key Takeaways
+• Know the REST resources behind the library. serverInfo, issue, comment, transitions and search are the core of almost every Jira automation. The jira library is convenient, but it makes extra hidden calls: create_issue fetches the new issue, transition_issue with a name fetches transitions, and update reloads the issue. These matter at scale.
+• Treat errors as data. Jira returns errorMessages and field-level errors. Map both into one exception type so callers can tell a validation problem (400) from an authentication problem (401) or a missing issue (404).
+• Never trust page sizes. Servers cap maxResults. Paginate on startAt, the number of items actually returned, and total, or use maxResults=False with the library.
+• Discover workflow transitions by name. Transition IDs and availability depend on the issue's current state and differ between Jira instances.
+• Idempotency is the foundation of AIOps ticketing. A fingerprint label plus a JQL lookup of open tickets turns a noisy alert stream into exactly one ticket per problem. The same principle makes the SLA escalation safe to rerun.
+• Retry only what is safe to retry.
+• Retry GET/PUT/DELETE with exponential backoff and honour Retry-After on 429/503.
+• Always set timeouts.
+• Do not auto-retry POST /issue; use deduplication instead.
+• WireMock scenarios let you prove this behaviour deterministically.
+• Test the contract and the rules separately. responses verifies URLs, payloads, authentication and pagination without a server. Dependency injection with a fake lets you test business rules in milliseconds.
+• Reporting closes the loop. pandas turns raw issues into MTTR, SLA compliance and hotspot views, and the same script can act on its findings through automated escalation.
+
+ 
