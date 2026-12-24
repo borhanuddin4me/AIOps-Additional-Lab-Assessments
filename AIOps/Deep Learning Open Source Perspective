@@ -1,0 +1,1208 @@
+Deep Learning Open Source Perspective: From PyTorch Training to a Containerised ONNX Anomaly Detector
+Overview
+Scenario. You are on the AIOps team of a mid-sized SaaS company. The SRE group wants a deep-learning anomaly detector for service telemetry: CPU, memory, request latency and error rate, sampled once per minute. The platform policy is strict:
+• Only open-source components may be used.
+• Training must be reproducible and tracked.
+• The production artefact must be framework-neutral, so the serving fleet does not ship a full training framework.
+• The service must expose Prometheus metrics so it can be monitored like any other workload.
+In this lab you build the full open-source deep learning lifecycle on a single CPU-only Ubuntu server:
+1. A pinned, licence-audited open-source deep learning stack: PyTorch (CPU), ONNX, ONNX Runtime, MLflow and scikit-learn.
+2. A synthetic but realistic 14-day telemetry dataset with labelled incidents, plus a leakage-free windowing pipeline.
+3. A PyTorch window autoencoder trained with fixed seeds, with every run tracked in MLflow.
+4. Threshold calibration and evaluation using precision, recall, F1 and per-incident-type recall.
+5. Export to ONNX, graph validation, numerical parity testing and a latency benchmark against PyTorch.
+6. An MLflow tracking server and model registry, used only through its REST API. You compare two architectures and promote a champion with an alias.
+7. A hardened Docker container running FastAPI + ONNX Runtime with Prometheus metrics.
+8. Serving-parity replay, load testing and two realistic production fault drills: a crash on start-up and training/serving skew.
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+• Build a reproducible, CPU-only open-source deep learning environment, pin versions, and audit package licences.
+• Explain and apply thread tuning for PyTorch and ONNX Runtime on small CPU servers.
+• Prepare time-series telemetry for deep learning without data leakage, using a chronological split, train-only scaling and sliding windows.
+• Implement and train an autoencoder in PyTorch with deterministic seeding, and log parameters, metrics and artefacts to MLflow.
+• Calibrate an unsupervised anomaly threshold and evaluate it with standard classification metrics.
+• Export a PyTorch model to ONNX with dynamic batch axes, validate the graph and prove numerical parity.
+• Operate an MLflow tracking server and model registry purely through REST calls, and implement metric-driven champion promotion.
+• Package a framework-neutral inference service in a container with health checks, resource limits and Prometheus instrumentation.
+• Diagnose production ML failures, including model load errors and training/serving skew, using logs, metrics and replay tests.
+Prerequisites
+• Comfortable with the Linux shell, ssh, editing files with heredocs, and basic curl/jq.
+• Working knowledge of Python, NumPy and pandas.
+• Basic deep learning concepts: layers, loss, optimiser, epochs, overfitting.
+• Basic understanding of containers, ports and HTTP APIs.
+• Lab server as described: Ubuntu 22.04, about 2 vCPU, 4 to 8 GB RAM, internet access, passwordless sudo.
+Lab Environment Setup
+1. Check the server resources
+lsb_release -ds
+nproc
+free -h | head -2
+df -h / | tail -1
+Ubuntu 22.04.x LTS
+2
+               total        used        free      shared  buff/cache   available
+Mem:           7.7Gi       ...
+/dev/...        29G   ...   ...   ..% /
+You need at least 6 GB of free disk. The CPU-only PyTorch wheel and the MLflow dependency set together use about 2 GB.
+2. Install system packages
+sudo apt-get update
+sudo apt-get install -y python3-venv python3-pip python3-dev build-essential \
+    curl jq git apache2-utils docker.io
+3. Allow your user to run Docker
+sudo usermod -aG docker "$USER"
+sudo systemctl enable --now docker
+Log out of SSH and log back in so the new group membership applies. Then test Docker:
+docker run --rm hello-world | grep -m1 "Hello from Docker"
+docker version --format 'Server: {{.Server.Version}}'
+Hello from Docker!
+Server: 24.0.x
+4. Create the project layout and virtual environment
+mkdir -p ~/dl-aiops/{src,data,models,service,samples}
+cd ~/dl-aiops
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip==24.1.2 setuptools wheel
+python -V
+Python 3.10.12
+5. Create a session helper
+Source this file at the start of every new SSH session.
+cat <<'EOF' > ~/dl-aiops/env.sh
+# Usage: source ~/dl-aiops/env.sh
+cd "$HOME/dl-aiops" || return
+source "$HOME/dl-aiops/.venv/bin/activate"
+export TORCH_THREADS=2
+if curl -sf http://127.0.0.1:5000/health >/dev/null 2>&1; then
+  export MLFLOW_TRACKING_URI=http://127.0.0.1:5000
+else
+  export MLFLOW_TRACKING_URI="sqlite:///$HOME/dl-aiops/mlflow.db"
+fi
+echo "venv: $(python -V)  MLFLOW_TRACKING_URI=$MLFLOW_TRACKING_URI"
+EOF
+source ~/dl-aiops/env.sh
+venv: Python 3.10.12  MLFLOW_TRACKING_URI=sqlite:////home/<you>/dl-aiops/mlflow.db
+
+Task 1: Build and Audit a Reproducible Open-Source DL Stack
+You will install a CPU-only PyTorch build and the surrounding open-source ecosystem, all at pinned versions. You will then confirm the build configuration, check thread scaling and audit licences.
+Step 1.1: Install PyTorch from the CPU wheel index
+The default PyPI torch wheel for Linux bundles CUDA libraries and is larger than 2 GB. On a server without a GPU, always use the CPU index.
+pip install torch==2.3.1 --index-url https://download.pytorch.org/whl/cpu
+Successfully installed ... torch-2.3.1+cpu ...
+Step 1.2: Pin and install the rest of the stack
+NumPy is pinned below 2.0 because torch 2.3.x and mlflow 2.14.x are built against the NumPy 1.x ABI.
+cat <<'EOF' > requirements.txt
+numpy==1.26.4
+pandas==2.2.2
+scikit-learn==1.5.1
+onnx==1.16.1
+onnxruntime==1.18.1
+mlflow==2.14.3
+requests==2.32.3
+pip-licenses==4.4.0
+EOF
+pip install -r requirements.txt
+pip freeze > requirements.lock
+wc -l requirements.lock
+<a number between roughly 90 and 130> requirements.lock
+requirements.lock captures the full transitive dependency set. That is what you would commit to Git for reproducibility.
+Step 1.3: Inspect the PyTorch build
+python - <<'EOF'
+import torch, onnx, onnxruntime as ort, mlflow, numpy as np
+print("torch      :", torch.__version__)
+print("cuda avail :", torch.cuda.is_available())
+print("mkldnn     :", torch.backends.mkldnn.is_available())
+print("threads    :", torch.get_num_threads())
+print("numpy      :", np.__version__)
+print("onnx       :", onnx.__version__, "| opset max", onnx.defs.onnx_opset_version())
+print("onnxruntime:", ort.__version__, ort.get_available_providers())
+print("mlflow     :", mlflow.__version__)
+EOF
+torch      : 2.3.1+cpu
+cuda avail : False
+mkldnn     : True
+threads    : 2
+numpy      : 1.26.4
+onnx       : 1.16.1 | opset max 21
+onnxruntime: 1.18.1 ['AzureExecutionProvider', 'CPUExecutionProvider']
+mlflow     : 2.14.3
+The AzureExecutionProvider entry is a built-in remote-call provider in ONNX Runtime. It needs no account, and you will not use it.
+Step 1.4: Measure thread scaling
+On small servers, oversubscribing threads is a common cause of slow inference. This is especially true when several processes or containers share the same vCPUs.
+python - <<'EOF'
+import time, torch
+x = torch.randn(1024, 1024)
+for n in (1, 2):
+    torch.set_num_threads(n)
+    for _ in range(3): x @ x            # warm-up
+    t = time.perf_counter()
+    for _ in range(20): x @ x
+    print(f"threads={n}  20 x matmul(1024x1024): {time.perf_counter()-t:.2f}s")
+EOF
+threads=1  20 x matmul(1024x1024): 1.4s   (example)
+threads=2  20 x matmul(1024x1024): 0.8s   (example)
+Large matrix operations scale with threads. For the tiny autoencoder you build later, the per-call overhead dominates, so 1 thread per serving process is usually best.
+Step 1.5: Audit licences
+Open-source does not mean free of obligations. Check that the stack contains only permissive OSI-approved licences.
+pip-licenses --packages torch numpy pandas scikit-learn onnx onnxruntime mlflow --format=plain
+ Name          Version    License
+ mlflow        2.14.3     Apache Software License
+ numpy         1.26.4     BSD License
+ onnx          1.16.1     Apache License v2.0   (or Apache Software License)
+ onnxruntime   1.18.1     MIT License
+ pandas        2.2.2      BSD License
+ scikit-learn  1.5.1      BSD License
+ torch         2.3.1+cpu  BSD License
+Now scan the whole environment for copyleft licences:
+pip-licenses --format=csv > licenses.csv
+grep -Ei 'GPL|AGPL' licenses.csv || echo "No GPL-family licences found in the environment"
+The exact strings come from package metadata and can vary slightly. The point is to have a documented record of them. If a package shows LGPL, note it. LGPL is generally acceptable for dynamic linking, but your organisation's policy decides.
+Verification
+python -c "import torch,sys; sys.exit(0 if torch.__version__.endswith('+cpu') else 1)" && echo "CPU build OK"
+python -c "import numpy; assert numpy.__version__.startswith('1.26'); print('numpy pin OK')"
+test -s requirements.lock && test -s licenses.csv && echo "lock + licence report OK"
+CPU build OK
+numpy pin OK
+lock + licence report OK
+
+Task 2: Generate Telemetry and Build a Leakage-Free Windowing Pipeline
+Step 2.1: Generate the dataset
+The dataset covers 14 days at 1-minute resolution, with daily seasonality and noise. Twelve labelled incidents of four kinds are injected only in the second week.
+cat <<'EOF' > src/generate_data.py
+"""Generate 14 days of synthetic service telemetry with labelled incidents."""
+import numpy as np
+import pandas as pd
+DAY = 1440
+rng = np.random.default_rng(42)
+n = 14 * DAY
+t = np.arange(n)
+daily = np.sin(2 * np.pi * t / DAY - np.pi / 2)        # minimum at midnight
+peak = np.clip(daily, 0, None)                         # business-hours load
+cpu = 35 + 20 * daily + rng.normal(0, 3, n)
+mem = 55 + 5 * daily + rng.normal(0, 1.5, n)
+lat = 120 + 40 * peak + rng.normal(0, 8, n)            # ms
+err = 0.5 + 0.2 * peak + np.abs(rng.normal(0, 0.1, n)) # percent
+is_anomaly = np.zeros(n, dtype=int)
+anomaly_type = np.array(["normal"] * n, dtype=object)
+# (day, hour, duration_minutes, kind) -- all in days 7..13 (the test week)
+EVENTS = [
+    (7, 10, 60, "cpu_spike"),           (7, 20, 120, "latency_degradation"),
+    (8, 3, 60, "error_burst"),          (8, 14, 180, "memory_leak"),
+    (9, 9, 90, "cpu_spike"),            (9, 18, 90, "latency_degradation"),
+    (10, 6, 60, "error_burst"),         (10, 15, 150, "memory_leak"),
+    (11, 11, 120, "cpu_spike"),         (12, 2, 150, "latency_degradation"),
+    (12, 13, 90, "error_burst"),        (13, 8, 180, "memory_leak"),
+]
+for day, hour, dur, kind in EVENTS:
+    s = day * DAY + hour * 60
+    sl = slice(s, s + dur)
+    if kind == "cpu_spike":
+        cpu[sl] += 40
+    elif kind == "latency_degradation":
+        lat[sl] *= 3
+    elif kind == "error_burst":
+        err[sl] += 8
+    elif kind == "memory_leak":
+        mem[sl] += np.linspace(0, 35, dur)
+    is_anomaly[sl] = 1
+    anomaly_type[sl] = kind
+df = pd.DataFrame({
+    "timestamp": pd.date_range("2024-03-01", periods=n, freq="min"),
+    "cpu_pct": np.clip(cpu, 0, 100),
+    "mem_pct": np.clip(mem, 0, 100),
+    "latency_ms": lat,
+    "error_rate_pct": err,
+    "is_anomaly": is_anomaly,
+    "anomaly_type": anomaly_type,
+})
+df.to_csv("data/telemetry.csv", index=False, float_format="%.4f")
+print(f"rows={len(df)} anomalous_minutes={int(df.is_anomaly.sum())}")
+for kind, cnt in sorted(df[df.is_anomaly == 1].anomaly_type.value_counts().items()):
+    print(f"  {kind:22s}{cnt}")
+EOF
+python src/generate_data.py
+head -3 data/telemetry.csv
+rows=20160 anomalous_minutes=1350
+  cpu_spike             270
+  error_burst           210
+  latency_degradation   360
+  memory_leak           510
+timestamp,cpu_pct,mem_pct,latency_ms,error_rate_pct,is_anomaly,anomaly_type
+2024-03-01 00:00:00,15.9142,...,normal
+2024-03-01 00:01:00,...
+The label normal is used instead of none on purpose. pandas converts strings such as None, NA and null to NaN by default when reading CSV.
+Step 2.2: Write the feature pipeline (you implement two functions)
+Specification:
+• Chronological split. Train on days 0 to 4 (7,200 rows). Validate on days 5 and 6 (2,880 rows). Test on days 7 to 13 (10,080 rows). Never shuffle before splitting a time series.
+• fit_scaler(train_arr) returns (mean, std), each of shape (F,). Compute them only from the training array. Floor std at 1e-6.
+• make_windows(arr, window, stride):
+• Input shape (T, F), output shape (N, window, F), where N = (T - window)//stride + 1.
+• Window i equals arr[i*stride : i*stride + window].
+• Preserve the input dtype.
+• Raise ValueError if T < window.
+• Windows. Train and validation use stride 2. Test uses stride 1, which matches streaming behaviour.
+• Labels. A test window is labelled anomalous if any minute in it is anomalous.
+cat <<'EOF' > src/features.py
+"""Feature pipeline: chronological split, train-only scaling, sliding windows."""
+import json
+import numpy as np
+import pandas as pd
+FEATURES = ["cpu_pct", "mem_pct", "latency_ms", "error_rate_pct"]
+TYPES = ["normal", "cpu_spike", "error_burst", "latency_degradation", "memory_leak"]
+WINDOW = 32
+DAY = 1440
+def make_windows(arr: np.ndarray, window: int, stride: int) -> np.ndarray:
+    """(T, F) -> (N, window, F), N = (T - window)//stride + 1."""
+    # TODO 1: raise ValueError if len(arr) < window, otherwise build the
+    #         stacked windows (np.stack of slices is fine).
+    raise NotImplementedError("TODO 1: implement make_windows")
+def fit_scaler(train_arr: np.ndarray):
+    """Return (mean, std) per feature computed ONLY from train_arr; floor std at 1e-6."""
+    # TODO 2: compute per-column mean and std (axis=0) and floor std.
+    raise NotImplementedError("TODO 2: implement fit_scaler")
+def main():
+    df = pd.read_csv("data/telemetry.csv", parse_dates=["timestamp"])
+    values = df[FEATURES].to_numpy(dtype=np.float64)
+    labels = df["is_anomaly"].to_numpy()
+    codes = np.array([TYPES.index(t) for t in df["anomaly_type"]])
+train, val, test = values[:5 * DAY], values[5 * DAY:7 * DAY], values[7 * DAY:]
+    print(f"train rows={len(train)} val rows={len(val)} test rows={len(test)}")
+mean, std = fit_scaler(train)
+    with open("data/scaler.json", "w") as f:
+        json.dump({"features": FEATURES, "window": WINDOW,
+                   "mean": mean.tolist(), "std": std.tolist()}, f, indent=2)
+def scale(a):
+        return ((a - mean) / std).astype(np.float32)
+X_train = make_windows(scale(train), WINDOW, 2)
+    X_val = make_windows(scale(val), WINDOW, 2)
+    X_test = make_windows(scale(test), WINDOW, 1)
+    y_test = make_windows(labels[7 * DAY:].reshape(-1, 1), WINDOW, 1).max(axis=(1, 2))
+    type_test = make_windows(codes[7 * DAY:].reshape(-1, 1), WINDOW, 1).max(axis=(1, 2))
+np.savez_compressed("data/windows.npz", X_train=X_train, X_val=X_val,
+                        X_test=X_test, y_test=y_test, type_test=type_test)
+    for name, arr in [("X_train", X_train), ("X_val", X_val), ("X_test", X_test)]:
+        print(f"{name:8s}{arr.shape}")
+    print(f"anomalous test windows: {int(y_test.sum())} of {len(y_test)}")
+    print("scaler mean:", np.round(mean, 2), "std:", np.round(std, 2))
+if __name__ == "__main__":
+    main()
+EOF
+Implement TODO 1 and TODO 2 in src/features.py, then run:
+python src/features.py
+train rows=7200 val rows=2880 test rows=10080
+X_train (3585, 32, 4)
+X_val   (1425, 32, 4)
+X_test  (10049, 32, 4)
+anomalous test windows: 1722 of 10049
+scaler mean: [ 35.    55.   132.7    0.64] std: [14.46  3.84 17.4   0.1 ]   (approximately)
+Why exactly 1,722? Each incident of d minutes touches d + 31 windows of length 32. Summing over all incidents gives 1350 + 12 x 31 = 1722.
+Reference implementation (compare after you have tried it yourself):
+def make_windows(arr, window, stride):
+    if len(arr) < window:
+        raise ValueError(f"need at least {window} rows, got {len(arr)}")
+    starts = range(0, len(arr) - window + 1, stride)
+    return np.stack([arr[s:s + window] for s in starts])
+def fit_scaler(train_arr):
+    mean = train_arr.mean(axis=0)
+    std = np.maximum(train_arr.std(axis=0), 1e-6)
+    return mean, std
+Step 2.3: Think about leakage
+Fitting the scaler on all 14 days would let the test-week incidents influence the scaling, which is leakage. In production it also creates a mismatch between the scaler used for training and the one used for serving. You will reproduce exactly this failure on purpose in Task 8.
+Verification
+python - <<'EOF'
+import numpy as np, sys
+sys.path.insert(0, "src")
+from features import make_windows
+a = np.arange(20).reshape(10, 2)
+w = make_windows(a, 4, 3)
+assert w.shape == (3, 4, 2) and (w[1] == a[3:7]).all() and w.dtype == a.dtype
+try:
+    make_windows(a, 11, 1); raise SystemExit("expected ValueError")
+except ValueError:
+    pass
+d = np.load("data/windows.npz")
+Xt = d["X_train"].reshape(-1, 4)
+print("train scaled mean:", np.round(Xt.mean(0), 2), "std:", np.round(Xt.std(0), 2))
+assert d["X_test"].shape == (10049, 32, 4) and int(d["y_test"].sum()) == 1722
+print("Task 2 OK")
+EOF
+train scaled mean: [ 0.  0.  0.  0.] std: [1. 1. 1. 1.]   (values within about +/-0.01)
+Task 2 OK
+
+Task 3: Implement and Train a PyTorch Autoencoder with MLflow Tracking
+The autoencoder learns to reconstruct normal 32-minute windows. Windows it reconstructs poorly, with high mean squared error, are treated as anomalies.
+Step 3.1: Model definition (you complete the decoder and forward pass)
+Specification:
+• Input: (batch, 32, 4).
+• Encoder: flatten to 128, then Linear(128, hidden) -> ReLU -> Linear(hidden, bottleneck).
+• Decoder: mirror image, Linear(bottleneck, hidden) -> ReLU -> Linear(hidden, 128).
+• Output: the same shape as the input.
+• ONNX compatibility: use x.flatten(1) and .view(-1, window, n_features) so the batch dimension stays dynamic when exported.
+• Expected size: with hidden=64, bottleneck=16 the model has 18,704 trainable parameters.
+cat <<'EOF' > src/model.py
+import torch
+from torch import nn
+class WindowAutoencoder(nn.Module):
+    """Dense autoencoder over a (window x n_features) telemetry window."""
+def __init__(self, window: int = 32, n_features: int = 4,
+                 hidden: int = 64, bottleneck: int = 16):
+        super().__init__()
+        self.window, self.n_features = window, n_features
+        d = window * n_features
+        self.encoder = nn.Sequential(
+            nn.Linear(d, hidden), nn.ReLU(),
+            nn.Linear(hidden, bottleneck),
+        )
+        # TODO 3: build self.decoder mirroring the encoder (bottleneck -> hidden -> d)
+        self.decoder = None
+def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # TODO 4: flatten (batch, window, F) -> (batch, d), encode, decode,
+        #         and reshape back to (batch, window, F) using view(-1, ...).
+        raise NotImplementedError("TODO 4: implement forward")
+EOF
+Reference for TODO 3 and TODO 4:
+        self.decoder = nn.Sequential(
+            nn.Linear(bottleneck, hidden), nn.ReLU(),
+            nn.Linear(hidden, d),
+        )
+def forward(self, x):
+        z = self.encoder(x.flatten(1))
+        return self.decoder(z).view(-1, self.window, self.n_features)
+Check the model:
+python - <<'EOF'
+import sys, torch; sys.path.insert(0, "src")
+from model import WindowAutoencoder
+m = WindowAutoencoder()
+print("params:", sum(p.numel() for p in m.parameters() if p.requires_grad))
+print("out shape:", tuple(m(torch.zeros(8, 32, 4)).shape))
+EOF
+params: 18704
+out shape: (8, 32, 4)
+Step 3.2: Training script (you complete the training loop)
+Specification for TODO 5. For every mini-batch:
+1. Zero the gradients.
+2. Run the forward pass.
+3. Compute the MSE between the reconstruction and the input.
+4. Backpropagate.
+5. Step the optimiser.
+6. Accumulate loss.item() * batch_size.
+After each epoch:
+• Compute train_loss as the average over the epoch.
+• Compute val_loss on the whole X_val in eval() mode under torch.no_grad().
+cat <<'EOF' > src/train.py
+"""Train the window autoencoder and track the run in MLflow."""
+import argparse, json, os, random, time
+import numpy as np
+import torch
+import mlflow
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+from model import WindowAutoencoder
+p = argparse.ArgumentParser()
+p.add_argument("--model-dir", required=True)
+p.add_argument("--run-name", default="ae")
+p.add_argument("--epochs", type=int, default=25)
+p.add_argument("--batch-size", type=int, default=64)
+p.add_argument("--lr", type=float, default=1e-3)
+p.add_argument("--hidden", type=int, default=64)
+p.add_argument("--bottleneck", type=int, default=16)
+p.add_argument("--seed", type=int, default=42)
+args = p.parse_args()
+random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
+torch.set_num_threads(int(os.environ.get("TORCH_THREADS", "2")))
+data = np.load("data/windows.npz")
+X_train = torch.from_numpy(data["X_train"])
+X_val = torch.from_numpy(data["X_val"])
+window, n_features = X_train.shape[1], X_train.shape[2]
+g = torch.Generator().manual_seed(args.seed)
+loader = DataLoader(TensorDataset(X_train), batch_size=args.batch_size,
+                    shuffle=True, generator=g)
+model = WindowAutoencoder(window, n_features, args.hidden, args.bottleneck)
+opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+loss_fn = nn.MSELoss()
+n_params = sum(p.numel() for p in model.parameters())
+mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI", "sqlite:///mlflow.db"))
+mlflow.set_experiment("aiops-anomaly-ae")
+t0 = time.perf_counter()
+with mlflow.start_run(run_name=args.run_name) as run:
+    mlflow.log_params({**vars(args), "n_params": n_params,
+                       "torch_version": torch.__version__, "window": window})
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        total = 0.0
+        # TODO 5: training loop over `loader` (each item is a 1-tuple: (xb,))
+        #         then compute train_loss and val_loss as specified.
+        train_loss = float("nan")
+        val_loss = float("nan")
+        mlflow.log_metrics({"train_loss": train_loss, "val_loss": val_loss}, step=epoch)
+        if epoch == 1 or epoch % 5 == 0:
+            print(f"epoch {epoch:3d}  train_loss={train_loss:.4f}  val_loss={val_loss:.4f}")
+os.makedirs(args.model_dir, exist_ok=True)
+    torch.save(model.state_dict(), f"{args.model_dir}/ae.pt")
+    cfg = {"run_id": run.info.run_id, "window": window, "n_features": n_features,
+           "hidden": args.hidden, "bottleneck": args.bottleneck,
+           "seed": args.seed, "val_loss": val_loss}
+    with open(f"{args.model_dir}/model_config.json", "w") as f:
+        json.dump(cfg, f, indent=2)
+    mlflow.log_artifact(f"{args.model_dir}/ae.pt")
+    mlflow.log_artifact(f"{args.model_dir}/model_config.json")
+    mlflow.log_metric("train_seconds", time.perf_counter() - t0)
+    print(f"run_id={run.info.run_id}  params={n_params}  "
+          f"time={time.perf_counter()-t0:.1f}s  saved to {args.model_dir}")
+EOF
+Reference for TODO 5 (replace the two float("nan") lines and the TODO comment):
+        for (xb,) in loader:
+            opt.zero_grad()
+            loss = loss_fn(model(xb), xb)
+            loss.backward()
+            opt.step()
+            total += loss.item() * xb.size(0)
+        train_loss = total / len(X_train)
+        model.eval()
+        with torch.no_grad():
+            val_loss = loss_fn(model(X_val), X_val).item()
+Step 3.3: Train the first candidate (run A)
+python src/train.py --model-dir models/run-a --run-name ae-h64-b16 --bottleneck 16
+INFO mlflow.store.db.utils: Creating initial MLflow database tables...
+...
+INFO mlflow.tracking.fluent: Experiment with name 'aiops-anomaly-ae' does not exist. Creating a new experiment.
+epoch   1  train_loss=0.7xxx  val_loss=0.4xxx
+epoch   5  train_loss=0.2xxx  val_loss=0.2xxx
+...
+epoch  25  train_loss=0.2xxx  val_loss=0.2xxx
+run_id=<32-hex-chars>  params=18704  time=1x.xs  saved to models/run-a
+Loss values are mean squared error on standardised data. The final val_loss should settle roughly between 0.15 and 0.35. That floor is the irreducible noise the bottleneck cannot memorise. Because the seed is fixed, re-running on the same machine gives the same losses.
+Verification
+mlflow runs list --experiment-id 1
+python - <<'EOF'
+import json, sys, numpy as np, torch; sys.path.insert(0, "src")
+from model import WindowAutoencoder
+cfg = json.load(open("models/run-a/model_config.json"))
+m = WindowAutoencoder(cfg["window"], cfg["n_features"], cfg["hidden"], cfg["bottleneck"])
+m.load_state_dict(torch.load("models/run-a/ae.pt", weights_only=True)); m.eval()
+Xv = torch.from_numpy(np.load("data/windows.npz")["X_val"])
+with torch.no_grad():
+    v = torch.nn.functional.mse_loss(m(Xv), Xv).item()
+print(f"reloaded val_loss={v:.6f}  logged={cfg['val_loss']:.6f}")
+assert abs(v - cfg["val_loss"]) < 1e-6 and v < 0.5
+print("Task 3 OK")
+EOF
+Date                     Name        ID
+-----------------------  ----------  --------------------------------
+2024-..-.. ..:..:..      ae-h64-b16  <run_id>
+reloaded val_loss=0.2xxxxx  logged=0.2xxxxx
+Task 3 OK
+
+Task 4: Calibrate the Threshold and Evaluate the Detector
+An autoencoder outputs a score, not a decision. You set the alert threshold from the validation week, which is known to be normal. The threshold is the 99.5th percentile of validation reconstruction error, which targets a false-positive rate of about 0.5% on normal traffic.
+Step 4.1: Evaluation script
+cat <<'EOF' > src/evaluate.py
+"""Calibrate the threshold on validation data and evaluate on the test week."""
+import argparse, json, os
+import numpy as np
+import torch
+import mlflow
+from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score
+from model import WindowAutoencoder
+from features import TYPES
+p = argparse.ArgumentParser()
+p.add_argument("--model-dir", required=True)
+p.add_argument("--percentile", type=float, default=99.5)
+args = p.parse_args()
+cfg = json.load(open(f"{args.model_dir}/model_config.json"))
+model = WindowAutoencoder(cfg["window"], cfg["n_features"], cfg["hidden"], cfg["bottleneck"])
+model.load_state_dict(torch.load(f"{args.model_dir}/ae.pt", weights_only=True))
+model.eval()
+data = np.load("data/windows.npz")
+def score(X):
+    with torch.no_grad():
+        r = model(torch.from_numpy(X)).numpy()
+    return ((r - X) ** 2).mean(axis=(1, 2)).astype(np.float64)
+val_err, test_err = score(data["X_val"]), score(data["X_test"])
+thr = float(np.percentile(val_err, args.percentile))
+y, types = data["y_test"], data["type_test"]
+pred = (test_err > thr).astype(int)
+prec = precision_score(y, pred, zero_division=0)
+rec = recall_score(y, pred, zero_division=0)
+f1 = f1_score(y, pred, zero_division=0)
+tn, fp, fn, tp = confusion_matrix(y, pred).ravel()
+fpr = fp / (fp + tn)
+print(f"threshold (p{args.percentile} of val error) = {thr:.4f}")
+print(f"TP={tp} FP={fp} FN={fn} TN={tn}")
+print(f"precision={prec:.3f} recall={rec:.3f} f1={f1:.3f} fpr={fpr:.4f}")
+per_type = {}
+for code, name in enumerate(TYPES[1:], start=1):
+    mask = types == code
+    per_type[name] = float(pred[mask].mean())
+    print(f"  recall[{name:20s}] = {per_type[name]:.3f}  (windows={int(mask.sum())})")
+np.save(f"{args.model_dir}/test_scores.npy", test_err)
+result = {"threshold": thr, "percentile": args.percentile,
+          "precision": prec, "recall": rec, "f1": f1, "fpr": fpr}
+with open(f"{args.model_dir}/threshold.json", "w") as f:
+    json.dump(result, f, indent=2)
+mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI", "sqlite:///mlflow.db"))
+with mlflow.start_run(run_id=cfg["run_id"]):
+    mlflow.log_metrics({**{k: v for k, v in result.items() if k != "percentile"},
+                        **{f"recall_{k}": v for k, v in per_type.items()}})
+    mlflow.log_param("threshold_percentile", args.percentile)
+    mlflow.log_artifact(f"{args.model_dir}/threshold.json")
+print(f"logged to run {cfg['run_id']}")
+EOF
+python src/evaluate.py --model-dir models/run-a
+threshold (p99.5 of val error) = 0.3xxx            (example)
+TP=15xx FP=4x FN=1xx TN=82xx                       (example)
+precision=0.9xx recall=0.8xx f1=0.8xx fpr=0.00xx   (example)
+  recall[cpu_spike           ] = 0.8xx  (windows=363)
+  recall[error_burst         ] = 0.9xx  (windows=303)
+  recall[latency_degradation ] = 0.9xx  (windows=453)
+  recall[memory_leak         ] = 0.6xx  (windows=603)
+logged to run <run_id>
+Typical F1 is between about 0.75 and 0.95. The window counts per type (363, 303, 453, 603) are exact. Every other number depends on training.
+Step 4.2: Interpret the results
+Answer these questions in a file. You will reuse the reasoning later.
+cat <<'EOF' > models/run-a/notes.md
+1. Which incident type has the lowest recall, and why? (Hint: memory_leak ramps from +0.)
+2. Which windows are the most likely false negatives for cpu_spike? (Hint: edge windows
+   containing only 1-3 anomalous minutes.)
+3. What happens to precision and recall if you lower the percentile to 99.0?
+EOF
+python src/evaluate.py --model-dir models/run-a --percentile 99.0 | grep -E 'threshold|precision'
+python src/evaluate.py --model-dir models/run-a --percentile 99.5 | grep -E 'threshold|precision'
+Run the 99.5 evaluation last. Each evaluation overwrites threshold.json, and the deployed model must use the 99.5 calibration. The lower percentile lowers the threshold, so recall rises and precision and the false-positive rate worsen. This is the precision/recall versus alert-fatigue trade-off every AIOps team has to tune.
+Verification
+python - <<'EOF'
+import json, numpy as np
+t = json.load(open("models/run-a/threshold.json"))
+s = np.load("models/run-a/test_scores.npy")
+print(f"percentile={t['percentile']} f1={t['f1']:.3f} scores={s.shape}")
+assert t["percentile"] == 99.5 and t["f1"] >= 0.6 and s.shape == (10049,)
+print("Task 4 OK")
+EOF
+percentile=99.5 f1=0.8xx scores=(10049,)
+Task 4 OK
+
+Task 5: Export to ONNX, Prove Parity, Benchmark and Register
+ONNX is the open, vendor-neutral interchange format for neural networks. Exporting to ONNX decouples training from serving. The serving container only needs ONNX Runtime (a few tens of MB) instead of PyTorch (hundreds of MB).
+Step 5.1: Export, validation and benchmark script
+cat <<'EOF' > src/export_onnx.py
+"""Export to ONNX, validate the graph, check parity, benchmark, log and register."""
+import argparse, json, os, time
+import numpy as np
+import onnx
+import onnxruntime as ort
+import torch
+import mlflow
+from mlflow.models import infer_signature
+from model import WindowAutoencoder
+p = argparse.ArgumentParser()
+p.add_argument("--model-dir", required=True)
+p.add_argument("--registered-name", default="aiops-window-ae")
+args = p.parse_args()
+torch.set_num_threads(1)
+cfg = json.load(open(f"{args.model_dir}/model_config.json"))
+model = WindowAutoencoder(cfg["window"], cfg["n_features"], cfg["hidden"], cfg["bottleneck"])
+model.load_state_dict(torch.load(f"{args.model_dir}/ae.pt", weights_only=True))
+model.eval()                                   # always export in eval mode
+onnx_path = f"{args.model_dir}/ae.onnx"
+dummy = torch.zeros(1, cfg["window"], cfg["n_features"])
+torch.onnx.export(model, dummy, onnx_path,
+                  input_names=["window"], output_names=["reconstruction"],
+                  dynamic_axes={"window": {0: "batch"}, "reconstruction": {0: "batch"}},
+                  opset_version=17, do_constant_folding=True)
+m = onnx.load(onnx_path)
+onnx.checker.check_model(m)
+dims = [d.dim_param or d.dim_value for d in m.graph.input[0].type.tensor_type.shape.dim]
+print(f"onnx file: {onnx_path} ({os.path.getsize(onnx_path)/1024:.1f} KiB) opset={m.opset_import[0].version}")
+print(f"input  '{m.graph.input[0].name}' dims={dims}")
+print(f"ops: {sorted({n.op_type for n in m.graph.node})}")
+so = ort.SessionOptions(); so.intra_op_num_threads = 1
+sess = ort.InferenceSession(onnx_path, sess_options=so, providers=["CPUExecutionProvider"])
+X = np.load("data/windows.npz")["X_test"][:512]
+with torch.no_grad():
+    t_out = model(torch.from_numpy(X)).numpy()
+o_out = sess.run(None, {"window": X})[0]
+max_diff = float(np.abs(t_out - o_out).max())
+print(f"parity: max |torch - onnxruntime| = {max_diff:.2e}")
+assert max_diff < 1e-4, "PARITY FAILURE"
+def bench(fn, iters):
+    for _ in range(20):
+        fn()
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        fn()
+    return (time.perf_counter() - t0) / iters * 1000
+def torch_run(x):
+    with torch.inference_mode():
+        return model(x)
+x1, x256 = X[:1], X[:256]
+tx1, tx256 = torch.from_numpy(x1), torch.from_numpy(x256)
+res = {
+    "torch_ms_b1": bench(lambda: torch_run(tx1), 2000),
+    "ort_ms_b1": bench(lambda: sess.run(None, {"window": x1}), 2000),
+    "torch_ms_b256": bench(lambda: torch_run(tx256), 200),
+    "ort_ms_b256": bench(lambda: sess.run(None, {"window": x256}), 200),
+}
+for k, v in res.items():
+    print(f"  {k:14s} {v:8.4f} ms")
+mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI", "sqlite:///mlflow.db"))
+with mlflow.start_run(run_id=cfg["run_id"]):
+    mlflow.log_metrics({"onnx_max_abs_diff": max_diff, **res})
+    mlflow.onnx.log_model(onnx_model=m, artifact_path="onnx_model",
+                          signature=infer_signature(X[:5], o_out[:5]),
+                          pip_requirements=["onnxruntime==1.18.1", "onnx==1.16.1"],
+                          registered_model_name=args.registered_name)
+print("exported, logged and registered")
+EOF
+python src/export_onnx.py --model-dir models/run-a
+onnx file: models/run-a/ae.onnx (7x.x KiB) opset=17
+input  'window' dims=['batch', 32, 4]
+ops: ['Flatten', 'Gemm', 'Relu', 'Reshape']     (a 'Constant' op may also appear)
+parity: max |torch - onnxruntime| = 4.77e-07    (any value < 1e-4 passes)
+  torch_ms_b1      0.05xx ms                    (example)
+  ort_ms_b1        0.01xx ms                    (example)
+  torch_ms_b256    0.3xxx ms                    (example)
+  ort_ms_b256      0.2xxx ms                    (example)
+Successfully registered model 'aiops-window-ae'.
+Created version '1' of model 'aiops-window-ae'.
+exported, logged and registered
+For single-window requests, ONNX Runtime is usually several times faster than eager PyTorch. Most of the gain comes from avoiding Python dispatch overhead. Note the Gemm ops: each nn.Linear on a 2-D tensor becomes a single fused matrix multiply plus bias.
+Step 5.2: Prove the dynamic batch axis works
+python - <<'EOF'
+import numpy as np, onnxruntime as ort
+s = ort.InferenceSession("models/run-a/ae.onnx", providers=["CPUExecutionProvider"])
+for b in (1, 7, 300):
+    out = s.run(None, {"window": np.zeros((b, 32, 4), np.float32)})[0]
+    print(b, out.shape)
+try:
+    s.run(None, {"window": np.zeros((2, 31, 4), np.float32)})
+except Exception as e:
+    print("wrong shape rejected:", type(e).__name__)
+EOF
+1 (1, 32, 4)
+7 (7, 32, 4)
+300 (300, 32, 4)
+wrong shape rejected: InvalidArgument
+Verification
+python -c "import onnx; onnx.checker.check_model(onnx.load('models/run-a/ae.onnx')); print('ONNX valid')"
+python - <<'EOF'
+from mlflow import MlflowClient
+c = MlflowClient()
+vs = c.search_model_versions("name='aiops-window-ae'")
+print("registered versions:", [v.version for v in vs])
+assert len(vs) >= 1
+print("Task 5 OK")
+EOF
+ONNX valid
+registered versions: ['1']
+Task 5 OK
+
+Task 6: Operate the MLflow Tracking Server and Registry via REST
+So far MLflow has written straight into SQLite. In a team, a tracking server is the shared system of record. There is no browser here, so you will use its REST API, which is the same API that CI/CD pipelines use.
+Step 6.1: Start the tracking server
+nohup mlflow server \
+  --backend-store-uri "sqlite:///$HOME/dl-aiops/mlflow.db" \
+  --default-artifact-root "$HOME/dl-aiops/mlruns" \
+  --host 127.0.0.1 --port 5000 --workers 1 > mlflow-server.log 2>&1 &
+echo $! > mlflow-server.pid
+sleep 10
+curl -s http://127.0.0.1:5000/health; echo
+source env.sh
+OK
+venv: Python 3.10.12  MLFLOW_TRACKING_URI=http://127.0.0.1:5000
+--workers 1 keeps gunicorn's memory use small. The default of 4 workers can use more than 600 MB on its own.
+Step 6.2: Query the experiment with curl
+curl -s -G http://127.0.0.1:5000/api/2.0/mlflow/experiments/get-by-name \
+  --data-urlencode "experiment_name=aiops-anomaly-ae" | jq '.experiment | {experiment_id, name, lifecycle_stage}'
+EXP_ID=$(curl -s -G http://127.0.0.1:5000/api/2.0/mlflow/experiments/get-by-name \
+  --data-urlencode "experiment_name=aiops-anomaly-ae" | jq -r .experiment.experiment_id)
+echo "EXP_ID=$EXP_ID"
+{
+  "experiment_id": "1",
+  "name": "aiops-anomaly-ae",
+  "lifecycle_stage": "active"
+}
+EXP_ID=1
+Step 6.3: Train a second candidate (run B, smaller bottleneck) through the server
+python src/train.py --model-dir models/run-b --run-name ae-h64-b4 --bottleneck 4
+python src/evaluate.py --model-dir models/run-b
+python src/export_onnx.py --model-dir models/run-b
+...
+run_id=<run_b_id>  params=17156  ...
+...
+precision=0.xxx recall=0.xxx f1=0.xxx ...
+...
+Created version '2' of model 'aiops-window-ae'.
+A bottleneck of 4 compresses harder. Validation loss is usually higher, but anomalies may also be reconstructed worse. Whether F1 improves is an empirical question, and the next step answers it from tracked data, not opinion.
+Step 6.4: Compare runs via the REST API
+curl -s -X POST http://127.0.0.1:5000/api/2.0/mlflow/runs/search \
+  -H 'Content-Type: application/json' \
+  -d "{\"experiment_ids\":[\"$EXP_ID\"],\"order_by\":[\"metrics.f1 DESC\"]}" \
+| jq -r '["run_name","bottleneck","f1","val_loss","ort_ms_b1"], (.runs[] | [
+    .info.run_name,
+    (.data.params[]  | select(.key=="bottleneck") | .value),
+    (.data.metrics[] | select(.key=="f1")         | .value | .*1000|round/1000),
+    (.data.metrics[] | select(.key=="val_loss")   | .value | .*1000|round/1000),
+    (.data.metrics[] | select(.key=="ort_ms_b1")  | .value | .*10000|round/10000)
+  ]) | @tsv' | column -t
+run_name    bottleneck  f1     val_loss  ort_ms_b1
+ae-h64-b16  16          0.8xx  0.2xx     0.01xx
+ae-h64-b4   4           0.7xx  0.3xx     0.01xx      (order depends on your results)
+Step 6.5: Promote a champion with a registry alias
+Aliases such as champion are the MLflow 2.x way to mark the version to deploy, replacing the older stages. Write a promotion script that selects the version with the highest F1.
+cat <<'EOF' > src/promote.sh
+#!/usr/bin/env bash
+# Promote the registered model version with the highest test F1 to alias "champion".
+set -euo pipefail
+MLFLOW=${MLFLOW_TRACKING_URI:-http://127.0.0.1:5000}
+NAME=aiops-window-ae
+best_version=""; best_f1=-1
+for v in $(curl -s -G "$MLFLOW/api/2.0/mlflow/model-versions/search" \
+             --data-urlencode "filter=name='$NAME'" | jq -r '.model_versions[].version' | sort -n); do
+  run_id=$(curl -s -G "$MLFLOW/api/2.0/mlflow/model-versions/get" \
+             --data-urlencode "name=$NAME" --data-urlencode "version=$v" | jq -r '.model_version.run_id')
+  f1=$(curl -s -G "$MLFLOW/api/2.0/mlflow/runs/get" --data-urlencode "run_id=$run_id" \
+             | jq -r '.run.data.metrics[] | select(.key=="f1") | .value')
+  echo "version=$v run_id=$run_id f1=$f1"
+  if awk -v a="$f1" -v b="$best_f1" 'BEGIN{exit !(a>b)}'; then
+    best_version=$v; best_f1=$f1
+  fi
+done
+curl -sf -X POST "$MLFLOW/api/2.0/mlflow/registered-models/alias" \
+  -H 'Content-Type: application/json' \
+  -d "{\"name\":\"$NAME\",\"alias\":\"champion\",\"version\":\"$best_version\"}" > /dev/null
+echo "champion -> version $best_version (f1=$best_f1)"
+EOF
+chmod +x src/promote.sh
+./src/promote.sh
+version=1 run_id=<run_a_id> f1=0.8xx
+version=2 run_id=<run_b_id> f1=0.7xx
+champion -> version 1 (f1=0.8xx)
+Your champion may be version 2. The rest of the lab handles either case.
+Step 6.6: Resolve the champion to a local model directory
+Deployments should be driven by the registry, never by guessing a folder name.
+cat <<'EOF' > src/resolve_champion.py
+"""Print the local model directory whose run_id matches the 'champion' alias."""
+import glob, json, os, sys
+from mlflow import MlflowClient
+mv = MlflowClient().get_model_version_by_alias("aiops-window-ae", "champion")
+print(f"champion = version {mv.version}, run {mv.run_id}", file=sys.stderr)
+for cfg in glob.glob("models/*/model_config.json"):
+    if json.load(open(cfg))["run_id"] == mv.run_id:
+        print(os.path.dirname(cfg))
+        sys.exit(0)
+sys.exit(f"no local model directory matches champion run {mv.run_id}")
+EOF
+CHAMPION_DIR=$(python src/resolve_champion.py); echo "CHAMPION_DIR=$CHAMPION_DIR"
+champion = version 1, run <run_a_id>
+CHAMPION_DIR=models/run-a
+Verification
+curl -sf -G http://127.0.0.1:5000/api/2.0/mlflow/registered-models/alias \
+  --data-urlencode name=aiops-window-ae --data-urlencode alias=champion \
+  | jq '.model_version | {name, version, aliases}'
+curl -s -G http://127.0.0.1:5000/api/2.0/mlflow/model-versions/search \
+  --data-urlencode "filter=name='aiops-window-ae'" | jq '.model_versions | length'
+{
+  "name": "aiops-window-ae",
+  "version": "1",
+  "aliases": [
+    "champion"
+  ]
+}
+2
+
+Task 7: Containerise a Framework-Neutral Inference Service
+You will package the champion ONNX model with FastAPI, ONNX Runtime and the Prometheus client. PyTorch is deliberately left out of the image.
+Step 7.1: Service code
+cat <<'EOF' > service/app.py
+"""ONNX Runtime anomaly scoring service with Prometheus instrumentation."""
+import json, os
+from typing import List
+import numpy as np
+import onnxruntime as ort
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import Response
+from pydantic import BaseModel
+from prometheus_client import (CONTENT_TYPE_LATEST, Counter, Gauge, Histogram,
+                               generate_latest)
+MODEL_DIR = os.environ.get("MODEL_DIR", "/app/model")
+SCALER_PATH = os.environ.get("SCALER_PATH", os.path.join(MODEL_DIR, "scaler.json"))
+ORT_THREADS = int(os.environ.get("ORT_THREADS", "1"))
+opts = ort.SessionOptions()
+opts.intra_op_num_threads = ORT_THREADS
+opts.inter_op_num_threads = 1
+SESSION = ort.InferenceSession(os.path.join(MODEL_DIR, "ae.onnx"), sess_options=opts,
+                               providers=["CPUExecutionProvider"])
+INPUT_NAME = SESSION.get_inputs()[0].name
+with open(SCALER_PATH) as f:
+    SCALER = json.load(f)
+with open(os.path.join(MODEL_DIR, "threshold.json")) as f:
+    THRESHOLD = float(json.load(f)["threshold"])
+with open(os.path.join(MODEL_DIR, "model_config.json")) as f:
+    CFG = json.load(f)
+FEATURES = SCALER["features"]
+MEAN = np.asarray(SCALER["mean"], dtype=np.float32)
+STD = np.asarray(SCALER["std"], dtype=np.float32)
+WINDOW, NF = int(CFG["window"]), int(CFG["n_features"])
+SCORED = Counter("anomaly_windows_scored_total", "Telemetry windows scored")
+FLAGGED = Counter("anomaly_windows_flagged_total", "Windows flagged as anomalous")
+INFER = Histogram("anomaly_inference_seconds", "ONNX Runtime inference latency",
+                  buckets=(0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5))
+LAST = Gauge("anomaly_last_score", "Most recent anomaly score")
+class WindowIn(BaseModel):
+    window: List[List[float]]
+class BatchIn(BaseModel):
+    windows: List[List[List[float]]]
+app = FastAPI(title="aiops-anomaly-detector", version="1.0")
+def _to_array(obj) -> np.ndarray:
+    try:
+        return np.asarray(obj, dtype=np.float32)
+    except ValueError as e:                      # ragged input
+        raise HTTPException(status_code=422, detail=f"ragged input: {e}")
+def _score(batch: np.ndarray):
+    if batch.ndim != 3 or batch.shape[1:] != (WINDOW, NF):
+        raise HTTPException(status_code=422,
+                            detail=f"expected shape (batch,{WINDOW},{NF}), got {tuple(batch.shape)}")
+    x = ((batch - MEAN) / STD).astype(np.float32)
+    with INFER.time():
+        recon = SESSION.run(None, {INPUT_NAME: x})[0]
+    per_feature = ((recon - x) ** 2).mean(axis=1)          # (batch, NF)
+    scores = per_feature.mean(axis=1)
+    flags = scores > THRESHOLD
+    SCORED.inc(len(scores)); FLAGGED.inc(int(flags.sum())); LAST.set(float(scores[-1]))
+    return scores, flags, per_feature
+@app.get("/health")
+def health():
+    return {"status": "ok", "run_id": CFG["run_id"], "threshold": THRESHOLD,
+            "window": WINDOW, "features": FEATURES, "ort_threads": ORT_THREADS}
+@app.post("/score")
+def score(req: WindowIn):
+    scores, flags, per_feature = _score(_to_array([req.window]))
+    return {"score": round(float(scores[0]), 6), "threshold": round(THRESHOLD, 6),
+            "is_anomaly": bool(flags[0]),
+            "top_feature": FEATURES[int(per_feature[0].argmax())]}
+@app.post("/score_batch")
+def score_batch(req: BatchIn):
+    scores, flags, _ = _score(_to_array(req.windows))
+    return {"scores": scores.tolist(), "is_anomaly": flags.tolist()}
+@app.get("/metrics")
+def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+EOF
+top_feature names the metric that contributes most to the reconstruction error. That gives the on-call engineer a first hint about root cause.
+Step 7.2: Dependencies and Dockerfile
+cat <<'EOF' > service/requirements.txt
+numpy==1.26.4
+onnxruntime==1.18.1
+fastapi==0.111.1
+uvicorn==0.30.1
+prometheus-client==0.20.0
+EOF
+cat <<'EOF' > service/Dockerfile
+FROM python:3.10-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY app.py .
+COPY model/ /app/model/
+RUN useradd --create-home --uid 10001 appuser
+USER appuser
+EXPOSE 8000
+HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
+  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health').status==200 else 1)"
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+EOF
+Step 7.3: Stage the champion artefacts and build
+CHAMPION_DIR=$(python src/resolve_champion.py)
+rm -rf service/model && mkdir -p service/model
+cp "$CHAMPION_DIR"/{ae.onnx,threshold.json,model_config.json} data/scaler.json service/model/
+ls -l service/model
+docker build -t aiops-ae:1.0 service/
+docker images aiops-ae:1.0 --format '{{.Repository}}:{{.Tag}}  {{.Size}}'
+... ae.onnx  model_config.json  scaler.json  threshold.json
+DEPRECATED: The legacy builder is deprecated ...      (harmless with docker.io)
+...
+Successfully built <id>
+Successfully tagged aiops-ae:1.0
+aiops-ae:1.0  2xxMB   (roughly 250-450 MB; a PyTorch image would be well above 1 GB)
+Step 7.4: Run it hardened and resource-limited
+docker run -d --name aiops-ae -p 127.0.0.1:8000:8000 \
+  --cpus 1 --memory 512m --read-only --tmpfs /tmp \
+  -e ORT_THREADS=1 --restart unless-stopped aiops-ae:1.0
+sleep 20
+docker ps --filter name=aiops-ae --format '{{.Names}}  {{.Status}}'
+curl -s http://127.0.0.1:8000/health | jq
+aiops-ae  Up 20 seconds (healthy)
+{
+  "status": "ok",
+  "run_id": "<champion run id>",
+  "threshold": 0.3xxx,
+  "window": 32,
+  "features": ["cpu_pct","mem_pct","latency_ms","error_rate_pct"],
+  "ort_threads": 1
+}
+Step 7.5: Create sample requests and score them
+cat <<'EOF' > src/make_samples.py
+"""Write raw-unit sample request bodies taken from the test week."""
+import json, os
+import numpy as np
+import pandas as pd
+from features import FEATURES, WINDOW, DAY
+df = pd.read_csv("data/telemetry.csv")
+raw = df[FEATURES].to_numpy(dtype=np.float64)
+os.makedirs("samples", exist_ok=True)
+def dump(name, start, length=WINDOW):
+    rows = raw[start:start + length].round(4).tolist()
+    with open(f"samples/{name}.json", "w") as f:
+        json.dump({"window": rows}, f)
+    print(f"samples/{name}.json rows={len(rows)} start={df.timestamp[start]} "
+          f"type={df.anomaly_type[start]}")
+dump("normal", 7 * DAY)
+dump("cpu_spike", 7 * DAY + 10 * 60 + 10)
+dump("latency", 7 * DAY + 20 * 60 + 30)
+dump("bad_shape", 7 * DAY, WINDOW - 1)
+EOF
+python src/make_samples.py
+for s in normal cpu_spike latency; do
+  printf "%-10s " "$s"; curl -s -X POST http://127.0.0.1:8000/score \
+    -H 'Content-Type: application/json' -d @samples/$s.json; echo
+done
+curl -s -o /dev/null -w "bad_shape HTTP %{http_code}\n" -X POST http://127.0.0.1:8000/score \
+  -H 'Content-Type: application/json' -d @samples/bad_shape.json
+samples/normal.json rows=32 start=2024-03-08 00:00:00 type=normal
+samples/cpu_spike.json rows=32 start=2024-03-08 10:10:00 type=cpu_spike
+samples/latency.json rows=32 start=2024-03-08 20:30:00 type=latency_degradation
+samples/bad_shape.json rows=31 start=2024-03-08 00:00:00 type=normal
+normal     {"score":0.2xxxxx,"threshold":0.3xxxxx,"is_anomaly":false,"top_feature":"..."}
+cpu_spike  {"score":2.xxxxxx,"threshold":0.3xxxxx,"is_anomaly":true,"top_feature":"cpu_pct"}
+latency    {"score":4x.xxxxx,"threshold":0.3xxxxx,"is_anomaly":true,"top_feature":"latency_ms"}
+bad_shape HTTP 422
+Verification
+test "$(docker inspect -f '{{.State.Health.Status}}' aiops-ae)" = healthy && echo "container healthy"
+docker exec aiops-ae python -c "import importlib.util as u; print('torch in image:', u.find_spec('torch') is not None)"
+docker exec aiops-ae id -u
+curl -s -X POST http://127.0.0.1:8000/score -H 'Content-Type: application/json' \
+  -d @samples/cpu_spike.json | jq -e '.is_anomaly == true' >/dev/null && echo "spike detected"
+container healthy
+torch in image: False
+10001
+spike detected
+
+Task 8: Serving Parity, Load Testing and Production Fault Drills
+The model passing an offline test does not prove the service is correct. You will replay the whole test week through the API and compare every score with the offline results. You will then load-test the service and diagnose two injected faults.
+Step 8.1: Replay client
+cat <<'EOF' > src/replay.py
+"""Replay the raw test week through the service and compare with offline scores."""
+import argparse, json, sys, time
+import numpy as np
+import pandas as pd
+import requests
+from sklearn.metrics import f1_score
+from features import FEATURES, WINDOW, DAY, make_windows
+p = argparse.ArgumentParser()
+p.add_argument("--url", default="http://127.0.0.1:8000")
+p.add_argument("--model-dir", required=True)
+p.add_argument("--batch", type=int, default=256)
+args = p.parse_args()
+df = pd.read_csv("data/telemetry.csv")
+W = make_windows(df[FEATURES].to_numpy(np.float32)[7 * DAY:], WINDOW, 1)
+offline = np.load(f"{args.model_dir}/test_scores.npy")
+thr = json.load(open(f"{args.model_dir}/threshold.json"))["threshold"]
+y = np.load("data/windows.npz")["y_test"]
+t0, scores = time.perf_counter(), []
+for i in range(0, len(W), args.batch):
+    r = requests.post(f"{args.url}/score_batch",
+                      json={"windows": W[i:i + args.batch].tolist()}, timeout=60)
+    r.raise_for_status()
+    scores.extend(r.json()["scores"])
+svc = np.asarray(scores)
+diff = float(np.abs(svc - offline).max())
+agree = int(((svc > thr) == (offline > thr)).sum())
+print(f"windows replayed : {len(svc)} in {time.perf_counter()-t0:.1f}s")
+print(f"max |score diff| : {diff:.3e}")
+print(f"flag agreement   : {agree}/{len(svc)} ({100*agree/len(svc):.3f}%)")
+print(f"service F1       : {f1_score(y, (svc > thr).astype(int)):.3f}")
+ok = diff < 1e-3 and agree / len(svc) >= 0.999
+print("PARITY OK" if ok else "PARITY FAILED: training/serving skew suspected")
+sys.exit(0 if ok else 1)
+EOF
+python src/replay.py --model-dir "$(python src/resolve_champion.py)"
+champion = version 1, run <run id>
+windows replayed : 10049 in 1x.xs
+max |score diff| : 2.xxe-06
+flag agreement   : 10049/10049 (100.000%)
+service F1       : 0.8xx      (identical to evaluate.py F1)
+PARITY OK
+The tiny score difference comes from float32 scaling inside the service versus float64 scaling offline, plus PyTorch versus ONNX Runtime kernels.
+Step 8.2: Load test and read the Prometheus metrics
+ab -q -n 2000 -c 8 -p samples/normal.json -T application/json \
+   http://127.0.0.1:8000/score | grep -E 'Complete requests|Failed requests|Requests per second|95%|99%'
+curl -s http://127.0.0.1:8000/metrics | grep -E '^anomaly_(windows_(scored|flagged)_total|inference_seconds_(count|sum)) '
+curl -s http://127.0.0.1:8000/metrics | awk '/^anomaly_inference_seconds_sum /{s=$2} /^anomaly_inference_seconds_count /{c=$2} END{printf "mean ONNX inference: %.3f ms over %d calls\n", s/c*1000, c}'
+docker stats --no-stream --format '{{.Name}}  CPU {{.CPUPerc}}  MEM {{.MemUsage}}' aiops-ae
+Complete requests:      2000
+Failed requests:        0
+Requests per second:    4xx.xx [#/sec] (mean)         (example; varies by host)
+  95%      2x
+  99%      3x
+anomaly_windows_scored_total 12052.0
+anomaly_windows_flagged_total 15xx.0
+anomaly_inference_seconds_count 2xxx.0
+anomaly_inference_seconds_sum 0.xxx
+mean ONNX inference: 0.0xx ms over 2xxx calls
+aiops-ae  CPU 0.xx%  MEM 7x.xMiB / 512MiB
+The ONNX inference itself takes tens of microseconds. End-to-end latency is dominated by HTTP, JSON parsing and Pydantic validation. That is a typical finding: optimise the request path before optimising the model.
+Step 8.3: Fault drill 1, a container that will not start
+Simulate a bad deployment with a misconfigured model path:
+docker run -d --name aiops-ae-broken -e MODEL_DIR=/app/missing aiops-ae:1.0
+sleep 5
+docker ps -a --filter name=aiops-ae-broken --format '{{.Names}}  {{.Status}}'
+docker logs aiops-ae-broken 2>&1 | tail -n 2
+aiops-ae-broken  Exited (1) 3 seconds ago
+onnxruntime.capi.onnxruntime_pybind11_state.NoSuchFile: [ONNXRuntimeError] : 3 : NO_SUCHFILE : Load model from /app/missing/ae.onnx failed:File doesn't exist
+Your task is to state the root cause and the fix in one sentence each, then remove the broken container:
+docker rm -f aiops-ae-broken
+Step 8.4: Fault drill 2, training/serving skew
+A colleague "refreshes" the scaler using all 14 days of data, including the incident week, and deploys it next to the existing service. The container starts and reports healthy, yet it is wrong.
+python - <<'EOF'
+import json, pandas as pd
+s = json.load(open("data/scaler.json"))
+df = pd.read_csv("data/telemetry.csv")
+s["mean"] = df[s["features"]].mean().tolist()
+s["std"] = df[s["features"]].std(ddof=0).tolist()
+json.dump(s, open("data/scaler_skewed.json", "w"), indent=2)
+print("skewed std:", [round(v, 2) for v in s["std"]])
+EOF
+docker run -d --name aiops-ae-skew -p 127.0.0.1:8001:8000 --cpus 1 --memory 512m \
+  -v "$PWD/data/scaler_skewed.json:/app/skew/scaler.json:ro" \
+  -e SCALER_PATH=/app/skew/scaler.json aiops-ae:1.0
+sleep 20
+curl -s http://127.0.0.1:8001/health | jq -r .status
+python src/replay.py --url http://127.0.0.1:8001 --model-dir "$(python src/resolve_champion.py)"; echo "exit=$?"
+skewed std: [14.8, 5.xx, 3x.xx, 0.8x]     (latency and error-rate std are inflated by incidents)
+ok
+...
+max |score diff| : 1.xxe+00 or larger
+flag agreement   : 9xxx/10049 (9x.xxx%)
+service F1       : 0.xxx
+PARITY FAILED: training/serving skew suspected
+exit=1
+Health checks only prove that the process is alive, not that it is correct. A replay or parity test is what catches skew.
+Investigate the difference without looking at any code:
+docker exec aiops-ae      sh -c 'cat $SCALER_PATH 2>/dev/null || cat /app/model/scaler.json' | jq -c .std
+docker exec aiops-ae-skew sh -c 'cat $SCALER_PATH' | jq -c .std
+docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' aiops-ae-skew | grep SCALER
+docker rm -f aiops-ae-skew
+The remediation is to treat the scaler as part of the model artefact. It must be versioned and deployed together with ae.onnx, and must never be overridden independently. The challenge extension goes one step further by logging it to the same MLflow run.
+Verification
+python src/replay.py --model-dir "$(python src/resolve_champion.py)" >/dev/null && echo "parity OK on production service"
+curl -s http://127.0.0.1:8000/metrics | grep -q '^anomaly_windows_scored_total [1-9]' && echo "metrics exported"
+docker ps -a --format '{{.Names}}' | grep -E 'aiops-ae-(broken|skew)' || echo "drill containers removed"
+parity OK on production service
+metrics exported
+drill containers removed
+
+Troubleshooting
+Symptom	Likely cause	Fix
+pip install torch downloads more than 2 GB of nvidia-* packages	Installed from default PyPI (CUDA build)	pip uninstall -y torch and reinstall with --index-url https://download.pytorch.org/whl/cpu
+A module that was compiled using NumPy 1.x cannot be run in NumPy 2.x	NumPy 2 pulled in by an unpinned install	pip install numpy==1.26.4 and keep the pin in requirements.txt
+permission denied while trying to connect to the Docker daemon socket	Group change not applied to the current SSH session	Log out and back in, then check that id shows docker
+NotImplementedError: TODO ...	Starter code not completed	Implement the TODO, or compare with the reference block in that task
+RuntimeError: mat1 and mat2 shapes cannot be multiplied (2048x4 ...)	Forward pass does not flatten (batch,32,4) to (batch,128)	Use x.flatten(1) before the encoder
+train_loss=nan in every epoch	TODO 5 left as float("nan"), or a learning rate that is far too high	Implement the loop; keep --lr 1e-3
+ModuleNotFoundError: No module named 'features'	Script run from the wrong directory or not via src/	source ~/dl-aiops/env.sh, then run python src/<script>.py
+Parity assertion fails in export_onnx.py	Model exported in train mode (dropout/batchnorm), or weights changed after export	Call model.eval() before export; re-export after any retraining
+ONNX Runtime InvalidArgument: Got invalid dimensions	Request batch dim fixed because dynamic_axes was omitted	Re-export with dynamic_axes={"window": {0: "batch"}, ...}
+mlflow server exits; log shows Address already in use	An old server is still running	kill $(cat mlflow-server.pid) or pkill -f "mlflow server", then restart
+RESOURCE_DOES_NOT_EXIST when resolving champion	Alias not set, or server restarted on a different DB file	Run ./src/promote.sh; check that --backend-store-uri points to ~/dl-aiops/mlflow.db
+docker: Error response ... port is already allocated	Previous container still bound to 8000	docker rm -f aiops-ae
+Container status stays (health: starting) then turns unhealthy	App failed to import its model, or --memory set too low	docker logs aiops-ae; keep --memory 512m or higher
+/score returns 422 for a valid-looking body	Window has the wrong length or ragged rows	Body must be {"window": [[cpu,mem,lat,err] x 32]} in raw units
+Replay shows large score differences but the service is healthy	Training/serving skew (wrong scaler or threshold file)	Compare scaler.json inside the container with data/scaler.json; redeploy artefacts together
+Poor latency under load with many threads	Thread oversubscription in a CPU-limited container	Set ORT_THREADS=1 and use more processes or containers rather than more threads
+Challenge Extension
+Goal: add a sequence model, compress it, and promote it only if it earns its place.
+1. Add LSTMAutoencoder to src/model.py:
+• Encoder: nn.LSTM(4, 32, batch_first=True).
+• Take the last hidden state and project it to a bottleneck of 16.
+• Repeat the bottleneck 32 times along the time axis.
+• Decoder: nn.LSTM(16, 32, batch_first=True) followed by nn.Linear(32, 4).
+2. Add a --arch {dense,lstm} option to train.py, evaluate.py and export_onnx.py. Store arch in model_config.json and as an MLflow parameter. Train it into models/run-c.
+3. Export to ONNX (opset 17) and quantise the weights to INT8:
+from onnxruntime.quantization import quantize_dynamic, QuantType
+quantize_dynamic("models/run-c/ae.onnx", "models/run-c/ae.int8.onnx", weight_type=QuantType.QInt8)
+
+Dynamic quantisation targets ops such as LSTM and MatMul. Explain why the dense model's Gemm ops are not quantised by this call.
+4. Re-score the test week with the INT8 model and recompute F1. Log to the run-c MLflow run:
+• File size.
+• ort_ms_b1 for FP32 and INT8.
+• F1 for FP32 and INT8.
+5. Change promote.sh to a policy: a new version becomes champion only if its F1 is no more than 0.01 below the current champion and its ort_ms_b1 is lower. Otherwise it gets the alias challenger.
+6. Deploy the challenger as a blue/green candidate on port 8002. Write offline scores from the deployed artefact to test_scores.npy, then prove parity with replay.py --url http://127.0.0.1:8002.
+7. Log data/scaler.json into each run with mlflow.log_artifact. Make resolve_champion.py download the artefacts (ae.onnx, scaler.json, threshold.json) from MLflow with mlflow.artifacts.download_artifacts instead of reading the local models/ directory. This structurally removes the skew failure mode from Task 8.
+Validation Checklist
+Run this script at the end. Every line should print PASS.
+cat <<'EOF' > ~/dl-aiops/validate.sh
+#!/usr/bin/env bash
+source "$HOME/dl-aiops/env.sh" >/dev/null
+MLF=http://127.0.0.1:5000
+pass=0; fail=0
+check() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then echo "PASS  $d"; pass=$((pass+1)); else echo "FAIL  $d"; fail=$((fail+1)); fi; }
+t_rows()     { [ "$(wc -l < data/telemetry.csv)" -eq 20161 ]; }
+t_alias()    { curl -sf -G "$MLF/api/2.0/mlflow/registered-models/alias" --data-urlencode name=aiops-window-ae --data-urlencode alias=champion; }
+t_versions() { curl -sf -G "$MLF/api/2.0/mlflow/model-versions/search" --data-urlencode "filter=name='aiops-window-ae'" | jq -e '.model_versions | length >= 2'; }
+t_runs()     { curl -sf -X POST "$MLF/api/2.0/mlflow/runs/search" -H 'Content-Type: application/json' -d '{"experiment_ids":["1"]}' | jq -e '.runs | length >= 2'; }
+t_healthy()  { [ "$(docker inspect -f '{{.State.Health.Status}}' aiops-ae)" = healthy ]; }
+t_normal()   { curl -sf -X POST localhost:8000/score -H 'Content-Type: application/json' -d @samples/normal.json | jq -e '.is_anomaly == false'; }
+t_spike()    { curl -sf -X POST localhost:8000/score -H 'Content-Type: application/json' -d @samples/cpu_spike.json | jq -e '.is_anomaly == true and .top_feature == "cpu_pct"'; }
+t_422()      { [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8000/score -H 'Content-Type: application/json' -d @samples/bad_shape.json)" = 422 ]; }
+t_metrics()  { curl -sf localhost:8000/metrics | grep -q '^anomaly_windows_scored_total [1-9]'; }
+t_notorch()  { docker exec aiops-ae python -c "import importlib.util as u,sys; sys.exit(1 if u.find_spec('torch') else 0)"; }
+t_parity()   { python src/replay.py --model-dir "$(python src/resolve_champion.py 2>/dev/null)"; }
+check "T1 torch is CPU build"            python -c "import torch,sys; sys.exit(0 if torch.__version__.endswith('+cpu') else 1)"
+check "T1 lock file and licence report"  test -s requirements.lock -a -s licenses.csv
+check "T2 telemetry has 20160 rows"      t_rows
+check "T2 windows shapes and labels"     python -c "import numpy as np,sys; d=np.load('data/windows.npz'); sys.exit(0 if d['X_test'].shape==(10049,32,4) and int(d['y_test'].sum())==1722 else 1)"
+check "T3 run-a weights and config"      test -f models/run-a/ae.pt -a -f models/run-a/model_config.json
+check "T4 run-a F1 >= 0.6 at p99.5"      python -c "import json,sys; t=json.load(open('models/run-a/threshold.json')); sys.exit(0 if t['f1']>=0.6 and t['percentile']==99.5 else 1)"
+check "T5 ONNX model valid"              python -c "import onnx; onnx.checker.check_model(onnx.load('models/run-a/ae.onnx'))"
+check "T6 MLflow server healthy"         curl -sf "$MLF/health"
+check "T6 >= 2 tracked runs"             t_runs
+check "T6 >= 2 registered versions"      t_versions
+check "T6 champion alias set"            t_alias
+check "T7 container healthy"             t_healthy
+check "T7 image has no torch"            t_notorch
+check "T7 normal window not flagged"     t_normal
+check "T7 cpu spike flagged as cpu_pct"  t_spike
+check "T7 bad shape returns 422"         t_422
+check "T8 Prometheus metrics exported"   t_metrics
+check "T8 serving parity on champion"    t_parity
+echo "----"; echo "passed=$pass failed=$fail"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x ~/dl-aiops/validate.sh
+~/dl-aiops/validate.sh
+PASS  T1 torch is CPU build
+PASS  T1 lock file and licence report
+...
+PASS  T8 serving parity on champion
+----
+passed=18 failed=0
+Cleanup
+cd ~/dl-aiops
+docker rm -f aiops-ae aiops-ae-skew aiops-ae-broken 2>/dev/null
+docker rmi aiops-ae:1.0 2>/dev/null
+docker image prune -f
+kill "$(cat mlflow-server.pid)" 2>/dev/null || pkill -f "mlflow server"
+deactivate 2>/dev/null
+# Optional: remove all lab files (venv, data, models, MLflow DB and artefacts)
+# rm -rf ~/dl-aiops
+Summary and Key Takeaways
+• The open-source DL stack is modular. PyTorch handles research and training, ONNX is the interchange format, ONNX Runtime is the lean inference engine, MLflow handles tracking and the registry, scikit-learn handles evaluation, and FastAPI plus the Prometheus client handle serving and observability. Each layer can be swapped independently.
+• Reproducibility is engineered, not assumed. You used the CPU wheel index, pinned versions with a lock file, fixed seeds and generators, recorded the framework version in run parameters, and kept a licence audit as a compliance artefact.
+• Time-series ML needs discipline. That means a chronological split, scaler statistics fitted only on training data, and window-level labels whose arithmetic you can verify (1,722 windows).
+• Unsupervised detectors need calibration. The threshold percentile directly trades recall against alert fatigue. Per-incident-type recall shows where the model is blind, such as slow memory leaks.
+• ONNX export must be proven, not trusted. Use dynamic axes, eval() mode, onnx.checker, a numeric parity tolerance and a benchmark. A training-free serving image is smaller and faster.
+• The registry drives deployment. Metric-based promotion through REST aliases, and resolving the champion programmatically, keep humans and pipelines aligned.
+• Healthy is not the same as correct. Liveness checks passed while the skewed scaler silently corrupted predictions. Only replay and parity tests, together with versioning preprocessing alongside the model, catch training/serving skew.
+• Observe the model like any other service. Prometheus counters, histograms and gauges let you compute inference latency and flag rates. They showed that HTTP and JSON overhead, not the network, dominated end-to-end latency.
+
+ 
