@@ -1,0 +1,1653 @@
+Hardening and Auditing a Local Kubernetes Cluster: RBAC, Pod Security, NetworkPolicies, Supply-Chain and Runtime Security
+Overview
+Scenario. You are the platform security engineer at a small online retailer. The development team runs a "shop" workload on Kubernetes: a Python API and a frontend that calls it. A previous administrator built the cluster quickly. It contains at least one dangerous RBAC shortcut, every pod can talk to every other pod, images are unscanned and unsigned, and nobody would notice an attacker opening a shell inside a container.
+Your job is to audit the cluster, harden it layer by layer, prove each control works, and produce evidence (benchmark results, audit-log extracts, scan reports, signatures and runtime alerts). The lab follows the domains of the CNCF Kubernetes and Cloud Native Security Associate (KCSA) curriculum and the hands-on style of the CKS:
+KCSA / CKS domain	Where it is covered
+Cluster setup and component security, CIS Benchmark	Lab setup, Task 1
+Kubernetes security fundamentals: authentication, authorisation, audit logging	Task 2
+Pod Security Standards / Pod Security Admission, securityContext	Task 3
+Network policy, microsegmentation	Task 4
+Supply-chain security: image scanning, SBOM, signing	Task 5
+Policy as code, admission control	Task 6
+Runtime security, threat detection	Task 7
+Compliance and continuous auditing	Task 8
+What you will build.
+• A 2-node kind cluster that uses Calico as its CNI and has Kubernetes API audit logging enabled.
+• A least-privilege CI service account, enforced Pod Security Standards, and a default-deny network model.
+• A scanned, SBOM-documented, cosign-signed application image.
+• Admission policies written in OPA Gatekeeper (Rego) and Kyverno.
+• Falco runtime detection with a custom rule.
+• A before-and-after compliance comparison with kubescape and kube-bench.
+Estimated time: 2.5 to 3 hours. The environment setup takes about 20 minutes, mostly downloads.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Build a kind cluster with a policy-capable CNI (Calico) and API server audit logging, then run the CIS Kubernetes Benchmark against it with kube-bench.
+2. Find over-privileged RBAC bindings, replace them with a least-privilege Role and RoleBinding, and test permissions with kubectl auth can-i and with a bearer token against the raw API.
+3. Investigate Kubernetes audit logs with jq to answer forensic questions such as who was denied, who read Secrets, and who exec'd into a pod.
+4. Enforce the restricted Pod Security Standard through Pod Security Admission, and write compliant securityContext settings. You will also use kubeaudit and trivy to find manifest weaknesses.
+5. Implement default-deny ingress and egress NetworkPolicies with explicit DNS and application allowances, and prove isolation with traffic tests.
+6. Scan images with trivy and grype, generate an SPDX SBOM with syft, and sign and verify images with cosign against a local registry.
+7. Write admission policies in both OPA Gatekeeper (ConstraintTemplate and Rego) and Kyverno, and test them for both denial and acceptance.
+8. Deploy Falco with the modern eBPF driver, trigger built-in detections, and write a custom rule.
+Prerequisites
+• Comfortable with the Linux shell, vim or nano, and basic YAML.
+• Basic Kubernetes knowledge: Pods, Deployments, Services, Namespaces, kubectl apply/get/describe/logs/exec.
+• Basic understanding of containers and Dockerfiles.
+• An SSH session to the Ubuntu 22.04 lab server as a non-root user with passwordless sudo.
+Lab Environment Setup
+All work happens in ~/k8s-sec-lab. Tool versions are pinned so that the output you see matches this guide.
+Tool	Version
+Docker Engine	Docker CE from the official repository (current stable)
+kind	v0.23.0 (node image kindest/node:v1.30.0)
+kubectl	v1.30.2
+helm	v3.15.2
+Calico	v3.28.0
+kube-bench	v0.8.0
+kubescape	v3.0.11
+kubeaudit	v0.22.1
+trivy	v0.69.3
+syft / grype	v1.9.0 / v0.79.3
+cosign	v2.2.4
+Gatekeeper chart	3.16.3
+Kyverno chart	3.2.6 (Kyverno 1.12.x)
+Falco chart	4.6.0 (Falco 0.38.x)
+Step 1: Base packages and kernel settings
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq git tar unzip lsb-release
+mkdir -p ~/k8s-sec-lab && cd ~/k8s-sec-lab
+# kind runs many containers in one host; raise inotify limits (Falco and kubelet need them)
+cat <<'EOF' | sudo tee /etc/sysctl.d/99-kind.conf
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+EOF
+sudo sysctl --system | grep inotify
+Expected output:
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+Step 2: Install Docker Engine
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin
+sudo usermod -aG docker "$USER"
+newgrp docker <<'EOF'
+docker run --rm hello-world | grep "Hello from Docker"
+EOF
+Expected output:
+Hello from Docker!
+To make the group change permanent for your session, log out and SSH back in. Then confirm with docker ps, which should run without sudo.
+Step 3: Install the Kubernetes tool chain
+cd /tmp
+# kubectl
+curl -fsSLO https://dl.k8s.io/release/v1.30.2/bin/linux/amd64/kubectl
+sudo install -m 0755 kubectl /usr/local/bin/kubectl
+# kind
+curl -fsSLo kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+sudo install -m 0755 kind /usr/local/bin/kind
+# helm
+curl -fsSLO https://get.helm.sh/helm-v3.15.2-linux-amd64.tar.gz
+tar xzf helm-v3.15.2-linux-amd64.tar.gz
+sudo install -m 0755 linux-amd64/helm /usr/local/bin/helm
+# kubeaudit
+curl -fsSLO https://github.com/Shopify/kubeaudit/releases/download/v0.22.1/kubeaudit_0.22.1_linux_amd64.tar.gz
+tar xzf kubeaudit_0.22.1_linux_amd64.tar.gz kubeaudit
+sudo install -m 0755 kubeaudit /usr/local/bin/kubeaudit
+# kube-bench (copied into the kind node later, so keep the tarball)
+curl -fsSLo ~/k8s-sec-lab/kube-bench.tar.gz \
+  https://github.com/aquasecurity/kube-bench/releases/download/v0.8.0/kube-bench_0.8.0_linux_amd64.tar.gz
+Step 4: Install the supply-chain and scanning tools
+cd /tmp
+# trivy
+curl -fsSLO https://github.com/aquasecurity/trivy/releases/download/v0.69.3/trivy_0.69.3_Linux-64bit.deb
+sudo dpkg -i trivy_0.69.3_Linux-64bit.deb
+# syft and grype
+curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh  | sudo sh -s -- -b /usr/local/bin v1.9.0
+curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sudo sh -s -- -b /usr/local/bin v0.79.3
+# cosign
+curl -fsSLo cosign https://github.com/sigstore/cosign/releases/download/v2.2.4/cosign-linux-amd64
+sudo install -m 0755 cosign /usr/local/bin/cosign
+# kubescape (installs into ~/.kubescape/bin)
+curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash -s -- -v v3.0.11
+echo 'export PATH=$PATH:$HOME/.kubescape/bin' >> ~/.bashrc
+export PATH=$PATH:$HOME/.kubescape/bin
+Check that every tool is installed:
+kubectl version --client | head -1; kind version; helm version --short
+trivy --version | head -1; syft version | grep '^Version'; grype version | grep '^Version'
+cosign version 2>&1 | grep GitVersion; kubeaudit version; kubescape version
+Expected output (key lines):
+Client Version: v1.30.2
+kind v0.23.0 go1.22... linux/amd64
+v3.15.2+g...
+Version: 0.69.3
+Version:           1.9.0
+Version:           0.79.3
+GitVersion:    v2.2.4
+0.22.1
+Your current version is: v3.0.11
+Step 5: Write the audit policy and kind cluster config
+The audit policy decides what the API server records. The levels are None, Metadata, Request and RequestResponse. Rules are evaluated top to bottom, and the first match wins.
+cd ~/k8s-sec-lab
+mkdir -p audit manifests policies supply-chain falco reports
+cat <<'EOF' > audit/audit-policy.yaml
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: ["RequestReceived"]
+rules:
+  # Drop noisy, low-value traffic
+  - level: None
+    users: ["system:kube-proxy"]
+    verbs: ["watch"]
+  - level: None
+    nonResourceURLs: ["/healthz*", "/readyz*", "/livez*", "/version"]
+  - level: None
+    resources:
+      - group: ""
+        resources: ["events"]
+  # Never log Secret/ConfigMap bodies, only who touched them
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: ["secrets", "configmaps"]
+  # Full detail for RBAC changes (privilege escalation forensics)
+  - level: RequestResponse
+    resources:
+      - group: "rbac.authorization.k8s.io"
+        resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+  # Request bodies for workload changes and exec
+  - level: Request
+    verbs: ["create", "update", "patch", "delete"]
+    resources:
+      - group: ""
+        resources: ["pods", "pods/exec", "serviceaccounts"]
+      - group: "apps"
+        resources: ["deployments"]
+  # Everything else: metadata only
+  - level: Metadata
+EOF
+The cluster config below disables kindnet so that Calico can be the CNI and enforce NetworkPolicy. It also mounts the audit policy into the control-plane node and passes the audit flags to kube-apiserver. The heredoc is deliberately unquoted so that ${HOME} expands to an absolute path.
+cat <<EOF > kind-config.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: cks-lab
+networking:
+  disableDefaultCNI: true
+  podSubnet: 192.168.0.0/16
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.30.0
+    extraMounts:
+      - hostPath: ${HOME}/k8s-sec-lab/audit/audit-policy.yaml
+        containerPath: /etc/kubernetes/policies/audit-policy.yaml
+        readOnly: true
+    kubeadmConfigPatches:
+      - |
+        kind: ClusterConfiguration
+        apiServer:
+          extraArgs:
+            audit-log-path: /var/log/kubernetes/kube-apiserver-audit.log
+            audit-policy-file: /etc/kubernetes/policies/audit-policy.yaml
+            audit-log-maxage: "7"
+            audit-log-maxbackup: "3"
+            audit-log-maxsize: "50"
+          extraVolumes:
+            - name: audit-policies
+              hostPath: /etc/kubernetes/policies
+              mountPath: /etc/kubernetes/policies
+              readOnly: true
+              pathType: DirectoryOrCreate
+            - name: audit-logs
+              hostPath: /var/log/kubernetes
+              mountPath: /var/log/kubernetes
+              readOnly: false
+              pathType: DirectoryOrCreate
+  - role: worker
+    image: kindest/node:v1.30.0
+EOF
+grep hostPath: kind-config.yaml | head -1
+Expected output (your username will differ):
+      - hostPath: /home/student/k8s-sec-lab/audit/audit-policy.yaml
+Step 6: Create the cluster and install Calico
+kind create cluster --config kind-config.yaml
+kubectl get nodes
+Expected output: the nodes are NotReady because there is no CNI yet. This is correct.
+NAME                    STATUS     ROLES           AGE   VERSION
+cks-lab-control-plane   NotReady   control-plane   40s   v1.30.0
+cks-lab-worker          NotReady   <none>          20s   v1.30.0
+kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.28.0/manifests/calico.yaml
+kubectl -n kube-system rollout status ds/calico-node --timeout=300s
+kubectl -n kube-system rollout status deploy/calico-kube-controllers --timeout=300s
+kubectl wait --for=condition=Ready nodes --all --timeout=180s
+kubectl get nodes
+Expected output:
+daemon set "calico-node" successfully rolled out
+deployment "calico-kube-controllers" successfully rolled out
+node/cks-lab-control-plane condition met
+node/cks-lab-worker condition met
+NAME                    STATUS   ROLES           AGE     VERSION
+cks-lab-control-plane   Ready    control-plane   3m      v1.30.0
+cks-lab-worker          Ready    <none>          3m      v1.30.0
+Step 7: Plant the "inherited" insecure state
+These commands simulate what the previous administrator left behind. Run them as written and do not fix anything yet.
+kubectl create namespace shop
+kubectl create namespace legacy-tools
+# The dangerous shortcut: every pod in "shop" using the default SA is cluster-admin
+kubectl create clusterrolebinding legacy-shop-admin \
+  --clusterrole=cluster-admin --serviceaccount=shop:default
+# A secret that should be protected
+kubectl -n shop create secret generic payment-gateway \
+  --from-literal=api-key=sk_test_51LabOnlyNotReal
+# A wide-open pod in legacy-tools
+kubectl -n legacy-tools run toolbox --image=alpine:3.20 --restart=Never -- sleep 86400
+kubectl -n legacy-tools wait --for=condition=Ready pod/toolbox --timeout=120s
+Expected output:
+namespace/shop created
+namespace/legacy-tools created
+clusterrolebinding.rbac.authorization.k8s.io/legacy-shop-admin created
+secret/payment-gateway created
+pod/toolbox created
+pod/toolbox condition met
+
+Task 1: Baseline Audit with kube-bench, kubescape and Audit Logging
+Before you change anything, measure the current state. You will verify that API auditing works, run the CIS Benchmark on the control plane, and record a kubescape compliance score as your baseline.
+Step 1.1: Confirm the API server is writing audit events
+docker exec cks-lab-control-plane ps -ef | grep -o 'audit-[a-z-]*=[^ ]*'
+docker exec cks-lab-control-plane tail -n 1 /var/log/kubernetes/kube-apiserver-audit.log | jq '{level, verb, user: .user.username, resource: .objectRef.resource}'
+Expected output (the event values will vary):
+audit-log-maxage=7
+audit-log-maxbackup=3
+audit-log-maxsize=50
+audit-log-path=/var/log/kubernetes/kube-apiserver-audit.log
+audit-policy-file=/etc/kubernetes/policies/audit-policy.yaml
+{
+  "level": "Metadata",
+  "verb": "get",
+  "user": "system:kube-controller-manager",
+  "resource": "leases"
+}
+Create a helper function. You will query the audit log many times.
+cat <<'EOF' >> ~/.bashrc
+auditlog() { docker exec cks-lab-control-plane cat /var/log/kubernetes/kube-apiserver-audit.log; }
+EOF
+source ~/.bashrc
+auditlog | jq -r 'select(.objectRef.resource=="clusterrolebindings" and .verb=="create") | [.user.username, .objectRef.name, .level] | @tsv'
+Expected output: your Step 7 action was recorded at RequestResponse level.
+kubernetes-admin    legacy-shop-admin    RequestResponse
+Step 1.2: Run the CIS Benchmark with kube-bench inside the control-plane node
+A kind node is a container, so you copy the kube-bench binary and its config into it. The benchmark then sees the real static-pod manifests and kubelet config.
+cd ~/k8s-sec-lab
+mkdir -p /tmp/kb && tar xzf kube-bench.tar.gz -C /tmp/kb
+ls /tmp/kb/cfg | grep cis
+docker cp /tmp/kb/. cks-lab-control-plane:/opt/kube-bench/
+docker exec -w /opt/kube-bench cks-lab-control-plane \
+  ./kube-bench run --config-dir cfg --config cfg/config.yaml \
+  --benchmark cis-1.8 --targets master,controlplane,etcd,policies --json > reports/kube-bench-before.json
+jq '.Totals' reports/kube-bench-before.json
+Expected output (the counts vary slightly):
+cis-1.8
+cis-1.9
+...
+{
+  "total_pass": 55,
+  "total_fail": 10,
+  "total_warn": 45,
+  "total_info": 0
+}
+If cis-1.8 is not listed for your kube-bench build, use the highest cis-1.x directory that ls shows.
+Now look at the audit-related checks. They should pass because you enabled audit logging at cluster creation.
+jq -r '.Controls[].tests[].results[] | select(.test_desc|test("audit")) | "\(.test_number)\t\(.status)\t\(.test_desc)"' reports/kube-bench-before.json
+Expected output:
+1.2.16  PASS  Ensure that the --audit-log-path argument is set (Automated)
+1.2.17  PASS  Ensure that the --audit-log-maxage argument is set to 30 or as appropriate (Automated)
+1.2.18  PASS  Ensure that the --audit-log-maxbackup argument is set to 10 or as appropriate (Automated)
+1.2.19  PASS  Ensure that the --audit-log-maxsize argument is set to 100 or as appropriate (Automated)
+List the failures. Each test number maps to a CIS control.
+jq -r '.Controls[].tests[].results[] | select(.status=="FAIL") | "\(.test_number)\t\(.test_desc)"' reports/kube-bench-before.json
+Typical failures on kind include 1.1.12 (etcd data directory ownership), 1.2.x --profiling not set to false, and 1.3.2/1.4.1 for the controller-manager and scheduler profiling settings. Note them in reports/notes.md. In production you would remediate them in the kubeadm config. In this lab they serve as reading practice.
+Step 1.3: Baseline compliance score with kubescape
+kubescape scan framework nsa --exclude-namespaces kube-system,local-path-storage \
+  --format json --output reports/kubescape-before.json
+jq '.summaryDetails | {complianceScore, score}' reports/kubescape-before.json
+Expected output (the exact numbers will vary):
+{
+  "complianceScore": 52.3,
+  "score": 61.8
+}
+Search the results for controls that point at your planted problems:
+jq -r '.summaryDetails.controls | to_entries[] | select(.value.status=="failed") | "\(.key)\t\(.value.name)"' reports/kubescape-before.json | sort | head -20
+Look for controls such as C-0035 (administrative roles), C-0260 (missing network policy), C-0013 (non-root containers) and C-0017 (immutable filesystem).
+Verification
+test -s reports/kube-bench-before.json && echo "kube-bench report OK"
+jq -e '.summaryDetails.complianceScore' reports/kubescape-before.json >/dev/null && echo "kubescape baseline OK"
+auditlog | wc -l
+Expected output: two "OK" lines and an audit line count greater than 0.
+
+Task 2: RBAC Least Privilege and Audit-Log Forensics
+The CI pipeline needs to deploy into shop and nothing more. First you will exploit the planted binding to see why it is dangerous. Then you will remove it, build a scoped identity, and use the audit log to prove what happened.
+Step 2.1: Hunt for over-privileged bindings
+kubectl get clusterrolebindings -o json | jq -r '
+  .items[] | select(.roleRef.name=="cluster-admin") |
+  "\(.metadata.name)\t\((.subjects // []) | map("\(.kind):\(.namespace // "-")/\(.name)") | join(","))"'
+Expected output:
+cluster-admin        Group:-/system:masters
+kubeadm:cluster-admins    Group:-/kubeadm:cluster-admins
+legacy-shop-admin    ServiceAccount:shop/default
+The first two bindings are bootstrap bindings that kubeadm needs. legacy-shop-admin is the finding. Demonstrate the impact by impersonating the identity:
+kubectl auth can-i '*' '*' --as=system:serviceaccount:shop:default
+kubectl auth can-i get secrets -n kube-system --as=system:serviceaccount:shop:default
+Expected output:
+yes
+yes
+Any compromised pod in shop could therefore read every Secret in the cluster.
+Step 2.2: Remove the binding
+kubectl delete clusterrolebinding legacy-shop-admin
+kubectl auth can-i get secrets -n kube-system --as=system:serviceaccount:shop:default
+Expected output:
+clusterrolebinding.rbac.authorization.k8s.io "legacy-shop-admin" deleted
+no
+Step 2.3: Build a least-privilege CI identity (you write the Role)
+Specification: The ci-deployer ServiceAccount in shop must be able to:
+• get, list, watch, create, update and patch deployments (API group apps).
+• get, list, watch, create, update and patch services and configmaps (core group).
+• get, list and watch pods and read pods/log.
+It must not be able to delete anything, read Secrets, exec into pods, or act in any other namespace. The ServiceAccount must not auto-mount its token into pods.
+Starter file:
+cat <<'EOF' > manifests/rbac-ci.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-deployer
+  namespace: shop
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-deployer
+  namespace: shop
+rules:
+  # TODO 1: deployments in group "apps" with verbs get,list,watch,create,update,patch
+  # TODO 2: services and configmaps in core group "" with the same verbs
+  # TODO 3: pods and pods/log in core group with read-only verbs
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-deployer
+  namespace: shop
+subjects:
+  # TODO 4: the ServiceAccount ci-deployer in namespace shop
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-deployer
+EOF
+Complete the TODOs and then apply the file. If you get stuck, the reference solution is below.
+cat <<'EOF' > manifests/rbac-ci.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-deployer
+  namespace: shop
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-deployer
+  namespace: shop
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["services", "configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-deployer
+  namespace: shop
+subjects:
+  - kind: ServiceAccount
+    name: ci-deployer
+    namespace: shop
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-deployer
+EOF
+kubectl apply -f manifests/rbac-ci.yaml
+Also stop the default ServiceAccount in shop from mounting tokens:
+kubectl -n shop patch serviceaccount default -p '{"automountServiceAccountToken": false}'
+Step 2.4: Test the permission matrix
+SA=system:serviceaccount:shop:ci-deployer
+for check in "create deployments -n shop" "patch deployments -n shop" "delete deployments -n shop" \
+             "get secrets -n shop" "create pods/exec -n shop" "list pods -n shop" \
+             "create deployments -n default" "list nodes"; do
+  printf '%-35s %s\n' "$check" "$(kubectl auth can-i $check --as=$SA)"
+done
+Expected output:
+create deployments -n shop          yes
+patch deployments -n shop           yes
+delete deployments -n shop          no
+get secrets -n shop                 no
+create pods/exec -n shop            no
+list pods -n shop                   yes
+create deployments -n default       no
+list nodes                          no
+kubectl auth can-i returns exit code 1 for "no", which is why the output is captured inside printf.
+Step 2.5: Use a real short-lived token against the raw API
+Impersonation proves the authorisation logic. A real token additionally proves the authentication path, which is what an attacker with a stolen token would use.
+TOKEN=$(kubectl -n shop create token ci-deployer --duration=15m)
+APISERVER=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+echo "$APISERVER"
+# Allowed
+curl -sk -H "Authorization: Bearer $TOKEN" "$APISERVER/apis/apps/v1/namespaces/shop/deployments" | jq '.kind'
+# Denied
+curl -sk -H "Authorization: Bearer $TOKEN" "$APISERVER/api/v1/namespaces/shop/secrets" | jq '{code, reason, message}'
+curl -sk -H "Authorization: Bearer $TOKEN" "$APISERVER/api/v1/namespaces/kube-system/secrets" | jq -r '.message'
+Expected output:
+https://127.0.0.1:41234
+"DeploymentList"
+{
+  "code": 403,
+  "reason": "Forbidden",
+  "message": "secrets is forbidden: User \"system:serviceaccount:shop:ci-deployer\" cannot list resource \"secrets\" in API group \"\" in the namespace \"shop\""
+}
+secrets is forbidden: User "system:serviceaccount:shop:ci-deployer" cannot list resource "secrets" in API group "" in the namespace "kube-system"
+Decode the token's claims and note the expiry and audience. Bound tokens are time-limited.
+echo "$TOKEN" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null | jq '{sub, aud, exp: (.exp|todate)}'
+Step 2.6: Forensics in the audit log
+Answer three investigation questions using only the audit log.
+# Q1: Which requests by ci-deployer were denied?
+auditlog | jq -r 'select(.user.username=="system:serviceaccount:shop:ci-deployer" and .responseStatus.code==403)
+  | [.requestReceivedTimestamp, .verb, .objectRef.namespace, .objectRef.resource, .sourceIPs[0]] | @tsv'
+# Q2: Who deleted a ClusterRoleBinding, and which one?
+auditlog | jq -r 'select(.objectRef.resource=="clusterrolebindings" and .verb=="delete")
+  | [.user.username, .objectRef.name, .responseStatus.code] | @tsv'
+# Q3: Are Secret values ever written to the log? (They must not be.)
+auditlog | grep -c 'sk_test_51LabOnlyNotReal' || true
+Expected output:
+2024-..T..Z   list   shop          secrets   172.18.0.1
+2024-..T..Z   list   kube-system   secrets   172.18.0.1
+kubernetes-admin   legacy-shop-admin   200
+0
+The count for Q3 is 0 because the policy logs Secrets only at Metadata level. Change that rule to RequestResponse and you would leak credentials into your logs. That is a classic audit-policy mistake.
+Verification
+kubectl get clusterrolebinding legacy-shop-admin 2>&1 | grep -q NotFound && echo "PASS legacy binding removed"
+[ "$(kubectl auth can-i get secrets -n shop --as=system:serviceaccount:shop:ci-deployer)" = "no" ] && echo "PASS no secret access"
+[ "$(kubectl auth can-i create deployments -n shop --as=system:serviceaccount:shop:ci-deployer)" = "yes" ] && echo "PASS can deploy"
+kubectl -n shop get sa default -o jsonpath='{.automountServiceAccountToken}{"\n"}'
+Expected output: three PASS lines followed by false.
+
+Task 3: Pod Security Admission and Hardened Workloads
+You will enforce the restricted Pod Security Standard on shop, see why a naive manifest is rejected, and then fix it using findings from kubeaudit and trivy.
+Step 3.1: Build the application image (version 1.0)
+mkdir -p ~/k8s-sec-lab/app && cd ~/k8s-sec-lab/app
+cat <<'EOF' > app.py
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"service": "shop-api", "path": self.path, "status": "ok"}).encode() + b"\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+def log_message(self, fmt, *args):
+        print("%s - %s" % (self.client_address[0], fmt % args), flush=True)
+if __name__ == "__main__":
+    HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+EOF
+# Version 1.0: old base image, runs as root (the "inherited" image)
+cat <<'EOF' > Dockerfile.v1
+FROM python:3.8-slim-buster
+WORKDIR /app
+COPY app.py .
+EXPOSE 8080
+CMD ["python", "app.py"]
+EOF
+docker build -q -f Dockerfile.v1 -t shop-api:1.0 .
+kind load docker-image shop-api:1.0 --name cks-lab
+Expected output:
+sha256:3f1c...
+Image: "shop-api:1.0" with ID "sha256:3f1c..." not yet present on node "cks-lab-control-plane", loading...
+Image: "shop-api:1.0" with ID "sha256:3f1c..." not yet present on node "cks-lab-worker", loading...
+Step 3.2: Write the naive manifest and audit it
+cd ~/k8s-sec-lab
+cat <<'EOF' > manifests/api-insecure.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: shop
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: api}
+  template:
+    metadata:
+      labels: {app: api}
+    spec:
+      containers:
+        - name: api
+          image: shop-api:1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+EOF
+kubeaudit all -f manifests/api-insecure.yaml 2>&1 | grep -E 'ERROR|WARN' | sed 's/^.*AuditResultName/AuditResultName/' | cut -c1-110 || true
+trivy config --severity MEDIUM,HIGH,CRITICAL manifests/api-insecure.yaml 2>/dev/null | grep -E '^(KSV|Failures|.*\(HIGH\)|.*\(MEDIUM\))' | head -15
+Expected output (key lines; the order varies):
+AuditResultName=AutomountServiceAccountTokenTrueAndDefaultSA ...
+AuditResultName=AllowPrivilegeEscalationNil ...
+AuditResultName=CapabilityOrSecurityContextMissing ...
+AuditResultName=RunAsNonRootPSCNilCSCNil ...
+AuditResultName=ReadOnlyRootFilesystemNil ...
+AuditResultName=SeccompProfileMissing ...
+AuditResultName=LimitsNotSet ...
+Failures: 12 (MEDIUM: 9, HIGH: 3, CRITICAL: 0)
+KSV001 (MEDIUM): Container 'api' of Deployment 'api' should set 'securityContext.allowPrivilegeEscalation' to false
+KSV012 (MEDIUM): Container 'api' of Deployment 'api' should set 'securityContext.runAsNonRoot' to true
+...
+Step 3.3: Enforce the restricted Pod Security Standard
+kubectl label namespace shop \
+  pod-security.kubernetes.io/enforce=restricted \
+  pod-security.kubernetes.io/enforce-version=v1.30 \
+  pod-security.kubernetes.io/warn=restricted \
+  pod-security.kubernetes.io/audit=restricted --overwrite
+kubectl label namespace legacy-tools \
+  pod-security.kubernetes.io/warn=baseline pod-security.kubernetes.io/audit=baseline --overwrite
+kubectl apply -f manifests/api-insecure.yaml
+Expected output: a warning is shown, but the Deployment object itself is created. PSA acts on Pods, not on Deployments.
+Warning: would violate PodSecurity "restricted:v1.30": allowPrivilegeEscalation != false (container "api" must set securityContext.allowPrivilegeEscalation=false), unrestricted capabilities (container "api" must set securityContext.capabilities.drop=["ALL"]), runAsNonRoot != true (pod or container "api" must set securityContext.runAsNonRoot=true), seccompProfile (pod or container "api" must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")
+deployment.apps/api created
+Troubleshooting exercise: the Deployment exists, but no pod is running. Find out why before reading on.
+kubectl -n shop get deploy,rs,pods
+kubectl -n shop describe rs -l app=api | grep -A3 Events
+Expected output:
+deployment.apps/api   0/1     0            0           20s
+...
+Warning  FailedCreate  ...  replicaset-controller  Error creating: pods "api-6d8c..." is forbidden: violates PodSecurity "restricted:v1.30": ...
+The rejection is visible on the ReplicaSet, not the Deployment. You can also see it in the audit log through the PSA annotations:
+auditlog | jq -r 'select(.annotations["pod-security.kubernetes.io/enforce-policy"] != null and .objectRef.namespace=="shop")
+  | [.verb, .objectRef.resource, .responseStatus.code, .annotations["pod-security.kubernetes.io/enforce-policy"]] | @tsv' | tail -3
+Step 3.4: Rebuild the image as non-root and write the hardened manifest
+The restricted profile requires runAsNonRoot. Running as a numeric UID in the image makes this verifiable by the kubelet.
+cd ~/k8s-sec-lab/app
+cat <<'EOF' > Dockerfile
+FROM python:3.12-alpine3.20
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY app.py .
+USER 10001:10001
+EXPOSE 8080
+CMD ["python", "app.py"]
+EOF
+docker build -q -t shop-api:2.0 .
+docker run --rm shop-api:2.0 id
+kind load docker-image shop-api:2.0 --name cks-lab
+cd ~/k8s-sec-lab
+Expected output:
+uid=10001 gid=10001 groups=10001
+Specification for manifests/api.yaml: the pod must pass the restricted profile and kubeaudit with no errors. It must:
+• Use a dedicated ServiceAccount api with no token mount.
+• Set runAsNonRoot, runAsUser: 10001, runAsGroup: 10001 and a RuntimeDefault seccomp profile at pod level.
+• In the container, set no privilege escalation, drop ALL capabilities and use a read-only root filesystem.
+• Set CPU and memory requests and limits, plus readiness and liveness probes.
+• Be exposed with a ClusterIP Service api on port 8080.
+Starter:
+cat <<'EOF' > manifests/api.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: api
+  namespace: shop
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: shop
+  labels: {app: api}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: api}
+  template:
+    metadata:
+      labels: {app: api, tier: backend}
+    spec:
+      serviceAccountName: api
+      automountServiceAccountToken: false
+      securityContext:
+        # TODO 1: runAsNonRoot, runAsUser, runAsGroup, seccompProfile RuntimeDefault
+      containers:
+        - name: api
+          image: shop-api:2.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          securityContext:
+            # TODO 2: allowPrivilegeEscalation false, readOnlyRootFilesystem true, drop ALL capabilities
+          resources:
+            # TODO 3: requests cpu 50m / memory 32Mi, limits cpu 200m / memory 64Mi
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8080}
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8080}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: shop
+spec:
+  selector: {app: api}
+  ports:
+    - port: 8080
+      targetPort: 8080
+EOF
+Reference solution (use it to check your work, or apply it directly):
+cat <<'EOF' > manifests/api.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: api
+  namespace: shop
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: shop
+  labels: {app: api}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: api}
+  template:
+    metadata:
+      labels: {app: api, tier: backend}
+    spec:
+      serviceAccountName: api
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: shop-api:2.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 64Mi}
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8080}
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8080}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: shop
+spec:
+  selector: {app: api}
+  ports:
+    - port: 8080
+      targetPort: 8080
+EOF
+kubectl apply -f manifests/api.yaml
+kubectl -n shop rollout status deploy/api --timeout=120s
+Expected output: no PSA warning this time.
+serviceaccount/api created
+deployment.apps/api configured
+service/api created
+deployment "api" successfully rolled out
+Run kubeaudit again. The remaining items are typically AppArmor annotations and the absence of a NetworkPolicy, which you add in Task 4.
+kubeaudit all -f manifests/api.yaml 2>&1 | grep -c 'level=error' || true
+Expected output: 0. Warnings about AppArmor may still appear at warning level.
+Verification
+kubectl get ns shop -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}{"\n"}'
+kubectl -n shop get pods -l app=api -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.phase}{"\n"}{end}'
+kubectl -n shop exec deploy/api -- id
+kubectl -n shop exec deploy/api -- sh -c 'touch /app/x' 2>&1 | tail -1
+kubectl -n shop run psa-test --image=alpine:3.20 --restart=Never -- sleep 1 2>&1 | grep -o 'forbidden: violates PodSecurity "restricted:v1.30"'
+Expected output:
+restricted
+api-7f9c...-abcde Running
+api-7f9c...-fghij Running
+uid=10001 gid=10001 groups=10001
+touch: /app/x: Read-only file system
+forbidden: violates PodSecurity "restricted:v1.30"
+
+Task 4: Network Segmentation with Calico-enforced NetworkPolicies
+Right now any pod in any namespace can reach the API. You will implement zero-trust networking: default deny for both directions, then explicit allowances for DNS and for frontend-to-api traffic only.
+Step 4.1: Deploy the frontend and an unauthorised pod, and prove the network is flat
+cat <<'EOF' > manifests/clients.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: shop
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: frontend}
+  template:
+    metadata:
+      labels: {app: frontend, tier: web}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 101
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: frontend
+          image: curlimages/curl:8.8.0
+          command: ["sleep", "infinity"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 32Mi}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: intruder
+  namespace: shop
+  labels: {app: intruder}
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 100
+    runAsGroup: 101
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: c
+      image: curlimages/curl:8.8.0
+      command: ["sleep", "infinity"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: ["ALL"]}
+      resources:
+        requests: {cpu: 10m, memory: 16Mi}
+        limits: {cpu: 100m, memory: 32Mi}
+EOF
+kubectl apply -f manifests/clients.yaml
+kubectl -n shop rollout status deploy/frontend --timeout=120s
+kubectl -n shop wait --for=condition=Ready pod/intruder --timeout=120s
+kubectl -n legacy-tools exec toolbox -- apk add --no-cache curl >/dev/null 2>&1 || true
+Create a reusable connectivity test:
+cat <<'EOF' > nettest.sh
+#!/usr/bin/env bash
+# Prints ALLOWED/BLOCKED for each source -> api:8080, plus egress to the internet from frontend
+t() { if kubectl "$@" -- curl -s -m 3 -o /dev/null -w '%{http_code}' http://api.shop.svc.cluster.local:8080/ 2>/dev/null | grep -q 200; then echo ALLOWED; else echo BLOCKED; fi; }
+printf '%-32s %s\n' "frontend -> api"             "$(t -n shop exec deploy/frontend)"
+printf '%-32s %s\n' "intruder -> api"             "$(t -n shop exec intruder)"
+printf '%-32s %s\n' "legacy-tools/toolbox -> api" "$(t -n legacy-tools exec toolbox)"
+if kubectl -n shop exec deploy/frontend -- curl -s -m 3 -o /dev/null https://example.com 2>/dev/null; then e=ALLOWED; else e=BLOCKED; fi
+printf '%-32s %s\n' "frontend -> internet"        "$e"
+EOF
+chmod +x nettest.sh && ./nettest.sh
+Expected output: the network is flat.
+frontend -> api                  ALLOWED
+intruder -> api                  ALLOWED
+legacy-tools/toolbox -> api      ALLOWED
+frontend -> internet             ALLOWED
+Step 4.2: Default deny everything in shop
+cat <<'EOF' > manifests/netpol-default-deny.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+EOF
+kubectl apply -f manifests/netpol-default-deny.yaml
+./nettest.sh
+Expected output: all traffic is blocked. Even the frontend can no longer resolve DNS.
+frontend -> api                  BLOCKED
+intruder -> api                  BLOCKED
+legacy-tools/toolbox -> api      BLOCKED
+frontend -> internet             BLOCKED
+Step 4.3: Write the allow rules (you write them)
+Specification:
+9. allow-dns-egress: all pods in shop may send UDP and TCP port 53 to pods labelled k8s-app=kube-dns in the kube-system namespace.
+10. api-allow-from-frontend: pods app=api accept ingress on TCP 8080 only from pods app=frontend in the same namespace.
+11. frontend-allow-to-api: pods app=frontend may send egress on TCP 8080 to pods app=api.
+Remember that with default-deny on both sides, a connection needs both an egress rule on the client and an ingress rule on the server.
+Starter:
+cat <<'EOF' > manifests/netpol-allow.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          # TODO 1: podSelector for k8s-app: kube-dns (same list item, so it is AND-ed)
+      ports:
+        # TODO 2: UDP 53 and TCP 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-allow-from-frontend
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: {app: api}
+  policyTypes: ["Ingress"]
+  ingress:
+    # TODO 3: from pods app=frontend, TCP 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend-allow-to-api
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: {app: frontend}
+  policyTypes: ["Egress"]
+  egress:
+    # TODO 4: to pods app=api, TCP 8080
+EOF
+Reference solution:
+cat <<'EOF' > manifests/netpol-allow.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-allow-from-frontend
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: {app: api}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: frontend}
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend-allow-to-api
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: {app: frontend}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: api}
+      ports:
+        - protocol: TCP
+          port: 8080
+EOF
+kubectl apply -f manifests/netpol-allow.yaml
+./nettest.sh
+Expected output:
+frontend -> api                  ALLOWED
+intruder -> api                  BLOCKED
+legacy-tools/toolbox -> api      BLOCKED
+frontend -> internet             BLOCKED
+Common mistake to understand: if you put namespaceSelector and podSelector in two separate list items (each with its own -), they are OR-ed. That would allow DNS egress to every pod in kube-system, and also to every kube-dns pod in your own namespace. Compare the two forms with kubectl describe netpol allow-dns-egress -n shop.
+Step 4.4: Check what Calico programmed
+kubectl -n shop get networkpolicy
+kubectl -n kube-system exec ds/calico-node -c calico-node -- sh -c 'iptables-save 2>/dev/null | grep -c "cali-pi-"' || true
+Expected output: four policies, and a non-zero count of Calico policy chains (cali-pi-* is the policy-ingress chain prefix).
+NAME                      POD-SELECTOR   AGE
+allow-dns-egress          <none>         1m
+api-allow-from-frontend   app=api        1m
+default-deny-all          <none>         2m
+frontend-allow-to-api     app=frontend   1m
+Verification
+./nettest.sh | grep -q "frontend -> api *ALLOWED" && echo "PASS frontend allowed"
+./nettest.sh | grep -q "intruder -> api *BLOCKED" && echo "PASS intruder blocked"
+kubectl -n shop exec deploy/frontend -- nslookup api.shop.svc.cluster.local >/dev/null 2>&1 && echo "PASS DNS works"
+The curl image includes busybox nslookup. Expected output: three PASS lines.
+
+Task 5: Supply-Chain Security: Scan, SBOM, Sign, Verify
+You will compare the old and new images, produce an SBOM, gate on vulnerabilities, and sign the approved image in a local OCI registry.
+Step 5.1: Run a local registry
+docker run -d --restart=always -p 127.0.0.1:5001:5000 --name registry registry:2.8.3
+curl -s http://localhost:5001/v2/_catalog
+Expected output:
+{"repositories":[]}
+Step 5.2: Compare image vulnerability posture with trivy
+cd ~/k8s-sec-lab/supply-chain
+trivy image --quiet --severity HIGH,CRITICAL --format json shop-api:1.0 > trivy-v1.json
+trivy image --quiet --severity HIGH,CRITICAL --format json shop-api:2.0 > trivy-v2.json
+for f in trivy-v1.json trivy-v2.json; do
+  printf '%s: ' "$f"
+  jq '[.Results[]?.Vulnerabilities[]?] | group_by(.Severity) | map({(.[0].Severity): length}) | add // {}' -c "$f"
+done
+Expected output: version 1.0 has many findings because Debian 10 "buster" is end-of-life. Version 2.0 has few or none. The numbers change daily as new CVEs are published.
+trivy-v1.json: {"CRITICAL":12,"HIGH":95}
+trivy-v2.json: {}
+Show the worst fixable finding in version 1.0:
+jq -r '[.Results[]?.Vulnerabilities[]? | select(.Severity=="CRITICAL")][0] | "\(.VulnerabilityID) \(.PkgName) \(.InstalledVersion) -> \(.FixedVersion // "no fix")"' trivy-v1.json
+Trivy also finds secrets and misconfigurations. Scan your manifest directory:
+trivy config --quiet --severity HIGH,CRITICAL ../manifests 2>/dev/null | grep -E '^(manifests|Failures|.*api)' | head
+The insecure manifest from Task 3 still shows HIGH failures. api.yaml should show Failures: 0.
+Step 5.3: Generate an SBOM with syft and scan it with grype
+syft docker:shop-api:2.0 -o spdx-json=sbom-shop-api-2.0.spdx.json -o table=sbom.txt -q
+jq -r '.spdxVersion, (.packages | length)' sbom-shop-api-2.0.spdx.json
+grep -iE '^(python|musl|openssl|busybox) ' sbom.txt
+Expected output (key lines):
+SPDX-2.3
+45
+busybox    1.36.1-r29   apk
+musl       1.2.5-r0     apk
+python     3.12.x       binary
+Scan the SBOM, not the image. This is how you re-check old releases against new CVEs without pulling images again.
+grype sbom:./sbom-shop-api-2.0.spdx.json --fail-on high -q -o table; echo "grype exit code: $?"
+grype docker:shop-api:1.0 --fail-on high -q -o table >/dev/null; echo "grype exit code for v1: $?"
+Expected output:
+No vulnerabilities found
+grype exit code: 0
+grype exit code for v1: 1
+The non-zero exit code is what makes --fail-on usable as a CI gate. Version 2.0 may show a low or medium finding on some days. That is acceptable, because only HIGH and above fail the gate.
+Step 5.4: Push, sign and verify with cosign
+docker tag shop-api:2.0 localhost:5001/shop-api:2.0
+docker push -q localhost:5001/shop-api:2.0
+DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' localhost:5001/shop-api:2.0)
+echo "$DIGEST"
+export COSIGN_PASSWORD='lab-only-passphrase'
+cosign generate-key-pair
+ls cosign.*
+Expected output:
+localhost:5001/shop-api@sha256:9b2e...
+Private key written to cosign.key
+Public key written to cosign.pub
+cosign.key  cosign.pub
+Always sign by digest. Tags are mutable, so a tag can later point at a different image. Transparency-log upload is disabled because this is a private, offline signing setup.
+cosign sign --yes --key cosign.key --tlog-upload=false --allow-insecure-registry "$DIGEST"
+cosign verify --key cosign.pub --insecure-ignore-tlog=true --allow-insecure-registry "$DIGEST" | jq -r '.[0].critical.image."docker-manifest-digest"'
+Expected output (key lines):
+Pushing signature to: localhost:5001/shop-api
+WARNING: Skipping tlog verification is an insecure practice that lacks transparency and auditability verification for the signature.
+Verification for localhost:5001/shop-api@sha256:9b2e... --
+The following checks were performed on each signature:
+  - The cosign claims were validated
+  - The signatures were verified against the specified public key
+sha256:9b2e...
+Attach the SBOM as a signed attestation, then verify it:
+cosign attest --yes --key cosign.key --tlog-upload=false --allow-insecure-registry \
+  --type spdxjson --predicate sbom-shop-api-2.0.spdx.json "$DIGEST"
+cosign verify-attestation --key cosign.pub --insecure-ignore-tlog=true --allow-insecure-registry \
+  --type spdxjson "$DIGEST" 2>/dev/null | jq -r '.payload' | base64 -d | jq -r '.predicateType'
+Expected output:
+https://spdx.dev/Document
+Tamper test: push a different image under the same repository and show that it fails verification.
+docker tag shop-api:1.0 localhost:5001/shop-api:2.0-evil
+docker push -q localhost:5001/shop-api:2.0-evil
+cosign verify --key cosign.pub --insecure-ignore-tlog=true --allow-insecure-registry localhost:5001/shop-api:2.0-evil 2>&1 | tail -1
+Expected output:
+Error: no signatures found
+Step 5.5: Deploy the signed, digest-pinned image
+cd ~/k8s-sec-lab
+kind load docker-image localhost:5001/shop-api:2.0 --name cks-lab
+kubectl -n shop set image deploy/api api=localhost:5001/shop-api:2.0
+kubectl -n shop rollout status deploy/api --timeout=120s
+sed -i 's#image: shop-api:2.0#image: localhost:5001/shop-api:2.0#' manifests/api.yaml
+echo "$DIGEST" > supply-chain/approved-digest.txt
+The kind nodes cannot reach localhost:5001 on your host, because inside a node localhost is the node itself. kind load places the image in each node's containerd, and imagePullPolicy: IfNotPresent uses it from there. The registry is used for signing and verification from the host.
+Verification
+cd ~/k8s-sec-lab/supply-chain
+test -s sbom-shop-api-2.0.spdx.json && echo "PASS SBOM present"
+cosign verify --key cosign.pub --insecure-ignore-tlog=true --allow-insecure-registry "$(cat approved-digest.txt)" >/dev/null 2>&1 && echo "PASS signature verifies"
+grype sbom:./sbom-shop-api-2.0.spdx.json --fail-on high -q >/dev/null && echo "PASS no HIGH/CRITICAL"
+kubectl -n shop get deploy api -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+cd ~/k8s-sec-lab
+Expected output: three PASS lines and then localhost:5001/shop-api:2.0.
+
+Task 6: Policy as Code: OPA Gatekeeper and Kyverno
+PSA covers only pod-level security fields. Organisational rules need a general policy engine, such as "every namespace has an owner", "only approved registries" or "no :latest tags". You will implement one rule in Gatekeeper (Rego) and a set in Kyverno (YAML). Then you will keep Kyverno and remove Gatekeeper to save memory.
+Step 6.1: Install Gatekeeper and write a ConstraintTemplate
+helm repo add gatekeeper https://open-policy-agent.github.io/gatekeeper/charts
+helm repo update
+helm install gatekeeper gatekeeper/gatekeeper --version 3.16.3 \
+  -n gatekeeper-system --create-namespace \
+  --set replicas=1 --set audit.resources.requests.memory=128Mi
+kubectl -n gatekeeper-system rollout status deploy/gatekeeper-controller-manager --timeout=180s
+Specification: a ConstraintTemplate K8sRequiredLabels that takes a parameter labels (an array of strings) and denies any object that is missing one of those labels. The message must list the missing labels.
+Starter (Rego with TODOs):
+cat <<'EOF' > policies/gk-template.yaml
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequiredlabels
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequiredLabels
+      validation:
+        openAPIV3Schema:
+          type: object
+          properties:
+            labels:
+              type: array
+              items: {type: string}
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequiredlabels
+violation[{"msg": msg, "details": {"missing_labels": missing}}] {
+          # TODO 1: build the set of label keys present on input.review.object.metadata.labels
+          # TODO 2: build the set of required keys from input.parameters.labels
+          # TODO 3: missing := required minus provided; fire only if count(missing) > 0
+          msg := sprintf("you must provide labels: %v", [missing])
+        }
+EOF
+Reference solution:
+cat <<'EOF' > policies/gk-template.yaml
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequiredlabels
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequiredLabels
+      validation:
+        openAPIV3Schema:
+          type: object
+          properties:
+            labels:
+              type: array
+              items: {type: string}
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequiredlabels
+violation[{"msg": msg, "details": {"missing_labels": missing}}] {
+          provided := {label | input.review.object.metadata.labels[label]}
+          required := {label | label := input.parameters.labels[_]}
+          missing := required - provided
+          count(missing) > 0
+          msg := sprintf("you must provide labels: %v", [missing])
+        }
+EOF
+cat <<'EOF' > policies/gk-constraint.yaml
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequiredLabels
+metadata:
+  name: ns-must-have-owner
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Namespace"]
+    excludedNamespaces: ["kube-system", "gatekeeper-system"]
+  parameters:
+    labels: ["owner"]
+EOF
+kubectl apply -f policies/gk-template.yaml
+sleep 10   # the CRD for the new kind must be created before the constraint
+kubectl apply -f policies/gk-constraint.yaml
+If you see no matches for kind "K8sRequiredLabels", wait a few seconds and apply the constraint again. Gatekeeper generates the CRD asynchronously.
+Step 6.2: Test the constraint and read the audit results
+sleep 15
+kubectl create namespace payments 2>&1 | tail -1
+kubectl create -f - <<'EOF'
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: payments
+  labels:
+    owner: team-payments
+EOF
+sleep 60   # Gatekeeper's audit loop runs every 60s by default
+kubectl get k8srequiredlabels ns-must-have-owner -o json | jq '{total: .status.totalViolations, sample: [.status.violations[]?.name][0:5]}'
+Expected output:
+Error from server (Forbidden): admission webhook "validation.gatekeeper.sh" denied the request: [ns-must-have-owner] you must provide labels: {"owner"}
+namespace/payments created
+{
+  "total": 5,
+  "sample": ["default", "falco", "kube-node-lease", "kube-public", "legacy-tools"]
+}
+The audit loop lists existing violators that admission control never saw, because they were created before the policy existed. Your list may not contain falco yet. Fix your own namespaces:
+kubectl label ns shop owner=team-shop --overwrite
+kubectl label ns legacy-tools owner=team-ops --overwrite
+Gatekeeper has made its point. Remove it to free memory for Falco. Kyverno will carry the namespace rule forward in its own form.
+kubectl delete -f policies/gk-constraint.yaml
+kubectl delete -f policies/gk-template.yaml
+helm uninstall gatekeeper -n gatekeeper-system
+kubectl delete ns gatekeeper-system payments --wait=false
+Step 6.3: Install Kyverno
+helm repo add kyverno https://kyverno.github.io/kyverno/
+helm repo update
+helm install kyverno kyverno/kyverno --version 3.2.6 -n kyverno --create-namespace \
+  --set admissionController.replicas=1 \
+  --set backgroundController.replicas=1 \
+  --set cleanupController.enabled=false \
+  --set reportsController.replicas=1
+kubectl -n kyverno rollout status deploy/kyverno-admission-controller --timeout=240s
+Expected output:
+deployment "kyverno-admission-controller" successfully rolled out
+Step 6.4: Write the Kyverno ClusterPolicy (you write it)
+Specification: a single ClusterPolicy shop-supply-chain-guardrails with validationFailureAction: Enforce and background: true, matching Pods in namespace shop. It has three rules:
+12. restrict-registries: every container image must match localhost:5001/* or curlimages/*.
+13. disallow-latest-tag: no image may end in :latest, and an image must have a tag.
+14. require-limits: every container must set resources.limits.memory and resources.limits.cpu.
+Kyverno automatically generates the equivalent rules for Deployments, ReplicaSets and other pod controllers.
+Starter:
+cat <<'EOF' > policies/kyverno-shop.yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: shop-supply-chain-guardrails
+  annotations:
+    policies.kyverno.io/category: Supply Chain
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: restrict-registries
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["shop"]
+      validate:
+        message: "Images must come from localhost:5001/ or curlimages/."
+        pattern:
+          spec:
+            containers:
+              # TODO 1: - image: "<pattern A> | <pattern B>"
+    - name: disallow-latest-tag
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["shop"]
+      validate:
+        message: "An explicit, non-latest image tag is required."
+        pattern:
+          spec:
+            containers:
+              # TODO 2: - image: "*:* & !*:latest"  (both conditions)
+    - name: require-limits
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["shop"]
+      validate:
+        message: "CPU and memory limits are required."
+        pattern:
+          spec:
+            containers:
+              # TODO 3: resources.limits.memory and .cpu must be non-empty ("?*")
+EOF
+Reference solution:
+cat <<'EOF' > policies/kyverno-shop.yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: shop-supply-chain-guardrails
+  annotations:
+    policies.kyverno.io/category: Supply Chain
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: restrict-registries
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["shop"]
+      validate:
+        message: "Images must come from localhost:5001/ or curlimages/."
+        pattern:
+          spec:
+            containers:
+              - image: "localhost:5001/* | curlimages/*"
+    - name: disallow-latest-tag
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["shop"]
+      validate:
+        message: "An explicit, non-latest image tag is required."
+        pattern:
+          spec:
+            containers:
+              - image: "*:* & !*:latest"
+    - name: require-limits
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["shop"]
+      validate:
+        message: "CPU and memory limits are required."
+        pattern:
+          spec:
+            containers:
+              - resources:
+                  limits:
+                    memory: "?*"
+                    cpu: "?*"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-namespace-owner
+spec:
+  validationFailureAction: Enforce
+  background: false
+  rules:
+    - name: owner-label
+      match:
+        any:
+          - resources:
+              kinds: ["Namespace"]
+      exclude:
+        any:
+          - resources:
+              names: ["kube-*", "kyverno", "falco", "default", "local-path-storage"]
+      validate:
+        message: "Namespaces need an 'owner' label."
+        pattern:
+          metadata:
+            labels:
+              owner: "?*"
+EOF
+kubectl apply -f policies/kyverno-shop.yaml
+kubectl get clusterpolicy
+Expected output:
+clusterpolicy.kyverno.io/shop-supply-chain-guardrails created
+clusterpolicy.kyverno.io/require-namespace-owner created
+NAME                           ADMISSION   BACKGROUND   VALIDATE ACTION   READY   AGE   MESSAGE
+require-namespace-owner        true        false        Enforce           True    5s    Ready
+shop-supply-chain-guardrails   true        true         Enforce           True    5s    Ready
+Step 6.5: Test the policies (negative and positive)
+# Note: the PSA "restricted" profile would also reject these pods; Kyverno answers first
+kubectl -n shop run bad1 --image=nginx:latest 2>&1 | grep -oE 'restrict-registries|disallow-latest-tag' | sort -u
+kubectl -n shop run bad2 --image=localhost:5001/shop-api 2>&1 | grep -oE 'disallow-latest-tag' | sort -u
+kubectl -n shop create deployment bad3 --image=localhost:5001/shop-api:2.0 2>&1 | grep -oE 'require-limits' | sort -u
+kubectl create namespace no-owner 2>&1 | grep -o "Namespaces need an 'owner' label."
+# Positive: the existing workload restarts cleanly under the policy
+kubectl -n shop rollout restart deploy/api && kubectl -n shop rollout status deploy/api --timeout=120s
+Expected output:
+disallow-latest-tag
+restrict-registries
+disallow-latest-tag
+require-limits
+Namespaces need an 'owner' label.
+deployment.apps/api restarted
+deployment "api" successfully rolled out
+Note that bad3 is rejected at the Deployment level thanks to Kyverno's auto-generated rule, rather than failing silently at the ReplicaSet like the PSA case in Task 3. That is a better developer experience.
+Check the background PolicyReports for existing resources:
+sleep 30
+kubectl -n shop get policyreport -o json | jq -r '.items[].results[]? | "\(.result)\t\(.policy)/\(.rule)\t\(.resources[0].name // "-")"' | sort | uniq -c | head
+All shop pods should show pass.
+Verification
+kubectl get clusterpolicy shop-supply-chain-guardrails -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}{"\n"}'
+kubectl -n shop run verify-deny --image=busybox:1.36 --dry-run=server 2>&1 | grep -q restrict-registries && echo "PASS registry restriction enforced"
+kubectl get k8srequiredlabels 2>&1 | grep -qE "No resources|doesn't have a resource type" && echo "PASS gatekeeper removed"
+Expected output: True followed by two PASS lines. Server-side dry runs go through admission webhooks, which makes them a safe way to test policies.
+
+Task 7: Runtime Threat Detection with Falco
+Admission control stops bad configuration from entering the cluster. It cannot see what happens inside a running container. Falco watches syscalls through eBPF and raises alerts on suspicious behaviour.
+Step 7.1: Install Falco with the modern eBPF driver and a custom rule
+The custom rule detects package managers running inside containers. In an immutable container that is a strong sign of an attacker installing tools. It also flags shells in the shop namespace, whatever their TTY.
+cat <<'EOF' > falco/values.yaml
+driver:
+  kind: modern_ebpf
+tty: true
+collectors:
+  containerd:
+    enabled: true
+    socket: /run/containerd/containerd.sock
+falcosidekick:
+  enabled: false
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 768Mi
+customRules:
+  lab-rules.yaml: |-
+    - list: lab_package_managers
+      items: [apk, apt, apt-get, dpkg, yum, dnf, rpm, pip, pip3]
+- rule: Package Manager Run in Container
+      desc: A package manager was executed inside a running container (immutability violation).
+      condition: spawned_process and container and proc.name in (lab_package_managers)
+      output: >
+        Package manager run in container (user=%user.name uid=%user.uid command=%proc.cmdline
+        container=%container.name image=%container.image.repository ns=%k8s.ns.name pod=%k8s.pod.name)
+      priority: WARNING
+      tags: [container, mitre_execution, lab]
+- rule: Shell Spawned in Shop Namespace
+      desc: Any shell started in a shop workload, interactive or not.
+      condition: spawned_process and container and k8s.ns.name = "shop" and proc.name in (sh, bash, ash, dash, zsh)
+      output: >
+        Shell in shop workload (command=%proc.cmdline parent=%proc.pname pod=%k8s.pod.name
+        image=%container.image.repository)
+      priority: NOTICE
+      tags: [container, shell, lab]
+EOF
+helm repo add falcosecurity https://falcosecurity.github.io/charts
+helm repo update
+helm install falco falcosecurity/falco --version 4.6.0 -n falco --create-namespace -f falco/values.yaml
+kubectl -n falco rollout status ds/falco --timeout=300s
+Expected output:
+daemon set "falco" successfully rolled out
+Confirm that the driver and rules loaded:
+kubectl -n falco logs ds/falco -c falco | grep -E 'Opening|Loading rules|lab-rules|Enabled event'
+Expected output (key lines):
+Loading rules from file /etc/falco/falco_rules.yaml
+Loading rules from file /etc/falco/rules.d/lab-rules.yaml
+Opening 'syscall' source with modern BPF probe.
+ds/falco shows only one pod's logs. The helper below collects logs from both nodes:
+cat <<'EOF' >> ~/.bashrc
+falcologs() { kubectl -n falco logs -l app.kubernetes.io/name=falco -c falco --tail=-1 --max-log-requests=5 2>/dev/null; }
+EOF
+source ~/.bashrc
+Step 7.2: Simulate an attacker in the legacy toolbox
+The legacy-tools/toolbox pod runs as root without restrictions. That makes it a realistic foothold.
+kubectl -n legacy-tools exec toolbox -- cat /etc/shadow > /dev/null
+kubectl -n legacy-tools exec toolbox -- apk --version
+kubectl -n legacy-tools exec toolbox -- sh -c 'echo test > /etc/evil.conf'
+sleep 5
+falcologs | grep -E 'Sensitive file opened|Package manager run|Terminal shell' | tail -5
+Expected output (key lines; JSON or text format depends on the chart default, which is text):
+...Warning Sensitive file opened for reading by non-trusted program (file=/etc/shadow ... command=cat /etc/shadow ... k8s_ns=legacy-tools k8s_pod_name=toolbox ...)
+...Warning Package manager run in container (user=root uid=0 command=apk --version container=toolbox image=docker.io/library/alpine ns=legacy-tools pod=toolbox)
+Open an interactive shell to trigger the built-in "Terminal shell in container" rule. Type exit straight away.
+kubectl -n legacy-tools exec -it toolbox -- sh
+sleep 3; falcologs | grep 'Terminal shell in container' | tail -1
+Step 7.3: Detect activity in the hardened namespace and correlate with the audit log
+kubectl -n shop exec deploy/api -- sh -c 'id; ls /app'
+sleep 5
+falcologs | grep 'Shell in shop workload' | tail -1
+Expected output:
+...Notice Shell in shop workload (command=sh -c id; ls /app parent=runc pod=api-... image=localhost:5001/shop-api)
+Falco tells you what happened inside the container. The API audit log tells you who asked for the exec. Correlate the two:
+auditlog | jq -r 'select(.objectRef.subresource=="exec") |
+  [.requestReceivedTimestamp, .user.username, .objectRef.namespace, .objectRef.name, (.requestURI|capture("command=(?<c>[^&]+)").c // "-")] | @tsv' | tail -5
+Expected output:
+2024-..   kubernetes-admin   legacy-tools   toolbox       cat
+2024-..   kubernetes-admin   legacy-tools   toolbox       apk
+2024-..   kubernetes-admin   shop           api-7f9c..    sh
+This is why pods/exec should be tightly controlled in RBAC. Your ci-deployer Role in Task 2 deliberately excludes it.
+Verification
+kubectl -n falco get ds falco -o jsonpath='{.status.numberReady}/{.status.desiredNumberScheduled}{"\n"}'
+falcologs | grep -c 'Package manager run in container'
+falcologs | grep -c 'Sensitive file opened for reading'
+falcologs | grep -c 'Shell in shop workload'
+Expected output: 2/2 followed by three counts of 1 or more.
+
+Task 8: Re-audit, Harden the Remaining Gap, and Report
+Close the loop. Fix the last obvious weakness (legacy-tools), re-measure, and produce a short evidence report.
+Step 8.1: Bring legacy-tools up to baseline
+The PSA warn=baseline label has been warning you about this namespace since Task 3. Check what would break if you enforced baseline, and then enforce it.
+kubectl label --dry-run=server --overwrite ns legacy-tools pod-security.kubernetes.io/enforce=baseline
+Expected output: no warnings, because a plain sleep alpine pod meets baseline, which mostly blocks privileged and host-namespace pods. It would fail restricted. Prove the difference:
+kubectl label --dry-run=server --overwrite ns legacy-tools pod-security.kubernetes.io/enforce=restricted 2>&1 | head -2
+kubectl label --overwrite ns legacy-tools pod-security.kubernetes.io/enforce=baseline
+kubectl -n legacy-tools run priv-test --image=alpine:3.20 --overrides='{"spec":{"containers":[{"name":"c","image":"alpine:3.20","command":["sleep","60"],"securityContext":{"privileged":true}}]}}' 2>&1 | grep -o 'violates PodSecurity "baseline:latest": privileged'
+Expected output:
+Warning: existing pods in namespace "legacy-tools" violate the new PodSecurity enforce level "restricted:latest"
+Warning: toolbox: allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
+namespace/legacy-tools labeled
+violates PodSecurity "baseline:latest": privileged
+Add a default-deny ingress policy for legacy-tools too:
+cat <<'EOF' > manifests/netpol-legacy.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: legacy-tools
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+EOF
+kubectl apply -f manifests/netpol-legacy.yaml
+Step 8.2: Re-run kubescape and compare
+kubescape scan framework nsa --exclude-namespaces kube-system,local-path-storage,kyverno,falco \
+  --format json --output reports/kubescape-after.json
+printf 'before: '; jq '.summaryDetails.complianceScore' reports/kubescape-before.json
+printf 'after:  '; jq '.summaryDetails.complianceScore' reports/kubescape-after.json
+Expected output: the score after hardening is clearly higher. The exact values vary.
+before: 52.3
+after:  78.9
+Look at a single control that was fixed, and at what remains for the shop namespace:
+for f in before after; do
+  printf '%-6s C-0035 (admin roles): ' $f
+  jq -r '.summaryDetails.controls["C-0035"].status // "n/a"' reports/kubescape-$f.json
+done
+jq -r '.results[] | select(.resourceID|test("shop")) | .controls[] | select(.status.status=="failed") | .name' reports/kubescape-after.json | sort | uniq -c | sort -rn | head
+Investigate any remaining shop failures yourself. Typical leftovers are AppArmor profiles and the "image from untrusted registry" control. Decide whether to fix each one or accept and document it.
+Step 8.3: Produce the evidence report
+cat <<'EOF' > reports/build-report.sh
+#!/usr/bin/env bash
+set -u
+cd ~/k8s-sec-lab
+{
+echo "# Cluster Hardening Evidence Report - $(date -u +%F)"
+echo
+echo "## CIS (kube-bench) totals at baseline"
+jq -c '.Totals' reports/kube-bench-before.json
+echo
+echo "## kubescape NSA compliance"
+echo "before: $(jq '.summaryDetails.complianceScore' reports/kubescape-before.json)"
+echo "after:  $(jq '.summaryDetails.complianceScore' reports/kubescape-after.json)"
+echo
+echo "## cluster-admin bindings"
+kubectl get clusterrolebindings -o json | jq -r '.items[]|select(.roleRef.name=="cluster-admin")|.metadata.name'
+echo
+echo "## Namespace Pod Security labels"
+kubectl get ns shop legacy-tools -o json | jq -r '.items[]|"\(.metadata.name): enforce=\(.metadata.labels["pod-security.kubernetes.io/enforce"])"'
+echo
+echo "## NetworkPolicies"
+kubectl get netpol -A --no-headers | awk '{print $1"/"$2}'
+echo
+echo "## Admission policies"
+kubectl get clusterpolicy --no-headers | awk '{print $1" action="$4" ready="$5}'
+echo
+echo "## Signed image"
+cat supply-chain/approved-digest.txt
+echo
+echo "## Falco alerts by rule"
+kubectl -n falco logs -l app.kubernetes.io/name=falco -c falco --tail=-1 2>/dev/null \
+  | grep -oE '(Warning|Notice|Critical|Error) [A-Z][A-Za-z ]+ \(' | sed 's/ ($//' | sort | uniq -c
+echo
+echo "## Denied API requests in audit log (top users)"
+docker exec cks-lab-control-plane cat /var/log/kubernetes/kube-apiserver-audit.log \
+  | jq -r 'select(.responseStatus.code==403)|.user.username' | sort | uniq -c | sort -rn | head -5
+} > reports/evidence.md
+echo "written reports/evidence.md"
+EOF
+chmod +x reports/build-report.sh && reports/build-report.sh && cat reports/evidence.md
+Verification
+test -s reports/kubescape-after.json && echo "PASS re-scan done"
+awk "BEGIN{exit !($(jq '.summaryDetails.complianceScore' reports/kubescape-after.json) > $(jq '.summaryDetails.complianceScore' reports/kubescape-before.json))}" && echo "PASS score improved"
+kubectl get ns legacy-tools -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}{"\n"}'
+grep -q "Falco alerts" reports/evidence.md && echo "PASS report written"
+Expected output: PASS re-scan done, PASS score improved, baseline and PASS report written.
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your group membership has not been refreshed	Log out and back in, or run newgrp docker
+kind create cluster fails with failed to create cluster: ... audit-policy.yaml: no such file	extraMounts.hostPath is relative or wrong	Recreate kind-config.yaml with the unquoted heredoc and check the path with grep hostPath kind-config.yaml
+Control-plane never starts and kubelet logs show apiserver crash-looping	YAML error in the audit policy	docker exec cks-lab-control-plane crictl ps -a | grep apiserver, then crictl logs <id>. Fix the policy, then kind delete cluster --name cks-lab and recreate
+Nodes stay NotReady	Calico not yet running, or pod CIDR mismatch	kubectl -n kube-system get pods -l k8s-app=calico-node. podSubnet must be 192.168.0.0/16 for the stock manifest
+Pods stuck in ContainerCreating with too many open files	inotify limits	Re-apply /etc/sysctl.d/99-kind.conf and run sudo sysctl --system
+NetworkPolicies have no effect	kindnet in use (default CNI not disabled)	Check disableDefaultCNI: true, and that kubectl -n kube-system get ds shows calico-node and no kindnet
+After default deny, even allowed traffic fails with Could not resolve host	DNS egress not allowed	Apply allow-dns-egress, and check that namespaceSelector and podSelector are in the same list item
+Deployment shows 0/1 with no pods and no error on kubectl apply	PSA rejects pods, not Deployments	kubectl describe rs -n shop, then fix the securityContext
+CreateContainerConfigError: container has runAsNonRoot and image has non-numeric user	Image USER is a name	Use a numeric UID in the Dockerfile (USER 10001:10001) or set runAsUser
+ErrImagePull for localhost:5001/... in the cluster	Nodes cannot reach the host registry at localhost	kind load docker-image localhost:5001/shop-api:2.0 --name cks-lab and use imagePullPolicy: IfNotPresent
+cosign sign tries HTTPS and fails	Registry is plain HTTP	Add --allow-insecure-registry and use localhost:5001 (not a hostname)
+cosign prompts for a password and hangs	COSIGN_PASSWORD not exported in this shell	export COSIGN_PASSWORD='lab-only-passphrase'
+no matches for kind "K8sRequiredLabels"	Gatekeeper has not created the CRD yet	Wait 10 to 20 seconds and re-apply the constraint
+Kyverno install times out or webhooks fail with context deadline exceeded	Low memory	Make sure Gatekeeper has been uninstalled, check free -m, and re-run the helm install
+Kubernetes objects cannot be created at all after Kyverno is removed incorrectly	Stale webhook configurations	kubectl delete validatingwebhookconfiguration,mutatingwebhookconfiguration -l webhook.kyverno.io/managed-by=kyverno
+Falco pods CrashLoopBackOff with failed to load modern BPF probe	Kernel lacks BTF or is too old	ls /sys/kernel/btf/vmlinux must exist. Otherwise set driver.kind=ebpf in values.yaml and run helm upgrade
+Falco runs but k8s.ns.name is empty in alerts	Container runtime socket not found	Check collectors.containerd.socket, then kubectl -n falco logs ds/falco -c falco | grep -i containerd
+kubescape command not found	PATH not updated	export PATH=$PATH:$HOME/.kubescape/bin
+kube-bench: unable to determine benchmark version	Wrong or missing --benchmark	Pass an existing directory name from ls /tmp/kb/cfg, for example --benchmark cis-1.8
+Challenge Extension
+In-cluster signature enforcement with Kyverno verifyImages.
+Admission currently trusts any image from localhost:5001/. That includes the unsigned 2.0-evil tag. Make the cluster itself refuse unsigned images.
+15. Run the registry inside the kind Docker network so that the cluster can reach it. Connect it with docker network connect kind registry and refer to it as registry:5000 from the nodes. Push and sign a copy of the image there, using docker run --network kind with a cosign container, or a port mapping plus a containerd hosts.toml mirror on each node under /etc/containerd/certs.d/.
+16. Configure Kyverno to accept an HTTP registry. Look up the allowInsecureRegistry argument for the admission controller in the chart values (helm show values kyverno/kyverno --version 3.2.6 | grep -n -i insecure).
+17. Write a ClusterPolicy with a verifyImages rule matching registry:5000/shop-api*. Use attestors.entries.keys.publicKeys set to the contents of cosign.pub, mutateDigest: true, verifyDigest: true, and Rekor/ctlog checks disabled with rekor.ignoreTlog: true and ctlog.ignoreSCT: true.
+18. Prove that the signed image is admitted and rewritten to its digest, and that the 2.0-evil tag is rejected with a signature-verification error.
+19. Extend the Falco ruleset with a Drift Detected rule. It should alert on evt.type in (open,openat,openat2) and evt.is_open_write=true for files under /usr/bin or /usr/local/bin in any container. Trigger it in legacy-tools/toolbox.
+Success criteria: kubectl -n shop get deploy api -o jsonpath='{..image}' shows an @sha256: reference, and an attempt to deploy the evil tag returns image verification failed.
+Validation Checklist
+Run this script at the end. Every line should print PASS.
+cat <<'EOF' > ~/k8s-sec-lab/validate.sh
+#!/usr/bin/env bash
+cd ~/k8s-sec-lab
+pass=0; fail=0
+ok()  { echo "PASS  $1"; pass=$((pass+1)); }
+bad() { echo "FAIL  $1"; fail=$((fail+1)); }
+chk() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
+SA=system:serviceaccount:shop:ci-deployer
+AUD="docker exec cks-lab-control-plane cat /var/log/kubernetes/kube-apiserver-audit.log"
+echo "== Setup / Task 1"
+chk "all nodes Ready"              bash -c '! kubectl get nodes --no-headers | grep -v " Ready "'
+chk "calico-node running"          kubectl -n kube-system rollout status ds/calico-node --timeout=10s
+chk "audit log being written"      bash -c "$AUD | tail -1 | jq -e .auditID"
+chk "kube-bench report exists"     jq -e .Totals reports/kube-bench-before.json
+echo "== Task 2 RBAC"
+chk "legacy binding removed"       bash -c '! kubectl get clusterrolebinding legacy-shop-admin'
+chk "ci-deployer can deploy"       bash -c "[ \$(kubectl auth can-i create deployments -n shop --as=$SA) = yes ]"
+chk "ci-deployer no secrets"       bash -c "[ \$(kubectl auth can-i get secrets -n shop --as=$SA) = no ]"
+chk "ci-deployer no exec"          bash -c "[ \$(kubectl auth can-i create pods/exec -n shop --as=$SA) = no ]"
+chk "audit shows 403 for SA"       bash -c "$AUD | jq -e 'select(.user.username==\"$SA\" and .responseStatus.code==403)' | head -1 | grep -q auditID"
+echo "== Task 3 Pod Security"
+chk "shop enforces restricted"     bash -c '[ "$(kubectl get ns shop -o jsonpath="{.metadata.labels.pod-security\.kubernetes\.io/enforce}")" = restricted ]'
+chk "api pods running"             kubectl -n shop rollout status deploy/api --timeout=10s
+chk "api runs as uid 10001"        bash -c 'kubectl -n shop exec deploy/api -- id -u | grep -qx 10001'
+chk "api root fs read-only"        bash -c '! kubectl -n shop exec deploy/api -- touch /app/x'
+echo "== Task 4 NetworkPolicy"
+chk "default deny present"         kubectl -n shop get netpol default-deny-all
+chk "frontend reaches api"         kubectl -n shop exec deploy/frontend -- curl -sf -m 3 http://api:8080/
+chk "intruder blocked"             bash -c '! kubectl -n shop exec intruder -- curl -sf -m 3 http://api:8080/'
+chk "other namespace blocked"      bash -c '! kubectl -n legacy-tools exec toolbox -- curl -sf -m 3 http://api.shop:8080/'
+echo "== Task 5 Supply chain"
+chk "SBOM is SPDX"                 jq -e '.spdxVersion' supply-chain/sbom-shop-api-2.0.spdx.json
+chk "signature verifies"           cosign verify --key supply-chain/cosign.pub --insecure-ignore-tlog=true --allow-insecure-registry "$(cat supply-chain/approved-digest.txt)"
+chk "evil tag unsigned"            bash -c '! cosign verify --key supply-chain/cosign.pub --insecure-ignore-tlog=true --allow-insecure-registry localhost:5001/shop-api:2.0-evil'
+chk "grype gate passes v2"         grype sbom:./supply-chain/sbom-shop-api-2.0.spdx.json --fail-on high -q
+echo "== Task 6 Policy as code"
+chk "kyverno policy Ready"         bash -c '[ "$(kubectl get clusterpolicy shop-supply-chain-guardrails -o jsonpath="{.status.conditions[?(@.type==\"Ready\")].status}")" = True ]'
+chk "foreign registry denied"      bash -c 'kubectl -n shop run x --image=busybox:1.36 --dry-run=server 2>&1 | grep -q restrict-registries'
+chk "namespace owner enforced"     bash -c 'kubectl create ns validate-noowner --dry-run=server 2>&1 | grep -q owner'
+echo "== Task 7 Falco"
+chk "falco ready on all nodes"     kubectl -n falco rollout status ds/falco --timeout=10s
+chk "custom rule fired"            bash -c 'kubectl -n falco logs -l app.kubernetes.io/name=falco -c falco --tail=-1 | grep -q "Package manager run in container"'
+chk "sensitive file rule fired"    bash -c 'kubectl -n falco logs -l app.kubernetes.io/name=falco -c falco --tail=-1 | grep -q "Sensitive file opened"'
+echo "== Task 8 Re-audit"
+chk "legacy-tools baseline"        bash -c '[ "$(kubectl get ns legacy-tools -o jsonpath="{.metadata.labels.pod-security\.kubernetes\.io/enforce}")" = baseline ]'
+chk "score improved"               bash -c "awk \"BEGIN{exit !(\$(jq .summaryDetails.complianceScore reports/kubescape-after.json) > \$(jq .summaryDetails.complianceScore reports/kubescape-before.json))}\""
+chk "evidence report"              test -s reports/evidence.md
+echo; echo "Result: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x ~/k8s-sec-lab/validate.sh && ~/k8s-sec-lab/validate.sh
+Expected final line:
+Result: 30 passed, 0 failed
+Cleanup
+kind delete cluster --name cks-lab
+docker rm -f registry
+docker image rm shop-api:1.0 shop-api:2.0 localhost:5001/shop-api:2.0 localhost:5001/shop-api:2.0-evil 2>/dev/null
+docker image prune -f
+# Optional: remove keys and the working directory (keep reports/ if you need them for submission)
+rm -f ~/k8s-sec-lab/supply-chain/cosign.key
+# rm -rf ~/k8s-sec-lab
+Expected output:
+Deleting cluster "cks-lab" ...
+Deleted nodes: ["cks-lab-worker" "cks-lab-control-plane"]
+registry
+Summary and Key Takeaways
+• Measure first, then harden. kube-bench maps component configuration to CIS controls. kubescape gives a workload-level compliance score that lets you prove improvement. API audit logging must be configured at cluster build time, and it is your primary forensic record.
+• Audit policy design matters. Log RBAC changes at RequestResponse, log Secrets only at Metadata (or you will leak credentials into logs), and drop health-check noise.
+• RBAC is about scope. Hunt for cluster-admin bindings to ServiceAccounts. Use namespaced Roles, exclude secrets and pods/exec unless they are truly needed, disable token auto-mounting, and prefer short-lived bound tokens (kubectl create token). Test with both auth can-i --as and a real token.
+• Pod Security Admission enforces the Pod Security Standards per namespace with enforce, warn and audit modes. It rejects Pods, not their controllers, so look for errors on the ReplicaSet. restricted requires non-root, no privilege escalation, dropped capabilities and a seccomp profile. Images should use numeric UIDs.
+• NetworkPolicies need a CNI that enforces them (Calico here). Start from default deny in both directions, always allow DNS egress, and remember that a selector in the same list item is AND-ed while separate items are OR-ed. A connection needs egress on the client and ingress on the server.
+• Supply chain: scan images (trivy, grype) and IaC (trivy config, kubeaudit), generate SBOMs (syft, SPDX) so that you can rescan without pulling images, and sign by digest with cosign. Verification is what makes signing useful.
+• Policy as code extends admission beyond PSA. Gatekeeper uses Rego ConstraintTemplates and audits existing resources. Kyverno uses YAML patterns, auto-generates rules for controllers, and produces PolicyReports. Test both denial and acceptance, and use --dry-run=server for safe tests.
+• Runtime security catches what admission cannot. Falco's eBPF probe detects sensitive-file reads, shells and package managers, and you can add custom rules. Correlate Falco (what happened) with the audit log (who requested the exec).
+• Defence in depth: no single control was sufficient. The legacy toolbox passed baseline PSA, yet Falco still caught it reading /etc/shadow. The NetworkPolicy and RBAC layers limited what it could reach.
+
+ 
+
+
