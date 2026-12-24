@@ -1,0 +1,607 @@
+PCI DSS v4.0 Assessment of a Containerised Mock Cardholder Data Environment: Scoping, Segmentation Testing, Evidence Collection and Report on Compliance
+Overview
+You are a trainee Qualified Security Assessor (QSA) engaged to assess a small merchant's Cardholder Data Environment (CDE). The merchant runs a containerised payment-page stack: a web front end, an application API, a PostgreSQL "cardholder data store", and an "out-of-scope" marketing service that is supposed to be segmented away from the CDE.
+In this lab you will build this mock environment with Docker Compose, then perform the core activities of a PCI DSS v4.0 assessment:
+• Scoping the environment and documenting system components (aligns with PCI DSS v4.0 scoping and Requirement 12.5.2).
+• Segmentation / penetration testing of the network boundary (Requirement 11.4.5).
+• Configuration hardening assessment with OpenSCAP (CIS Level 1 Server profile) and Lynis (Requirement 2).
+• Vulnerability scanning of container images and hosts with Trivy and Greenbone (Requirement 11.3).
+• TLS / cryptography assessment with testssl.sh and sslscan (Requirements 4.2.1, 2.2.7).
+• Cardholder data discovery with a Luhn-validated PAN scanner and checking for prohibited storage of sensitive authentication data (Requirements 3.2, 3.3, 3.5).
+• Logging / audit assessment with auditd (Requirement 10).
+• Producing a structured evidence bundle and a mini Report on Compliance (ROC) summary.
+Estimated time: 2.5 to 3 hours.
+Everything runs locally in containers. No real cardholder data is used; all PANs are synthetic test numbers.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Define and justify PCI DSS scope for a system and list in-scope vs out-of-scope components.
+2. Validate network segmentation using nmap and interpret the results against Requirement 11.4.5.
+3. Run and interpret OpenSCAP (CIS Level 1 Server) and Lynis hardening scans.
+4. Scan container images and a host for vulnerabilities with Trivy and Greenbone.
+5. Test TLS configuration against Requirement 4.2.1 using testssl.sh and sslscan.
+6. Discover stored PANs with Luhn validation and detect prohibited storage of sensitive authentication data (CVV/track data).
+7. Verify audit logging coverage with auditd.
+8. Collect structured evidence and write a defensible ROC finding summary.
+Prerequisites
+• Ubuntu 22.04 LTS server, SSH terminal, non-root user with passwordless sudo.
+• Internet access for apt, pip, docker pull, git.
+• Basic Linux command-line comfort and a working knowledge of PCI DSS requirement numbering.
+Lab Environment Setup
+Step 1 - Update the system and install base tooling
+sudo apt-get update
+sudo apt-get install -y \
+  ca-certificates curl git jq nmap sslscan \
+  libopenscap8 unzip \
+  auditd audispd-plugins ripgrep python3 python3-venv \
+  nftables openssl bsdmainutils
+Expected (key lines):
+Setting up libopenscap8 ...
+Setting up auditd ...
+Setting up ripgrep ...
+Step 2 - Install Docker Engine and Compose plugin
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | \
+  sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
+https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
+  sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Apply the new group membership without logging out:
+newgrp docker
+Verify Docker:
+docker version --format '{{.Server.Version}}'
+docker compose version
+Expected (versions will differ slightly):
+27.x.x
+Docker Compose version v2.x.x
+Step 3 - Install Trivy (pinned) and testssl.sh
+TRIVY_VER=0.69.3
+curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VER}/trivy_${TRIVY_VER}_Linux-64bit.tar.gz" \
+  -o /tmp/trivy.tgz
+sudo tar -C /usr/local/bin -xzf /tmp/trivy.tgz trivy
+trivy --version | head -n1
+Expected:
+Version: 0.69.3
+cd ~
+git clone --depth 1 --branch v3.2.1 https://github.com/testssl/testssl.sh.git
+~/testssl.sh/testssl.sh --version 2>/dev/null | head -n3
+Expected (key line):
+testssl.sh       3.2.1 ...
+Step 4 - Create the lab working directory
+mkdir -p ~/pci-lab/{cde,evidence,scripts}
+cd ~/pci-lab
+Task 1 - Build the mock Cardholder Data Environment
+You will create a four-service stack. Three services (web, api, db) form the CDE. The marketing service sits on a separate Docker network and must NOT reach the CDE database (this is the segmentation control you will later test).
+Step 1 - Create the mock CDE application
+cd ~/pci-lab/cde
+Create a deliberately weak TLS front-end config and a PAN-leaking app so there is something to find.
+cat <<'EOF' > nginx.conf
+events {}
+http {
+  server {
+    listen 8443 ssl;
+    server_name payments.local;
+    ssl_certificate     /etc/nginx/certs/server.crt;
+    ssl_certificate_key /etc/nginx/certs/server.key;
+    # Intentionally weak: TLS 1.0/1.1 enabled (fails PCI DSS 4.2.1)
+    ssl_protocols TLSv1 TLSv1.1 TLSv1.2;
+    ssl_ciphers 'HIGH:!aNULL:!MD5:RC4+RSA';
+    location / {
+      return 200 "mock payment page\n";
+    }
+  }
+}
+EOF
+Generate a self-signed certificate for the web tier:
+mkdir -p certs
+openssl req -x509 -nodes -newkey rsa:2048 \
+  -keyout certs/server.key -out certs/server.crt \
+  -subj "/CN=payments.local" -days 365
+Create the database init script that intentionally stores a PAN column and (as a planted non-compliance) a CVV column:
+cat <<'EOF' > initdb.sql
+CREATE TABLE customers (
+  id SERIAL PRIMARY KEY,
+  name TEXT,
+  pan  TEXT,       -- Primary Account Number (should be rendered unreadable)
+  cvv  TEXT,       -- PROHIBITED: sensitive authentication data must not be stored
+  exp  TEXT
+);
+-- Synthetic Luhn-valid test PANs (well-known test numbers, NOT real cards)
+INSERT INTO customers (name, pan, cvv, exp) VALUES
+ ('Alice','4111111111111111','123','12/27'),
+ ('Bob','5500005555555559','456','01/26'),
+ ('Carol','340000000000009','789','09/28');
+EOF
+Create a planted application log file containing clear-text PANs (a common finding):
+cat <<'EOF' > app-transactions.log
+2024-06-01T10:00:00 txn ok card=4111111111111111 amount=42.00
+2024-06-01T10:01:11 txn ok card=5500005555555559 amount=19.99
+2024-06-01T10:02:22 txn declined card=0000111122223333 amount=5.00
+EOF
+Step 2 - Create the Compose file with a segmented topology
+cat <<'EOF' > docker-compose.yml
+services:
+  web:
+    image: nginx:1.27-alpine
+    container_name: cde-web
+    ports:
+      - "8443:8443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    networks:
+      - cde-net
+api:
+    image: python:3.11-alpine
+    container_name: cde-api
+    command: sh -c "mkdir -p /logs && cp /seed/app-transactions.log /logs/ && tail -f /dev/null"
+    volumes:
+      - ./app-transactions.log:/seed/app-transactions.log:ro
+    networks:
+      - cde-net
+db:
+    image: postgres:15-alpine
+    container_name: cde-db
+    environment:
+      POSTGRES_PASSWORD: changeit
+      POSTGRES_DB: payments
+    volumes:
+      - ./initdb.sql:/docker-entrypoint-initdb.d/initdb.sql:ro
+    ports:
+      - "5432:5432"
+    networks:
+      - cde-net
+marketing:
+    image: nginx:1.27-alpine
+    container_name: oos-marketing
+    networks:
+      - oos-net
+networks:
+  cde-net:
+    driver: bridge
+  oos-net:
+    driver: bridge
+EOF
+Step 3 - Start the stack
+docker compose up -d
+docker compose ps
+Expected (key lines):
+NAME            IMAGE                 STATUS         PORTS
+cde-api         python:3.11-alpine    Up ...
+cde-db          postgres:15-alpine    Up ...         0.0.0.0:5432->5432/tcp
+cde-web         nginx:1.27-alpine     Up ...         0.0.0.0:8443->8443/tcp
+oos-marketing   nginx:1.27-alpine     Up ...
+Verification
+curl -sk https://localhost:8443/
+docker exec cde-db psql -U postgres -d payments -c "SELECT count(*) FROM customers;"
+Expected:
+mock payment page
+ count
+-------
+     3
+(1 row)
+If psql returns "database payments does not exist", the init script has not run; see Troubleshooting.
+Task 2 - Scope the environment and document system components
+A QSA must first define scope. In-scope components are those that store, process or transmit cardholder data, or are connected to / could affect the security of those systems.
+Step 1 - Enumerate the running components
+cd ~/pci-lab
+docker inspect $(docker compose -f cde/docker-compose.yml ps -q) \
+  --format '{{.Name}} image={{.Config.Image}} nets={{range $k,$v := .NetworkSettings.Networks}}{{$k}},{{end}}' \
+  | sed 's#^/##'
+Expected (names/order may vary):
+cde-api image=python:3.11-alpine nets=cde_cde-net,
+cde-db image=postgres:15-alpine nets=cde_cde-net,
+cde-web image=nginx:1.27-alpine nets=cde_cde-net,
+oos-marketing image=nginx:1.27-alpine nets=cde_oos-net,
+Step 2 - Produce a scoping document
+Create the scoping record that a QSA would place in the evidence bundle.
+cat <<'EOF' > evidence/01-scope.md
+# PCI DSS v4.0 Scope Definition - Mock Merchant CDE
+## Assessment date
+$(date +%F)
+## In-scope components (store/process/transmit CHD or connected to CDE)
+| Component      | Role                 | Network   | Justification                         |
+|----------------|----------------------|-----------|---------------------------------------|
+| cde-web        | TLS payment front end| cde-net   | Transmits CHD over TLS (Req 4)        |
+| cde-api        | Application / logs   | cde-net   | Processes CHD; writes transaction logs|
+| cde-db         | Cardholder data store| cde-net   | Stores PAN (Req 3)                    |
+## Out-of-scope components (claimed)
+| Component      | Role        | Network  | Segmentation claim                    |
+|----------------|-------------|----------|---------------------------------------|
+| oos-marketing  | Marketing   | oos-net  | Isolated from cde-net (to be tested)  |
+## Segmentation controls to validate
+- oos-net must have no network path to cde-db:5432 (Req 11.4.5)
+EOF
+sed -i "s/\$(date +%F)/$(date +%F)/" evidence/01-scope.md
+cat evidence/01-scope.md
+Verification
+test -s evidence/01-scope.md && grep -q "cde-db" evidence/01-scope.md && echo "SCOPE DOC OK"
+Expected:
+SCOPE DOC OK
+Task 3 - Segmentation and port testing (Requirement 11.4.5)
+The merchant claims oos-marketing is segmented from the CDE. You will test this two ways: a host-level port scan and an in-container reachability test from the out-of-scope network into the CDE database.
+Step 1 - Host-level open-port enumeration
+cd ~/pci-lab
+nmap -sT -p 1-10000 127.0.0.1 -oN evidence/02-nmap-host.txt
+cat evidence/02-nmap-host.txt | grep -E "open|closed" | head
+Expected (key lines):
+5432/tcp open  postgresql
+8443/tcp open  https-alt
+Step 2 - Test reachability from the out-of-scope network into the CDE
+The real test of segmentation is whether an out-of-scope host can reach the CDE. Run a scan from inside the oos-marketing container toward the database container.
+# Get the db container's IP on the CDE network
+DB_IP=$(docker inspect cde-db \
+  --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+echo "CDE DB IP = $DB_IP"
+# Install nmap inside the OOS container and probe the DB port
+docker exec oos-marketing sh -c "apk add --no-cache nmap >/dev/null 2>&1 && nmap -Pn -p 5432 $DB_IP" \
+  | tee evidence/03-segmentation-oos-to-db.txt
+Expected (segmentation holding - two separate Docker networks block it):
+PORT     STATE    SERVICE
+5432/tcp filtered postgresql
+filtered (or no route) means the packets cannot reach the CDE DB from the out-of-scope network - segmentation is effective. If you instead see open, segmentation has FAILED and this becomes a finding.
+Step 3 - Prove the control by breaking it (negative test)
+To understand what a failed control looks like, temporarily attach the marketing container to the CDE network and re-test.
+docker network connect cde_cde-net oos-marketing
+docker exec oos-marketing nmap -Pn -p 5432 "$DB_IP" | grep 5432
+Expected (now reachable - demonstrates a real segmentation failure):
+5432/tcp open postgresql
+Now restore the intended segmentation:
+docker network disconnect cde_cde-net oos-marketing
+docker exec oos-marketing nmap -Pn -p 5432 "$DB_IP" | grep 5432
+Expected:
+5432/tcp filtered postgresql
+Verification
+grep -q "filtered\|closed" evidence/03-segmentation-oos-to-db.txt && echo "SEGMENTATION TEST CAPTURED"
+docker inspect oos-marketing --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' \
+  | grep -vq cde_cde-net && echo "OOS RESTORED TO SINGLE NETWORK"
+Expected:
+SEGMENTATION TEST CAPTURED
+OOS RESTORED TO SINGLE NETWORK
+Task 4 - Configuration hardening assessment (Requirement 2)
+PCI DSS Requirement 2 demands secure configuration standards. You will assess the assessor host with the OpenSCAP CIS Level 1 Server profile and with Lynis.
+Step 1 - Download the SCAP content and choose the profile
+Ubuntu 22.04 does not package SCAP content, so download the upstream SCAP Security Guide release (about 190 MB) and extract only the Ubuntu 22.04 data stream:
+mkdir -p ~/pci-lab/scap && cd ~/pci-lab/scap
+curl -fsSLO --retry 5 --retry-all-errors https://github.com/ComplianceAsCode/content/releases/download/v0.1.72/scap-security-guide-0.1.72.zip
+unzip -q -o scap-security-guide-0.1.72.zip 'scap-security-guide-0.1.72/ssg-ubuntu2204-ds.xml'
+DATASTREAM=$HOME/pci-lab/scap/scap-security-guide-0.1.72/ssg-ubuntu2204-ds.xml
+oscap info "$DATASTREAM" | grep "Id: xccdf_org.ssgproject.content_profile"
+Expected (key lines):
+Id: xccdf_org.ssgproject.content_profile_cis_level1_server
+Id: xccdf_org.ssgproject.content_profile_cis_level1_workstation
+Id: xccdf_org.ssgproject.content_profile_cis_level2_server
+Id: xccdf_org.ssgproject.content_profile_cis_level2_workstation
+Id: xccdf_org.ssgproject.content_profile_standard
+The Ubuntu 22.04 content has no dedicated PCI-DSS profile. PCI DSS Requirement 2.2 asks for system configuration standards based on industry-accepted hardening guidance, and the CIS Benchmark is one of the standards the requirement names, so you will assess the host with the CIS Level 1 Server profile.
+Step 2 - Run the OpenSCAP CIS Level 1 evaluation
+cd ~/pci-lab/evidence
+sudo oscap xccdf eval \
+  --profile xccdf_org.ssgproject.content_profile_cis_level1_server \
+  --results 04-oscap-results.xml \
+  --report  04-oscap-report.html \
+  "$DATASTREAM" | tee 04-oscap-console.txt | tail -n 20
+Expected (truncated - many rules, mixed pass/fail):
+Title   Ensure auditd is installed
+Rule    xccdf_org.ssgproject.content_rule_package_auditd_installed
+Result  pass
+...
+Title   Ensure rsyslog is Installed
+Result  fail
+Count pass/fail:
+grep -cE "^Result\s+pass"  04-oscap-console.txt
+grep -cE "^Result\s+fail"  04-oscap-console.txt
+Expected (numbers vary):
+87
+64
+Step 3 - Run Lynis as a second hardening opinion
+cd ~/pci-lab
+git clone --depth 1 --branch 3.1.1 https://github.com/CISOfy/lynis.git
+cd lynis
+sudo ./lynis audit system --pentest --quiet 2>/dev/null
+sudo cp /var/log/lynis-report.dat ~/pci-lab/evidence/04-lynis-report.dat
+sudo chown "$USER" ~/pci-lab/evidence/04-lynis-report.dat
+grep "hardening_index" ~/pci-lab/evidence/04-lynis-report.dat
+Expected (value varies):
+hardening_index=61
+Verification
+cd ~/pci-lab/evidence
+test -s 04-oscap-results.xml && test -s 04-lynis-report.dat && \
+  echo "HARDENING EVIDENCE PRESENT"
+grep -q "hardening_index" 04-lynis-report.dat && echo "LYNIS INDEX RECORDED"
+Expected:
+HARDENING EVIDENCE PRESENT
+LYNIS INDEX RECORDED
+Task 5 - Vulnerability scanning of images and host (Requirement 11.3)
+Step 1 - Scan the CDE container images with Trivy
+cd ~/pci-lab/evidence
+for img in postgres:15-alpine nginx:1.27-alpine python:3.11-alpine; do
+  echo "=== $img ==="
+  trivy image --quiet --severity HIGH,CRITICAL \
+    --format table "$img"
+done | tee 05-trivy-images.txt | tail -n 25
+Expected (varies with current CVE feed):
+=== postgres:15-alpine ===
+postgres:15-alpine (alpine 3.x)
+Total: N (HIGH: x, CRITICAL: y)
+...
+Produce machine-readable JSON for one image and summarise with jq:
+trivy image --quiet --severity HIGH,CRITICAL --format json postgres:15-alpine \
+  > 05-trivy-postgres.json
+jq '[.Results[]?.Vulnerabilities[]? | {id:.VulnerabilityID, sev:.Severity, pkg:.PkgName}] | length' \
+  05-trivy-postgres.json
+Expected:
+<a number, e.g. 3>
+Step 2 - Run a Greenbone (OpenVAS) community scanner container (optional heavy scan)
+Greenbone's feed sync is large and slow. Pull and start the community container; this demonstrates the authenticated-scanner workflow a QSA witnesses. If resources are tight, you may skip the live scan and simply record that the scanner is available.
+docker pull registry.community.greenbone.net/community/openvas-scanner:stable
+docker run --rm --cap-add NET_ADMIN --cap-add NET_RAW --security-opt seccomp=unconfined \
+  registry.community.greenbone.net/community/openvas-scanner:stable openvas --version 2>/dev/null | head -n2 \
+  | tee ~/pci-lab/evidence/05-greenbone-version.txt
+Expected (key line):
+OpenVAS ...
+Note in your evidence: a full Greenbone scan requires feed synchronisation (multiple GB, 30+ minutes) and is typically run as a dedicated appliance. For this lab, Trivy provides the authenticated image-level vulnerability evidence; the Greenbone version capture records scanner availability for Requirement 11.3.1 network scans.
+Verification
+cd ~/pci-lab/evidence
+test -s 05-trivy-images.txt && test -s 05-trivy-postgres.json && echo "TRIVY EVIDENCE OK"
+jq -e '.Results' 05-trivy-postgres.json >/dev/null && echo "TRIVY JSON VALID"
+Expected:
+TRIVY EVIDENCE OK
+TRIVY JSON VALID
+Task 6 - TLS / cryptography assessment (Requirements 4.2.1 and 2.2.7)
+The web tier was configured with weak protocols. PCI DSS v4.0 requires strong cryptography for CHD in transit; early TLS (1.0/1.1) is not acceptable.
+Step 1 - sslscan the payment front end
+cd ~/pci-lab/evidence
+sslscan --no-colour 127.0.0.1:8443 | tee 06-sslscan.txt | grep -iE "TLSv1|SSLv|preferred|cipher" | head -n 20
+Expected (key lines - early TLS enabled, a finding):
+TLSv1.0   enabled
+TLSv1.1   enabled
+TLSv1.2   enabled
+Step 2 - testssl.sh deep check
+~/testssl.sh/testssl.sh --quiet --protocols --server-defaults \
+  127.0.0.1:8443 | tee 06-testssl.txt | grep -iE "TLS 1|SSLv|offered"
+Expected (key lines):
+ TLS 1       offered (deprecated)
+ TLS 1.1     offered (deprecated)
+ TLS 1.2     offered
+Step 3 - Remediate and re-test
+Fix the Nginx config to permit only TLS 1.2+ and reload, then confirm the finding closes.
+cd ~/pci-lab/cde
+sed -i 's/ssl_protocols TLSv1 TLSv1.1 TLSv1.2;/ssl_protocols TLSv1.2 TLSv1.3;/' nginx.conf
+sed -i "s/ssl_ciphers.*/ssl_ciphers 'ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256';/" nginx.conf
+docker exec cde-web nginx -t
+docker exec cde-web nginx -s reload
+Expected:
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+Re-test:
+sslscan --no-colour 127.0.0.1:8443 | grep -iE "TLSv1\.0|TLSv1\.1"
+Expected (early TLS now rejected):
+TLSv1.0   disabled
+TLSv1.1   disabled
+Verification
+cd ~/pci-lab/evidence
+grep -qi "TLSv1.0" 06-sslscan.txt && echo "BEFORE-STATE CAPTURED (TLS1.0 was present)"
+sslscan --no-colour 127.0.0.1:8443 | grep -qi "TLSv1.0 *disabled" && echo "REMEDIATION CONFIRMED"
+Expected:
+BEFORE-STATE CAPTURED (TLS1.0 was present)
+REMEDIATION CONFIRMED
+Task 7 - Cardholder data discovery (Requirements 3.2, 3.3, 3.5)
+You will write a PAN scanner that finds candidate card numbers and validates them with the Luhn algorithm, then check for prohibited storage of sensitive authentication data (CVV).
+Step 1 - Export the data to scan
+cd ~/pci-lab
+docker exec cde-api cat /logs/app-transactions.log > evidence/07-api-log.txt
+docker exec cde-db pg_dump -U postgres payments > evidence/07-db-dump.sql
+head -n 5 evidence/07-db-dump.sql
+Expected (key lines):
+--
+-- PostgreSQL database dump
+--
+Step 2 - Write the Luhn PAN scanner
+Create the scanner with the specification below. Complete the TODO blocks.
+cat <<'EOF' > scripts/pan_scan.py
+#!/usr/bin/env python3
+"""
+PAN discovery scanner for PCI DSS assessment.
+Specification:
+- Read every file path given on the command line.
+- Find candidate PANs: digit sequences 13-19 digits long, allowing spaces
+  or hyphens as separators between digits.
+- Normalise (strip separators), keep only those passing the Luhn checksum.
+- Print one line per hit: FILE:LINE  MASKED_PAN  (first6...last4).
+- At the end print a summary count of distinct valid PANs.
+"""
+import re
+import sys
+# Matches 13-19 digit runs with optional single space/hyphen separators
+CANDIDATE = re.compile(r'(?<!\d)(?:\d[ -]?){13,19}(?<=\d)')
+def luhn_valid(number: str) -> bool:
+    # TODO: implement the Luhn checksum.
+    # number is a string of digits only.
+    # Return True if it passes the Luhn check, else False.
+    raise NotImplementedError
+def mask(pan: str) -> str:
+    # TODO: return first6 + "..." + last4, e.g. 411111...1111
+    raise NotImplementedError
+def main(paths):
+    found = set()
+    for path in paths:
+        try:
+            with open(path, 'r', errors='ignore') as fh:
+                for lineno, line in enumerate(fh, 1):
+                    for m in CANDIDATE.finditer(line):
+                        digits = re.sub(r'[ -]', '', m.group())
+                        if 13 <= len(digits) <= 19 and luhn_valid(digits):
+                            print(f"{path}:{lineno}  {mask(digits)}")
+                            found.add(digits)
+        except (IsADirectoryError, FileNotFoundError):
+            continue
+    print(f"\nDISTINCT_VALID_PANS={len(found)}")
+if __name__ == "__main__":
+    main(sys.argv[1:])
+EOF
+Reference implementation to check against (fill the TODOs so your output matches):
+• luhn_valid: double every second digit from the right; if a doubled value exceeds 9, subtract 9; sum all digits; valid when sum % 10 == 0.
+• mask: return pan[:6] + "..." + pan[-4:].
+Step 3 - Run the scanner
+cd ~/pci-lab
+python3 scripts/pan_scan.py evidence/07-api-log.txt evidence/07-db-dump.sql \
+  | tee evidence/07-pan-findings.txt
+Expected (the two shared test numbers plus the third DB-only number; 0000111122223333 and the declined log entry are NOT Luhn-valid and must be absent):
+evidence/07-api-log.txt:1  411111...1111
+evidence/07-api-log.txt:2  550000...5559
+evidence/07-db-dump.sql:...  411111...1111
+evidence/07-db-dump.sql:...  550000...5559
+evidence/07-db-dump.sql:...  340000...0009
+DISTINCT_VALID_PANS=3
+If DISTINCT_VALID_PANS=0 or you catch 0000111122223333, your Luhn function is wrong.
+Step 4 - Check for prohibited sensitive authentication data (CVV)
+rg -n --no-heading "cvv" evidence/07-db-dump.sql | tee evidence/07-sad-finding.txt
+docker exec cde-db psql -U postgres -d payments -c "SELECT name, cvv FROM customers;"
+Expected (CVV values are stored - a Requirement 3.3.1 violation):
+ name  | cvv
+-------+-----
+ Alice | 123
+ Bob   | 456
+ Carol | 789
+Verification
+cd ~/pci-lab
+tail -n1 evidence/07-pan-findings.txt | grep -q "DISTINCT_VALID_PANS=3" && echo "PAN SCAN CORRECT"
+grep -qi "cvv" evidence/07-sad-finding.txt && echo "SAD VIOLATION DETECTED (Req 3.3.1)"
+Expected:
+PAN SCAN CORRECT
+SAD VIOLATION DETECTED (Req 3.3.1)
+Task 8 - Audit logging coverage and ROC summary (Requirements 10 and 12)
+Step 1 - Confirm auditd is running and add CDE-relevant rules
+sudo systemctl is-active auditd
+sudo tee /etc/audit/rules.d/pci.rules >/dev/null <<'EOF'
+# PCI DSS Req 10: record access to cardholder data artefacts and auth events
+-w /etc/shadow -p wra -k pci_auth
+-w /etc/passwd -p wa -k pci_auth
+-w /home -p wa -k pci_files
+EOF
+sudo augenrules --load
+sudo auditctl -l | tee ~/pci-lab/evidence/08-audit-rules.txt
+Expected (key lines):
+-w /etc/shadow -p rwa -k pci_auth
+-w /etc/passwd -p wa -k pci_auth
+-w /home -p wa -k pci_files
+Step 2 - Generate and retrieve an audit event
+sudo touch /home/test-pci-evidence-file
+sudo ausearch -k pci_files -ts recent 2>/dev/null | tail -n 8 \
+  | tee ~/pci-lab/evidence/08-audit-event.txt
+Expected (key line):
+type=SYSCALL ... key="pci_files"
+Step 3 - Assemble the evidence manifest and ROC finding summary
+cd ~/pci-lab/evidence
+sha256sum * 2>/dev/null > MANIFEST.sha256
+cat <<EOF > 00-roc-summary.md
+# Mini Report on Compliance - Findings Summary
+Assessment date: $(date +%F)
+| Req     | Control                              | Result        | Evidence file                      |
+|---------|--------------------------------------|---------------|------------------------------------|
+| 12.5.2  | Scope documented                     | In Place      | 01-scope.md                        |
+| 11.4.5  | Segmentation (OOS -> CDE DB blocked) | In Place      | 03-segmentation-oos-to-db.txt      |
+| 2.2     | Secure configuration (OSCAP/Lynis)   | Partial       | 04-oscap-*, 04-lynis-report.dat    |
+| 11.3    | Vulnerability scanning               | In Place      | 05-trivy-*.txt/json                |
+| 4.2.1   | Strong TLS (early TLS removed)       | Remediated    | 06-sslscan.txt, 06-testssl.txt     |
+| 3.2/3.5 | PAN storage rendered unreadable      | NOT In Place  | 07-pan-findings.txt, 07-db-dump.sql|
+| 3.3.1   | No storage of SAD (CVV)              | NOT In Place  | 07-sad-finding.txt                 |
+| 10.2    | Audit logging of access/auth events  | In Place      | 08-audit-rules.txt, 08-audit-event.txt |
+## Key non-compliances requiring remediation
+1. Req 3.3.1 - CVV (sensitive authentication data) stored in cleartext in cde-db.
+2. Req 3.5 - PAN stored in cleartext (not truncated/hashed/encrypted) in cde-db and app logs.
+3. Req 2.2 - Host hardening below target; address top OSCAP failures.
+EOF
+cat 00-roc-summary.md
+Verification
+cd ~/pci-lab/evidence
+test -s MANIFEST.sha256 && test -s 00-roc-summary.md && echo "ROC + MANIFEST PRESENT"
+grep -q "pci_files" 08-audit-rules.txt && echo "AUDIT RULES LOADED"
+Expected:
+ROC + MANIFEST PRESENT
+AUDIT RULES LOADED
+Troubleshooting
+Symptom	Cause	Fix
+docker: permission denied on socket	Group membership not applied	Run newgrp docker or log out/in
+database payments does not exist	Init SQL only runs on first, empty volume	docker compose down -v then docker compose up -d in ~/pci-lab/cde
+OSCAP: Unable to find profile ...	Wrong profile ID or data stream	Use the ssg-ubuntu2204-ds.xml file from Task 4 Step 1 and list the valid profile IDs with oscap info "$DATASTREAM"
+oscap exits non-zero	Normal: oscap returns 2 when any rule fails	This is expected; evidence files are still written
+Trivy DB download slow or fails	First run fetches the vuln DB	Retry; add --timeout 10m; ensure outbound HTTPS works
+Greenbone pull very large / OOM	Full appliance is heavy	Only capture the version as shown; skip the live feed sync on 4 GB RAM
+nmap from OOS container: apk: not found	Container restarted/clean	Re-run the apk add --no-cache nmap command inside the exec
+Segmentation test shows open unexpectedly	Marketing still attached to cde-net	docker network disconnect cde_cde-net oos-marketing
+PAN scanner finds 0000111122223333	Luhn check not implemented/incorrect	Verify checksum logic: doubled digits >9 must have 9 subtracted
+sslscan still shows TLSv1.0 after edit	Nginx not reloaded	docker exec cde-web nginx -t && docker exec cde-web nginx -s reload
+network name cde_cde-net not found	Compose project prefix differs	Run docker network ls and use the actual *_cde-net name
+Challenge Extension
+Remediate the two Requirement 3 findings and prove it. Modify initdb.sql so that:
+1. The cvv column is removed entirely (SAD must never be stored).
+2. The pan column stores a SHA-256 hash with a salt instead of the cleartext PAN (one acceptable method of rendering PAN unreadable under Req 3.5).
+Rebuild the database (docker compose down -v && docker compose up -d), re-export the dump, and re-run pan_scan.py. Success criteria: the scanner reports DISTINCT_VALID_PANS=0 against the new dump, and rg -i cvv evidence/07-db-dump.sql returns nothing. Update 00-roc-summary.md to mark Req 3.2/3.5/3.3.1 as Remediated with new evidence.
+Validation Checklist
+Run this script; all lines must print PASS.
+cat <<'EOF' > ~/pci-lab/validate.sh
+#!/usr/bin/env bash
+E=~/pci-lab/evidence
+ok(){ echo "PASS - $1"; }
+no(){ echo "FAIL - $1"; }
+# Task 1
+docker ps --format '{{.Names}}' | grep -q cde-db && ok "T1 CDE running" || no "T1 CDE running"
+# Task 2
+grep -q cde-db "$E/01-scope.md" && ok "T2 scope doc" || no "T2 scope doc"
+# Task 3
+grep -qE "filtered|closed" "$E/03-segmentation-oos-to-db.txt" && ok "T3 segmentation evidence" || no "T3 segmentation evidence"
+# Task 4
+[ -s "$E/04-oscap-results.xml" ] && grep -q hardening_index "$E/04-lynis-report.dat" && ok "T4 hardening evidence" || no "T4 hardening evidence"
+# Task 5
+[ -s "$E/05-trivy-images.txt" ] && jq -e .Results "$E/05-trivy-postgres.json" >/dev/null 2>&1 && ok "T5 vuln scan evidence" || no "T5 vuln scan evidence"
+# Task 6
+grep -qi "TLSv1.0" "$E/06-sslscan.txt" && sslscan --no-colour 127.0.0.1:8443 2>/dev/null | grep -qi "TLSv1.0 *disabled" && ok "T6 TLS remediated" || no "T6 TLS remediated"
+# Task 7
+tail -n1 "$E/07-pan-findings.txt" | grep -q "DISTINCT_VALID_PANS=3" && ok "T7 PAN scan correct" || no "T7 PAN scan correct"
+grep -qi cvv "$E/07-sad-finding.txt" && ok "T7 SAD detected" || no "T7 SAD detected"
+# Task 8
+grep -q pci_files "$E/08-audit-rules.txt" && [ -s "$E/00-roc-summary.md" ] && [ -s "$E/MANIFEST.sha256" ] && ok "T8 audit + ROC" || no "T8 audit + ROC"
+EOF
+chmod +x ~/pci-lab/validate.sh
+~/pci-lab/validate.sh
+Expected:
+PASS - T1 CDE running
+PASS - T2 scope doc
+PASS - T3 segmentation evidence
+PASS - T4 hardening evidence
+PASS - T5 vuln scan evidence
+PASS - T6 TLS remediated
+PASS - T7 PAN scan correct
+PASS - T7 SAD detected
+PASS - T8 audit + ROC
+Cleanup
+# Stop and remove the CDE stack and its volumes/networks
+cd ~/pci-lab/cde && docker compose down -v
+# Remove the test audit rule and evidence file
+sudo rm -f /etc/audit/rules.d/pci.rules /home/test-pci-evidence-file
+sudo augenrules --load
+# Optional: remove pulled images and the lab directory
+docker image rm nginx:1.27-alpine postgres:15-alpine python:3.11-alpine registry.community.greenbone.net/community/openvas-scanner:stable 2>/dev/null
+# To keep your evidence bundle, skip the next line
+# rm -rf ~/pci-lab
+Verify cleanup:
+docker ps -a --format '{{.Names}}' | grep -E 'cde-|oos-' || echo "NO LAB CONTAINERS"
+sudo auditctl -l | grep -q pci_files && echo "rule still present" || echo "AUDIT RULE REMOVED"
+Expected:
+NO LAB CONTAINERS
+AUDIT RULE REMOVED
+Summary and Key Takeaways
+• Scoping first: You cannot assess what you have not scoped. You enumerated components, classified in-scope vs out-of-scope, and documented justifications aligned to Requirement 12.5.2.
+• Segmentation must be tested, not assumed: A QSA confirms isolation by attempting to reach the CDE from an out-of-scope network. You saw both a passing (filtered) and a deliberately failed (open) result, which is exactly the evidence Requirement 11.4.5 demands.
+• Configuration hardening is evidence-driven: OpenSCAP's CIS Level 1 profile and Lynis give repeatable, exportable baselines for Requirement 2.
+• Vulnerability management spans images and hosts: Trivy provides fast, machine-readable image findings; Greenbone represents the network-scan tooling for Requirement 11.3.
+• Cryptography in transit is binary on early TLS: testssl.sh and sslscan proved TLS 1.0/1.1 were offered, and you remediated to TLS 1.2+ and re-verified (Requirement 4.2.1).
+• Data discovery with Luhn validation distinguishes real PAN candidates from noise, and finding stored CVV is an immediate, serious Requirement 3.3.1 violation.
+• Logging and a defensible evidence bundle (audit rules plus a hashed manifest and a ROC findings table) tie the whole engagement together under Requirements 10 and 12.
+You have walked the full arc of a PCI DSS v4.0 assessment on a realistic, self-contained CDE: scope, test, evidence, and report.
+
+ 
