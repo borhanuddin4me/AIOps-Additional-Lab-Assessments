@@ -1,0 +1,1602 @@
+
+Deploying, Configuring and Troubleshooting a Multi-Tier Application on a Local Kubernetes Cluster with Helm, Probes, RBAC and NetworkPolicies
+Overview
+Scenario. You are a platform-minded application developer at a small retailer. The team has a three-tier "shop" application:
+• A frontend (nginx) that serves a static page and reverse-proxies /api/*.
+• An API (Python/Flask on gunicorn) that reads its configuration from a ConfigMap and its credentials from a Secret.
+• A Redis data tier that requires a password.
+Your job is to run the application on a local Kubernetes cluster and make it production-like. You will:
+• Package the application with Helm and deploy the data tier with Kustomize.
+• Expose the application through an Ingress backed by a MetalLB LoadBalancer IP.
+• Add correct health probes.
+• Troubleshoot a broken release.
+• Lock the application down with RBAC and NetworkPolicies.
+• Autoscale it with an HPA.
+What you will build:
+ curl (SSH host) --> MetalLB IP --> ingress-nginx --> frontend (nginx, x2)
+                                                         |
+                                                         v  /api/*
+                                                      api (Flask, x2..4, HPA)
+                                                         |
+                                                         v
+                                                      redis (password from Secret)
+ Cluster: kind (1 control-plane + 1 worker), Calico CNI, metrics-server
+Estimated time: 2.5 to 3 hours.
+Task	Topic	Time
+1	Bootstrap kind with Calico, metrics-server, MetalLB, ingress-nginx	25 min
+2	Build the API image and deploy Redis with Kustomize	20 min
+3	Write a Helm chart with probes, ConfigMaps and Secrets	30 min
+4	Expose through Ingress and observe probe behaviour	15 min
+5	Troubleshoot a failed Helm upgrade	25 min
+6	RBAC: least-privilege ServiceAccounts and users	20 min
+7	NetworkPolicies: zero-trust between tiers	20 min
+8	Autoscaling, config-driven rollouts and rollback	20 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Create a multi-node kind cluster with a NetworkPolicy-capable CNI (Calico) and add metrics-server, MetalLB and ingress-nginx.
+2. Build a container image, load it into a cluster without a registry, and run it as non-root with a read-only root filesystem.
+3. Use Kustomize bases and overlays with secretGenerator and strategic-merge patches.
+4. Author a Helm chart with templates, helpers, values, conditional resources and checksum-triggered rollouts.
+5. Design startup, liveness and readiness probes correctly, and explain why dependency checks belong only in readiness.
+6. Diagnose ImagePullBackOff, failing readiness probes and failed Helm releases using:
+• kubectl describe, events and EndpointSlices
+• stern
+• helm history and helm rollback
+7. Implement least-privilege RBAC with Roles, ClusterRoles, RoleBindings, ServiceAccount tokens and kubectl auth can-i.
+8. Write default-deny NetworkPolicies with explicit allow rules, including DNS egress.
+9. Configure a HorizontalPodAutoscaler on CPU and verify scaling under load.
+Prerequisites
+• Comfortable with the Linux shell, YAML and basic kubectl (get, describe, logs, apply).
+• Knowledge of Pods, Deployments and Services (Kubernetes Application Developer I level).
+• The lab server described in the environment: Ubuntu 22.04, sudo, Internet access, at least 4 GB RAM.
+Lab Environment Setup
+All work happens under ~/k8s-lab.
+Pinned versions:
+Tool	Version
+kind	v0.23.0 (node image kindest/node:v1.30.0)
+kubectl	v1.30.2
+Helm	v3.15.2
+Kustomize	v5.4.2
+stern	v1.30.0
+Calico	v3.28.0
+metrics-server	v0.7.1
+MetalLB	v0.14.5
+ingress-nginx chart	4.10.1
+Step 1: Install base packages and Docker Engine
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl jq git openssl docker.io
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+Log out of SSH and log back in, so that your new docker group membership applies. Then run:
+docker version --format '{{.Server.Version}}'
+docker run --rm hello-world | grep "Hello from Docker"
+Expected output (the version number may differ):
+24.0.7
+Hello from Docker!
+Step 2: Raise inotify limits
+Multi-node kind clusters can fail with "too many open files" unless you raise these limits.
+cat <<'EOF' | sudo tee /etc/sysctl.d/99-kind.conf
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+EOF
+sudo sysctl --system | grep inotify
+Expected output:
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+Step 3: Install kind, kubectl, Helm, Kustomize and stern
+mkdir -p ~/k8s-lab/tmp && cd ~/k8s-lab/tmp
+curl -fsSLo kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+sudo install -m 0755 kind /usr/local/bin/kind
+curl -fsSLO https://dl.k8s.io/release/v1.30.2/bin/linux/amd64/kubectl
+sudo install -m 0755 kubectl /usr/local/bin/kubectl
+curl -fsSL https://get.helm.sh/helm-v3.15.2-linux-amd64.tar.gz | tar xz
+sudo install -m 0755 linux-amd64/helm /usr/local/bin/helm
+curl -fsSL "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.4.2/kustomize_v5.4.2_linux_amd64.tar.gz" | tar xz
+sudo install -m 0755 kustomize /usr/local/bin/kustomize
+curl -fsSL https://github.com/stern/stern/releases/download/v1.30.0/stern_1.30.0_linux_amd64.tar.gz | tar xz
+sudo install -m 0755 stern /usr/local/bin/stern
+cd ~/k8s-lab && rm -rf tmp
+Check that every tool reports the expected version:
+kind version
+kubectl version --client | head -1
+helm version --short
+kustomize version
+stern --version | head -1
+Expected output (key lines):
+kind v0.23.0 go1.21.10 linux/amd64
+Client Version: v1.30.2
+v3.15.2+g1a500d5
+v5.4.2
+version: 1.30.0
+Step 4: Create the Git working directory
+Some files in this lab hold secrets. The .gitignore below keeps them out of Git.
+cd ~/k8s-lab
+git init -q
+git config user.name "Lab Student"
+git config user.email "student@example.local"
+cat <<'EOF' > .gitignore
+*.kubeconfig
+redis.env
+env.sh
+EOF
+git add .gitignore && git commit -qm "Initial commit" && git log --oneline
+Task 1: Bootstrap the Cluster (kind, Calico, metrics-server, MetalLB, ingress-nginx)
+The default kind CNI (kindnet) does not enforce NetworkPolicies. You will disable it and install Calico instead.
+Step 1.1: Create the kind cluster without a CNI
+mkdir -p ~/k8s-lab/cluster && cd ~/k8s-lab/cluster
+cat <<'EOF' > kind-config.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: shop
+networking:
+  disableDefaultCNI: true
+  podSubnet: "192.168.0.0/16"
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.30.0
+  - role: worker
+    image: kindest/node:v1.30.0
+EOF
+kind create cluster --config kind-config.yaml
+kubectl get nodes
+Expected output (key lines). The nodes stay NotReady because no CNI is installed yet.
+ ✓ Ensuring node image (kindest/node:v1.30.0)
+ ...
+Set kubectl context to "kind-shop"
+NAME                 STATUS     ROLES           AGE   VERSION
+shop-control-plane   NotReady   control-plane   40s   v1.30.0
+shop-worker          NotReady   <none>          20s   v1.30.0
+Step 1.2: Install Calico
+kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.28.0/manifests/calico.yaml
+kubectl -n kube-system set env daemonset/calico-node FELIX_IGNORELOOSERPF=true
+kubectl -n kube-system rollout status daemonset/calico-node --timeout=300s
+kubectl wait --for=condition=Ready nodes --all --timeout=300s
+Expected output (key lines):
+daemon set "calico-node" successfully rolled out
+node/shop-control-plane condition met
+node/shop-worker condition met
+Step 1.3: Install metrics-server
+Kind kubelets use self-signed serving certificates. metrics-server therefore needs --kubelet-insecure-tls in a lab cluster.
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.1/components.yaml
+kubectl -n kube-system patch deployment metrics-server --type=json \
+  -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+kubectl -n kube-system rollout status deployment/metrics-server --timeout=180s
+Step 1.4: Install MetalLB and give it a pool from the kind Docker network
+kubectl apply -f https://raw.githubusercontent.com/metallb/metallb/v0.14.5/config/manifests/metallb-native.yaml
+kubectl wait -n metallb-system --for=condition=Ready pod -l app=metallb --timeout=180s
+KIND_SUBNET=$(docker network inspect kind | jq -r '.[0].IPAM.Config[].Subnet | select(contains("."))')
+PREFIX=$(echo "$KIND_SUBNET" | cut -d. -f1-2)
+echo "kind IPv4 subnet: $KIND_SUBNET -> pool ${PREFIX}.255.200-${PREFIX}.255.250"
+Expected output (the subnet may differ):
+kind IPv4 subnet: 172.18.0.0/16 -> pool 172.18.255.200-172.18.255.250
+The heredoc below uses an unquoted EOF, so that ${PREFIX} is expanded:
+cat <<EOF > metallb-pool.yaml
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: kind-pool
+  namespace: metallb-system
+spec:
+  addresses:
+    - ${PREFIX}.255.200-${PREFIX}.255.250
+---
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata:
+  name: kind-l2
+  namespace: metallb-system
+spec:
+  ipAddressPools:
+    - kind-pool
+EOF
+kubectl apply -f metallb-pool.yaml
+Expected output:
+ipaddresspool.metallb.io/kind-pool created
+l2advertisement.metallb.io/kind-l2 created
+Step 1.5: Install ingress-nginx with Helm as a LoadBalancer Service
+helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
+helm repo update
+helm install ingress-nginx ingress-nginx/ingress-nginx --version 4.10.1 \
+  --namespace ingress-nginx --create-namespace \
+  --set controller.service.type=LoadBalancer \
+  --set controller.ingressClassResource.default=true \
+  --wait --timeout 5m
+Save the LoadBalancer IP so later tasks can reuse it:
+LB_IP=$(kubectl -n ingress-nginx get svc ingress-nginx-controller -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+echo "export LB_IP=$LB_IP" > ~/k8s-lab/env.sh
+source ~/k8s-lab/env.sh && echo "$LB_IP"
+Expected output:
+172.18.255.200
+If you open a new SSH session later, run source ~/k8s-lab/env.sh again.
+Verification
+kubectl get nodes
+kubectl -n kube-system get ds calico-node
+kubectl top nodes
+kubectl -n ingress-nginx get svc ingress-nginx-controller
+curl -s -o /dev/null -w '%{http_code}\n' http://$LB_IP/
+Expected output (key lines). kubectl top can take about 60 seconds before it returns data. The final 404 is correct: it comes from ingress-nginx's default backend, because no Ingress exists yet.
+shop-control-plane   Ready    control-plane ...
+shop-worker          Ready    <none> ...
+calico-node   2         2         2       2            2 ...
+NAME                 CPU(cores)   CPU%   MEMORY(bytes)   MEMORY%
+shop-control-plane   ...
+ingress-nginx-controller   LoadBalancer   10.96.x.x   172.18.255.200   80:3xxxx/TCP,443:3xxxx/TCP
+404
+Commit your work:
+cd ~/k8s-lab && git add -A && git commit -qm "Task 1: cluster bootstrap"
+Task 2: Build the API Image and Deploy the Data Tier with Kustomize
+Step 2.1: Write the API application
+mkdir -p ~/k8s-lab/app && cd ~/k8s-lab/app
+cat <<'EOF' > requirements.txt
+flask==3.0.3
+redis==5.0.7
+gunicorn==22.0.0
+EOF
+cat <<'EOF' > app.py
+import os
+import socket
+import sys
+import time
+import redis
+from flask import Flask, jsonify, request
+app = Flask(__name__)
+r = redis.Redis(
+    host=os.environ.get("REDIS_HOST", "redis"),
+    port=int(os.environ.get("REDIS_PORT", "6379")),
+    password=os.environ.get("REDIS_PASSWORD") or None,
+    socket_connect_timeout=1,
+    socket_timeout=1,
+)
+@app.get("/healthz")
+def healthz():
+    # Liveness: is THIS process able to serve? No dependency checks here.
+    return "ok\n", 200
+@app.get("/readyz")
+def readyz():
+    # Readiness: can we do useful work right now (is Redis reachable)?
+    try:
+        r.ping()
+        return "ready\n", 200
+    except Exception as exc:
+        print(f"readiness failed: {exc}", file=sys.stderr, flush=True)
+        return f"not ready: {exc}\n", 503
+@app.get("/api/info")
+def info():
+    return jsonify(
+        hostname=socket.gethostname(),
+        version=os.environ.get("APP_VERSION", "unknown"),
+        greeting=os.environ.get("GREETING", "hello"),
+    )
+@app.get("/api/visits")
+def visits():
+    return jsonify(visits=r.incr("visits"), hostname=socket.gethostname())
+@app.get("/api/burn")
+def burn():
+    ms = min(int(request.args.get("ms", "100")), 500)
+    end = time.monotonic() + ms / 1000.0
+    x = 0
+    while time.monotonic() < end:
+        x += 1
+    return jsonify(burned_ms=ms, hostname=socket.gethostname())
+EOF
+cat <<'EOF' > Dockerfile
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY app.py .
+RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin appuser
+USER 10001
+EXPOSE 8080
+CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--workers", "2", "--access-logfile", "-", "app:app"]
+EOF
+Step 2.2: Build, smoke-test and load the image into kind
+docker build -t shop-api:1.0 .
+docker run -d --rm --name api-test -p 18080:8080 shop-api:1.0
+sleep 3
+curl -s http://localhost:18080/healthz
+curl -s -w ' HTTP %{http_code}\n' http://localhost:18080/readyz
+docker stop api-test
+Expected output. Readiness fails here because no Redis is running, which is exactly what readiness is for.
+ok
+not ready: Error -2 connecting to redis:6379. Name or service not known. HTTP 503
+Kind nodes cannot see your local Docker images, so load the image into the cluster:
+kind load docker-image shop-api:1.0 --name shop
+docker exec shop-worker crictl images | grep shop-api
+Expected output:
+docker.io/library/shop-api   1.0   ...
+Step 2.3: Create the namespace and the Kustomize base for Redis
+kubectl create namespace shop
+kubectl label namespace shop app.kubernetes.io/part-of=shop
+mkdir -p ~/k8s-lab/kustomize/redis/{base,overlays/dev} && cd ~/k8s-lab/kustomize/redis
+cat <<'EOF' > base/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  labels:
+    app.kubernetes.io/name: redis
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: redis
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: redis
+        app.kubernetes.io/part-of: shop
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        fsGroup: 999
+      containers:
+        - name: redis
+          image: redis:7.2-alpine
+          command: ["redis-server"]
+          args: ["--requirepass", "$(REDIS_PASSWORD)", "--save", "", "--appendonly", "no"]
+          ports:
+            - name: redis
+              containerPort: 6379
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-auth
+                  key: password
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: redis-auth
+                  key: password
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "redis-cli ping | grep -q PONG"]
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: redis
+            periodSeconds: 10
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir: {}
+EOF
+cat <<'EOF' > base/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  labels:
+    app.kubernetes.io/name: redis
+spec:
+  selector:
+    app.kubernetes.io/name: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+EOF
+cat <<'EOF' > base/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - service.yaml
+EOF
+Step 2.4: Write the dev overlay (your turn)
+Generate a random password. This file is git-ignored.
+echo "password=$(openssl rand -hex 16)" > overlays/dev/redis.env
+Specification for overlays/dev/kustomization.yaml:
+• Target namespace shop; use ../../base as the resource.
+• Add the label environment: dev to resource metadata only. Do not change selectors.
+• Generate a Secret named exactly redis-auth from redis.env, with no hash suffix. The Helm chart in Task 3 references it by its fixed name.
+• Apply the patch file redis-resources.yaml. It sets requests cpu: 50m, memory: 32Mi and limits cpu: 250m, memory: 128Mi on the redis container.
+Starter (replace each TODO):
+cat <<'EOF' > overlays/dev/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: shop
+resources:
+  - ../../base
+labels:
+  - pairs:
+      environment: dev
+    includeSelectors: false
+# TODO: generatorOptions that disable the name suffix hash
+# TODO: secretGenerator named redis-auth reading envs from redis.env
+# TODO: patches entry pointing at redis-resources.yaml
+EOF
+cat <<'EOF' > overlays/dev/redis-resources.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+spec:
+  template:
+    spec:
+      containers:
+        - name: redis
+          # TODO: resources block (requests 50m/32Mi, limits 250m/128Mi)
+EOF
+Reference solution (compare it with your own work, then use it if needed):
+cat <<'EOF' > overlays/dev/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: shop
+resources:
+  - ../../base
+labels:
+  - pairs:
+      environment: dev
+    includeSelectors: false
+generatorOptions:
+  disableNameSuffixHash: true
+secretGenerator:
+  - name: redis-auth
+    envs:
+      - redis.env
+patches:
+  - path: redis-resources.yaml
+EOF
+cat <<'EOF' > overlays/dev/redis-resources.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+spec:
+  template:
+    spec:
+      containers:
+        - name: redis
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+EOF
+Why disable the hash suffix? By default the Secret would be named something like redis-auth-7k2f9gh8bd. Kustomize rewrites references to it only inside its own build, so the Helm-managed API could not find it.
+Step 2.5: Render, then apply
+kustomize build overlays/dev | grep -E '^kind:|^  name:|namespace:|environment:'
+kubectl apply -k overlays/dev
+kubectl -n shop rollout status deploy/redis --timeout=120s
+Expected output (key lines):
+kind: Secret
+  name: redis-auth
+  namespace: shop
+kind: Service
+  name: redis
+kind: Deployment
+  name: redis
+...
+secret/redis-auth created
+service/redis created
+deployment.apps/redis created
+deployment "redis" successfully rolled out
+Verification
+kubectl -n shop get deploy,svc,secret -l environment=dev
+kubectl -n shop get deploy redis -o jsonpath='{.spec.template.spec.containers[0].resources}{"\n"}'
+kubectl -n shop exec deploy/redis -- sh -c 'redis-cli ping'
+kubectl -n shop exec deploy/redis -- sh -c 'REDISCLI_AUTH=wrong redis-cli ping'
+Expected output (key lines). The last command proves that authentication is enforced.
+deployment.apps/redis   1/1     1            1 ...
+service/redis   ClusterIP   10.96.x.x   <none>   6379/TCP
+secret/redis-auth   Opaque   1 ...
+{"limits":{"cpu":"250m","memory":"128Mi"},"requests":{"cpu":"50m","memory":"32Mi"}}
+PONG
+AUTH failed: WRONGPASS invalid username-password pair or user is disabled.
+Commit your work:
+cd ~/k8s-lab && git add -A && git commit -qm "Task 2: api image and redis kustomize"
+Task 3: Package the API and Frontend as a Helm Chart
+Step 3.1: Create the chart skeleton, values and helpers
+mkdir -p ~/k8s-lab/charts/shop/templates && cd ~/k8s-lab/charts/shop
+cat <<'EOF' > Chart.yaml
+apiVersion: v2
+name: shop
+description: Frontend and API tiers of the shop application
+type: application
+version: 0.1.0
+appVersion: "1.0"
+EOF
+cat <<'EOF' > values.yaml
+api:
+  replicas: 2
+  image:
+    repository: shop-api
+    tag: "1.0"
+    pullPolicy: IfNotPresent
+  port: 8080
+  greeting: "Hello from the shop API"
+  redis:
+    host: redis
+    port: 6379
+    secretName: redis-auth
+    secretKey: password
+  resources:
+    requests:
+      cpu: 50m
+      memory: 96Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  hpa:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 4
+    cpuUtilization: 50
+frontend:
+  replicas: 2
+  image: nginx:1.27-alpine
+  title: "Shop"
+  resources:
+    requests:
+      cpu: 20m
+      memory: 16Mi
+    limits:
+      cpu: 200m
+      memory: 64Mi
+ingress:
+  enabled: true
+  className: nginx
+  host: shop.local
+EOF
+cat <<'EOF' > templates/_helpers.tpl
+{{- define "shop.labels" -}}
+app.kubernetes.io/part-of: shop
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+{{- end }}
+EOF
+Step 3.2: Create the API ConfigMap, ServiceAccount and Service templates
+cat <<'EOF' > templates/api-configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-config
+  labels:
+    {{- include "shop.labels" . | nindent 4 }}
+    app.kubernetes.io/name: api
+data:
+  GREETING: {{ .Values.api.greeting | quote }}
+  REDIS_HOST: {{ .Values.api.redis.host | quote }}
+  REDIS_PORT: {{ .Values.api.redis.port | quote }}
+EOF
+cat <<'EOF' > templates/serviceaccount.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: shop-api
+  labels:
+    {{- include "shop.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+EOF
+cat <<'EOF' > templates/api-service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  labels:
+    {{- include "shop.labels" . | nindent 4 }}
+    app.kubernetes.io/name: api
+spec:
+  selector:
+    app.kubernetes.io/name: api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: http
+      port: {{ .Values.api.port }}
+      targetPort: http
+EOF
+Step 3.3: Write the API Deployment with probes (your turn)
+Probe specification. All probes use HTTP httpGet on the named port http.
+Probe	Path	periodSeconds	timeoutSeconds	failureThreshold	Purpose
+startupProbe	/healthz	2	(default)	30	Allow up to 60 s for startup
+livenessProbe	/healthz	10	2	3	Restart a hung process
+readinessProbe	/readyz	5	2	2	Remove from Service when Redis is unreachable
+Notice two other features of the template below:
+• The checksum/config annotation forces a rolling restart whenever the ConfigMap changes.
+• replicas is omitted when the HPA is enabled. This stops helm upgrade from fighting the autoscaler.
+cat <<'EOF' > templates/api-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  labels:
+    {{- include "shop.labels" . | nindent 4 }}
+    app.kubernetes.io/name: api
+spec:
+  {{- if not .Values.api.hpa.enabled }}
+  replicas: {{ .Values.api.replicas }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        {{- include "shop.labels" . | nindent 8 }}
+        app.kubernetes.io/name: api
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/api-configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: shop-api
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: api
+          image: "{{ .Values.api.image.repository }}:{{ .Values.api.image.tag }}"
+          imagePullPolicy: {{ .Values.api.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.api.port }}
+          envFrom:
+            - configMapRef:
+                name: api-config
+          env:
+            - name: APP_VERSION
+              value: {{ .Values.api.image.tag | quote }}
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.api.redis.secretName }}
+                  key: {{ .Values.api.redis.secretKey }}
+          # TODO: startupProbe   (httpGet /healthz on port http, periodSeconds 2, failureThreshold 30)
+          # TODO: livenessProbe  (httpGet /healthz on port http, periodSeconds 10, timeoutSeconds 2, failureThreshold 3)
+          # TODO: readinessProbe (httpGet /readyz  on port http, periodSeconds 5,  timeoutSeconds 2, failureThreshold 2)
+          resources:
+            {{- toYaml .Values.api.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+EOF
+Reference probe block. It replaces the three TODO lines, indented at the same level as resources:.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+Open the file in an editor (for example nano templates/api-deployment.yaml) and insert the block. Alternatively, use this one-shot Python replacement, which swaps the three TODO lines for the reference block:
+python3 - <<'PY'
+p = "templates/api-deployment.yaml"
+s = open(p).read()
+block = """          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+"""
+lines = [l for l in s.splitlines(True) if "# TODO:" not in l]
+out = "".join(lines).replace("          resources:\n", block + "          resources:\n", 1)
+open(p, "w").write(out)
+PY
+grep -c "Probe:" templates/api-deployment.yaml
+Expected output:
+3
+Step 3.4: Create the frontend, Ingress and HPA templates
+cat <<'EOF' > templates/frontend-configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: frontend-config
+  labels:
+    {{- include "shop.labels" . | nindent 4 }}
+    app.kubernetes.io/name: frontend
+data:
+  default.conf: |
+    server {
+      listen 80;
+      location = /healthz {
+        default_type text/plain;
+        return 200 "ok\n";
+      }
+      location /api/ {
+        proxy_connect_timeout 3s;
+        proxy_pass http://api:{{ .Values.api.port }};
+      }
+      location / {
+        root /usr/share/nginx/html;
+        index index.html;
+      }
+    }
+  index.html: |
+    <html><head><title>{{ .Values.frontend.title }}</title></head>
+    <body><h1>{{ .Values.frontend.title }}</h1><p>API: /api/info and /api/visits</p></body></html>
+EOF
+cat <<'EOF' > templates/frontend-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  labels:
+    {{- include "shop.labels" . | nindent 4 }}
+    app.kubernetes.io/name: frontend
+spec:
+  replicas: {{ .Values.frontend.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: frontend
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        {{- include "shop.labels" . | nindent 8 }}
+        app.kubernetes.io/name: frontend
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/frontend-configmap.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: nginx
+          image: {{ .Values.frontend.image }}
+          ports:
+            - name: http
+              containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.frontend.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d/default.conf
+              subPath: default.conf
+            - name: html
+              mountPath: /usr/share/nginx/html
+      volumes:
+        - name: config
+          configMap:
+            name: frontend-config
+            items:
+              - key: default.conf
+                path: default.conf
+        - name: html
+          configMap:
+            name: frontend-config
+            items:
+              - key: index.html
+                path: index.html
+EOF
+cat <<'EOF' > templates/frontend-service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  labels:
+    {{- include "shop.labels" . | nindent 4 }}
+    app.kubernetes.io/name: frontend
+spec:
+  selector:
+    app.kubernetes.io/name: frontend
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+EOF
+cat <<'EOF' > templates/ingress.yaml
+{{- if .Values.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+  labels:
+    {{- include "shop.labels" . | nindent 4 }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  rules:
+    - host: {{ .Values.ingress.host }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port:
+                  number: 80
+{{- end }}
+EOF
+cat <<'EOF' > templates/hpa.yaml
+{{- if .Values.api.hpa.enabled }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api
+  labels:
+    {{- include "shop.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api
+  minReplicas: {{ .Values.api.hpa.minReplicas }}
+  maxReplicas: {{ .Values.api.hpa.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.api.hpa.cpuUtilization }}
+{{- end }}
+EOF
+Step 3.5: Lint, render and install
+cd ~/k8s-lab
+helm lint charts/shop
+helm template shop charts/shop -n shop | grep -E '^kind:' | sort | uniq -c
+helm template shop charts/shop -n shop --set api.hpa.enabled=true | grep -E 'kind: HorizontalPodAutoscaler|replicas:'
+Expected output. With the HPA enabled, only the frontend's replicas: line remains.
+1 chart(s) linted, 0 chart(s) failed
+      2 kind: ConfigMap
+      2 kind: Deployment
+      1 kind: Ingress
+      2 kind: Service
+      1 kind: ServiceAccount
+  replicas: 2
+kind: HorizontalPodAutoscaler
+Install the chart:
+helm install shop charts/shop -n shop --wait --timeout 3m
+Expected output (key lines):
+NAME: shop
+NAMESPACE: shop
+STATUS: deployed
+REVISION: 1
+Verification
+kubectl -n shop get pods -L app.kubernetes.io/name
+kubectl -n shop get deploy api -o json | jq '.spec.template.spec.containers[0] | {startup: .startupProbe.httpGet.path, liveness: .livenessProbe.httpGet.path, readiness: .readinessProbe.httpGet.path}'
+kubectl -n shop exec deploy/api -- sh -c 'id -u; touch /should-fail 2>&1 || true'
+Expected output (key lines):
+api-xxxxxxxxx-xxxxx        1/1   Running   0   ...   api
+api-xxxxxxxxx-yyyyy        1/1   Running   0   ...   api
+frontend-xxxxxxxxx-xxxxx   1/1   Running   0   ...   frontend
+frontend-xxxxxxxxx-yyyyy   1/1   Running   0   ...   frontend
+redis-xxxxxxxxx-xxxxx      1/1   Running   0   ...   redis
+{
+  "startup": "/healthz",
+  "liveness": "/healthz",
+  "readiness": "/readyz"
+}
+10001
+touch: cannot touch '/should-fail': Read-only file system
+Commit your work:
+git add -A && git commit -qm "Task 3: helm chart"
+Task 4: Expose the Application and Observe Probe Behaviour
+Step 4.1: Call the application through the Ingress
+source ~/k8s-lab/env.sh
+kubectl -n shop get ingress shop
+curl -s -H 'Host: shop.local' http://$LB_IP/ | grep h1
+curl -s --resolve shop.local:80:$LB_IP http://shop.local/api/info | jq .
+for i in 1 2 3 4; do curl -s -H 'Host: shop.local' http://$LB_IP/api/visits | jq -c .; done
+Expected output. The visit counter increases, and requests are spread across both API pods.
+NAME   CLASS   HOSTS        ADDRESS          PORTS   AGE
+shop   nginx   shop.local   172.18.255.200   80      2m
+<body><h1>Shop</h1><p>API: /api/info and /api/visits</p></body></html>
+{
+  "greeting": "Hello from the shop API",
+  "hostname": "api-xxxxxxxxx-xxxxx",
+  "version": "1.0"
+}
+{"hostname":"api-...-xxxxx","visits":1}
+{"hostname":"api-...-yyyyy","visits":2}
+{"hostname":"api-...-xxxxx","visits":3}
+{"hostname":"api-...-yyyyy","visits":4}
+Step 4.2: Break the dependency and watch readiness react
+Scale Redis to zero, then watch the API pods for about 25 seconds:
+kubectl -n shop scale deploy/redis --replicas=0
+sleep 20
+kubectl -n shop get pods -l app.kubernetes.io/name=api
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=api -o json | jq '[.items[].endpoints[]?.conditions.ready]'
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: shop.local' http://$LB_IP/api/info
+Expected output:
+NAME                   READY   STATUS    RESTARTS   AGE
+api-xxxxxxxxx-xxxxx    0/1     Running   0          6m
+api-xxxxxxxxx-yyyyy    0/1     Running   0          6m
+[
+  false,
+  false
+]
+502
+Note that RESTARTS stays at 0. The liveness probe checks only the process itself, so Kubernetes does not restart healthy containers because of an outage elsewhere. Had you put the Redis check in the liveness probe, every API pod would now be in a restart loop. That would turn a database outage into an API outage that keeps going after Redis returns.
+Look at the probe failures in the events and logs:
+kubectl -n shop describe pod -l app.kubernetes.io/name=api | grep -m2 'Readiness probe failed'
+timeout 12 stern -n shop -l app.kubernetes.io/name=api --since 15s | grep -E 'readyz|readiness' | head -4
+Expected output (key lines):
+  Warning  Unhealthy  ...  Readiness probe failed: HTTP probe failed with statuscode: 503
+api-xxx api readiness failed: Error -2 connecting to redis:6379. ...
+api-xxx api 10.244... "GET /readyz HTTP/1.1" 503 ...
+Step 4.3: Restore Redis declaratively
+You scaled Redis imperatively, so the cluster has drifted from your manifests. Re-apply the source of truth:
+kubectl apply -k ~/k8s-lab/kustomize/redis/overlays/dev
+kubectl -n shop rollout status deploy/redis
+sleep 10
+kubectl -n shop get pods -l app.kubernetes.io/name=api
+Verification
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: shop.local' http://$LB_IP/api/info
+curl -s -H 'Host: shop.local' http://$LB_IP/api/visits | jq .visits
+kubectl -n shop get pods -l app.kubernetes.io/name=api -o jsonpath='{range .items[*]}{.metadata.name} ready={.status.containerStatuses[0].ready} restarts={.status.containerStatuses[0].restartCount}{"\n"}{end}'
+Expected output. Visits restart from 1 because Redis uses an emptyDir and lost its data, which is acceptable for this lab.
+200
+1
+api-...-xxxxx ready=true restarts=0
+api-...-yyyyy ready=true restarts=0
+Task 5: Troubleshoot a Failed Helm Upgrade
+A colleague hands you a values file for "release 1.1". Your job is to work out why it fails without causing an outage.
+Independent problem-solving. For each failure below, write down your diagnosis from get, describe, events and logs before you read the explanation.
+Step 5.1: Attempt the broken upgrade
+cd ~/k8s-lab
+cat <<'EOF' > values-release-1.1.yaml
+api:
+  image:
+    tag: "1.1"
+  greeting: "Hello from release 1.1"
+  redis:
+    host: redis-master
+EOF
+helm upgrade shop charts/shop -n shop -f values-release-1.1.yaml --wait --timeout 90s
+Expected output after about 90 seconds:
+Error: UPGRADE FAILED: context deadline exceeded
+Check whether users are affected:
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: shop.local' http://$LB_IP/api/info
+kubectl -n shop get pods -l app.kubernetes.io/name=api
+helm history shop -n shop
+Expected output:
+200
+NAME                   READY   STATUS             RESTARTS   AGE
+api-aaaaaaaaa-xxxxx    1/1     Running            0          20m
+api-aaaaaaaaa-yyyyy    1/1     Running            0          20m
+api-bbbbbbbbb-zzzzz    0/1     ImagePullBackOff   0          95s
+REVISION  UPDATED   STATUS     CHART       APP VERSION  DESCRIPTION
+1         ...       superseded shop-0.1.0  1.0          Install complete
+2         ...       failed     shop-0.1.0  1.0          Upgrade "shop" failed: context deadline exceeded
+The service is still healthy. With 2 replicas, the RollingUpdate default of maxUnavailable: 25% rounds down to 0, so Kubernetes never removed an old pod. Rolling updates combined with readiness gating protected you.
+Step 5.2: Diagnose failure 1
+BAD=$(kubectl -n shop get pods -l app.kubernetes.io/name=api -o json | jq -r '.items[] | select(.status.containerStatuses[0].ready==false) | .metadata.name' | head -1)
+kubectl -n shop describe pod "$BAD" | sed -n '/Events:/,$p' | grep -E 'Failed|Back-off' | head -3
+kubectl -n shop get events --field-selector involvedObject.name="$BAD" --sort-by=.lastTimestamp | tail -3
+Expected output (key lines):
+Warning  Failed   ...  Failed to pull image "shop-api:1.1": ... pull access denied, repository does not exist or may require authorization ...
+Warning  Failed   ...  Error: ErrImagePull
+Normal   BackOff  ...  Back-off pulling image "shop-api:1.1"
+Diagnosis. Tag 1.1 was never built or loaded into kind. The node therefore tried to pull docker.io/library/shop-api:1.1, which does not exist.
+Roll back to the last good revision, then confirm the bad pod is gone:
+helm rollback shop -n shop --wait
+kubectl -n shop get pods -l app.kubernetes.io/name=api
+Expected output:
+Rollback was a success! Happy Helming!
+api-aaaaaaaaa-xxxxx   1/1   Running   0   22m
+api-aaaaaaaaa-yyyyy   1/1   Running   0   22m
+Step 5.3: Retry with the correct tag and diagnose failure 2
+The release manager confirms that 1.1 was a typo and the tag should be 1.0. Override it and retry:
+helm upgrade shop charts/shop -n shop -f values-release-1.1.yaml --set api.image.tag=1.0 --wait --timeout 90s
+kubectl -n shop get pods -l app.kubernetes.io/name=api
+Expected output:
+Error: UPGRADE FAILED: context deadline exceeded
+api-ccccccccc-zzzzz   0/1   Running   0   90s
+...
+This time the image pulled and the container is running, but it never becomes Ready. Investigate:
+BAD=$(kubectl -n shop get pods -l app.kubernetes.io/name=api -o json | jq -r '.items[] | select(.status.containerStatuses[0].ready==false) | .metadata.name' | head -1)
+kubectl -n shop describe pod "$BAD" | grep -E 'Readiness probe failed' | tail -1
+kubectl -n shop logs "$BAD" | grep -m1 'readiness failed'
+kubectl -n shop get configmap api-config -o jsonpath='{.data.REDIS_HOST}{"\n"}'
+kubectl -n shop exec "$BAD" -- python -c "import socket; print(socket.gethostbyname('redis-master'))" 2>&1 | tail -1
+kubectl -n shop get svc
+Expected output (key lines):
+Readiness probe failed: HTTP probe failed with statuscode: 503
+readiness failed: Error -2 connecting to redis-master:6379. Name or service not known.
+redis-master
+socket.gaierror: [Errno -2] Name or service not known
+NAME       TYPE        CLUSTER-IP   ...
+api        ClusterIP   ...
+frontend   ClusterIP   ...
+redis      ClusterIP   ...
+Diagnosis. The values file sets REDIS_HOST to redis-master, a name used by the Bitnami Redis chart, but no such Service exists here. Two details are worth noticing:
+• Changing the ConfigMap triggered a new rollout through the checksum/config annotation. That is why a config-only mistake shows up as a stuck rollout instead of a silent breakage.
+• The old pods kept serving traffic throughout, because they still had the old environment.
+Step 5.4: Fix forward
+sed -i 's/host: redis-master/host: redis/; s/tag: "1.1"/tag: "1.0"/' values-release-1.1.yaml
+cat values-release-1.1.yaml
+helm upgrade shop charts/shop -n shop -f values-release-1.1.yaml --wait --timeout 2m
+Expected output:
+api:
+  image:
+    tag: "1.0"
+  greeting: "Hello from release 1.1"
+  redis:
+    host: redis
+Release "shop" has been upgraded. Happy Helming!
+Verification
+helm history shop -n shop -o json | jq -r '.[] | "\(.revision) \(.status)"'
+helm status shop -n shop -o json | jq -r .info.status
+curl -s -H 'Host: shop.local' http://$LB_IP/api/info | jq -r .greeting
+kubectl -n shop get pods -l app.kubernetes.io/name=api --no-headers | awk '{print $2}' | sort | uniq -c
+Expected output:
+1 superseded
+2 failed
+3 superseded
+4 failed
+5 deployed
+deployed
+Hello from release 1.1
+      2 1/1
+Commit your work:
+git add -A && git commit -qm "Task 5: fixed release values"
+Task 6: RBAC - Least Privilege for Workloads, CI and People
+You will set up three identities:
+Identity	Purpose	Access
+shop-api ServiceAccount	Runs the API	No Kubernetes API access at all (no token mounted)
+ci-deployer ServiceAccount	A CI system	Can roll out Deployments and read pods and logs in shop. Cannot read Secrets or delete anything.
+Group shop-viewers	Developers	Read-only access to shop through the built-in view ClusterRole
+Step 6.1: Confirm the API pod has no token
+kubectl -n shop exec deploy/api -- ls /var/run/secrets/kubernetes.io/serviceaccount 2>&1 | tail -1
+kubectl -n shop get pod -l app.kubernetes.io/name=api -o jsonpath='{.items[0].spec.serviceAccountName}{" automount="}{.items[0].spec.automountServiceAccountToken}{"\n"}'
+Expected output:
+ls: cannot access '/var/run/secrets/kubernetes.io/serviceaccount': No such file or directory
+shop-api automount=false
+Step 6.2: Write the CI Role (your turn)
+Specification for Role ci-deployer in namespace shop:
+apiGroups	resources	verbs
+apps	deployments	get, list, watch, patch, update
+apps	replicasets	get, list, watch
+"" (core)	pods, services, configmaps	get, list, watch
+"" (core)	pods/log	get
+Secrets must not appear anywhere, and the delete verb must not appear anywhere.
+mkdir -p ~/k8s-lab/rbac && cd ~/k8s-lab/rbac
+cat <<'EOF' > ci-deployer.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-deployer
+  namespace: shop
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-deployer
+  namespace: shop
+rules:
+  # TODO: rule for apps/deployments
+  # TODO: rule for apps/replicasets
+  # TODO: rule for core pods, services, configmaps
+  # TODO: rule for core pods/log
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-deployer
+  namespace: shop
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-deployer
+subjects:
+  - kind: ServiceAccount
+    name: ci-deployer
+    namespace: shop
+EOF
+Reference rules: block (it replaces the TODO lines):
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods", "services", "configmaps"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+Step 6.3: Bind the viewers group to the built-in view ClusterRole
+A RoleBinding to a ClusterRole grants that ClusterRole's permissions only inside the RoleBinding's namespace.
+cat <<'EOF' > viewers.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: shop-viewers
+  namespace: shop
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: shop-viewers
+EOF
+kubectl apply -f ci-deployer.yaml -f viewers.yaml
+Expected output:
+serviceaccount/ci-deployer created
+role.rbac.authorization.k8s.io/ci-deployer created
+rolebinding.rbac.authorization.k8s.io/ci-deployer created
+rolebinding.rbac.authorization.k8s.io/shop-viewers created
+Step 6.4: Test with impersonation
+CI=system:serviceaccount:shop:ci-deployer
+for check in "patch deployments" "get pods/log" "get secrets" "delete pods" "create deployments"; do
+  printf '%-22s %s\n' "$check" "$(kubectl auth can-i $check -n shop --as=$CI)"
+done
+printf '%-22s %s\n' "get pods (default ns)" "$(kubectl auth can-i get pods -n default --as=$CI)"
+echo "--- viewer jane ---"
+kubectl auth can-i list pods -n shop --as=jane --as-group=shop-viewers
+kubectl auth can-i get secrets -n shop --as=jane --as-group=shop-viewers
+kubectl auth can-i list pods -n kube-system --as=jane --as-group=shop-viewers
+kubectl auth can-i prints no and exits non-zero for denied checks; this is expected. Expected output:
+patch deployments      yes
+get pods/log           yes
+get secrets            no
+delete pods            no
+create deployments     no
+get pods (default ns)  no
+--- viewer jane ---
+yes
+no
+no
+Step 6.5: Use a real short-lived token, as a CI system would
+cd ~/k8s-lab
+TOKEN=$(kubectl -n shop create token ci-deployer --duration=1h)
+kubectl config view --minify --flatten > ci.kubeconfig
+kubectl --kubeconfig ci.kubeconfig config unset users.kind-shop
+kubectl --kubeconfig ci.kubeconfig config set-credentials ci-deployer --token="$TOKEN"
+kubectl --kubeconfig ci.kubeconfig config set-context --current --user=ci-deployer --namespace=shop
+kubectl --kubeconfig ci.kubeconfig rollout restart deployment/frontend
+kubectl --kubeconfig ci.kubeconfig rollout status deployment/frontend --timeout=120s
+kubectl --kubeconfig ci.kubeconfig get secrets
+Expected output (key lines):
+deployment.apps/frontend restarted
+deployment "frontend" successfully rolled out
+Error from server (Forbidden): secrets is forbidden: User "system:serviceaccount:shop:ci-deployer" cannot list resource "secrets" in API group "" in the namespace "shop"
+ci.kubeconfig holds a bearer token. It is git-ignored, and the token expires after one hour.
+Verification
+kubectl auth can-i --list -n shop --as=system:serviceaccount:shop:ci-deployer | grep -E 'deployments|secrets|pods'
+kubectl -n shop get role,rolebinding
+Expected output. Secrets must not appear in the first command's list.
+pods/log                 []   []   [get]
+deployments.apps         []   []   [get list watch patch update]
+pods                     []   []   [get list watch]
+...
+role.rbac.authorization.k8s.io/ci-deployer   ...
+rolebinding.rbac.authorization.k8s.io/ci-deployer    Role/ci-deployer    ...
+rolebinding.rbac.authorization.k8s.io/shop-viewers   ClusterRole/view    ...
+Commit your work:
+git add -A && git commit -qm "Task 6: rbac"
+Task 7: NetworkPolicies - Zero Trust Between Tiers
+Target traffic matrix. Everything not listed is denied.
+From	To	Port
+ingress-nginx namespace	frontend	TCP 80
+frontend	api	TCP 8080
+api	redis	TCP 6379
+all shop pods	kube-dns in kube-system	UDP/TCP 53
+Step 7.1: Prove the current state is wide open
+kubectl -n shop run probe-open --rm -i --restart=Never --image=curlimages/curl:8.8.0 -- -s -m 3 http://api:8080/api/info
+Expected output. Any pod can reach the API, which is what you are about to prevent.
+{"greeting":"Hello from release 1.1","hostname":"api-...","version":"1.0"}
+pod "probe-open" deleted
+Step 7.2: Apply default deny plus DNS, and observe the outage
+mkdir -p ~/k8s-lab/netpol && cd ~/k8s-lab/netpol
+cat <<'EOF' > 00-default-deny.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+EOF
+cat <<'EOF' > 01-allow-dns.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+EOF
+kubectl apply -f 00-default-deny.yaml -f 01-allow-dns.yaml
+sleep 5
+curl -s -o /dev/null -m 15 -w '%{http_code}\n' -H 'Host: shop.local' http://$LB_IP/
+Expected output. ingress-nginx can no longer connect to the frontend pods, so it returns Gateway Timeout.
+networkpolicy.networking.k8s.io/default-deny-all created
+networkpolicy.networking.k8s.io/allow-dns-egress created
+504
+Step 7.3: Write the allow policies (the API one is your turn)
+The frontend and Redis policies are given in full:
+cat <<'EOF' > 10-frontend.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend-policy
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: frontend
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 80
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: api
+      ports:
+        - protocol: TCP
+          port: 8080
+EOF
+cat <<'EOF' > 30-redis.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis-policy
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: redis
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: api
+      ports:
+        - protocol: TCP
+          port: 6379
+EOF
+Specification for 20-api.yaml:
+• Policy name api-policy; it selects pods labelled app.kubernetes.io/name: api.
+• Ingress: only from pods labelled app.kubernetes.io/name: frontend, on TCP 8080.
+• Egress: only to pods labelled app.kubernetes.io/name: redis, on TCP 6379. DNS is already covered by allow-dns-egress.
+cat <<'EOF' > 20-api.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-policy
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: api
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    # TODO: allow from frontend pods on TCP 8080
+  egress:
+    # TODO: allow to redis pods on TCP 6379
+EOF
+Reference solution:
+cat <<'EOF' > 20-api.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-policy
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: api
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: frontend
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: redis
+      ports:
+        - protocol: TCP
+          port: 6379
+EOF
+Apply all policies and wait for the API to become ready again:
+kubectl apply -f .
+sleep 10
+kubectl -n shop get networkpolicy
+kubectl -n shop get pods
+Expected output (key lines):
+NAME               POD-SELECTOR                     AGE
+allow-dns-egress   <none>                           2m
+api-policy         app.kubernetes.io/name=api       10s
+default-deny-all   <none>                           2m
+frontend-policy    app.kubernetes.io/name=frontend  10s
+redis-policy       app.kubernetes.io/name=redis     10s
+During the default-deny window the API lost its Redis connection, so its pods may have shown 0/1 (readiness). They return to 1/1 once api-policy and redis-policy are in place. Kubelet probes still reach pods because Calico always allows traffic from a pod's own node.
+Verification
+curl -s -o /dev/null -w 'ingress -> frontend: %{http_code}\n' -H 'Host: shop.local' http://$LB_IP/
+curl -s -H 'Host: shop.local' http://$LB_IP/api/visits | jq -c .
+kubectl -n shop run rogue --rm -i --restart=Never --image=curlimages/curl:8.8.0 -- -s -m 3 http://api:8080/api/info; echo "rogue exit: $?"
+kubectl -n shop run rogue2 --rm -i --restart=Never --image=curlimages/curl:8.8.0 -- -s -m 3 telnet://redis:6379; echo "rogue->redis exit: $?"
+kubectl -n shop run fake-frontend --rm -i --restart=Never --labels=app.kubernetes.io/name=frontend --image=curlimages/curl:8.8.0 -- -s -m 3 http://api:8080/api/info; echo "fake-frontend exit: $?"
+Expected output (key lines):
+ingress -> frontend: 200
+{"hostname":"api-...","visits":3}
+pod "rogue" deleted
+pod shop/rogue terminated (Error)
+rogue exit: 1
+...
+rogue->redis exit: 1
+{"greeting":"Hello from release 1.1","hostname":"api-...","version":"1.0"}
+pod "fake-frontend" deleted
+fake-frontend exit: 0
+The last test teaches an important point: NetworkPolicy identity is based on labels. Anyone who can create pods with the frontend label inside shop inherits the frontend's network rights. RBAC (Task 6) and admission control are what stop that. For example, ci-deployer cannot create pods.
+Commit your work:
+cd ~/k8s-lab && git add -A && git commit -qm "Task 7: network policies"
+Task 8: Autoscaling, Config-Driven Rollouts and Rollback
+Step 8.1: Enable the HPA through Helm
+cd ~/k8s-lab
+helm upgrade shop charts/shop -n shop -f values-release-1.1.yaml --set api.hpa.enabled=true --wait --timeout 2m
+kubectl -n shop get hpa api
+Expected output. TARGETS may show <unknown> for up to a minute.
+Release "shop" has been upgraded. Happy Helming!
+NAME   REFERENCE        TARGETS       MINPODS   MAXPODS   REPLICAS   AGE
+api    Deployment/api   cpu: 2%/50%   2         4         2          30s
+When replicas disappears from the rendered Deployment, Helm's patch removes the field. The Deployment may briefly drop to 1 replica before the HPA enforces minReplicas: 2. In production you would set the replica count to match minReplicas in the same change, or start with the HPA enabled.
+Step 8.2: Generate load and watch scaling
+The load runs from the SSH host through the Ingress, so it respects your NetworkPolicies.
+source ~/k8s-lab/env.sh
+for n in 1 2 3 4; do
+  timeout 180 bash -c "while true; do curl -s -o /dev/null -H 'Host: shop.local' 'http://$LB_IP/api/burn?ms=200'; done" &
+done
+for i in $(seq 1 8); do sleep 20; kubectl -n shop get hpa api --no-headers; done
+kubectl -n shop top pods -l app.kubernetes.io/name=api
+wait
+Expected output (values vary):
+api   Deployment/api   cpu: 2%/50%     2   4   2   2m
+api   Deployment/api   cpu: 310%/50%   2   4   2   2m
+api   Deployment/api   cpu: 280%/50%   2   4   4   3m
+...
+NAME                  CPU(cores)   MEMORY(bytes)
+api-...               180m         70Mi
+api-...               175m         68Mi
+...
+The HPA reaches 4 replicas, which is maxReplicas. After the load stops, it scales back down to 2 once the default 5-minute stabilisation window has passed. You do not need to wait for that.
+Step 8.3: Roll out a configuration change and follow it with stern
+Start log streaming in the background, then change only the greeting:
+timeout 60 stern -n shop -l app.kubernetes.io/name=api --since 1s --template '{{.PodName}} {{.Message}}{{"\n"}}' > /tmp/stern-rollout.log 2>&1 &
+helm upgrade shop charts/shop -n shop -f values-release-1.1.yaml --set api.hpa.enabled=true \
+  --set api.greeting="Hello from config v2" --wait --timeout 3m
+kubectl -n shop rollout history deploy/api | tail -3
+curl -s -H 'Host: shop.local' http://$LB_IP/api/info | jq -r .greeting
+sleep 5; grep -m3 'Booting worker' /tmp/stern-rollout.log
+Expected output (key lines):
+Release "shop" has been upgraded. Happy Helming!
+REVISION  CHANGE-CAUSE
+...
+8         <none>
+Hello from config v2
+api-...-new1 [... ] [INFO] Booting worker with pid: 7
+...
+The only change was in a ConfigMap. The checksum/config annotation changed with it, which produced a new ReplicaSet. Without the annotation, the pods would keep the old environment variables indefinitely.
+Step 8.4: Roll back with Helm
+helm history shop -n shop --max 3
+helm rollback shop -n shop --wait
+curl -s -H 'Host: shop.local' http://$LB_IP/api/info | jq -r .greeting
+kubectl -n shop get hpa api --no-headers
+Expected output:
+REVISION  UPDATED  STATUS      CHART       APP VERSION  DESCRIPTION
+6         ...      superseded  shop-0.1.0  1.0          Upgrade complete
+7         ...      deployed    shop-0.1.0  1.0          Upgrade complete
+Rollback was a success! Happy Helming!
+Hello from release 1.1
+api   Deployment/api   cpu: 2%/50%   2   4   ...
+The rollback restored the previous greeting and kept the HPA, because revision 6 already had api.hpa.enabled=true.
+Verification
+helm get values shop -n shop -o json | jq '{hpa: .api.hpa.enabled, greeting: .api.greeting}'
+kubectl -n shop get deploy api -o json | jq '{hasReplicasInTemplate: (.metadata.annotations["meta.helm.sh/release-name"] != null), readyReplicas: .status.readyReplicas}'
+kubectl -n shop describe hpa api | grep -E 'ScalingActive|SuccessfulRescale' | head -3
+Expected output (key lines):
+{
+  "hpa": true,
+  "greeting": "Hello from release 1.1"
+}
+{
+  "hasReplicasInTemplate": true,
+  "readyReplicas": 2
+}
+  ScalingActive   True    ValidMetricFound ...
+  Normal  SuccessfulRescale  ...  New size: 4; reason: cpu resource utilization (percentage of request) above target
+Commit your work:
+git add -A && git commit -qm "Task 8: hpa and rollouts" && git log --oneline | head -8
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your shell predates the docker group change	Log out of SSH and back in; check with id | grep docker
+kind create cluster fails with "too many open files" or kubelet crashes	inotify limits too low	Re-run Environment Setup Step 2, then kind delete cluster --name shop and recreate
+Nodes stuck NotReady, CoreDNS Pending	No CNI, because the default was disabled	Apply the Calico manifest (Task 1.2) and wait for calico-node
+kubectl top shows "Metrics API not available"	metrics-server not patched or not ready yet	Check that kubectl -n kube-system get deploy metrics-server -o yaml | grep insecure shows the flag; wait 60 s
+ingress-nginx EXTERNAL-IP stuck at <pending>	MetalLB pool missing or outside the kind subnet	kubectl -n metallb-system get ipaddresspool -o yaml; recompute PREFIX and re-apply
+helm install ingress-nginx or Ingress creation fails: "failed calling webhook validate.nginx.ingress.kubernetes.io"	Admission webhook not ready yet	Wait for kubectl -n ingress-nginx rollout status deploy/ingress-nginx-controller, then retry
+API pods ErrImagePull for shop-api:1.0	Image not loaded into kind nodes	kind load docker-image shop-api:1.0 --name shop
+API pods CreateContainerConfigError: secret "redis-auth" not found	Secret has a hash suffix, or is in the wrong namespace	Make sure disableNameSuffixHash: true and namespace: shop are in the overlay; re-run kubectl apply -k
+API 0/1 Running, readiness 503	Redis down, wrong REDIS_HOST/password, or NetworkPolicy blocking api to redis	kubectl logs shows the reason; check api-config and kubectl -n shop get netpol
+API in CrashLoopBackOff with a gunicorn temp-dir error	/tmp emptyDir missing while readOnlyRootFilesystem: true	Keep the tmp volume and its mount in the template
+Error: UPGRADE FAILED: another operation (install/upgrade/rollback) is in progress	A previous Helm command was interrupted	helm history shop -n shop; then helm rollback shop <last-deployed-rev> -n shop
+curl through the Ingress returns 504 after Task 7	Missing frontend ingress allow, or wrong namespace label	kubectl get ns ingress-nginx --show-labels; re-apply 10-frontend.yaml
+curl returns 502	Frontend cannot reach the API (no ready endpoints, or egress blocked)	kubectl -n shop get endpointslices -l kubernetes.io/service-name=api
+Test pods hang on name resolution	DNS egress not allowed	Re-apply 01-allow-dns.yaml
+HPA TARGETS <unknown> for more than 2 min	metrics-server down, or no CPU request on the container	Check kubectl top pods -n shop; make sure resources.requests.cpu is set
+Frontend nginx crashes: "host not found in upstream api"	API Service missing when nginx started	helm upgrade again, or kubectl -n shop rollout restart deploy/frontend
+Challenge Extension
+Make the security posture part of the chart, and add helm test.
+10. Move the NetworkPolicies from Task 7 into the Helm chart as templates/networkpolicies.yaml:
+• Guard them with .Values.networkPolicy.enabled (default true).
+• Make the ingress controller namespace configurable with .Values.networkPolicy.ingressNamespace.
+• Leave the Redis policy in the Kustomize overlay, since that tier is owned by Kustomize.
+• Before you helm upgrade, delete the hand-applied copies with kubectl delete -f ~/k8s-lab/netpol/10-frontend.yaml -f ~/k8s-lab/netpol/20-api.yaml.
+11. Add a PodDisruptionBudget for the API with minAvailable: 1.
+12. Add a Helm test hook, templates/tests/test-api.yaml:
+• A Pod with the annotation "helm.sh/hook": test that curls http://api:8080/api/info and checks that the JSON contains "version".
+• Under default-deny it will fail. Decide which label the test pod should carry, or which extra NetworkPolicy the chart should render, so that the test is allowed without letting arbitrary pods in.
+• Write that decision down as a comment in the template.
+13. Add a values.schema.json that rejects api.hpa.maxReplicas lower than api.hpa.minReplicas.
+Acceptance checks:
+helm lint ~/k8s-lab/charts/shop
+helm upgrade shop ~/k8s-lab/charts/shop -n shop -f ~/k8s-lab/values-release-1.1.yaml --set api.hpa.enabled=true --wait
+helm test shop -n shop
+kubectl -n shop get pdb api
+kubectl -n shop get netpol -l app.kubernetes.io/managed-by=Helm
+helm template x ~/k8s-lab/charts/shop --set api.hpa.minReplicas=5 --set api.hpa.maxReplicas=2 >/dev/null || echo "schema rejected bad values"
+Expected key lines: Phase: Succeeded from helm test; a pdb row showing MIN AVAILABLE 1; two Helm-managed NetworkPolicies; and schema rejected bad values.
+Validation Checklist
+Create and run the validation script:
+cat <<'EOF' > ~/k8s-lab/validate.sh
+#!/usr/bin/env bash
+# Validates all lab tasks. Run: bash ~/k8s-lab/validate.sh
+source ~/k8s-lab/env.sh 2>/dev/null
+PASS=0; FAIL=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "[PASS] $desc"; PASS=$((PASS+1));
+  else echo "[FAIL] $desc"; FAIL=$((FAIL+1)); fi
+}
+H="Host: shop.local"
+CI=system:serviceaccount:shop:ci-deployer
+echo "== Task 1: cluster =="
+check "2 nodes Ready" bash -c '[ "$(kubectl get nodes --no-headers | grep -c " Ready ")" -eq 2 ]'
+check "calico-node rolled out" kubectl -n kube-system rollout status ds/calico-node --timeout=10s
+check "metrics API serving" kubectl top nodes
+check "ingress has MetalLB IP" test -n "$LB_IP"
+echo "== Task 2: kustomize data tier =="
+check "secret redis-auth (no hash) exists" kubectl -n shop get secret redis-auth
+check "redis ready" bash -c '[ "$(kubectl -n shop get deploy redis -o jsonpath={.status.readyReplicas})" = "1" ]'
+check "redis has environment=dev label" bash -c 'kubectl -n shop get deploy redis --show-labels | grep -q environment=dev'
+echo "== Task 3: helm chart and probes =="
+check "helm release deployed" bash -c '[ "$(helm status shop -n shop -o json | jq -r .info.status)" = deployed ]'
+check "readiness probe /readyz" bash -c '[ "$(kubectl -n shop get deploy api -o jsonpath={.spec.template.spec.containers[0].readinessProbe.httpGet.path})" = /readyz ]'
+check "liveness probe /healthz" bash -c '[ "$(kubectl -n shop get deploy api -o jsonpath={.spec.template.spec.containers[0].livenessProbe.httpGet.path})" = /healthz ]'
+check "startup probe defined" bash -c 'kubectl -n shop get deploy api -o json | jq -e ".spec.template.spec.containers[0].startupProbe" '
+check "api runs read-only rootfs" bash -c 'kubectl -n shop get deploy api -o json | jq -e ".spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem == true"'
+echo "== Task 4/5: ingress and fixed release =="
+check "frontend via ingress 200" bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -H '$H' http://$LB_IP/)\" = 200 ]"
+check "api via ingress returns version" bash -c "curl -s -H '$H' http://$LB_IP/api/info | jq -e .version"
+check "visits counter works (redis auth ok)" bash -c "curl -s -H '$H' http://$LB_IP/api/visits | jq -e '.visits > 0'"
+check "REDIS_HOST fixed to redis" bash -c '[ "$(kubectl -n shop get cm api-config -o jsonpath={.data.REDIS_HOST})" = redis ]'
+echo "== Task 6: RBAC =="
+check "ci-deployer can patch deployments" kubectl auth can-i patch deployments -n shop --as=$CI
+check "ci-deployer cannot get secrets" bash -c "! kubectl auth can-i get secrets -n shop --as=$CI"
+check "ci-deployer cannot delete pods" bash -c "! kubectl auth can-i delete pods -n shop --as=$CI"
+check "viewer can list pods" kubectl auth can-i list pods -n shop --as=jane --as-group=shop-viewers
+check "viewer cannot read secrets" bash -c "! kubectl auth can-i get secrets -n shop --as=jane --as-group=shop-viewers"
+check "api SA token not mounted" bash -c '[ "$(kubectl -n shop get deploy api -o jsonpath={.spec.template.spec.automountServiceAccountToken})" = false ]'
+echo "== Task 7: NetworkPolicies =="
+check "5 network policies present" bash -c '[ "$(kubectl -n shop get netpol --no-headers | wc -l)" -ge 5 ]'
+check "unlabelled pod blocked from api" bash -c '! kubectl -n shop run val-rogue --rm -i --restart=Never --image=curlimages/curl:8.8.0 -- -s -m 3 http://api:8080/api/info'
+echo "== Task 8: HPA =="
+check "HPA api exists (min2/max4)" bash -c 'kubectl -n shop get hpa api -o json | jq -e ".spec.minReplicas==2 and .spec.maxReplicas==4"'
+check "HPA has valid metric" bash -c 'kubectl -n shop get hpa api -o json | jq -e ".status.currentMetrics[0].resource.current.averageUtilization != null"'
+echo
+echo "Result: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/k8s-lab/validate.sh
+~/k8s-lab/validate.sh
+Expected output (the end of the run):
+...
+[PASS] HPA api exists (min2/max4)
+[PASS] HPA has valid metric
+Result: 25 passed, 0 failed
+Cleanup
+Delete the cluster. This removes everything inside it: Calico, MetalLB, ingress-nginx and the application.
+kind delete cluster --name shop
+docker rmi shop-api:1.0 kindest/node:v1.30.0 2>/dev/null || true
+docker system prune -f
+rm -f ~/k8s-lab/ci.kubeconfig
+Expected output:
+Deleting cluster "shop" ...
+Deleted nodes: ["shop-worker" "shop-control-plane"]
+Optional: remove the tool binaries and the sysctl change.
+sudo rm -f /usr/local/bin/{kind,kubectl,helm,kustomize,stern}
+sudo rm -f /etc/sysctl.d/99-kind.conf && sudo sysctl --system >/dev/null
+Keep ~/k8s-lab (a Git repository) if you want to rebuild the lab later. The only files that hold secrets, redis.env and the kubeconfig, were git-ignored.
+Summary and Key Takeaways
+• The CNI determines whether NetworkPolicies do anything. kindnet ignores them; Calico enforces them. Always confirm enforcement with a negative test, such as a rogue pod being blocked.
+• Kustomize and Helm can coexist. Kustomize suits environment overlays of plain manifests, and Helm suits packaged, parameterised applications. Cross-tool references need stable names, hence disableNameSuffixHash.
+• Probes have distinct jobs:
+• Startup protects slow boots.
+• Liveness restarts a broken process.
+• Readiness gates traffic, and is the only place for dependency checks.
+Putting Redis in the liveness probe would have turned a data-tier outage into a restart storm.
+• Rolling updates and readiness make bad releases survivable. Neither ImagePullBackOff nor a misconfigured REDIS_HOST caused an outage. helm upgrade --wait surfaced the failure, describe, events, stern and EndpointSlices identified it, and helm rollback or a fix-forward resolved it.
+• The checksum annotation pattern ties ConfigMap changes to pod rollouts, so config changes are versioned and reversible like code.
+• Least privilege applies to every identity. Workloads that do not call the Kubernetes API get no token. CI gets namespaced, verb-limited rights with short-lived tokens. People get the built-in view role through a namespaced RoleBinding. Verify all of this with kubectl auth can-i --as.
+• NetworkPolicy identity is label-based. It must be paired with RBAC that controls who can create pods with trusted labels.
+• HPAs need CPU requests and metrics-server. When an HPA owns the replica count, omit replicas from the Deployment template so Helm and the autoscaler do not fight.
+
+ 
+
