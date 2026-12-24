@@ -1,0 +1,1394 @@
+
+AIOps Intelligence Pipeline: Anomaly Detection, Log Mining, Incident NLP and Model Operations
+Overview
+Scenario. You are an AIOps engineer at NovaRetail. The SRE team runs a checkout platform. It produces three data streams:
+• Metrics: CPU, memory, latency, error rate and request rate, one sample per minute.
+• Application logs: semi-structured text.
+• Incident tickets: free text written by humans.
+The team wants machine-learning models that do four things:
+1. Detect anomalies in metrics.
+2. Mine log templates and surface rare events.
+3. Route incident tickets to the right resolver group.
+4. Run in production as a containerised inference API, with experiment tracking, a model registry and drift monitoring.
+What you will build (all on one Ubuntu 22.04 server, terminal only):
+Component	Technology
+Synthetic but realistic telemetry (7 days of metrics, about 40k log lines, 1,000 tickets, plus a drifted "week 2")	Python, NumPy, pandas
+Feature-engineered unsupervised detector with a threshold sweep	scikit-learn IsolationForest
+Deep-learning detector on sliding windows, with per-signal explanation	PyTorch (CPU) dense autoencoder
+Log template mining and rare-event detection, fused with metric alerts	Drain3
+Incident ticket classifier with hyperparameter search and explainability	TF-IDF + Logistic Regression
+Experiment tracking, model registry, aliases, REST queries	MLflow 2.14 (SQLite backend, proxied artifacts)
+Containerised inference API, including a deliberate networking fault to troubleshoot	FastAPI + Uvicorn in Docker
+Drift detection, retraining, re-registration and redeployment	PSI, KS test, MLflow, Docker
+Estimated time: 2.5 to 3 hours.
+Task	Topic	Time
+1	Generate and inspect the AIOps datasets	15 min
+2	Feature engineering and Isolation Forest	25 min
+3	Deep-learning autoencoder detector	25 min
+4	Log template mining and signal fusion	25 min
+5	Incident ticket classification (NLP)	20 min
+6	Experiment tracking and model registry with MLflow	20 min
+7	Containerised inference API and troubleshooting	25 min
+8	Drift detection, retraining and redeployment	25 min
+Learning Objectives
+By the end of this lab you will be able to:
+5. Engineer time-series features (trailing statistics, z-scores, cyclical time encoding) without leaking future data.
+6. Train and tune an unsupervised anomaly detector. You will choose an operating threshold from an alert budget rather than from test labels.
+7. Build, train and evaluate a deep autoencoder in PyTorch. You will also explain which signal drove an anomaly.
+8. Evaluate detectors with both point-level metrics (precision, recall, F1) and event-level recall, which is what on-call engineers actually care about.
+9. Parse unstructured logs into templates with Drain3, detect rare templates, and fuse log and metric signals with OR/AND strategies.
+10. Build an NLP classification pipeline with cross-validated hyperparameter search, and interpret its learned features.
+11. Track experiments and manage model versions and aliases in MLflow, including over its REST API.
+12. Package models behind a validated REST API in Docker, and debug a realistic container networking failure.
+13. Quantify data drift (PSI, KS), show its operational impact, retrain, and promote a new model version end to end.
+Prerequisites
+• Comfortable with the Linux shell, a terminal editor (nano or vim) and basic Python.
+• Familiar with supervised and unsupervised learning, train/test splits, and precision/recall.
+• An Ubuntu 22.04 server with sudo, internet access and about 6 GB of free disk space.
+	If you reconnect over SSH at any point, re-enter the project before continuing: cd ~/aiops-lab && source .venv/bin/activate
+Lab Environment Setup
+Step 1: Install system packages
+sudo apt-get update
+sudo apt-get install -y python3-venv python3-pip python3-dev build-essential jq curl git
+python3 --version
+Python 3.10.12
+Step 2: Install Docker Engine
+sudo apt-get install -y docker.io
+sudo systemctl enable --now docker
+sudo docker run --rm hello-world | grep "Hello from Docker"
+Hello from Docker!
+	This lab uses sudo docker throughout, so no group change or re-login is needed.
+Step 3: Create the project and the Python virtual environment
+PyTorch is installed from the official CPU-only index. This avoids downloading about 2 GB of CUDA libraries.
+mkdir -p ~/aiops-lab/{data,src,models,reports,mlflow,serving/app,serving/models}
+cd ~/aiops-lab
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip==24.0 wheel
+pip install --no-cache-dir torch==2.3.1 --index-url https://download.pytorch.org/whl/cpu
+pip install --no-cache-dir numpy==1.26.4 pandas==2.2.2 scikit-learn==1.5.0 scipy==1.13.1 \
+    joblib==1.4.2 drain3==0.9.11 mlflow==2.14.1
+Step 4: Verify the stack
+python -c "import torch, sklearn, pandas, numpy, mlflow, drain3; print(torch.__version__, sklearn.__version__, pandas.__version__, numpy.__version__, mlflow.__version__, torch.cuda.is_available())"
+2.3.1+cpu 1.5.0 2.2.2 1.26.4 2.14.1 False
+
+Task 1: Generate and Inspect the AIOps Datasets
+You will generate four deterministic datasets (seed 42) that imitate a real service:
+• metrics.csv: 7 days at 1-minute resolution. It has a daily traffic cycle and 10 labelled incident windows of four kinds: CPU spike, latency spike, error burst and memory leak.
+• app.log: 4 routine lines per minute. Incident-specific lines appear in about 70% of incident minutes, and occasional benign warnings appear outside incidents. This is the realistic noise you will have to deal with.
+• tickets.csv: 1,000 incident tickets in 5 resolver categories. About 4% of the labels are wrong, as in real ticket data.
+• metrics_week2.csv: 2 days after a business change. Traffic is 40% higher and latency is 25 ms higher. You will use it in Task 8.
+Step 1: Create the shared evaluation module
+cat <<'EOF' > ~/aiops-lab/src/aiops_eval.py
+"""Shared evaluation helpers for anomaly detectors."""
+import numpy as np
+METRICS = ["cpu", "mem", "latency_ms", "error_rate", "req_rate"]
+def point_metrics(y_true, y_pred):
+    y_true = np.asarray(y_true).astype(int)
+    y_pred = np.asarray(y_pred).astype(int)
+    tp = int(((y_true == 1) & (y_pred == 1)).sum())
+    fp = int(((y_true == 0) & (y_pred == 1)).sum())
+    fn = int(((y_true == 1) & (y_pred == 0)).sum())
+    precision = tp / (tp + fp) if (tp + fp) else 0.0
+    recall = tp / (tp + fn) if (tp + fn) else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) else 0.0
+    return {"tp": tp, "fp": fp, "fn": fn, "precision": round(precision, 4),
+            "recall": round(recall, 4), "f1": round(f1, 4)}
+def events(y_true):
+    """Return (start, end) index pairs of contiguous anomaly runs."""
+    y = np.asarray(y_true).astype(int)
+    diff = np.diff(np.concatenate([[0], y, [0]]))
+    return list(zip(np.where(diff == 1)[0], np.where(diff == -1)[0]))
+def event_recall(y_true, y_pred):
+    """An incident counts as detected if at least one of its minutes is flagged."""
+    y_pred = np.asarray(y_pred).astype(bool)
+    evs = events(y_true)
+    detected = sum(1 for s, e in evs if y_pred[s:e].any())
+    return detected, len(evs)
+def report(name, y_true, y_pred):
+    m = point_metrics(y_true, y_pred)
+    det, tot = event_recall(y_true, y_pred)
+    m.update(events_detected=int(det), events_total=int(tot))
+    print(f"{name:<26} P={m['precision']:.3f} R={m['recall']:.3f} F1={m['f1']:.3f} "
+          f"events={det}/{tot} tp={m['tp']} fp={m['fp']} fn={m['fn']}")
+    return m
+def make_payload(df, end_idx, n=16):
+    """Build an API payload of the n metric points ending at end_idx (inclusive)."""
+    rows = df.iloc[end_idx - n + 1:end_idx + 1]
+    return {"points": [
+        {"timestamp": r.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+         **{m: float(getattr(r, m)) for m in METRICS}}
+        for r in rows.itertuples()]}
+EOF
+Step 2: Create the data generator
+cat <<'EOF' > ~/aiops-lab/src/generate_data.py
+#!/usr/bin/env python3
+"""Generate deterministic synthetic AIOps datasets (seed 42)."""
+from pathlib import Path
+import numpy as np
+import pandas as pd
+DATA = Path(__file__).resolve().parent.parent / "data"
+WEEK1_ANOMALIES = [
+    (1200, 20, "cpu_spike"), (2500, 15, "latency_spike"), (3300, 30, "error_burst"),
+    (4100, 60, "memory_leak"), (5200, 10, "cpu_spike"), (6000, 25, "latency_spike"),
+    (6900, 20, "error_burst"), (7600, 45, "memory_leak"), (8400, 15, "cpu_spike"),
+    (9300, 20, "latency_spike"),
+]
+WEEK2_ANOMALIES = [(500, 20, "cpu_spike"), (1500, 30, "error_burst"), (2300, 25, "latency_spike")]
+def make_metrics(rng, start, minutes, anomalies, load_factor=1.0, latency_offset=0.0):
+    t = np.arange(minutes)
+    hour = (t % 1440) / 60.0
+    daily = np.sin(2 * np.pi * (hour - 6) / 24)          # traffic peaks at 12:00
+    req = 400 * load_factor * (1 + 0.5 * daily) + rng.normal(0, 15, minutes)
+    cpu = 20 + 0.08 * req + rng.normal(0, 3, minutes)
+    mem = 55 + rng.normal(0, 1.5, minutes)
+    lat = 80 + latency_offset + 0.05 * req + rng.normal(0, 6, minutes)
+    err = np.clip(0.3 + rng.normal(0, 0.1, minutes), 0, None)
+    label = np.zeros(minutes, dtype=int)
+    kind_col = np.full(minutes, "none", dtype=object)
+    for s, d, kind in anomalies:
+        sl = slice(s, s + d)
+        label[sl] = 1
+        kind_col[sl] = kind
+        if kind == "cpu_spike":
+            cpu[sl] += rng.uniform(35, 50, d)
+        elif kind == "latency_spike":
+            lat[sl] *= rng.uniform(3, 5, d)
+        elif kind == "error_burst":
+            err[sl] += rng.uniform(5, 12, d)
+            lat[sl] += 60
+        elif kind == "memory_leak":
+            mem[sl] += np.linspace(5, 35, d)
+            lat[sl] += np.linspace(0, 80, d)
+    return pd.DataFrame({
+        "timestamp": pd.date_range(start, periods=minutes, freq="min"),
+        "cpu": np.clip(cpu, 0, 100).round(2),
+        "mem": np.clip(mem, 0, 100).round(2),
+        "latency_ms": lat.round(1),
+        "error_rate": err.round(3),
+        "req_rate": req.round(1),
+        "is_anomaly": label,
+        "anomaly_type": kind_col,
+    })
+NORMAL = [
+    lambda r: ("INFO", f"GET /api/orders/{r.integers(1000, 99999)} status=200 latency={r.integers(20, 120)}ms"),
+    lambda r: ("INFO", f"User u{r.integers(1, 500)} logged in from 10.{r.integers(0, 255)}.{r.integers(0, 255)}.{r.integers(1, 255)}"),
+    lambda r: ("DEBUG", f"Cache hit for key product:{r.integers(1, 5000)}"),
+    lambda r: ("INFO", f"POST /api/checkout status=201 latency={r.integers(60, 250)}ms"),
+    lambda r: ("INFO", f"Scheduled job {r.choice(['cleanup', 'report', 'sync'])} completed in {r.integers(100, 900)} ms"),
+]
+ANOMALOUS = {
+    "cpu_spike": lambda r: ("WARN", f"Thread pool saturated active={r.integers(190, 200)} queued={r.integers(50, 400)}"),
+    "latency_spike": lambda r: ("WARN", f"Slow query detected duration={r.integers(800, 3000)}ms table=orders"),
+    "error_burst": lambda r: ("ERROR", f"Connection to db 10.0.3.{r.integers(10, 20)}:5432 failed: timeout after 3000ms"),
+    "memory_leak": lambda r: ("WARN", f"GC pause {r.integers(200, 1500)}ms heap_used={r.integers(85, 99)}%"),
+}
+def make_logs(rng, df, path):
+    lines, kinds = [], list(ANOMALOUS)
+    for ts, kind in zip(df["timestamp"], df["anomaly_type"]):
+        evts = [NORMAL[rng.integers(0, len(NORMAL))](rng) for _ in range(4)]
+        if kind != "none":
+            if rng.random() < 0.7:                       # incident lines are not always logged
+                for _ in range(rng.integers(1, 4)):
+                    evts.append(ANOMALOUS[kind](rng))
+        elif rng.random() < 0.01:                        # benign noise outside incidents
+            evts.append(ANOMALOUS[kinds[rng.integers(0, len(kinds))]](rng))
+        secs = np.sort(rng.integers(0, 60, len(evts)))
+        for sec, (level, msg) in zip(secs, evts):
+            stamp = (ts + pd.Timedelta(seconds=int(sec))).strftime("%Y-%m-%dT%H:%M:%SZ")
+            lines.append(f"{stamp} web-01 {level} {msg}")
+    path.write_text("\n".join(lines) + "\n")
+    return len(lines)
+CATEGORIES = {
+    "database": ["database", "postgres", "replication lag", "deadlock", "connection pool",
+                 "slow query", "missing index", "long transaction", "db failover", "query plan"],
+    "network": ["dns resolution", "packet loss", "load balancer", "firewall rule", "vpn tunnel",
+                "bgp session", "switch port", "tls handshake", "high jitter", "routing loop"],
+    "application": ["500 error", "null pointer exception", "stack trace", "failed deployment",
+                    "new release", "api returns", "regression bug", "crash loop", "memory leak in service", "unhandled exception"],
+    "infrastructure": ["disk full", "cpu saturation", "node not ready", "kubelet", "oom killed",
+                       "filesystem read only", "autoscaling", "hypervisor", "storage volume", "inode exhaustion"],
+    "security": ["unauthorized access", "brute force", "suspicious login", "certificate expired", "malware",
+                 "privilege escalation", "port scan", "leaked credentials", "mfa bypass", "waf blocked"],
+}
+PREFIXES = ["Users report", "Alert:", "Customer complains about", "Monitoring shows", "Urgent:", "Intermittent"]
+SERVICES = ["checkout", "payments", "search", "auth", "inventory"]
+SUFFIXES = ["since 10:00", "after last change", "please investigate", "affecting EU region", "", "for 15 minutes"]
+def make_tickets(rng, n_per_class=200, noise=0.05):
+    rows, cats = [], list(CATEGORIES)
+    for cat in cats:
+        for _ in range(n_per_class):
+            t1, t2 = rng.choice(CATEGORIES[cat], 2, replace=False)
+            parts = [rng.choice(PREFIXES), t1, rng.choice(["and", "with", "plus", "causing"]),
+                     t2, "on", rng.choice(SERVICES)]
+            if rng.random() < 0.3:                       # cross-category vocabulary
+                other = cats[rng.integers(0, len(cats))]
+                parts.append("also seeing " + str(rng.choice(CATEGORIES[other])))
+            parts.append(rng.choice(SUFFIXES))
+            text = " ".join(str(p) for p in parts if str(p)).strip()
+            label = cat if rng.random() >= noise else cats[rng.integers(0, len(cats))]
+            rows.append((text, label))
+    order = rng.permutation(len(rows))
+    df = pd.DataFrame([rows[i] for i in order], columns=["text", "category"])
+    df.insert(0, "ticket_id", [f"INC{100000 + i}" for i in range(len(df))])
+    return df
+def main():
+    DATA.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(42)
+    m1 = make_metrics(rng, "2024-05-01 00:00", 7 * 1440, WEEK1_ANOMALIES)
+    m1.to_csv(DATA / "metrics.csv", index=False)
+    n_lines = make_logs(rng, m1, DATA / "app.log")
+    m2 = make_metrics(rng, "2024-05-08 00:00", 2 * 1440, WEEK2_ANOMALIES,
+                      load_factor=1.4, latency_offset=25.0)
+    m2.to_csv(DATA / "metrics_week2.csv", index=False)
+    tickets = make_tickets(rng)
+    tickets.to_csv(DATA / "tickets.csv", index=False)
+    print(f"metrics.csv        rows={len(m1)} anomalies={int(m1.is_anomaly.sum())}")
+    print(f"app.log            lines={n_lines}")
+    print(f"metrics_week2.csv  rows={len(m2)} anomalies={int(m2.is_anomaly.sum())}")
+    print(f"tickets.csv        rows={len(tickets)} classes={tickets.category.nunique()}")
+if __name__ == "__main__":
+    main()
+EOF
+Step 3: Generate the data
+cd ~/aiops-lab && python src/generate_data.py
+metrics.csv        rows=10080 anomalies=260
+app.log            lines=407xx
+metrics_week2.csv  rows=2880 anomalies=75
+tickets.csv        rows=1000 classes=5
+The log line count is about 40,780. Any value between 40,650 and 40,950 is normal.
+Step 4: Explore the data the way an SRE would
+head -n 3 data/metrics.csv
+python - <<'EOF'
+import pandas as pd
+m = pd.read_csv("data/metrics.csv", parse_dates=["timestamp"])
+print(m.groupby("anomaly_type")[["cpu","mem","latency_ms","error_rate"]].mean().round(1))
+EOF
+head -n 4 data/app.log
+grep -c " ERROR " data/app.log
+cut -d, -f3 data/tickets.csv | sort | uniq -c
+Expected key lines:
+timestamp,cpu,mem,latency_ms,error_rate,req_rate,is_anomaly,anomaly_type
+2024-05-01 00:00:00,...
+                cpu   mem  latency_ms  error_rate
+anomaly_type
+cpu_spike      ~ 85-95 ~55      ~100        ~0.3
+error_burst    ~50     ~55      ~160        ~8.5
+latency_spike  ~55     ~55      ~400        ~0.3
+memory_leak    ~50     ~75      ~140        ~0.3
+none           ~52     ~55      ~100        ~0.3
+2024-05-01T00:00:xxZ web-01 INFO GET /api/orders/NNNNN status=200 latency=NNms
+...
+• The ERROR count is roughly 70 to 130.
+• Each ticket category has about 190 to 210 rows. The header line category also appears once in the cut output.
+Notice that each incident type affects a different combination of signals. A single static threshold on one metric cannot catch all of them, which is why you will use multivariate models.
+Verification
+cd ~/aiops-lab
+python - <<'EOF'
+import pandas as pd
+m = pd.read_csv("data/metrics.csv"); w = pd.read_csv("data/metrics_week2.csv"); t = pd.read_csv("data/tickets.csv")
+assert len(m) == 10080 and m.is_anomaly.sum() == 260
+assert len(w) == 2880 and w.is_anomaly.sum() == 75
+assert len(t) == 1000 and t.category.nunique() == 5
+print("Task 1 OK")
+EOF
+wc -l data/app.log
+Task 1 OK
+407xx data/app.log
+
+Task 2: Feature Engineering and Isolation Forest Detection
+Raw metric values miss contextual anomalies. For example, 60% CPU is normal at noon but suspicious at 03:00. You will write the feature builder yourself. The same module is reused unchanged by the serving API in Task 7. Sharing it avoids training/serving skew, a classic production bug.
+Step 1: Write the feature module (your code)
+Specification for build_features(df, window=15):
+• Input: a DataFrame with a timestamp column and the five metric columns in METRICS.
+• For each metric m, in this order, add these columns:
+• m: the raw value.
+• m_roll_mean: the trailing mean of the previous window points. Exclude the current point by using shift(1) before rolling, and use min_periods=1. Where the result is NaN, fill it with the current raw value.
+• m_roll_std: the trailing standard deviation, built the same way. Fill NaN with 0.0.
+• m_zscore: (m - m_roll_mean) / (m_roll_std + 1e-6), clipped to [-50, 50].
+• Then add hour_sin and hour_cos. Use the fractional hour (hour + minute/60), encoded on a 24-hour cycle.
+• Result: exactly 22 columns and no NaN values.
+cat <<'EOF' > ~/aiops-lab/src/features.py
+"""Feature engineering shared by training and serving."""
+import numpy as np
+import pandas as pd
+METRICS = ["cpu", "mem", "latency_ms", "error_rate", "req_rate"]
+def build_features(df: pd.DataFrame, window: int = 15) -> pd.DataFrame:
+    out = pd.DataFrame(index=df.index)
+    ts = pd.to_datetime(df["timestamp"])
+    for m in METRICS:
+        x = df[m].astype(float)
+        out[m] = x
+        # TODO 1: prev = trailing rolling object over the PREVIOUS `window` points
+        #         (hint: x.shift(1).rolling(window, min_periods=1))
+        # TODO 2: mean = prev.mean() with NaN filled by x; std = prev.std() with NaN filled by 0.0
+        # TODO 3: add columns f"{m}_roll_mean", f"{m}_roll_std", f"{m}_zscore" (clip to [-50, 50])
+    # TODO 4: hour = fractional hour of day; add "hour_sin" and "hour_cos" (24h period)
+    return out
+EOF
+nano ~/aiops-lab/src/features.py
+Complete the TODOs, save and exit. To compare your work against the reference implementation, or if you are stuck, overwrite the file with this:
+cat <<'EOF' > ~/aiops-lab/src/features.py
+"""Feature engineering shared by training and serving."""
+import numpy as np
+import pandas as pd
+METRICS = ["cpu", "mem", "latency_ms", "error_rate", "req_rate"]
+def build_features(df: pd.DataFrame, window: int = 15) -> pd.DataFrame:
+    out = pd.DataFrame(index=df.index)
+    ts = pd.to_datetime(df["timestamp"])
+    for m in METRICS:
+        x = df[m].astype(float)
+        out[m] = x
+        prev = x.shift(1).rolling(window, min_periods=1)
+        mean = prev.mean().fillna(x)
+        std = prev.std().fillna(0.0)
+        out[f"{m}_roll_mean"] = mean
+        out[f"{m}_roll_std"] = std
+        out[f"{m}_zscore"] = ((x - mean) / (std + 1e-6)).clip(-50, 50)
+    hour = ts.dt.hour + ts.dt.minute / 60.0
+    out["hour_sin"] = np.sin(2 * np.pi * hour / 24)
+    out["hour_cos"] = np.cos(2 * np.pi * hour / 24)
+    return out
+EOF
+Step 2: Check the features
+cd ~/aiops-lab
+python - <<'EOF'
+import sys; sys.path.insert(0, "src")
+import pandas as pd
+from features import build_features
+df = pd.read_csv("data/metrics.csv", parse_dates=["timestamp"])
+f = build_features(df)
+print(f.shape, int(f.isna().sum().sum()))
+print(f.loc[9305, ["latency_ms", "latency_ms_roll_mean", "latency_ms_zscore"]].round(2).to_dict())
+EOF
+(10080, 22) 0
+{'latency_ms': 3xx.x, 'latency_ms_roll_mean': 1xx.x, 'latency_ms_zscore': ...}
+Index 9305 lies inside a latency spike. The current value is far above its trailing mean. Because the rolling window absorbs the spike over time, the z-score fades during long incidents. Keep this in mind when you compare the baseline with the models.
+Step 3: Create the training script
+The script does four things:
+14. Runs a static z-score rule as a baseline.
+15. Trains an Isolation Forest on the first 5 days. Training is unsupervised, so the training data still contains some incidents.
+16. Sweeps alert budgets: the share of training minutes you accept being flagged.
+17. Saves the chosen operating point.
+cat <<'EOF' > ~/aiops-lab/src/task2_iforest.py
+#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import IsolationForest
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from features import build_features, METRICS
+from aiops_eval import report
+ROOT = Path(__file__).resolve().parent.parent
+TRAIN_ROWS, WINDOW, CHOSEN_BUDGET = 7200, 15, 0.03
+df = pd.read_csv(ROOT / "data/metrics.csv", parse_dates=["timestamp"])
+X = build_features(df, WINDOW)
+y = df["is_anomaly"].to_numpy()
+X_train, X_test, y_test = X.iloc[:TRAIN_ROWS], X.iloc[TRAIN_ROWS:], y[TRAIN_ROWS:]
+print(f"train={len(X_train)} test={len(X_test)} test_anomalies={int(y_test.sum())}\n")
+z_cols = [f"{m}_zscore" for m in METRICS]
+baseline = (X_test[z_cols].abs() > 4).any(axis=1).to_numpy()
+report("baseline |z|>4", y_test, baseline)
+model = IsolationForest(n_estimators=200, max_samples=512, random_state=42, n_jobs=2)
+model.fit(X_train)
+train_scores = -model.score_samples(X_train)      # higher = more anomalous
+test_scores = -model.score_samples(X_test)
+print("\nThreshold sweep (alert budget = share of training minutes flagged):")
+results = {}
+for budget in [0.01, 0.02, 0.03, 0.05]:
+    thr = float(np.quantile(train_scores, 1 - budget))
+    results[budget] = (thr, report(f"iforest budget={budget:.2f}", y_test, test_scores > thr))
+thr, chosen = results[CHOSEN_BUDGET]
+joblib.dump({"model": model, "features": list(X.columns), "window": WINDOW, "threshold": thr},
+            ROOT / "models/iforest.joblib")
+pd.DataFrame({"timestamp": df["timestamp"].iloc[TRAIN_ROWS:].dt.strftime("%Y-%m-%d %H:%M:%S").values,
+              "score": test_scores, "flag": (test_scores > thr).astype(int), "label": y_test}
+             ).to_csv(ROOT / "reports/iforest_test_scores.csv", index=False)
+with open(ROOT / "reports/iforest_metrics.json", "w") as fh:
+    json.dump({**chosen, "threshold": thr, "budget": CHOSEN_BUDGET}, fh, indent=2)
+print(f"\nSaved models/iforest.joblib (budget={CHOSEN_BUDGET}, threshold={thr:.4f})")
+EOF
+cd ~/aiops-lab && python src/task2_iforest.py
+Representative output. Exact values may differ slightly; check them against the ranges listed below.
+train=7200 test=2880 test_anomalies=80
+baseline |z|>4             P=0.4xx R=0.3xx F1=0.3xx events=3/3 tp=.. fp=.. fn=..
+Threshold sweep (alert budget = share of training minutes flagged):
+iforest budget=0.01        P=0.9xx R=0.4xx F1=0.6xx events=3/3 ...
+iforest budget=0.02        P=0.8xx R=0.6xx F1=0.7xx events=3/3 ...
+iforest budget=0.03        P=0.7xx R=0.8xx F1=0.7xx events=3/3 ...
+iforest budget=0.05        P=0.5xx R=0.9xx F1=0.6xx events=3/3 ...
+Saved models/iforest.joblib (budget=0.03, threshold=0.5xxx)
+What to look for:
+• Precision versus recall. As the budget grows, precision falls and recall rises. This is the alert-fatigue versus missed-incident trade-off.
+• Model versus baseline. The baseline misses most minutes of long incidents, because the trailing window "learns" the anomaly. Isolation Forest also uses raw levels and time-of-day, so it does not have that weakness.
+• How the threshold was chosen. It came from training data (the budget), not from test labels. Tuning on the test set would inflate the reported results.
+Verification
+cd ~/aiops-lab
+ls -lh models/iforest.joblib reports/iforest_test_scores.csv
+jq '{precision, recall, f1, events_detected, events_total, budget}' reports/iforest_metrics.json
+{
+  "precision": 0.x,
+  "recall": 0.x,
+  "f1": 0.x,
+  "events_detected": 3,
+  "events_total": 3,
+  "budget": 0.03
+}
+Pass criteria: events_detected is at least 2 and f1 is at least 0.3.
+
+Task 3: Deep-Learning Detector with a PyTorch Autoencoder
+An autoencoder learns to compress and reconstruct normal behaviour. Windows it cannot reconstruct well are anomalous. You will train a dense autoencoder on 10-minute windows of all five metrics, which gives 50 inputs per window. You will also attribute each detection to a specific signal.
+Step 1: Write the core functions (your code)
+Specification:
+• train_one_epoch(model, loader, optimizer, loss_fn): put the model in training mode. For each (batch,) from the loader:
+18. Zero the gradients.
+19. Compute recon = model(batch) and loss = loss_fn(recon, batch).
+20. Back-propagate and step the optimizer.
+21. Accumulate loss.item() * len(batch).
+Return the mean loss per sample as a Python float.
+• pick_threshold(train_errors, percentile): return float(np.percentile(train_errors, percentile)).
+cat <<'EOF' > ~/aiops-lab/src/ae_core.py
+import numpy as np
+def train_one_epoch(model, loader, optimizer, loss_fn):
+    model.train()
+    total, n = 0.0, 0
+    for (batch,) in loader:
+        # TODO: optimizer.zero_grad(); recon = model(batch); loss = loss_fn(recon, batch)
+        # TODO: loss.backward(); optimizer.step()
+        # TODO: total += loss.item() * len(batch); n += len(batch)
+        raise NotImplementedError("complete train_one_epoch")
+    return total / n
+def pick_threshold(train_errors, percentile):
+    # TODO: return the given percentile of the training reconstruction errors as float
+    raise NotImplementedError("complete pick_threshold")
+EOF
+nano ~/aiops-lab/src/ae_core.py
+Reference implementation:
+cat <<'EOF' > ~/aiops-lab/src/ae_core.py
+import numpy as np
+def train_one_epoch(model, loader, optimizer, loss_fn):
+    model.train()
+    total, n = 0.0, 0
+    for (batch,) in loader:
+        optimizer.zero_grad()
+        recon = model(batch)
+        loss = loss_fn(recon, batch)
+        loss.backward()
+        optimizer.step()
+        total += loss.item() * len(batch)
+        n += len(batch)
+    return total / n
+def pick_threshold(train_errors, percentile):
+    return float(np.percentile(train_errors, percentile))
+EOF
+Step 2: Create the training and evaluation script
+cat <<'EOF' > ~/aiops-lab/src/task3_autoencoder.py
+#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from aiops_eval import report, METRICS
+from ae_core import train_one_epoch, pick_threshold
+torch.manual_seed(42); np.random.seed(42); torch.set_num_threads(2)
+ROOT = Path(__file__).resolve().parent.parent
+TRAIN_ROWS, W, EPOCHS, BATCH, CHOSEN_PCT = 7200, 10, 20, 128, 97
+df = pd.read_csv(ROOT / "data/metrics.csv", parse_dates=["timestamp"])
+raw = df[METRICS].to_numpy(dtype=np.float32)
+mu = raw[:TRAIN_ROWS].mean(axis=0)
+sigma = raw[:TRAIN_ROWS].std(axis=0) + 1e-6          # statistics from TRAIN only
+Xn = ((raw - mu) / sigma).astype(np.float32)
+def windows(arr, w):
+    v = np.lib.stride_tricks.sliding_window_view(arr, (w, arr.shape[1]))
+    return v.reshape(-1, w * arr.shape[1]).copy()
+train_win = windows(Xn[:TRAIN_ROWS], W)
+test_win = windows(Xn[TRAIN_ROWS - W + 1:], W)         # window i ends at test minute i
+y_test = df["is_anomaly"].to_numpy()[TRAIN_ROWS:]
+assert len(test_win) == len(y_test)
+print(f"train windows={train_win.shape} test windows={test_win.shape}")
+class AE(nn.Module):
+    def __init__(self, d):
+        super().__init__()
+        self.encoder = nn.Sequential(nn.Linear(d, 32), nn.ReLU(), nn.Linear(32, 8), nn.ReLU())
+        self.decoder = nn.Sequential(nn.Linear(8, 32), nn.ReLU(), nn.Linear(32, d))
+def forward(self, x):
+        return self.decoder(self.encoder(x))
+model = AE(train_win.shape[1])
+opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+loss_fn = nn.MSELoss()
+loader = DataLoader(TensorDataset(torch.from_numpy(train_win)), batch_size=BATCH, shuffle=True)
+losses = []
+for epoch in range(1, EPOCHS + 1):
+    losses.append(train_one_epoch(model, loader, opt, loss_fn))
+    if epoch == 1 or epoch % 5 == 0:
+        print(f"epoch {epoch:2d}  loss={losses[-1]:.4f}")
+def recon_error(arr):
+    model.eval()
+    with torch.no_grad():
+        x = torch.from_numpy(arr)
+        return ((model(x) - x) ** 2).mean(dim=1).numpy()
+train_err, test_err = recon_error(train_win), recon_error(test_win)
+print("\nThreshold sweep (percentile of training reconstruction error):")
+res = {}
+for pct in [95, 97, 99]:
+    thr = pick_threshold(train_err, pct)
+    res[pct] = (thr, report(f"autoencoder p{pct}", y_test, test_err > thr))
+# Explainability: which signal could the model not reconstruct?
+i = int(np.argmax(test_err))
+x = torch.from_numpy(test_win[i:i + 1])
+with torch.no_grad():
+    per_signal = ((model(x) - x) ** 2).numpy().reshape(W, len(METRICS)).sum(axis=0)
+ranking = sorted(zip(METRICS, per_signal), key=lambda kv: kv[1], reverse=True)
+print(f"\nWorst window ends {df.timestamp.iloc[TRAIN_ROWS + i]} "
+      f"(true type: {df.anomaly_type.iloc[TRAIN_ROWS + i]})")
+for m, v in ranking:
+    print(f"  {m:<11} contribution={v:9.2f}")
+thr, chosen = res[CHOSEN_PCT]
+torch.save({"state_dict": model.state_dict(), "mu": mu.tolist(), "sigma": sigma.tolist(),
+            "window": W, "threshold": thr}, ROOT / "models/autoencoder.pt")
+with open(ROOT / "reports/ae_metrics.json", "w") as fh:
+    json.dump({**chosen, "percentile": CHOSEN_PCT, "threshold": thr,
+               "losses": [round(l, 5) for l in losses]}, fh, indent=2)
+ifm = json.load(open(ROOT / "reports/iforest_metrics.json"))
+print(f"\nComparison  IForest F1={ifm['f1']:.3f}  Autoencoder(p{CHOSEN_PCT}) F1={chosen['f1']:.3f}")
+EOF
+cd ~/aiops-lab && python src/task3_autoencoder.py
+Representative output:
+train windows=(7191, 50) test windows=(2880, 50)
+epoch  1  loss=0.9xxx
+epoch  5  loss=0.3xxx
+epoch 10  loss=0.2xxx
+epoch 15  loss=0.2xxx
+epoch 20  loss=0.1xxx
+Threshold sweep (percentile of training reconstruction error):
+autoencoder p95            P=0.4xx R=0.9xx F1=0.6xx events=3/3 ...
+autoencoder p97            P=0.6xx R=0.8xx F1=0.7xx events=3/3 ...
+autoencoder p99            P=0.9xx R=0.6xx F1=0.7xx events=3/3 ...
+Worst window ends 2024-05-07 11:0x:00 (true type: latency_spike)
+  latency_ms  contribution=  xxxx.xx
+  ...
+Comparison  IForest F1=0.7xx  Autoencoder(p97) F1=0.7xx
+What to look for:
+• Training loss. It should fall by at least half between epoch 1 and epoch 20. If it does not fall, check whether you forgot optimizer.step() or zero_grad().
+• Explanation. The worst window is usually a latency spike, with latency_ms dominating the contribution. This kind of per-signal attribution is what makes an alert actionable for on-call engineers.
+• Comparing the models. Neither model "wins" in general. Isolation Forest is cheaper and simpler to explain. The autoencoder captures temporal shape: a memory-leak ramp looks wrong as a window before any single point is extreme.
+Verification
+cd ~/aiops-lab
+ls -lh models/autoencoder.pt
+jq '{f1, events_detected, events_total, first_loss: .losses[0], last_loss: .losses[-1]}' reports/ae_metrics.json
+python -c "import json; r=json.load(open('reports/ae_metrics.json')); assert r['losses'][-1] < 0.5*r['losses'][0] and r['events_detected']>=2; print('Task 3 OK')"
+{ "f1": 0.x, "events_detected": 3, "events_total": 3, "first_loss": 0.9.., "last_loss": 0.1.. }
+Task 3 OK
+
+Task 4: Log Template Mining and Signal Fusion
+Logs explain why a metric moved. You will use Drain3 to turn about 40k raw lines into a small set of templates. You will then flag minutes that contain templates which are rare in the training period, and fuse that signal with the metric detector from Task 2.
+Step 1: Write the rarity and fusion logic (your code)
+Specification:
+• rare_templates(train_counts, max_presence=0.02): train_counts is a DataFrame of minutes by cluster IDs, holding counts. Compute, for each cluster, the fraction of minutes in which its count is greater than 0. Return a sorted list of int cluster IDs whose presence is less than max_presence.
+• fuse(metric_flag, log_flag, mode): convert both inputs to boolean NumPy arrays.
+• mode == "or" returns the element-wise OR.
+• mode == "and" returns the element-wise AND.
+• Any other mode raises ValueError.
+cat <<'EOF' > ~/aiops-lab/src/log_core.py
+import numpy as np
+import pandas as pd
+def rare_templates(train_counts: pd.DataFrame, max_presence: float = 0.02) -> list:
+    # TODO: presence = share of minutes with count > 0, per column
+    # TODO: return sorted list of int cluster ids with presence < max_presence
+    raise NotImplementedError("complete rare_templates")
+def fuse(metric_flag, log_flag, mode: str = "or"):
+    # TODO: implement "or" / "and", raise ValueError otherwise
+    raise NotImplementedError("complete fuse")
+EOF
+nano ~/aiops-lab/src/log_core.py
+Reference implementation:
+cat <<'EOF' > ~/aiops-lab/src/log_core.py
+import numpy as np
+import pandas as pd
+def rare_templates(train_counts: pd.DataFrame, max_presence: float = 0.02) -> list:
+    presence = (train_counts > 0).mean(axis=0)
+    return sorted(int(c) for c in presence[presence < max_presence].index)
+def fuse(metric_flag, log_flag, mode: str = "or"):
+    a = np.asarray(metric_flag, dtype=bool)
+    b = np.asarray(log_flag, dtype=bool)
+    if mode == "or":
+        return a | b
+    if mode == "and":
+        return a & b
+    raise ValueError(f"unknown fusion mode: {mode}")
+EOF
+Step 2: Create the log-mining script
+The masking rules replace IP addresses and stand-alone numbers before clustering. Without masking, every unique IP or order ID would push Drain towards creating a new template.
+cat <<'EOF' > ~/aiops-lab/src/task4_logs.py
+#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from drain3 import TemplateMiner
+from drain3.template_miner_config import TemplateMinerConfig
+from drain3.masking import MaskingInstruction
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from log_core import rare_templates, fuse
+from aiops_eval import report
+ROOT = Path(__file__).resolve().parent.parent
+TRAIN_ROWS = 7200
+config = TemplateMinerConfig()
+config.drain_sim_th = 0.4
+config.drain_depth = 4
+config.masking_instructions = [
+    MaskingInstruction(r"((?<=[^A-Za-z0-9])|^)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})((?=[^A-Za-z0-9])|$)", "IP"),
+    MaskingInstruction(r"((?<=[^A-Za-z0-9])|^)([\-\+]?\d+)((?=[^A-Za-z0-9])|$)", "NUM"),
+]
+miner = TemplateMiner(config=config)
+records = []
+with open(ROOT / "data/app.log") as fh:
+    for line in fh:
+        ts, host, content = line.rstrip("\n").split(" ", 2)
+        records.append((ts, miner.add_log_message(content)["cluster_id"]))
+events = pd.DataFrame(records, columns=["ts", "cluster_id"])
+events["minute"] = (pd.to_datetime(events["ts"], format="%Y-%m-%dT%H:%M:%SZ", utc=True)
+                    .dt.tz_localize(None).dt.floor("min"))
+metrics = pd.read_csv(ROOT / "data/metrics.csv", parse_dates=["timestamp"])
+counts = (pd.crosstab(events["minute"], events["cluster_id"])
+          .reindex(pd.DatetimeIndex(metrics["timestamp"]), fill_value=0))
+presence = (counts.iloc[:TRAIN_ROWS] > 0).mean(axis=0)
+clusters = sorted(miner.drain.clusters, key=lambda c: c.size, reverse=True)
+tpl = pd.DataFrame([{"cluster_id": c.cluster_id, "size": c.size,
+                     "presence_train": round(float(presence.get(c.cluster_id, 0.0)), 4),
+                     "template": c.get_template()} for c in clusters])
+print(f"lines={len(events)} clusters={len(tpl)}\n")
+print(tpl.to_string(index=False))
+tpl.to_csv(ROOT / "reports/log_templates.csv", index=False)
+rare = rare_templates(counts.iloc[:TRAIN_ROWS], 0.02)
+print(f"\nrare cluster ids (presence < 2% of training minutes): {rare}")
+log_score = counts[rare].sum(axis=1).to_numpy() if rare else np.zeros(len(counts))
+log_flag = log_score[TRAIN_ROWS:] > 0
+scores = pd.read_csv(ROOT / "reports/iforest_test_scores.csv")
+y_test, metric_flag = scores["label"].to_numpy(), scores["flag"].to_numpy()
+print()
+res = {
+    "metric_only": report("metric only (iforest)", y_test, metric_flag),
+    "log_only": report("log only (rare templates)", y_test, log_flag),
+    "or": report("fusion OR", y_test, fuse(metric_flag, log_flag, "or")),
+    "and": report("fusion AND", y_test, fuse(metric_flag, log_flag, "and")),
+}
+pd.DataFrame({"timestamp": scores["timestamp"], "log_score": log_score[TRAIN_ROWS:]}
+             ).to_csv(ROOT / "reports/log_scores_test.csv", index=False)
+with open(ROOT / "reports/log_metrics.json", "w") as fh:
+    json.dump({"n_lines": len(events), "n_clusters": len(tpl), "rare_clusters": rare, **res}, fh, indent=2)
+EOF
+cd ~/aiops-lab && python src/task4_logs.py
+Representative output. Cluster IDs, the order of rows and the exact sizes may differ.
+lines=407xx clusters=9
+cluster_id  size  presence_train  template
+          x  81xx          0.59xx  INFO GET /api/orders/<NUM> status=<NUM> latency=<*>
+          x  80xx          0.59xx  INFO User <*> logged in from <IP>
+          x  80xx          0.59xx  DEBUG Cache hit for key product:<NUM>
+          x  80xx          0.59xx  INFO POST /api/checkout status=<NUM> latency=<*>
+          x  80xx          0.59xx  INFO Scheduled job <*> completed in <NUM> ms
+          x   1xx          0.00xx  WARN GC pause <*> heap_used=<NUM>%
+          x   1xx          0.00xx  ERROR Connection to db <IP>:<NUM> failed: timeout after 3000ms
+          x    xx          0.00xx  WARN Slow query detected duration=<*> table=orders
+          x    xx          0.00xx  WARN Thread pool saturated active=<NUM> queued=<NUM>
+rare cluster ids (presence < 2% of training minutes): [6, 7, 8, 9]
+metric only (iforest)      P=0.7xx R=0.8xx F1=... events=3/3 ...
+log only (rare templates)  P=0.6xx R=0.7xx F1=... events=3/3 ...
+fusion OR                  P=0.6xx R=0.9xx F1=... events=3/3 ...
+fusion AND                 P=0.9xx R=0.6xx F1=... events=3/3 ...
+What to look for:
+• Compression. About 40,000 lines collapse into roughly 9 templates. Rare templates correspond to incident symptoms. The log signal is imperfect because only about 70% of incident minutes log anything, and benign warnings also occur.
+• Choosing a fusion mode. OR maximises recall, which suits paging on safety-critical services. AND maximises precision, which suits auto-remediation, where a false trigger is expensive. Choosing the fusion rule is a policy decision, not a modelling one.
+Verification
+cd ~/aiops-lab
+jq '{n_lines, n_clusters, rare_clusters, or_recall: .or.recall, and_precision: .and.precision, metric_precision: .metric_only.precision}' reports/log_metrics.json
+python -c "import json; r=json.load(open('reports/log_metrics.json')); assert 7<=r['n_clusters']<=14 and 3<=len(r['rare_clusters'])<=6; assert r['or']['recall']>=r['metric_only']['recall'] and r['and']['precision']>=r['metric_only']['precision']; print('Task 4 OK')"
+Task 4 OK
+If you see dozens of clusters, the masking instructions were not applied. See the Troubleshooting section.
+
+Task 5: Incident Ticket Classification (NLP)
+Routing tickets to the correct resolver group shortens Mean Time To Repair (MTTR). You will build a TF-IDF and Logistic Regression pipeline, tune it with stratified 5-fold cross-validation, evaluate it on a held-out set, and inspect what it learned.
+Step 1: Write the explainability helper (your code)
+Specification for top_terms(pipeline, n=5):
+• The pipeline has steps named tfidf and clf.
+• Return a dict that maps each class name (a str) to the list of n vocabulary terms (each a str) with the highest coefficients in that class's row of clf.coef_, in descending order.
+cat <<'EOF' > ~/aiops-lab/src/text_core.py
+import numpy as np
+def top_terms(pipeline, n=5):
+    # TODO: vec = pipeline.named_steps["tfidf"]; clf = pipeline.named_steps["clf"]
+    # TODO: names = vec.get_feature_names_out()
+    # TODO: for each class k: indices of the n largest values in clf.coef_[k], descending
+    raise NotImplementedError("complete top_terms")
+EOF
+nano ~/aiops-lab/src/text_core.py
+Reference implementation:
+cat <<'EOF' > ~/aiops-lab/src/text_core.py
+import numpy as np
+def top_terms(pipeline, n=5):
+    vec = pipeline.named_steps["tfidf"]
+    clf = pipeline.named_steps["clf"]
+    names = vec.get_feature_names_out()
+    return {str(cls): [str(names[i]) for i in np.argsort(clf.coef_[k])[::-1][:n]]
+            for k, cls in enumerate(clf.classes_)}
+EOF
+Step 2: Create the training script
+cat <<'EOF' > ~/aiops-lab/src/task5_tickets.py
+#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+import joblib
+import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
+from sklearn.pipeline import Pipeline
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from text_core import top_terms
+ROOT = Path(__file__).resolve().parent.parent
+df = pd.read_csv(ROOT / "data/tickets.csv")
+X_tr, X_te, y_tr, y_te = train_test_split(df["text"], df["category"], test_size=0.2,
+                                          stratify=df["category"], random_state=42)
+pipe = Pipeline([("tfidf", TfidfVectorizer(sublinear_tf=True, min_df=2)),
+                 ("clf", LogisticRegression(max_iter=2000))])
+grid = {"tfidf__ngram_range": [(1, 1), (1, 2)], "clf__C": [0.1, 1.0, 10.0]}
+gs = GridSearchCV(pipe, grid, cv=StratifiedKFold(5, shuffle=True, random_state=42),
+                  scoring="f1_macro", n_jobs=2)
+gs.fit(X_tr, y_tr)
+print(f"best params: {gs.best_params_}  cv f1_macro={gs.best_score_:.3f}")
+best = gs.best_estimator_
+pred = best.predict(X_te)
+labels = sorted(df["category"].unique())
+print("\n" + classification_report(y_te, pred, digits=3))
+print("confusion matrix (rows=true, cols=pred):")
+print(pd.DataFrame(confusion_matrix(y_te, pred, labels=labels), index=labels, columns=labels))
+print("\nTop terms per class:")
+for cls, terms in top_terms(best, 5).items():
+    print(f"  {cls:<15} {', '.join(terms)}")
+new = ["Monitoring shows tls handshake failures and packet loss on search",
+       "Node not ready and disk full on inventory cluster",
+       "Suspicious login followed by privilege escalation on auth",
+       "API returns 500 error after the latest deployment"]
+print("\nNew tickets:")
+for text, cat, p in zip(new, best.predict(new), best.predict_proba(new).max(axis=1)):
+    print(f"  [{cat:<14} {p:.2f}] {text}")
+joblib.dump(best, ROOT / "models/ticket_clf.joblib")
+bp = {k: (list(v) if isinstance(v, tuple) else v) for k, v in gs.best_params_.items()}
+with open(ROOT / "reports/ticket_metrics.json", "w") as fh:
+    json.dump({"best_params": bp, "cv_f1_macro": round(gs.best_score_, 4),
+               "accuracy": round(accuracy_score(y_te, pred), 4),
+               "f1_macro": round(f1_score(y_te, pred, average="macro"), 4)}, fh, indent=2)
+EOF
+cd ~/aiops-lab && python src/task5_tickets.py
+Representative output:
+best params: {'clf__C': 10.0, 'tfidf__ngram_range': (1, 2)}  cv f1_macro=0.9xx
+precision    recall  f1-score   support
+   application      0.9xx     0.9xx     0.9xx        4x
+      database      0.9xx     0.9xx     0.9xx        4x
+...
+      accuracy                          0.9xx       200
+Top terms per class:
+  application     exception, release, regression, crash loop, ...
+  database        deadlock, postgres, replication, query, ...
+  infrastructure  disk full, kubelet, oom, autoscaling, ...
+  network         packet loss, dns, firewall, bgp, ...
+  security        brute force, malware, port scan, mfa, ...
+New tickets:
+  [network        0.8x] Monitoring shows tls handshake failures and packet loss on search
+  [infrastructure 0.8x] Node not ready and disk full on inventory cluster
+  [security       0.9x] Suspicious login followed by privilege escalation on auth
+  [application    0.8x] API returns 500 error after the latest deployment
+What to look for:
+• Macro F1. It is typically 0.88 to 0.96. It cannot reach 1.0, because about 4% of the labels are deliberately wrong. Label noise sets a ceiling on achievable accuracy, which is a key lesson when you train on real ticket data.
+• Top terms. These are a quick sanity check. If generic words such as on or please rank highly, the model is learning noise.
+Verification
+cd ~/aiops-lab
+jq . reports/ticket_metrics.json
+python -c "import json; assert json.load(open('reports/ticket_metrics.json'))['f1_macro']>=0.80; print('Task 5 OK')"
+Task 5 OK
+
+Task 6: Experiment Tracking and Model Registry with MLflow
+Models saved as loose .joblib files are not reproducible. You will run an MLflow tracking server with a SQLite backend and proxied artifact storage. You will log a parameter sweep, register every model, promote the best one with the champion alias, and query everything over the REST API, as a CI/CD pipeline would.
+Step 1: Start the MLflow server
+cd ~/aiops-lab
+nohup mlflow server \
+  --backend-store-uri sqlite:///$HOME/aiops-lab/mlflow/mlflow.db \
+  --artifacts-destination $HOME/aiops-lab/mlflow/artifacts \
+  --host 127.0.0.1 --port 5000 --workers 1 > mlflow/server.out 2>&1 &
+for i in $(seq 1 30); do curl -sf http://127.0.0.1:5000/health && break; sleep 2; done; echo
+export MLFLOW_TRACKING_URI=http://127.0.0.1:5000
+OK
+The first start creates the database schema and can take 10 to 20 seconds. If it never prints OK, read mlflow/server.out.
+Step 2: Log the sweep and register the models
+cat <<'EOF' > ~/aiops-lab/src/task6_mlflow.py
+#!/usr/bin/env python3
+import json, os
+from pathlib import Path
+import mlflow
+import mlflow.sklearn
+import pandas as pd
+from mlflow import MlflowClient
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, classification_report, f1_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+ROOT = Path(__file__).resolve().parent.parent
+MODEL_NAME, EXPERIMENT = "incident-classifier", "incident-classifier"
+mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000"))
+mlflow.set_experiment(EXPERIMENT)
+client = MlflowClient()
+df = pd.read_csv(ROOT / "data/tickets.csv")
+X_tr, X_te, y_tr, y_te = train_test_split(df["text"], df["category"], test_size=0.2,
+                                          stratify=df["category"], random_state=42)
+for C in [0.1, 1.0, 10.0]:
+    with mlflow.start_run(run_name=f"logreg-C{C}"):
+        pipe = Pipeline([("tfidf", TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True, min_df=2)),
+                         ("clf", LogisticRegression(C=C, max_iter=2000))])
+        pipe.fit(X_tr, y_tr)
+        pred = pipe.predict(X_te)
+        f1 = f1_score(y_te, pred, average="macro")
+        mlflow.log_params({"model": "LogisticRegression", "C": C, "ngram_range": "1-2", "min_df": 2})
+        mlflow.log_metrics({"accuracy": accuracy_score(y_te, pred), "f1_macro": f1})
+        mlflow.set_tags({"dataset": "tickets.csv", "team": "aiops"})
+        mlflow.log_text(classification_report(y_te, pred), "classification_report.txt")
+        mlflow.sklearn.log_model(pipe, artifact_path="model", registered_model_name=MODEL_NAME)
+        print(f"run logreg-C{C}  f1_macro={f1:.4f}")
+exp = client.get_experiment_by_name(EXPERIMENT)
+best = client.search_runs([exp.experiment_id], order_by=["metrics.f1_macro DESC"], max_results=1)[0]
+version = next(v for v in client.search_model_versions(f"name='{MODEL_NAME}'")
+               if v.run_id == best.info.run_id)
+client.set_registered_model_alias(MODEL_NAME, "champion", version.version)
+print(f"champion -> version {version.version} (run {best.info.run_name}, "
+      f"f1_macro={best.data.metrics['f1_macro']:.4f})")
+champion = mlflow.sklearn.load_model(f"models:/{MODEL_NAME}@champion")
+print("champion predicts:", champion.predict(["deadlock and replication lag on payments"])[0])
+with open(ROOT / "reports/mlflow_champion.json", "w") as fh:
+    json.dump({"model": MODEL_NAME, "version": version.version, "run_id": best.info.run_id,
+               "f1_macro": best.data.metrics["f1_macro"]}, fh, indent=2)
+EOF
+cd ~/aiops-lab && python src/task6_mlflow.py 2>&1 | grep -v -i "warning"
+Representative output:
+Successfully registered model 'incident-classifier'.
+Created version '1' of model 'incident-classifier'.
+run logreg-C0.1  f1_macro=0.8xxx
+Registered model 'incident-classifier' already exists. Creating a new version of this model...
+Created version '2' of model 'incident-classifier'.
+run logreg-C1.0  f1_macro=0.9xxx
+...
+Created version '3' of model 'incident-classifier'.
+run logreg-C10.0  f1_macro=0.9xxx
+champion -> version 3 (run logreg-C10.0, f1_macro=0.9xxx)
+champion predicts: database
+Two notes on this output:
+• Warnings about a missing model signature are expected. In production you would pass signature= and input_example=.
+• Re-running the script creates new runs and versions, then re-points the alias. This is safe, and it is exactly how a registry is meant to behave.
+Step 3: Query the server over REST, as a pipeline would
+EXP_ID=$(curl -s "http://127.0.0.1:5000/api/2.0/mlflow/experiments/get-by-name?experiment_name=incident-classifier" | jq -r .experiment.experiment_id)
+echo "experiment_id=$EXP_ID"
+curl -s -X POST http://127.0.0.1:5000/api/2.0/mlflow/runs/search \
+  -H 'Content-Type: application/json' \
+  -d "{\"experiment_ids\":[\"$EXP_ID\"],\"order_by\":[\"metrics.f1_macro DESC\"],\"max_results\":5}" \
+  | jq -r '.runs[] | [.info.run_name, (.data.metrics[] | select(.key=="f1_macro") | .value)] | @tsv'
+curl -s "http://127.0.0.1:5000/api/2.0/mlflow/registered-models/alias?name=incident-classifier&alias=champion" \
+  | jq '.model_version | {name, version, run_id, aliases}'
+experiment_id=1
+logreg-C10.0    0.9xx
+logreg-C1.0     0.9xx
+logreg-C0.1     0.8xx
+{
+  "name": "incident-classifier",
+  "version": "3",
+  "run_id": "....",
+  "aliases": ["champion"]
+}
+Verification
+cd ~/aiops-lab
+curl -sf http://127.0.0.1:5000/health; echo
+curl -sf "http://127.0.0.1:5000/api/2.0/mlflow/registered-models/alias?name=incident-classifier&alias=champion" | jq -r '.model_version.version'
+ls mlflow/artifacts | head
+OK
+3
+1
+The artifact directory contains one folder per experiment ID.
+
+Task 7: Containerised Inference API and Troubleshooting
+You will package the champion ticket classifier and the Isolation Forest detector behind a FastAPI service. The service has input validation, health checks and a non-root user. The provided Dockerfile contains a realistic bug that you will diagnose and fix.
+Step 1: Export the models and build the test payloads
+cat <<'EOF' > ~/aiops-lab/src/export_models.py
+#!/usr/bin/env python3
+import json, os, shutil, sys
+from pathlib import Path
+import joblib
+import mlflow
+import mlflow.sklearn
+import pandas as pd
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from aiops_eval import make_payload
+ROOT = Path(__file__).resolve().parent.parent
+TRAIN_ROWS = 7200
+mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000"))
+clf = mlflow.sklearn.load_model("models:/incident-classifier@champion")
+joblib.dump(clf, ROOT / "serving/models/ticket_clf.joblib")
+shutil.copy(ROOT / "models/iforest.joblib", ROOT / "serving/models/iforest.joblib")
+shutil.copy(ROOT / "src/features.py", ROOT / "serving/app/features.py")
+df = pd.read_csv(ROOT / "data/metrics.csv", parse_dates=["timestamp"])
+s = pd.read_csv(ROOT / "reports/iforest_test_scores.csv")
+idx_anom = TRAIN_ROWS + int(s[s.label == 1]["score"].idxmax())
+idx_norm = TRAIN_ROWS + int(s[s.label == 0]["score"].idxmin())
+for name, idx in [("anomaly", idx_anom), ("normal", idx_norm)]:
+    with open(ROOT / f"reports/payload_{name}.json", "w") as fh:
+        json.dump(make_payload(df, idx), fh)
+    print(f"payload_{name}.json ends at {df.timestamp.iloc[idx]} type={df.anomaly_type.iloc[idx]}")
+print("exported:", sorted(p.name for p in (ROOT / "serving/models").iterdir()))
+EOF
+cd ~/aiops-lab && python src/export_models.py 2>&1 | grep -v -i warning
+payload_anomaly.json ends at 2024-05-0x xx:xx:00 type=<an incident type>
+payload_normal.json ends at 2024-05-0x xx:xx:00 type=none
+exported: ['iforest.joblib', 'ticket_clf.joblib']
+Each payload contains 16 points, which is the feature window of 15 plus the point being scored. With 16 points, the features computed by the API for the last point are identical to the ones computed during training.
+Step 2: Create the API
+cat <<'EOF' > ~/aiops-lab/serving/app/main.py
+import os
+import joblib
+import pandas as pd
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
+from features import build_features, METRICS
+MODEL_DIR = os.environ.get("MODEL_DIR", "/app/models")
+clf = joblib.load(f"{MODEL_DIR}/ticket_clf.joblib")
+det = joblib.load(f"{MODEL_DIR}/iforest.joblib")
+app = FastAPI(title="NovaRetail AIOps inference API", version="1.0.0")
+class Ticket(BaseModel):
+    text: str = Field(min_length=3, max_length=2000)
+class MetricPoint(BaseModel):
+    timestamp: str
+    cpu: float
+    mem: float
+    latency_ms: float
+    error_rate: float
+    req_rate: float
+class MetricWindow(BaseModel):
+    points: list[MetricPoint] = Field(min_length=16, max_length=1440)
+@app.get("/health")
+def health():
+    return {"status": "ok", "models": ["ticket_clf", "iforest"], "detector_window": det["window"]}
+@app.post("/v1/classify")
+def classify(t: Ticket):
+    proba = clf.predict_proba([t.text])[0]
+    probs = {str(c): round(float(p), 4) for c, p in zip(clf.classes_, proba)}
+    best = max(probs, key=probs.get)
+    return {"category": best, "confidence": probs[best], "probabilities": probs}
+@app.post("/v1/anomaly")
+def anomaly(w: MetricWindow):
+    df = pd.DataFrame([p.model_dump() for p in w.points])
+    df["timestamp"] = pd.to_datetime(df["timestamp"])
+    feats = build_features(df, window=det["window"])[det["features"]]
+    score = float(-det["model"].score_samples(feats.iloc[[-1]])[0])
+    last = feats.iloc[-1]
+    z = {m: round(float(last[f"{m}_zscore"]), 2) for m in METRICS}
+    top = sorted(z, key=lambda k: abs(z[k]), reverse=True)[:2]
+    return {"timestamp": str(df["timestamp"].iloc[-1]), "score": round(score, 4),
+            "threshold": round(det["threshold"], 4), "is_anomaly": score > det["threshold"],
+            "top_signals": {k: z[k] for k in top}}
+EOF
+cat <<'EOF' > ~/aiops-lab/serving/requirements.txt
+fastapi==0.110.3
+uvicorn==0.29.0
+pydantic==2.7.4
+scikit-learn==1.5.0
+scipy==1.13.1
+numpy==1.26.4
+pandas==2.2.2
+joblib==1.4.2
+EOF
+cat <<'EOF' > ~/aiops-lab/serving/Dockerfile
+FROM python:3.10-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY app/ /app/
+COPY models/ /app/models/
+RUN useradd -m -u 10001 appuser
+USER appuser
+EXPOSE 8000
+HEALTHCHECK --interval=15s --timeout=3s --start-period=20s \
+  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health').status==200 else 1)"
+CMD ["uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000"]
+EOF
+The library versions in the image match the training virtual environment exactly. Pickled scikit-learn models must be loaded with the same scikit-learn version they were saved with.
+Step 3: Build and run the API, then observe the failure
+cd ~/aiops-lab/serving
+sudo docker build -t aiops-api:1.0 .
+sudo docker run -d --name aiops-api -p 8000:8000 aiops-api:1.0
+sleep 25
+curl -sS http://127.0.0.1:8000/health
+curl: (56) Recv failure: Connection reset by peer
+Depending on timing, you may instead see curl: (52) Empty reply from server.
+Step 4: Troubleshoot like an SRE
+Work through the evidence before you change anything:
+sudo docker ps --filter name=aiops-api --format '{{.Names}}  {{.Status}}  {{.Ports}}'
+sudo docker logs aiops-api 2>&1 | tail -n 4
+sudo docker exec aiops-api python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health').read().decode())"
+aiops-api  Up 30 seconds (healthy)  0.0.0.0:8000->8000/tcp
+INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+{"status":"ok","models":["ticket_clf","iforest"],"detector_window":15}
+Interpreting the evidence:
+• The container reports healthy, and the API answers from inside the container.
+• Port publishing is configured correctly.
+• However, Uvicorn is bound to the container's loopback interface 127.0.0.1. Docker forwards published-port traffic to the container's eth0 interface, where nothing is listening.
+The health check passes only because it also runs inside the container. A green health status does not prove the service is reachable from outside.
+Fix the bind address, rebuild and redeploy:
+cd ~/aiops-lab/serving
+sed -i 's/"--host", "127.0.0.1"/"--host", "0.0.0.0"/' Dockerfile
+grep '^CMD' Dockerfile
+sudo docker rm -f aiops-api
+sudo docker build -t aiops-api:1.0 .
+sudo docker run -d --name aiops-api --restart unless-stopped -p 8000:8000 aiops-api:1.0
+for i in $(seq 1 20); do curl -sf http://127.0.0.1:8000/health && break; sleep 2; done; echo
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+{"status":"ok","models":["ticket_clf","iforest"],"detector_window":15}
+Step 5: Exercise the API
+cd ~/aiops-lab
+curl -s -X POST http://127.0.0.1:8000/v1/classify -H 'Content-Type: application/json' \
+  -d '{"text":"Users report replication lag and deadlock on payments database"}' | jq '{category, confidence}'
+curl -s -X POST http://127.0.0.1:8000/v1/anomaly -H 'Content-Type: application/json' \
+  -d @reports/payload_anomaly.json | jq
+curl -s -X POST http://127.0.0.1:8000/v1/anomaly -H 'Content-Type: application/json' \
+  -d @reports/payload_normal.json | jq '{is_anomaly, score, threshold}'
+curl -s -o /dev/null -w 'too few points -> HTTP %{http_code}\n' -X POST http://127.0.0.1:8000/v1/anomaly \
+  -H 'Content-Type: application/json' -d '{"points":[]}'
+{ "category": "database", "confidence": 0.9x }
+{
+  "timestamp": "2024-05-0x xx:xx:00",
+  "score": 0.6xxx,
+  "threshold": 0.5xxx,
+  "is_anomaly": true,
+  "top_signals": { "<metric>": <large z>, "<metric>": <z> }
+}
+{ "is_anomaly": false, "score": 0.3xxx, "threshold": 0.5xxx }
+too few points -> HTTP 422
+Measure the serving latency:
+for i in $(seq 1 50); do curl -s -o /dev/null -w '%{time_total}\n' -X POST http://127.0.0.1:8000/v1/anomaly \
+  -H 'Content-Type: application/json' -d @$HOME/aiops-lab/reports/payload_anomaly.json; done \
+  | awk '{s+=$1; if($1>m)m=$1} END {printf "requests=%d avg=%.1fms max=%.1fms\n", NR, s/NR*1000, m*1000}'
+requests=50 avg=1x.xms max=xx.xms
+Average latency is usually in the tens of milliseconds on 2 vCPUs.
+Verification
+sudo docker inspect --format '{{.State.Health.Status}}' aiops-api
+curl -s -X POST http://127.0.0.1:8000/v1/anomaly -H 'Content-Type: application/json' \
+  -d @$HOME/aiops-lab/reports/payload_anomaly.json | jq -e '.is_anomaly == true'
+curl -s -X POST http://127.0.0.1:8000/v1/anomaly -H 'Content-Type: application/json' \
+  -d @$HOME/aiops-lab/reports/payload_normal.json | jq -e '.is_anomaly == false'
+healthy
+true
+true
+
+Task 8: Drift Detection, Retraining and Redeployment
+Marketing launched a campaign. Week 2 traffic is 40% higher, and a new release added 25 ms of latency. You will quantify the drift, prove its operational impact (an alert storm), retrain, register the new model in MLflow, and roll it out.
+Step 1: Implement the Population Stability Index (your code)
+Specification for psi(reference, current, bins=10):
+22. Compute the interior bin edges as the reference quantiles at linspace(0, 1, bins+1)[1:-1], de-duplicated with np.unique.
+23. Assign values to bins with np.searchsorted(edges, x, side="right").
+24. Count each bin with np.bincount(..., minlength=len(edges)+1), then convert counts to proportions.
+25. Clip the proportions to at least 1e-4, to avoid log(0).
+26. Return float(sum((cur - ref) * ln(cur / ref))).
+Interpretation: PSI below 0.1 is stable, 0.1 to 0.25 is moderate drift, and above 0.25 is significant drift.
+cat <<'EOF' > ~/aiops-lab/src/drift_core.py
+import numpy as np
+def psi(reference, current, bins=10):
+    reference = np.asarray(reference, dtype=float)
+    current = np.asarray(current, dtype=float)
+    # TODO 1: edges = unique interior quantiles of reference
+    # TODO 2: proportions per bin for reference and current (searchsorted + bincount)
+    # TODO 3: clip to 1e-4 and return the PSI sum as float
+    raise NotImplementedError("complete psi")
+EOF
+nano ~/aiops-lab/src/drift_core.py
+Reference implementation:
+cat <<'EOF' > ~/aiops-lab/src/drift_core.py
+import numpy as np
+def psi(reference, current, bins=10):
+    reference = np.asarray(reference, dtype=float)
+    current = np.asarray(current, dtype=float)
+    edges = np.unique(np.quantile(reference, np.linspace(0, 1, bins + 1)[1:-1]))
+    k = len(edges) + 1
+    ref = np.bincount(np.searchsorted(edges, reference, side="right"), minlength=k) / len(reference)
+    cur = np.bincount(np.searchsorted(edges, current, side="right"), minlength=k) / len(current)
+    ref, cur = np.clip(ref, 1e-4, None), np.clip(cur, 1e-4, None)
+    return float(np.sum((cur - ref) * np.log(cur / ref)))
+EOF
+cd ~/aiops-lab && python -c "import sys; sys.path.insert(0,'src'); import numpy as np; from drift_core import psi; r=np.random.default_rng(0); a=r.normal(0,1,5000); print(round(psi(a, r.normal(0,1,5000)),3), round(psi(a, r.normal(1,1,5000)),3))"
+0.00x 0.9xx
+Identical distributions give a PSI near 0. A shift of one standard deviation gives a PSI well above 0.25.
+Step 2: Create the drift and retraining job
+The job runs the following steps:
+27. Computes drift statistics.
+28. Scores week 2 with the current model.
+29. Retrains on week 2, day 1, and evaluates both models on day 2.
+30. Logs both evaluations to MLflow, registers the new model and sets the champion alias.
+31. Builds a payload that demonstrates the fix.
+cat <<'EOF' > ~/aiops-lab/src/task8_drift.py
+#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+import joblib
+import mlflow
+import mlflow.sklearn
+import numpy as np
+import pandas as pd
+from mlflow import MlflowClient
+from scipy.stats import ks_2samp
+from sklearn.ensemble import IsolationForest
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from features import build_features, METRICS
+from drift_core import psi
+from aiops_eval import report, make_payload
+ROOT = Path(__file__).resolve().parent.parent
+TRAIN_ROWS, DAY, MODEL_NAME = 7200, 1440, "metric-anomaly-detector"
+ref = pd.read_csv(ROOT / "data/metrics.csv", parse_dates=["timestamp"]).iloc[:TRAIN_ROWS]
+cur = pd.read_csv(ROOT / "data/metrics_week2.csv", parse_dates=["timestamp"])
+print("Feature drift (reference = week-1 training window, current = week 2)")
+drift = {}
+for m in METRICS:
+    p = psi(ref[m], cur[m])
+    ks = ks_2samp(ref[m], cur[m])
+    status = "SIGNIFICANT" if p > 0.25 else ("moderate" if p > 0.1 else "stable")
+    drift[m] = {"psi": round(p, 4), "ks_stat": round(float(ks.statistic), 4),
+                "ks_pvalue": float(ks.pvalue), "status": status}
+    print(f"  {m:<11} PSI={p:7.3f}  KS={ks.statistic:.3f} p={ks.pvalue:.2e}  {status}")
+drifted = [m for m, v in drift.items() if v["psi"] > 0.25]
+old = joblib.load(ROOT / "models/iforest.joblib")
+Xc = build_features(cur, old["window"])[old["features"]]
+y = cur["is_anomaly"].to_numpy()
+d1, d2 = slice(0, DAY), slice(DAY, 2 * DAY)
+old_scores = -old["model"].score_samples(Xc)
+old_flags = old_scores > old["threshold"]
+new_model = IsolationForest(n_estimators=200, max_samples=512, random_state=42, n_jobs=2).fit(Xc.iloc[d1])
+new_thr = float(np.quantile(-new_model.score_samples(Xc.iloc[d1]), 0.97))
+new_scores = -new_model.score_samples(Xc)
+new_flags = new_scores > new_thr
+print("\nEvaluation on week-2 day 2 (unseen by both models):")
+m_old = report("v1 (week-1 model)", y[d2], old_flags[d2])
+m_new = report("v2 (retrained day 1)", y[d2], new_flags[d2])
+old_rate, new_rate = float(old_flags[d2].mean()), float(new_flags[d2].mean())
+print(f"alert rate day 2: v1={old_rate:.1%}  v2={new_rate:.1%}  (budget 3%)")
+joblib.dump({"model": new_model, "features": old["features"], "window": old["window"],
+             "threshold": new_thr}, ROOT / "models/iforest_v2.joblib")
+fixed = np.where((y == 0) & old_flags & ~new_flags & (np.arange(len(y)) >= DAY))[0]
+print(f"normal day-2 minutes falsely alerted by v1 but not v2: {len(fixed)}")
+if len(fixed):
+    idx = int(fixed[np.argmax(old_scores[fixed])])
+    with open(ROOT / "reports/payload_week2.json", "w") as fh:
+        json.dump(make_payload(cur, idx), fh)
+report_doc = {"psi": {m: v["psi"] for m, v in drift.items()}, "details": drift, "drifted_features": drifted,
+              "old_alert_rate": round(old_rate, 4), "new_alert_rate": round(new_rate, 4),
+              "v1_day2": m_old, "v2_day2": m_new, "fp_fixed": int(len(fixed))}
+with open(ROOT / "reports/drift_report.json", "w") as fh:
+    json.dump(report_doc, fh, indent=2)
+mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000"))
+mlflow.set_experiment(MODEL_NAME)
+num = lambda d: {k: float(v) for k, v in d.items() if k in ("precision", "recall", "f1")}
+with mlflow.start_run(run_name="v1-on-week2"):
+    mlflow.log_params({"trained_on": "week1-days1-5", "threshold": round(old["threshold"], 4)})
+    mlflow.log_metrics({**num(m_old), "alert_rate": old_rate})
+with mlflow.start_run(run_name="v2-retrained") as run:
+    mlflow.log_params({"trained_on": "week2-day1", "threshold": round(new_thr, 4), "budget": 0.03,
+                       "drifted_features": ",".join(drifted)})
+    mlflow.log_metrics({**num(m_new), "alert_rate": new_rate})
+    mlflow.log_dict(report_doc, "drift_report.json")
+    mlflow.sklearn.log_model(new_model, artifact_path="model", registered_model_name=MODEL_NAME)
+    run_id = run.info.run_id
+client = MlflowClient()
+ver = next(v for v in client.search_model_versions(f"name='{MODEL_NAME}'") if v.run_id == run_id)
+client.set_registered_model_alias(MODEL_NAME, "champion", ver.version)
+print(f"registered {MODEL_NAME} version {ver.version} as champion; drifted={drifted}")
+EOF
+cd ~/aiops-lab && python src/task8_drift.py 2>&1 | grep -v -i warning
+Representative output:
+Feature drift (reference = week-1 training window, current = week 2)
+  cpu         PSI=  1.xxx  KS=0.4xx p=0.00e+00  SIGNIFICANT
+  mem         PSI=  0.0xx  KS=0.0xx p=x.xxe-0x  stable
+  latency_ms  PSI=  x.xxx  KS=0.8xx p=0.00e+00  SIGNIFICANT
+  error_rate  PSI=  0.0xx  KS=0.0xx p=x.xxe-0x  stable
+  req_rate    PSI=  x.xxx  KS=0.4xx p=0.00e+00  SIGNIFICANT
+Evaluation on week-2 day 2 (unseen by both models):
+v1 (week-1 model)          P=0.0xx R=1.000 F1=0.0xx events=2/2 tp=55 fp=1xxx fn=0
+v2 (retrained day 1)       P=0.xxx R=0.xxx F1=0.xxx events=2/2 ...
+alert rate day 2: v1=xx.x%  v2=x.x%  (budget 3%)
+normal day-2 minutes falsely alerted by v1 but not v2: xxx
+Successfully registered model 'metric-anomaly-detector'.
+Created version '1' of model 'metric-anomaly-detector'.
+registered metric-anomaly-detector version 1 as champion; drifted=['cpu', 'latency_ms', 'req_rate']
+What to look for:
+• The alert storm. The old model alerts on a large share of day-2 minutes, typically well above 30%. Its recall stays perfect, but its precision collapses. This is the classic failure mode when a deployed model meets a new normal.
+• PSI versus KS. With thousands of samples, the KS test can return small p-values even for mem, whose shift is trivial. PSI gives a magnitude you can act on, so it is the better drift gate. Statistical significance is not the same as operational significance.
+• Retraining caveats. Retraining on only one day is a pragmatic emergency fix. Its weakness is that day 1 contained an incident (contamination), and one day captures only a single daily cycle. A production policy would schedule retraining on a rolling window and gate promotion on evaluation results.
+Step 3: Prove the impact on the running API, then roll out v2
+cd ~/aiops-lab
+echo "v1 in production:"
+curl -s -X POST http://127.0.0.1:8000/v1/anomaly -H 'Content-Type: application/json' \
+  -d @reports/payload_week2.json | jq '{is_anomaly, score, threshold}'
+cp models/iforest_v2.joblib serving/models/iforest.joblib
+cd serving && sudo docker build -t aiops-api:1.1 . && cd ..
+sudo docker rm -f aiops-api
+sudo docker run -d --name aiops-api --restart unless-stopped -p 8000:8000 aiops-api:1.1
+for i in $(seq 1 20); do curl -sf http://127.0.0.1:8000/health >/dev/null && break; sleep 2; done
+echo "v2 in production:"
+curl -s -X POST http://127.0.0.1:8000/v1/anomaly -H 'Content-Type: application/json' \
+  -d @reports/payload_week2.json | jq '{is_anomaly, score, threshold}'
+v1 in production:
+{ "is_anomaly": true, "score": 0.6xxx, "threshold": 0.5xxx }
+v2 in production:
+{ "is_anomaly": false, "score": 0.4xxx, "threshold": 0.5xxx }
+The same normal minute from week 2 was a false alarm under v1 and is correctly classified as normal under v2. The aiops-api:1.0 image is still available locally as an instant rollback target.
+Verification
+cd ~/aiops-lab
+jq '{drifted_features, old_alert_rate, new_alert_rate, fp_fixed}' reports/drift_report.json
+curl -s "http://127.0.0.1:5000/api/2.0/mlflow/registered-models/alias?name=metric-anomaly-detector&alias=champion" | jq -r '.model_version.version'
+sudo docker ps --filter name=aiops-api --format '{{.Image}} {{.Status}}'
+{
+  "drifted_features": ["cpu", "latency_ms", "req_rate"],
+  "old_alert_rate": 0.xx,
+  "new_alert_rate": 0.0x,
+  "fp_fixed": xxx
+}
+1
+aiops-api:1.1 Up ... (healthy)
+
+Troubleshooting
+Symptom	Likely cause	Fix
+pip install torch is killed, or the disk fills up	The default PyPI wheel pulls in CUDA libraries; pip cache uses RAM and disk	Use --index-url https://download.pytorch.org/whl/cpu and --no-cache-dir exactly as shown
+ModuleNotFoundError: No module named 'features'	Script run from the wrong place, or the venv is not active	cd ~/aiops-lab && source .venv/bin/activate, then run python src/<script>.py
+NotImplementedError: complete ...	The TODO starter is still in place	Finish the TODOs, or apply the reference heredoc for that module
+ValueError: Input X contains NaN (IsolationForest)	Rolling features not filled at the start of the series	Fill roll_mean with the raw value and roll_std with 0, as the specification requires
+features shape (10080, 5)	Only the raw columns were returned	Add the rolling, z-score and hour columns (22 in total)
+Autoencoder loss stays flat	optimizer.step() missing, or zero_grad() misplaced	Order must be zero_grad, then forward, then loss, then backward, then step
+Drain3 produces dozens of clusters	Masking instructions not applied, so IPs and IDs fragment the templates	Set config.masking_instructions before creating TemplateMiner
+Connection refused on port 5000	MLflow server not running (for example after a reboot)	Re-run the nohup mlflow server ... command from Task 6, then check tail mlflow/server.out
+Address already in use when starting MLflow	An old server is still bound to port 5000	pkill -f "mlflow server"; pkill -f "mlflow.server:app", then start it again
+RESOURCE_DOES_NOT_EXIST for models:/...@champion	Task 6 not completed, or the alias was never set	Re-run python src/task6_mlflow.py
+permission denied ... docker.sock	docker run without sudo	Use sudo docker ..., or add yourself to the docker group and log in again
+curl: (56) Recv failure or (52) Empty reply on port 8000	Uvicorn bound to 127.0.0.1 inside the container	Bind to 0.0.0.0 in the Dockerfile CMD, rebuild and re-run
+Conflict. The container name "/aiops-api" is already in use	The old container still exists	sudo docker rm -f aiops-api
+HTTP 422 from /v1/anomaly	Fewer than 16 points, or a field missing or misnamed	Send at least window + 1 points, each with all five metrics and a timestamp
+InconsistentVersionWarning when loading models in the container	scikit-learn version in the image differs from training	Keep serving/requirements.txt pinned to the same versions as the venv
+sqlite3.OperationalError: database is locked	Two MLflow servers, or concurrent writers, on one SQLite file	Run a single server with --workers 1; for teams use PostgreSQL
+Challenge Extension
+Forecast-based detection for latency, served as a new API endpoint.
+Unsupervised detectors tell you that something is wrong. Forecasters tell you what should have happened, which makes residuals easy to explain. Build the following without any further guidance:
+32. Train a forecaster. Write src/challenge_lstm.py, which trains a PyTorch LSTM (1 layer, hidden size 32) to predict latency_ms at minute t+1 from the previous 60 minutes of all five standardised metrics. Train on minutes 0 to 7199, excluding labelled anomalies from the training targets (a semi-supervised setting).
+33. Detect from residuals. Flag a minute when the absolute residual is greater than k times the median absolute deviation (MAD) of the training residuals. Choose k on minutes 6000 to 7199 only, never on the test period.
+34. Report results. Report point and event metrics on the test period using aiops_eval.report, and compare them with Task 2 and Task 3.
+35. Track the model. Log parameters, metrics and the model (mlflow.pytorch.log_model) to an MLflow experiment named latency-forecaster. Register the model and set the champion alias.
+36. Serve it. Add a /v1/forecast endpoint to the API. It accepts at least 61 points and returns predicted_latency_ms, actual_latency_ms, residual and is_anomaly. Use the CPU torch wheel in the image, and keep the image under 1.5 GB.
+Acceptance criteria:
+• Event recall is 3/3 on the test period.
+• The endpoint answers in under 200 ms on average over 50 requests.
+• mlflow ... registered-models/alias?name=latency-forecaster&alias=champion returns a version.
+Validation Checklist
+Run this script at the end. It re-checks every task and prints a PASS/FAIL summary.
+cat <<'EOF' > ~/aiops-lab/validate.sh
+#!/usr/bin/env bash
+cd "$HOME/aiops-lab" || exit 1
+source .venv/bin/activate
+PASS=0; FAIL=0
+check() {
+  local name="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "PASS  $name"; PASS=$((PASS+1)); else echo "FAIL  $name"; FAIL=$((FAIL+1)); fi
+}
+API=http://127.0.0.1:8000
+MLF=http://127.0.0.1:5000
+check "T1 datasets generated with expected shape" python -c '
+import pandas as pd
+m=pd.read_csv("data/metrics.csv"); t=pd.read_csv("data/tickets.csv"); w=pd.read_csv("data/metrics_week2.csv")
+assert len(m)==10080 and m.is_anomaly.sum()==260 and len(t)==1000 and len(w)==2880'
+check "T1 log file has ~40k lines" bash -c '[ $(wc -l < data/app.log) -gt 40000 ]'
+check "T2 features: 22 columns, no NaN" python -c '
+import sys; sys.path.insert(0,"src"); import pandas as pd; from features import build_features
+f=build_features(pd.read_csv("data/metrics.csv",parse_dates=["timestamp"]))
+assert f.shape==(10080,22) and int(f.isna().sum().sum())==0'
+check "T2 iforest saved and detects >=2/3 events" python -c '
+import json,os; r=json.load(open("reports/iforest_metrics.json"))
+assert os.path.exists("models/iforest.joblib") and r["events_detected"]>=2 and r["f1"]>=0.3'
+check "T3 autoencoder trained and detects >=2/3 events" python -c '
+import json,os; r=json.load(open("reports/ae_metrics.json"))
+assert os.path.exists("models/autoencoder.pt") and r["events_detected"]>=2 and r["losses"][-1]<r["losses"][0]'
+check "T4 Drain3 templates and fusion results" python -c '
+import json; r=json.load(open("reports/log_metrics.json"))
+assert 7<=r["n_clusters"]<=14 and 3<=len(r["rare_clusters"])<=6
+assert r["or"]["recall"]>=r["metric_only"]["recall"] and r["and"]["precision"]>=r["metric_only"]["precision"]'
+check "T5 ticket classifier macro-F1 >= 0.80" python -c '
+import json; assert json.load(open("reports/ticket_metrics.json"))["f1_macro"]>=0.80'
+check "T6 MLflow server healthy" bash -c "curl -sf $MLF/health | grep -q OK"
+check "T6 incident-classifier@champion exists" bash -c \
+  "curl -sf '$MLF/api/2.0/mlflow/registered-models/alias?name=incident-classifier&alias=champion' | jq -e '.model_version.version'"
+check "T7 API reachable from host" bash -c "curl -sf $API/health | jq -e '.status==\"ok\"'"
+check "T7 classify endpoint routes database ticket" bash -c \
+  "curl -sf -X POST $API/v1/classify -H 'Content-Type: application/json' -d '{\"text\":\"deadlock and replication lag on postgres\"}' | jq -e '.category==\"database\"'"
+check "T7 anomaly endpoint flags anomaly payload" bash -c \
+  "curl -sf -X POST $API/v1/anomaly -H 'Content-Type: application/json' -d @reports/payload_anomaly.json | jq -e '.is_anomaly==true'"
+check "T7 input validation returns 422" bash -c \
+  "[ \$(curl -s -o /dev/null -w '%{http_code}' -X POST $API/v1/anomaly -H 'Content-Type: application/json' -d '{\"points\":[]}') = 422 ]"
+check "T8 drift detected and alert storm reduced" python -c '
+import json; r=json.load(open("reports/drift_report.json"))
+assert "req_rate" in r["drifted_features"] and "latency_ms" in r["drifted_features"]
+assert r["new_alert_rate"] < r["old_alert_rate"]'
+check "T8 metric-anomaly-detector@champion exists" bash -c \
+  "curl -sf '$MLF/api/2.0/mlflow/registered-models/alias?name=metric-anomaly-detector&alias=champion' | jq -e '.model_version.version'"
+check "T8 v2 serving: week-2 normal minute not alerted" bash -c \
+  "curl -sf -X POST $API/v1/anomaly -H 'Content-Type: application/json' -d @reports/payload_week2.json | jq -e '.is_anomaly==false'"
+echo
+echo "Passed: $PASS  Failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/aiops-lab/validate.sh
+~/aiops-lab/validate.sh
+Expected output:
+PASS  T1 datasets generated with expected shape
+PASS  T1 log file has ~40k lines
+PASS  T2 features: 22 columns, no NaN
+PASS  T2 iforest saved and detects >=2/3 events
+PASS  T3 autoencoder trained and detects >=2/3 events
+PASS  T4 Drain3 templates and fusion results
+PASS  T5 ticket classifier macro-F1 >= 0.80
+PASS  T6 MLflow server healthy
+PASS  T6 incident-classifier@champion exists
+PASS  T7 API reachable from host
+PASS  T7 classify endpoint routes database ticket
+PASS  T7 anomaly endpoint flags anomaly payload
+PASS  T7 input validation returns 422
+PASS  T8 drift detected and alert storm reduced
+PASS  T8 metric-anomaly-detector@champion exists
+PASS  T8 v2 serving: week-2 normal minute not alerted
+Passed: 16  Failed: 0
+Cleanup
+Stop the services and remove the containers and images:
+sudo docker rm -f aiops-api
+sudo docker rmi aiops-api:1.1 aiops-api:1.0 python:3.10-slim hello-world
+pkill -f "mlflow server" || true
+pkill -f "mlflow.server:app" || true
+deactivate 2>/dev/null || true
+Optional: remove all lab files, including the venv (about 3 GB), and Docker itself:
+rm -rf ~/aiops-lab
+sudo apt-get purge -y docker.io && sudo apt-get autoremove -y
+Summary and Key Takeaways
+• Feature engineering often matters more than model choice. Trailing statistics with shift(1) avoid look-ahead leakage. Cyclical time features let a model learn that "normal" depends on the hour. Sharing one features.py between training and serving removes training/serving skew.
+• Thresholds are business decisions. Choosing an operating point from an alert budget on training data, rather than from test labels, keeps your evaluation honest and maps directly to on-call capacity.
+• Evaluate the way operators experience alerts. Point-level precision and recall measure alert quality. Event-level recall measures whether incidents were caught at all. You need both.
+• Deep learning adds temporal context and explainability. Reconstruction error per signal tells responders which metric broke. That is often more valuable than a slightly higher F1.
+• Logs and metrics complement each other. Drain3 turns about 40k lines into a handful of templates. Rare-template detection plus OR/AND fusion lets you tune for recall (paging) or precision (auto-remediation).
+• NLP for ITSM has a ceiling set by label quality. Cross-validated tuning and top-term inspection show what the model really learned. Noisy labels cap achievable accuracy.
+• MLOps makes models operable. Tracked runs, registered versions and aliases (@champion), all queryable over REST, enable reproducible promotion and rollback.
+• "Healthy" is not "reachable". An internal health check passed while the service was unreachable from the host. Always test from the consumer's point of view.
+• Models decay when the world changes. PSI quantified the drift, the alert storm proved its operational impact, and retraining with registry promotion and an image rollout closed the loop. This monitor, retrain, register, redeploy cycle is the heart of AIOps model lifecycle management.
+
+
+
