@@ -1,0 +1,1401 @@
+Practical Applications of Machine Learning: From Raw Customer Data to a Monitored Churn-Prediction Service
+Overview
+Scenario. You are a junior ML engineer at NorthStar Telecom. Customer churn is rising. The retention team can call at-risk customers and offer a discount, but every offer costs money. Management wants three things:
+1. A model that flags customers who are likely to leave.
+2. A decision rule that minimises business cost.
+3. A service that other systems can call, with a way to detect when the model goes stale.
+You receive a raw customer extract that has quality problems. One column also hides a data-leakage trap. You will take the project through the full applied-ML lifecycle on a single terminal-only Ubuntu server.
+What you will build:
+• A reproducible Python environment with pinned library versions.
+• A data-quality and leakage audit of a seeded, synthetic telecom dataset.
+• A scikit-learn preprocessing and model pipeline, with honest baselines.
+• A cross-validated comparison of five algorithms on imbalanced data.
+• A tuned gradient-boosting model with a cost-optimal decision threshold.
+• A packaged model artifact with metadata, permutation importance, a fairness slice and a model card.
+• A validated FastAPI prediction service, first run locally and then in a non-root Docker container with a health check.
+• A batch-scoring and drift-monitoring job that uses the Population Stability Index (PSI).
+Estimated time: 2.5 to 3 hours.
+Part	Time
+Environment setup	15 min
+Task 1: Data audit	15 min
+Task 2: Pipeline and baselines	20 min
+Task 3: Model comparison	20 min
+Task 4: Tuning and threshold	25 min
+Task 5: Final model and packaging	20 min
+Task 6: API	25 min
+Task 7: Container	25 min
+Task 8: Monitoring	20 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Frame a business problem as a supervised binary classification task and define a cost-based success metric.
+2. Audit a dataset for missing values, duplicates, class imbalance and target leakage, and justify which columns to exclude.
+3. Build leakage-safe preprocessing with Pipeline and ColumnTransformer: imputation, scaling and one-hot encoding.
+4. Compare algorithms with stratified k-fold cross-validation using metrics suitable for imbalanced data (ROC AUC, PR AUC, recall, precision, F1).
+5. Tune hyperparameters with randomized search, and choose a decision threshold from out-of-fold predictions and a cost matrix.
+6. Evaluate a final model on an untouched hold-out set, apply a quality gate, explain it with permutation importance and check a subgroup slice.
+7. Package a model with versioned metadata and a model card, and serve it through a validated REST API.
+8. Containerise the service following good practice: pinned dependencies, non-root user, health check.
+9. Detect data drift and prediction drift on a new batch, and make a retraining recommendation.
+Prerequisites
+Knowledge
+• Comfortable with bash: navigation, editing files, background processes, curl.
+• Basic Python and pandas.
+• Supervised learning concepts: train/test split, overfitting, classification metrics.
+System
+• The provided Ubuntu 22.04 server (2 vCPU, 4-8 GB RAM, about 5 GB free disk for this lab).
+• Internet access for apt, pip and docker pull.
+• A non-root user with sudo.
+What is not needed
+• No cloud accounts.
+• No GPU.
+• No browser. All web interaction is done with curl and jq.
+Lab Environment Setup
+1. Install system packages and confirm the Python version.
+sudo apt-get update
+sudo apt-get install -y python3-venv python3-pip curl jq git
+python3 --version
+Python 3.10.12
+2. Create the project layout.
+mkdir -p ~/ml-lab/{data/raw,data/processed,data/incoming,src,serve,models,reports,run}
+cd ~/ml-lab
+3. Create a virtual environment and install pinned libraries.
+Pinning matters. A pickled scikit-learn model must be loaded with the same scikit-learn version that produced it, and Task 7 depends on this.
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip==24.0
+cat <<'EOF' > requirements.txt
+numpy==1.26.4
+pandas==2.2.2
+scipy==1.13.0
+scikit-learn==1.4.2
+joblib==1.4.2
+fastapi==0.110.3
+uvicorn==0.29.0
+pydantic==2.7.1
+EOF
+pip install -r requirements.txt
+Successfully installed ... fastapi-0.110.3 joblib-1.4.2 numpy-1.26.4 pandas-2.2.2 pydantic-2.7.1 ... scikit-learn-1.4.2 scipy-1.13.0 ... uvicorn-0.29.0
+4. Create the data generator.
+The generator produces a realistic, seeded telecom customer dataset. It includes:
+• missing values,
+• duplicated rows,
+• class imbalance,
+• a non-linear interaction,
+• one leaky column (retention_call_made, which is recorded after a customer announces they are leaving).
+The same script can also produce a "next month" batch with deliberate distribution drift.
+cat <<'EOF' > src/generate_data.py
+#!/usr/bin/env python3
+"""Generate synthetic NorthStar Telecom customer data for the churn lab."""
+import argparse
+import numpy as np
+import pandas as pd
+CONTRACTS = ["Month-to-month", "One year", "Two year"]
+INTERNET = ["DSL", "Fiber optic", "None"]
+PAYMENTS = ["Electronic check", "Credit card", "Bank transfer", "Mailed check"]
+def generate(n, seed, drift=False):
+    rng = np.random.default_rng(seed)
+    contract_p = [0.70, 0.18, 0.12] if drift else [0.55, 0.25, 0.20]
+    contract = rng.choice(CONTRACTS, size=n, p=contract_p)
+    tenure = np.clip(np.round(rng.gamma(2.0, 14.0, size=n)), 1, 72).astype(int)
+    internet = rng.choice(INTERNET, size=n, p=[0.35, 0.45, 0.20])
+    base = np.select([internet == "Fiber optic", internet == "DSL"], [85.0, 55.0], default=25.0)
+    monthly = base + rng.normal(0.0, 12.0, size=n) + (15.0 if drift else 0.0)
+    monthly = np.round(np.clip(monthly, 18.0, 140.0), 2)
+    total = np.round(tenure * monthly * rng.uniform(0.90, 1.05, size=n), 2)
+    payment = rng.choice(PAYMENTS, size=n, p=[0.35, 0.22, 0.22, 0.21])
+    support_calls = rng.poisson(2.5 if drift else 1.5, size=n)
+    senior = rng.binomial(1, 0.16, size=n)
+    num_products = rng.integers(1, 6, size=n)
+    last_login = np.clip(np.round(rng.exponential(10.0, size=n)), 0, 120).astype(int)
+# True (hidden) churn mechanism, including a non-linear interaction.
+    z = (-2.0
+         + 1.3 * (contract == "Month-to-month")
+         - 0.8 * (contract == "Two year")
+         - 0.035 * tenure
+         + 0.015 * (monthly - 60.0)
+         + 0.35 * support_calls
+         + 0.5 * (internet == "Fiber optic")
+         + 0.8 * ((internet == "Fiber optic") & (monthly > 90.0))
+         + 0.4 * (payment == "Electronic check")
+         + 0.3 * senior
+         + 0.02 * last_login
+         - 0.2 * (num_products - 1)
+         + rng.normal(0.0, 0.5, size=n))
+    prob = 1.0 / (1.0 + np.exp(-z))
+    churn = rng.binomial(1, prob)
+# Post-outcome column: retention team calls customers AFTER they ask to leave.
+    retention_call = np.where(churn == 1,
+                              rng.binomial(1, 0.90, size=n),
+                              rng.binomial(1, 0.03, size=n))
+df = pd.DataFrame({
+        "customer_id": [f"NS{seed:03d}-{i:06d}" for i in range(n)],
+        "tenure_months": tenure,
+        "contract": contract,
+        "internet_service": internet,
+        "monthly_charges": monthly,
+        "total_charges": total,
+        "payment_method": payment,
+        "support_calls": support_calls,
+        "senior_citizen": senior,
+        "num_products": num_products,
+        "last_login_days": last_login,
+        "retention_call_made": retention_call,
+        "churn": churn,
+    })
+    df.loc[rng.random(n) < 0.02, "total_charges"] = np.nan
+    df.loc[rng.random(n) < 0.03, "payment_method"] = np.nan
+    return df
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--n", type=int, default=8000)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--drift", action="store_true", help="simulate next-month distribution shift")
+    ap.add_argument("--no-label", action="store_true", help="drop churn and post-outcome columns")
+    ap.add_argument("--duplicates", type=int, default=0, help="number of duplicated rows to inject")
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+df = generate(args.n, args.seed, args.drift)
+    if args.duplicates:
+        dups = df.sample(args.duplicates, random_state=args.seed)
+        df = pd.concat([df, dups], ignore_index=True)
+        df = df.sample(frac=1.0, random_state=args.seed).reset_index(drop=True)
+    if args.no_label:
+        df = df.drop(columns=["churn", "retention_call_made"])
+    df.to_csv(args.out, index=False)
+    print(f"wrote {len(df)} rows x {df.shape[1]} cols to {args.out}")
+if __name__ == "__main__":
+    main()
+EOF
+5. Generate the historical training extract and next month's unlabelled batch.
+python src/generate_data.py --n 8000 --seed 42 --duplicates 60 --out data/raw/customers.csv
+python src/generate_data.py --n 2000 --seed 7 --drift --no-label --out data/incoming/batch_2024_07.csv
+wrote 8060 rows x 13 cols to data/raw/customers.csv
+wrote 2000 rows x 11 cols to data/incoming/batch_2024_07.csv
+Verification (setup)
+python -c "import numpy, pandas, sklearn, fastapi, pydantic; print(numpy.__version__, pandas.__version__, sklearn.__version__, fastapi.__version__, pydantic.__version__)"
+head -3 data/raw/customers.csv
+1.26.4 2.2.2 1.4.2 0.110.3 2.7.1
+customer_id,tenure_months,contract,internet_service,monthly_charges,total_charges,payment_method,support_calls,senior_citizen,num_products,last_login_days,retention_call_made,churn
+NS042-00xxxx,...
+NS042-00xxxx,...
+	Every new SSH session: run cd ~/ml-lab && source .venv/bin/activate before continuing. All commands in this lab assume you are in ~/ml-lab with the venv active.
+
+Task 1: Data Quality Audit and Leakage Screening
+You will profile the raw extract. The audit looks for missing values, duplicates, class imbalance and suspicious columns, then writes a cleaned dataset.
+The leakage screen computes the ROC AUC of each numeric column on its own against the target. A single raw column that almost perfectly predicts the outcome is a red flag. It usually means the column is recorded after the outcome happens.
+Step 1.1: Create the audit script
+cat <<'EOF' > src/audit.py
+#!/usr/bin/env python3
+"""Task 1: profile raw data, screen for leakage, write de-duplicated data."""
+import pandas as pd
+from sklearn.metrics import roc_auc_score
+RAW = "data/raw/customers.csv"
+CLEAN = "data/processed/customers_clean.csv"
+df = pd.read_csv(RAW)
+print("== Shape ==")
+print(df.shape)
+print("\n== Dtypes ==")
+print(df.dtypes.to_string())
+print("\n== Missing values ==")
+missing = df.isna().sum()
+print(missing[missing > 0].to_string())
+print("\n== Duplicates ==")
+print(f"exact duplicate rows: {int(df.duplicated().sum())}")
+print(f"duplicate customer_id: {int(df['customer_id'].duplicated().sum())}")
+print("\n== Target balance ==")
+print(df["churn"].value_counts(normalize=True).round(3).to_string())
+print("\n== Churn rate by contract ==")
+print(df.groupby("contract")["churn"].mean().round(3).sort_values(ascending=False).to_string())
+print("\n== Single-feature AUC (leakage screen) ==")
+numeric_cols = [c for c in df.select_dtypes(include="number").columns if c != "churn"]
+suspects = []
+for col in numeric_cols:
+    x = df[col].fillna(df[col].median())
+    auc = roc_auc_score(df["churn"], x)
+    auc = max(auc, 1 - auc)
+    flag = ""
+    if auc > 0.90:
+        flag = "  <-- SUSPICIOUS (possible leakage)"
+        suspects.append(col)
+    print(f"{col:22s} {auc:.3f}{flag}")
+clean = df.drop_duplicates().reset_index(drop=True)
+clean.to_csv(CLEAN, index=False)
+print(f"\nclean rows written: {len(clean)} -> {CLEAN}")
+print(f"leakage suspects: {suspects}")
+EOF
+Step 1.2: Run the audit
+python src/audit.py
+Expected output (key lines). Values marked ~ come from the seeded generator and should fall within about ±0.03 of what is shown. Counts may differ by a few rows.
+== Shape ==
+(8060, 13)
+== Dtypes ==
+customer_id             object
+tenure_months            int64
+contract                object
+internet_service        object
+monthly_charges        float64
+total_charges          float64
+payment_method          object
+support_calls            int64
+senior_citizen           int64
+num_products             int64
+last_login_days          int64
+retention_call_made      int64
+churn                    int64
+== Missing values ==
+total_charges     ~160
+payment_method    ~240
+== Duplicates ==
+exact duplicate rows: 60
+duplicate customer_id: 60
+== Target balance ==
+churn
+0    ~0.76
+1    ~0.24
+== Churn rate by contract ==
+contract
+Month-to-month    ~0.35
+One year          ~0.15
+Two year          ~0.07
+== Single-feature AUC (leakage screen) ==
+tenure_months          ~0.68
+monthly_charges        ~0.62
+total_charges          ~0.63
+support_calls          ~0.62
+senior_citizen         ~0.52
+num_products           ~0.56
+last_login_days        ~0.57
+retention_call_made    ~0.93  <-- SUSPICIOUS (possible leakage)
+clean rows written: 8000 -> data/processed/customers_clean.csv
+leakage suspects: ['retention_call_made']
+Step 1.3: Interpret the audit (answer these before moving on)
+1. Imbalance. About 24% of customers churn. What accuracy does a model that always predicts "no churn" get? Why does that make accuracy a poor headline metric here?
+2. Leakage. retention_call_made is set by the retention team after a customer asks to cancel. At prediction time (the start of the month), would this value exist?
+3. Missing values. total_charges is missing for about 2% of rows. Why must the imputation value (such as the median) be learned only from training data? Task 2 enforces this with a pipeline.
+Answers to check yourself
+1. About 76%. That number tells you nothing about how many churners are caught.
+2. No, so it must be excluded.
+3. If the median is computed on all rows, information from the test set leaks into training.
+Verification
+wc -l data/processed/customers_clean.csv
+python -c "import pandas as pd; d=pd.read_csv('data/processed/customers_clean.csv'); print(len(d), d.duplicated().sum(), d.customer_id.is_unique)"
+8001 data/processed/customers_clean.csv
+8000 0 True
+
+Task 2: Leakage-Safe Preprocessing Pipeline and Honest Baselines
+You will write a shared feature module that later scripts reuse. With it you will:
+• create a stratified train/test split that stays fixed for the rest of the lab,
+• compare a dummy baseline, logistic regression, and logistic regression with the leaky column, so the effect of leakage is visible.
+Step 2.1: Create the feature module (contains TODOs)
+Specification for build_preprocessor():
+• Numeric branch. A Pipeline with:
+• SimpleImputer(strategy="median"), then
+• StandardScaler().
+• Categorical branch. A Pipeline with:
+• SimpleImputer(strategy="most_frequent"), then
+• OneHotEncoder(handle_unknown="ignore", sparse_output=False).
+• Combine. Use a ColumnTransformer with transformer names exactly "num" and "cat", applied to the numeric and categorical column lists.
+Dense output (sparse_output=False) is required because HistGradientBoostingClassifier does not accept sparse input.
+cat <<'EOF' > src/features.py
+"""Shared feature definitions and preprocessing for the NorthStar churn model."""
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+ID_COLUMN = "customer_id"
+TARGET = "churn"
+LEAKY_FEATURES = ["retention_call_made"]  # recorded after the outcome: never use
+NUMERIC_FEATURES = [
+    "tenure_months", "monthly_charges", "total_charges", "support_calls",
+    "senior_citizen", "num_products", "last_login_days",
+]
+CATEGORICAL_FEATURES = ["contract", "internet_service", "payment_method"]
+ALL_FEATURES = NUMERIC_FEATURES + CATEGORICAL_FEATURES  # column order matters at predict time
+def build_preprocessor(numeric=None, categorical=None):
+    numeric = list(numeric or NUMERIC_FEATURES)
+    categorical = list(categorical or CATEGORICAL_FEATURES)
+# TODO 1: numeric_pipe = Pipeline with median imputation then standard scaling
+    numeric_pipe = None
+# TODO 2: categorical_pipe = Pipeline with most_frequent imputation then
+    #         OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+    categorical_pipe = None
+# TODO 3: preprocessor = ColumnTransformer with ("num", ...) and ("cat", ...)
+    preprocessor = None
+return preprocessor
+EOF
+Complete the three TODOs. Use nano src/features.py or vi src/features.py.
+Reference solution (compare only after attempting). Replace the body of build_preprocessor from the TODO 1 line down with:
+    numeric_pipe = Pipeline([
+        ("impute", SimpleImputer(strategy="median")),
+        ("scale", StandardScaler()),
+    ])
+    categorical_pipe = Pipeline([
+        ("impute", SimpleImputer(strategy="most_frequent")),
+        ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+    ])
+    preprocessor = ColumnTransformer([
+        ("num", numeric_pipe, numeric),
+        ("cat", categorical_pipe, categorical),
+    ])
+    return preprocessor
+Step 2.2: Check your preprocessor
+PYTHONPATH=src python - <<'EOF'
+import numpy as np
+import pandas as pd
+from features import build_preprocessor, ALL_FEATURES
+df = pd.read_csv("data/processed/customers_clean.csv")
+pre = build_preprocessor()
+Xt = pre.fit_transform(df[ALL_FEATURES])
+names = pre.get_feature_names_out()
+print(Xt.shape, len(names))
+print(list(names[:9]))
+print("NaN after transform:", int(np.isnan(Xt).sum()))
+EOF
+(8000, 17) 17
+['num__tenure_months', 'num__monthly_charges', 'num__total_charges', 'num__support_calls', 'num__senior_citizen', 'num__num_products', 'num__last_login_days', 'cat__contract_Month-to-month', 'cat__contract_One year']
+NaN after transform: 0
+The 17 columns are 7 numeric, plus 3 contract, 3 internet and 4 payment columns.
+Step 2.3: Split the data and train the baselines
+cat <<'EOF' > src/train_baseline.py
+#!/usr/bin/env python3
+"""Task 2: fixed stratified split, dummy baseline, logistic regression, leakage demo."""
+import json
+import pandas as pd
+from sklearn.dummy import DummyClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, f1_score, recall_score, roc_auc_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from features import (ALL_FEATURES, LEAKY_FEATURES, NUMERIC_FEATURES, TARGET,
+                      build_preprocessor)
+df = pd.read_csv("data/processed/customers_clean.csv")
+train, test = train_test_split(df, test_size=0.2, stratify=df[TARGET], random_state=42)
+train.to_csv("data/processed/train.csv", index=False)
+test.to_csv("data/processed/test.csv", index=False)
+print(f"train={len(train)} test={len(test)} "
+      f"train_churn_rate={train[TARGET].mean():.3f} test_churn_rate={test[TARGET].mean():.3f}")
+def evaluate(name, model, features):
+    model.fit(train[features], train[TARGET])
+    proba = model.predict_proba(test[features])[:, 1]
+    pred = (proba >= 0.5).astype(int)
+    res = {
+        "model": name,
+        "accuracy": round(float(accuracy_score(test[TARGET], pred)), 3),
+        "roc_auc": round(float(roc_auc_score(test[TARGET], proba)), 3),
+        "recall": round(float(recall_score(test[TARGET], pred, zero_division=0)), 3),
+        "f1": round(float(f1_score(test[TARGET], pred, zero_division=0)), 3),
+    }
+    print(f"{name:20s} accuracy={res['accuracy']:.3f} roc_auc={res['roc_auc']:.3f} "
+          f"recall={res['recall']:.3f} f1={res['f1']:.3f}")
+    return res
+results = [
+    evaluate("dummy_most_frequent",
+             Pipeline([("prep", build_preprocessor()),
+                       ("clf", DummyClassifier(strategy="most_frequent"))]),
+             ALL_FEATURES),
+    evaluate("logreg",
+             Pipeline([("prep", build_preprocessor()),
+                       ("clf", LogisticRegression(max_iter=1000))]),
+             ALL_FEATURES),
+    evaluate("logreg_WITH_LEAK",
+             Pipeline([("prep", build_preprocessor(numeric=NUMERIC_FEATURES + LEAKY_FEATURES)),
+                       ("clf", LogisticRegression(max_iter=1000))]),
+             ALL_FEATURES + LEAKY_FEATURES),
+]
+with open("reports/baseline.json", "w") as f:
+    json.dump(results, f, indent=2)
+print("saved reports/baseline.json")
+EOF
+python src/train_baseline.py
+train=6400 test=1600 train_churn_rate=0.2xx test_churn_rate=0.2xx
+dummy_most_frequent  accuracy=~0.76 roc_auc=0.500 recall=0.000 f1=0.000
+logreg               accuracy=~0.80 roc_auc=~0.80 recall=~0.45 f1=~0.52
+logreg_WITH_LEAK     accuracy=~0.95 roc_auc=~0.97 recall=~0.90 f1=~0.90
+saved reports/baseline.json
+Interpretation
+• Dummy model. Its accuracy (about 0.76) looks respectable, yet it catches zero churners.
+• Leaky model. It looks spectacular, but that performance would disappear in production because retention_call_made is unknown at prediction time. From now on, the leaky column is excluded.
+• Honest logistic regression. Its recall at the default 0.5 threshold is low. Task 4 fixes this by choosing the threshold from business costs.
+Verification
+python -c "import json; r={x['model']:x for x in json.load(open('reports/baseline.json'))}; print('leak gap:', round(r['logreg_WITH_LEAK']['roc_auc']-r['logreg']['roc_auc'],3)); assert r['logreg_WITH_LEAK']['roc_auc']>0.95>r['logreg']['roc_auc']>0.70; print('OK')"
+wc -l data/processed/train.csv data/processed/test.csv
+leak gap: ~0.17
+OK
+  6401 data/processed/train.csv
+  1601 data/processed/test.csv
+  8002 total
+
+Task 3: Cross-Validated Model Comparison on Imbalanced Data
+A single train/test split gives noisy estimates. You will compare candidate algorithms with 5-fold stratified cross-validation on the training set only. The test set stays untouched until Task 5.
+You will report ROC AUC and PR AUC (both threshold-independent), and recall, precision and F1 (all at threshold 0.5). Two of the candidates use class weighting to address the imbalance.
+Step 3.1: Create the comparison script (contains a TODO)
+Specification for the TODO. Add a fifth candidate named exactly "knn": a KNeighborsClassifier with n_neighbors=25 and weights="distance". The import is already present.
+cat <<'EOF' > src/compare_models.py
+#!/usr/bin/env python3
+"""Task 3: 5-fold stratified CV comparison of candidate algorithms."""
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_validate
+from sklearn.neighbors import KNeighborsClassifier  # noqa: F401  (used in TODO)
+from sklearn.pipeline import Pipeline
+from features import ALL_FEATURES, TARGET, build_preprocessor
+train = pd.read_csv("data/processed/train.csv")
+X, y = train[ALL_FEATURES], train[TARGET]
+candidates = {
+    "logreg": LogisticRegression(max_iter=1000),
+    "logreg_balanced": LogisticRegression(max_iter=1000, class_weight="balanced"),
+    "random_forest": RandomForestClassifier(n_estimators=300, min_samples_leaf=5,
+                                            class_weight="balanced_subsample",
+                                            n_jobs=-1, random_state=42),
+    "hist_gb": HistGradientBoostingClassifier(random_state=42),
+    # TODO: add a fifth candidate named "knn" (KNeighborsClassifier, n_neighbors=25, weights="distance")
+}
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+scoring = {"roc_auc": "roc_auc", "pr_auc": "average_precision",
+           "recall": "recall", "precision": "precision", "f1": "f1"}
+rows = []
+for name, clf in candidates.items():
+    pipe = Pipeline([("prep", build_preprocessor()), ("clf", clf)])
+    s = cross_validate(pipe, X, y, cv=cv, scoring=scoring, n_jobs=1, error_score="raise")
+    row = {"model": name}
+    for m in scoring:
+        row[f"{m}_mean"] = s[f"test_{m}"].mean()
+        row[f"{m}_std"] = s[f"test_{m}"].std()
+    row["fit_time_s"] = s["fit_time"].mean()
+    rows.append(row)
+    print(f"{name:16s} roc_auc={row['roc_auc_mean']:.3f}+/-{row['roc_auc_std']:.3f} "
+          f"pr_auc={row['pr_auc_mean']:.3f} recall={row['recall_mean']:.3f} "
+          f"precision={row['precision_mean']:.3f} f1={row['f1_mean']:.3f} "
+          f"fit={row['fit_time_s']:.2f}s")
+res = pd.DataFrame(rows).sort_values("roc_auc_mean", ascending=False)
+res.round(4).to_csv("reports/model_comparison.csv", index=False)
+print("\nranking by ROC AUC:", list(res["model"]))
+EOF
+Reference solution. Add this line inside the candidates dictionary:
+    "knn": KNeighborsClassifier(n_neighbors=25, weights="distance"),
+Step 3.2: Run the comparison
+This takes about 1 to 2 minutes.
+python src/compare_models.py
+Expected pattern (your numbers will differ slightly):
+logreg           roc_auc=~0.80+/-0.01 pr_auc=~0.60 recall=~0.45 precision=~0.63 f1=~0.52 fit=0.0xs
+logreg_balanced  roc_auc=~0.80+/-0.01 pr_auc=~0.60 recall=~0.73 precision=~0.45 f1=~0.56 fit=0.0xs
+random_forest    roc_auc=~0.79+/-0.01 pr_auc=~0.57 recall=~0.65 precision=~0.47 f1=~0.54 fit=~1.5s
+hist_gb          roc_auc=~0.79+/-0.01 pr_auc=~0.57 recall=~0.45 precision=~0.58 f1=~0.50 fit=~0.5s
+knn              roc_auc=~0.76+/-0.01 pr_auc=~0.52 recall=~0.35 precision=~0.58 f1=~0.44 fit=0.0xs
+ranking by ROC AUC: [...]
+Step 3.3: Analyse
+Answer these in your own words:
+1. Class weighting. Compare logreg and logreg_balanced. ROC AUC barely changes but recall jumps. Why?
+Class weighting shifts predicted probabilities, which effectively lowers the decision threshold. Ranking quality (AUC) stays about the same.
+2. Fold standard deviation. It is about 0.01. Are the gaps between the top models larger than that?
+Often not. In that case the "winner" is not clearly better.
+3. Choice for tuning. We will tune hist_gb in Task 4 even if logistic regression ranks first. It is fast, handles interactions natively, and the data contains a non-linear effect (fiber customers with high bills) that a linear model cannot represent without manual feature engineering. Tuning will show whether that matters. Untuned HGB defaults (max_leaf_nodes=31, 100 iterations, learning_rate=0.1) tend to overfit this small dataset slightly, so tuning normally closes the gap.
+Verification
+python -c "import pandas as pd; d=pd.read_csv('reports/model_comparison.csv'); print(d[['model','roc_auc_mean','pr_auc_mean','recall_mean']].to_string(index=False)); assert len(d)==5 and 'knn' in set(d.model); print('OK')"
+          model  roc_auc_mean  pr_auc_mean  recall_mean
+            ...           ...          ...          ...
+OK
+
+Task 4: Hyperparameter Tuning and a Cost-Optimal Decision Threshold
+The retention team provides these economics:
+Outcome	Cost
+Missed churner (false negative)	500 (lost annual margin)
+Any contacted customer (TP or FP)	50 (cost of the retention offer)
+You will:
+1. Tune HistGradientBoostingClassifier with RandomizedSearchCV.
+2. Produce out-of-fold (OOF) probabilities for the training set. These are predictions each training row receives from a model that never saw it.
+3. Choose the threshold that minimises total cost on those OOF predictions.
+The test set is still not used. Choosing a threshold on the test set would be another form of leakage.
+Step 4.1: Create the tuning script (contains a TODO)
+Specification for find_best_threshold(y_true, proba):
+• Scan thresholds from 0.05 to 0.95 inclusive, in steps of 0.01. Round them to 2 decimals.
+• Compute business_cost for each threshold.
+• Return (best_threshold, best_cost) as Python floats. The best threshold is the one with minimum cost; on ties, take the first.
+cat <<'EOF' > src/tune.py
+#!/usr/bin/env python3
+"""Task 4: tune HistGradientBoosting and choose a cost-optimal decision threshold."""
+import json
+import numpy as np
+import pandas as pd
+from scipy.stats import loguniform, randint
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold, cross_val_predict
+from sklearn.pipeline import Pipeline
+from features import ALL_FEATURES, TARGET, build_preprocessor
+COST_FN = 500.0       # missed churner
+COST_CONTACT = 50.0   # every customer we contact with an offer
+def business_cost(y_true, proba, threshold):
+    y_true = np.asarray(y_true)
+    pred = (np.asarray(proba) >= threshold).astype(int)
+    fn = int(((pred == 0) & (y_true == 1)).sum())
+    contacted = int(pred.sum())
+    return fn * COST_FN + contacted * COST_CONTACT
+def find_best_threshold(y_true, proba):
+    """Return (best_threshold, best_cost) scanning 0.05..0.95 in 0.01 steps."""
+    # TODO: implement according to the specification
+    raise NotImplementedError("find_best_threshold is not implemented yet")
+def main():
+    train = pd.read_csv("data/processed/train.csv")
+    X, y = train[ALL_FEATURES], train[TARGET].to_numpy()
+pipe = Pipeline([("prep", build_preprocessor()),
+                     ("clf", HistGradientBoostingClassifier(random_state=42))])
+    param_dist = {
+        "clf__learning_rate": loguniform(0.02, 0.3),
+        "clf__max_iter": randint(100, 400),
+        "clf__max_leaf_nodes": randint(8, 48),
+        "clf__min_samples_leaf": randint(10, 80),
+        "clf__l2_regularization": loguniform(1e-3, 10.0),
+    }
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    search = RandomizedSearchCV(pipe, param_dist, n_iter=20, scoring="roc_auc", cv=cv,
+                                random_state=42, n_jobs=1, verbose=1)
+    search.fit(X, y)
+    best_params = {k.replace("clf__", ""): (v.item() if hasattr(v, "item") else v)
+                   for k, v in search.best_params_.items()}
+    print(f"best CV ROC AUC: {search.best_score_:.4f}")
+    print(f"best params: {best_params}")
+oof = cross_val_predict(search.best_estimator_, X, y, cv=cv, method="predict_proba")[:, 1]
+    thr, cost = find_best_threshold(y, oof)
+    cost_05 = business_cost(y, oof, 0.5)
+    cost_all = len(y) * COST_CONTACT
+    cost_none = int(y.sum()) * COST_FN
+    print(f"policy 'contact nobody'      cost: {cost_none:>10,.0f}")
+    print(f"policy 'contact everybody'   cost: {cost_all:>10,.0f}")
+    print(f"model @ threshold 0.50       cost: {cost_05:>10,.0f}")
+    print(f"model @ threshold {thr:.2f}       cost: {cost:>10,.0f}  "
+          f"(saving vs 0.50: {100 * (cost_05 - cost) / cost_05:.1f}%)")
+out = {
+        "best_params": best_params,
+        "cv_roc_auc": round(float(search.best_score_), 4),
+        "threshold": thr,
+        "oof_cost_at_threshold": cost,
+        "oof_cost_at_0.5": cost_05,
+        "cost_contact_all": cost_all,
+        "cost_contact_none": cost_none,
+        "cost_fn": COST_FN,
+        "cost_contact": COST_CONTACT,
+        "oof_mean_proba": round(float(oof.mean()), 4),
+    }
+    with open("reports/tuning.json", "w") as f:
+        json.dump(out, f, indent=2)
+    print("saved reports/tuning.json")
+if __name__ == "__main__":
+    main()
+EOF
+Reference solution. Replace the raise NotImplementedError(...) line with:
+    thresholds = np.round(np.arange(0.05, 0.951, 0.01), 2)
+    costs = [business_cost(y_true, proba, t) for t in thresholds]
+    i = int(np.argmin(costs))
+    return float(thresholds[i]), float(costs[i])
+Step 4.2: Unit-test your threshold function before the long run
+On toy data, a perfectly separating threshold exists between 0.30 and 0.70. Because ties resolve to the first threshold, the scan should return 0.31 with zero false negatives and two contacts.
+PYTHONPATH=src python -c "
+import numpy as np
+from tune import find_best_threshold
+y = np.array([0, 0, 1, 1]); p = np.array([0.1, 0.3, 0.7, 0.9])
+print(find_best_threshold(y, p))
+"
+(0.31, 100.0)
+Step 4.3: Run the search
+This takes about 3 to 8 minutes on 2 vCPU.
+python src/tune.py
+Fitting 5 folds for each of 20 candidates, totalling 100 fits
+best CV ROC AUC: ~0.80
+best params: {'l2_regularization': ..., 'learning_rate': ..., 'max_iter': ..., 'max_leaf_nodes': ..., 'min_samples_leaf': ...}
+policy 'contact nobody'      cost:   ~775,000
+policy 'contact everybody'   cost:    320,000
+model @ threshold 0.50       cost:   ~470,000
+model @ threshold 0.1x       cost:   ~260,000  (saving vs 0.50: ~40-50%)
+saved reports/tuning.json
+Interpretation
+• Why the threshold is low. Missing a churner costs 10 times more than an offer. If offers always worked, the break-even point would be to contact anyone with P(churn) > 50/500 = 0.10. The empirical optimum lands near that value.
+• Business value. The model beats both naive policies ("contact nobody" and "contact everybody"). This is the comparison a business stakeholder cares about.
+• Capacity caveat. At such a low threshold you will contact a large share of customers. In real life a call-centre capacity limit would cap this (see the Challenge Extension).
+Verification
+jq '{cv_roc_auc, threshold, oof_cost_at_threshold, "oof_cost_at_0.5": ."oof_cost_at_0.5", cost_contact_all}' reports/tuning.json
+python -c "import json; t=json.load(open('reports/tuning.json')); assert 0<t['threshold']<0.5 and t['oof_cost_at_threshold']<min(t['oof_cost_at_0.5'], t['cost_contact_all']); print('OK')"
+{
+  "cv_roc_auc": 0.80xx,
+  "threshold": 0.1x,
+  ...
+}
+OK
+
+Task 5: Final Evaluation, Explainability, Fairness Slice and Packaging
+You will:
+1. Retrain the tuned model on the full training set.
+2. Evaluate it once on the hold-out test set.
+3. Enforce a quality gate: ROC AUC must be at least 0.75, otherwise the script fails.
+4. Compute permutation importance.
+5. Check performance for the senior_citizen subgroup.
+6. Save a versioned artifact with metadata and a model card.
+Step 5.1: Create the final training script
+cat <<'EOF' > src/train_final.py
+#!/usr/bin/env python3
+"""Task 5: train final model, evaluate on hold-out, explain, and package."""
+import hashlib
+import json
+import platform
+import sys
+from datetime import datetime, timezone
+import joblib
+import numpy as np
+import pandas as pd
+import sklearn
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import (average_precision_score, confusion_matrix,
+                             precision_score, recall_score, roc_auc_score)
+from sklearn.pipeline import Pipeline
+from features import (ALL_FEATURES, CATEGORICAL_FEATURES, ID_COLUMN, LEAKY_FEATURES,
+                      NUMERIC_FEATURES, TARGET, build_preprocessor)
+from tune import COST_CONTACT, COST_FN, business_cost
+QUALITY_GATE_AUC = 0.75
+MODEL_VERSION = "1.0.0"
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+def main():
+    tuning = json.load(open("reports/tuning.json"))
+    thr = float(tuning["threshold"])
+    train = pd.read_csv("data/processed/train.csv")
+    test = pd.read_csv("data/processed/test.csv")
+    y_test = test[TARGET].to_numpy()
+model = Pipeline([
+        ("prep", build_preprocessor()),
+        ("clf", HistGradientBoostingClassifier(random_state=42, **tuning["best_params"])),
+    ])
+    model.fit(train[ALL_FEATURES], train[TARGET])
+proba = model.predict_proba(test[ALL_FEATURES])[:, 1]
+    pred = (proba >= thr).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y_test, pred).ravel()
+    metrics = {
+        "roc_auc": round(float(roc_auc_score(y_test, proba)), 4),
+        "pr_auc": round(float(average_precision_score(y_test, proba)), 4),
+        "precision_at_threshold": round(float(precision_score(y_test, pred, zero_division=0)), 4),
+        "recall_at_threshold": round(float(recall_score(y_test, pred, zero_division=0)), 4),
+        "contact_rate_at_threshold": round(float(pred.mean()), 4),
+        "business_cost_at_threshold": business_cost(y_test, proba, thr),
+        "business_cost_at_0.5": business_cost(y_test, proba, 0.5),
+    }
+    confusion = {"tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp)}
+print(f"== Hold-out test metrics (threshold={thr:.2f}) ==")
+    for k, v in metrics.items():
+        print(f"{k:28s} {v}")
+    print(f"confusion matrix             {confusion}")
+if metrics["roc_auc"] < QUALITY_GATE_AUC:
+        print(f"QUALITY GATE FAILED: roc_auc {metrics['roc_auc']} < {QUALITY_GATE_AUC}")
+        sys.exit(1)
+    print(f"quality gate passed (roc_auc >= {QUALITY_GATE_AUC})")
+print("\n== Subgroup slice: senior_citizen ==")
+    slices = {}
+    for g, part in test.assign(pred=pred).groupby("senior_citizen"):
+        slices[f"senior_citizen={g}"] = {
+            "n": int(len(part)),
+            "churn_rate": round(float(part[TARGET].mean()), 3),
+            "recall": round(float(recall_score(part[TARGET], part["pred"], zero_division=0)), 3),
+            "contact_rate": round(float(part["pred"].mean()), 3),
+        }
+        print(f"senior_citizen={g}: {slices[f'senior_citizen={g}']}")
+print("\n== Permutation importance (drop in ROC AUC, test set) ==")
+    pi = permutation_importance(model, test[ALL_FEATURES], y_test, scoring="roc_auc",
+                                n_repeats=10, random_state=42, n_jobs=1)
+    imp = (pd.DataFrame({"feature": ALL_FEATURES,
+                         "importance_mean": pi.importances_mean,
+                         "importance_std": pi.importances_std})
+           .sort_values("importance_mean", ascending=False))
+    imp.round(4).to_csv("reports/permutation_importance.csv", index=False)
+    print(imp.round(4).to_string(index=False))
+joblib.dump(model, "models/churn_model.joblib")
+    reloaded = joblib.load("models/churn_model.joblib")
+    assert np.allclose(reloaded.predict_proba(test[ALL_FEATURES])[:, 1], proba)
+metadata = {
+        "model_name": "northstar-churn",
+        "model_version": MODEL_VERSION,
+        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "algorithm": "HistGradientBoostingClassifier",
+        "hyperparameters": tuning["best_params"],
+        "decision_threshold": thr,
+        "cost_assumptions": {"missed_churner": COST_FN, "contact": COST_CONTACT},
+        "features": {"numeric": NUMERIC_FEATURES, "categorical": CATEGORICAL_FEATURES},
+        "feature_order": ALL_FEATURES,
+        "excluded_columns": LEAKY_FEATURES + [ID_COLUMN],
+        "training_data_sha256": sha256_of("data/processed/train.csv"),
+        "training_rows": int(len(train)),
+        "test_metrics": metrics,
+        "test_confusion": confusion,
+        "subgroup_slices": slices,
+        "reference_stats": {
+            "mean_predicted_proba_test": round(float(proba.mean()), 4),
+            "contact_rate_test": round(float(pred.mean()), 4),
+        },
+        "library_versions": {
+            "python": platform.python_version(),
+            "sklearn": sklearn.__version__,
+            "numpy": np.__version__,
+            "pandas": pd.__version__,
+        },
+    }
+    with open("models/metadata.json", "w") as f:
+        json.dump(metadata, f, indent=2)
+top3 = ", ".join(imp["feature"].head(3))
+    card = [
+        f"# Model Card: northstar-churn v{MODEL_VERSION}",
+        "",
+        "## Intended use",
+        "Monthly ranking of active NorthStar Telecom customers by churn risk so the retention",
+        "team can decide whom to contact. Not for pricing, credit or any decision about",
+        "individual eligibility for services.",
+        "",
+        "## Model",
+        f"- Algorithm: HistGradientBoostingClassifier, params {tuning['best_params']}",
+        f"- Decision threshold: {thr:.2f} (minimises cost with missed churner={COST_FN:.0f}, contact={COST_CONTACT:.0f})",
+        f"- Features: {', '.join(ALL_FEATURES)}",
+        f"- Excluded: {', '.join(LEAKY_FEATURES)} (post-outcome leakage), {ID_COLUMN}",
+        "",
+        "## Evaluation (hold-out test set, n=%d)" % len(test),
+        f"- ROC AUC {metrics['roc_auc']}, PR AUC {metrics['pr_auc']}",
+        f"- At threshold: precision {metrics['precision_at_threshold']}, recall {metrics['recall_at_threshold']}, contact rate {metrics['contact_rate_at_threshold']}",
+        f"- Business cost at threshold {metrics['business_cost_at_threshold']:.0f} vs {metrics['business_cost_at_0.5']:.0f} at 0.5",
+        f"- Most important features (permutation): {top3}",
+        "",
+        "## Subgroup check (senior_citizen)",
+        *[f"- {k}: {v}" for k, v in slices.items()],
+        "",
+        "## Limitations",
+        "- Trained on a synthetic extract; validate on real data before use.",
+        "- Assumes every offer costs the same and that contact does not harm loyalty.",
+        "- Performance will degrade under distribution drift; monitor PSI monthly.",
+    ]
+    with open("reports/model_card.md", "w") as f:
+        f.write("\n".join(card) + "\n")
+    print("\nsaved models/churn_model.joblib, models/metadata.json, reports/model_card.md")
+if __name__ == "__main__":
+    main()
+EOF
+python src/train_final.py
+Expected (key lines):
+== Hold-out test metrics (threshold=0.1x) ==
+roc_auc                      ~0.80
+pr_auc                       ~0.59
+precision_at_threshold       ~0.35
+recall_at_threshold          ~0.90
+contact_rate_at_threshold    ~0.6
+business_cost_at_threshold   ~65000
+business_cost_at_0.5         ~115000
+confusion matrix             {'tn': ..., 'fp': ..., 'fn': ..., 'tp': ...}
+quality gate passed (roc_auc >= 0.75)
+== Subgroup slice: senior_citizen ==
+senior_citizen=0: {'n': ~1340, 'churn_rate': ..., 'recall': ..., 'contact_rate': ...}
+senior_citizen=1: {'n': ~260, 'churn_rate': ..., 'recall': ..., 'contact_rate': ...}
+== Permutation importance (drop in ROC AUC, test set) ==
+         feature  importance_mean  importance_std
+        contract           ~0.06             ...
+   tenure_months           ~0.04             ...
+   support_calls           ~0.03             ...
+ ...
+  senior_citizen           ~0.00             ...
+saved models/churn_model.joblib, models/metadata.json, reports/model_card.md
+Interpretation
+• Top features. The top three should be drawn from contract, tenure_months, support_calls and monthly_charges. These match the hidden data-generating process.
+• Correlated features. Permutation importance can understate one of two correlated features. For example, total_charges carries information that overlaps with tenure_months and monthly_charges.
+• Subgroup slice. Seniors have a higher base churn rate, so a higher contact rate for that group is expected. A much lower recall for one group would be the warning sign: it means the model systematically misses churners in that group.
+Step 5.2: Inspect the artifact
+cat reports/model_card.md
+jq '{model_version, decision_threshold, feature_order, library_versions}' models/metadata.json
+ls -lh models/
+{
+  "model_version": "1.0.0",
+  "decision_threshold": 0.1x,
+  "feature_order": ["tenure_months", "monthly_charges", ..., "payment_method"],
+  "library_versions": {"python": "3.10.12", "sklearn": "1.4.2", "numpy": "1.26.4", "pandas": "2.2.2"}
+}
+-rw-rw-r-- 1 user user  ~300K ... churn_model.joblib
+-rw-rw-r-- 1 user user  ~2.5K ... metadata.json
+Verification
+python -c "import json; m=json.load(open('models/metadata.json')); assert m['test_metrics']['roc_auc']>=0.75 and 'retention_call_made' not in m['feature_order']; print('gate OK, auc =', m['test_metrics']['roc_auc'])"
+sha256sum data/processed/train.csv | cut -d' ' -f1; jq -r .training_data_sha256 models/metadata.json
+gate OK, auc = 0.80xx
+<hash>
+<same hash>
+
+Task 6: Serving the Model with a Validated FastAPI Service
+You will expose the model as a REST API with three endpoints:
+• /health
+• /model-info
+• /predict (accepts a batch of customers)
+You will first see how a permissive schema silently accepts garbage. Then you will tighten it. Finally you will diagnose a failed startup.
+Step 6.1: Create the API (contains TODOs)
+touch serve/__init__.py
+cp requirements.txt serve/requirements.txt
+cat <<'EOF' > serve/app.py
+"""NorthStar churn prediction API."""
+import json
+import os
+from pathlib import Path
+from typing import List, Literal, Optional  # noqa: F401  (Literal used in TODO)
+import joblib
+import numpy as np
+import pandas as pd
+import sklearn
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+MODEL_DIR = Path(os.environ.get("MODEL_DIR", "models"))
+MODEL_PATH = MODEL_DIR / "churn_model.joblib"
+META_PATH = MODEL_DIR / "metadata.json"
+if not MODEL_PATH.exists() or not META_PATH.exists():
+    raise RuntimeError(f"Model artifacts not found in {MODEL_DIR.resolve()} "
+                       f"(expected churn_model.joblib and metadata.json). Check MODEL_DIR.")
+model = joblib.load(MODEL_PATH)
+metadata = json.loads(META_PATH.read_text())
+THRESHOLD = float(metadata["decision_threshold"])
+FEATURE_ORDER = metadata["feature_order"]
+NUMERIC = metadata["features"]["numeric"]
+CATEGORICAL = metadata["features"]["categorical"]
+SKLEARN_MATCH = sklearn.__version__ == metadata["library_versions"]["sklearn"]
+class Customer(BaseModel):
+    customer_id: Optional[str] = None
+    tenure_months: int = Field(..., ge=0, le=120)
+    monthly_charges: float = Field(..., gt=0, le=500)
+    total_charges: Optional[float] = Field(None, ge=0)
+    support_calls: int = Field(..., ge=0, le=50)
+    senior_citizen: int = Field(..., ge=0, le=1)
+    num_products: int = Field(..., ge=1, le=10)
+    last_login_days: int = Field(..., ge=0, le=365)
+    # TODO A: restrict contract to "Month-to-month", "One year", "Two year"
+    contract: str
+    # TODO B: restrict internet_service to "DSL", "Fiber optic", "None"
+    internet_service: str
+    payment_method: Optional[str] = None
+class PredictRequest(BaseModel):
+    customers: List[Customer] = Field(..., min_length=1, max_length=1000)
+app = FastAPI(title="NorthStar Churn API", version=metadata["model_version"])
+def risk_band(p: float) -> str:
+    if p >= 0.5:
+        return "high"
+    if p >= THRESHOLD:
+        return "medium"
+    return "low"
+@app.get("/health")
+def health():
+    return {"status": "ok", "model_version": metadata["model_version"],
+            "sklearn_runtime": sklearn.__version__,
+            "sklearn_trained": metadata["library_versions"]["sklearn"],
+            "sklearn_match": SKLEARN_MATCH}
+@app.get("/model-info")
+def model_info():
+    keys = ["model_name", "model_version", "created_utc", "algorithm",
+            "decision_threshold", "feature_order", "test_metrics"]
+    return {k: metadata[k] for k in keys}
+@app.post("/predict")
+def predict(req: PredictRequest):
+    df = pd.DataFrame([c.model_dump() for c in req.customers])
+    for col in NUMERIC:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    for col in CATEGORICAL:
+        df[col] = df[col].astype(object).where(df[col].notna(), np.nan)
+    try:
+        proba = model.predict_proba(df[FEATURE_ORDER])[:, 1]
+    except Exception as exc:  # surface model errors as 500 with a clear message
+        raise HTTPException(status_code=500, detail=f"prediction failed: {exc}")
+    preds = []
+    for cid, p in zip(df["customer_id"], proba):
+        p = float(p)
+        preds.append({"customer_id": cid, "churn_probability": round(p, 4),
+                      "contact_customer": bool(p >= THRESHOLD), "risk_band": risk_band(p)})
+    return {"model_version": metadata["model_version"], "threshold": THRESHOLD,
+            "predictions": preds}
+EOF
+Leave the TODOs unimplemented for now. You will see why they matter in Step 6.3.
+Step 6.2: Create test payloads and start the API
+The sample payload has two customers:
+• Customer A: month-to-month, new, expensive fiber, many support calls.
+• Customer B: two-year contract, long-tenure, low-cost DSL.
+cat <<'EOF' > run/sample_payload.json
+{
+  "customers": [
+    {"customer_id": "A-HIGH", "tenure_months": 2, "monthly_charges": 105.0, "total_charges": 210.0,
+     "support_calls": 5, "senior_citizen": 0, "num_products": 1, "last_login_days": 30,
+     "contract": "Month-to-month", "internet_service": "Fiber optic", "payment_method": "Electronic check"},
+    {"customer_id": "B-LOW", "tenure_months": 60, "monthly_charges": 50.0, "total_charges": null,
+     "support_calls": 0, "senior_citizen": 0, "num_products": 4, "last_login_days": 2,
+     "contract": "Two year", "internet_service": "DSL", "payment_method": null}
+  ]
+}
+EOF
+cat <<'EOF' > run/invalid_payload.json
+{
+  "customers": [
+    {"customer_id": "X-BAD", "tenure_months": 12, "monthly_charges": 70.0, "total_charges": 840.0,
+     "support_calls": 1, "senior_citizen": 0, "num_products": 2, "last_login_days": 5,
+     "contract": "Weekly", "internet_service": "Satellite", "payment_method": "Credit card"}
+  ]
+}
+EOF
+nohup uvicorn serve.app:app --host 127.0.0.1 --port 8000 > run/api.out 2>&1 &
+sleep 3
+curl -s http://127.0.0.1:8000/health | jq
+{
+  "status": "ok",
+  "model_version": "1.0.0",
+  "sklearn_runtime": "1.4.2",
+  "sklearn_trained": "1.4.2",
+  "sklearn_match": true
+}
+curl -s -X POST http://127.0.0.1:8000/predict -H "Content-Type: application/json" \
+     -d @run/sample_payload.json | jq
+{
+  "model_version": "1.0.0",
+  "threshold": 0.1x,
+  "predictions": [
+    {"customer_id": "A-HIGH", "churn_probability": 0.8x-0.9x, "contact_customer": true, "risk_band": "high"},
+    {"customer_id": "B-LOW", "churn_probability": 0.00x-0.03, "contact_customer": false, "risk_band": "low"}
+  ]
+}
+The null values for total_charges and payment_method are handled by the imputers inside the pipeline.
+Step 6.3: Discover the silent-garbage problem
+curl -s -w "\nHTTP %{http_code}\n" -X POST http://127.0.0.1:8000/predict \
+     -H "Content-Type: application/json" -d @run/invalid_payload.json
+{"model_version":"1.0.0","threshold":0.1x,"predictions":[{"customer_id":"X-BAD","churn_probability":0.xx,"contact_customer":...,"risk_band":"..."}]}
+HTTP 200
+The API returned a confident-looking prediction for a contract type that does not exist. OneHotEncoder(handle_unknown="ignore") encodes unseen categories as all zeros, so nothing fails. It just produces garbage. Input validation at the service boundary is your defence.
+Now implement TODO A and TODO B. Use typing.Literal so that only the categories seen in training are accepted.
+Reference solution:
+    contract: Literal["Month-to-month", "One year", "Two year"]
+    internet_service: Literal["DSL", "Fiber optic", "None"]
+Restart the service and repeat the test:
+pkill -f "uvicorn serve.app:app"; sleep 1
+nohup uvicorn serve.app:app --host 127.0.0.1 --port 8000 > run/api.out 2>&1 &
+sleep 3
+curl -s -w "\nHTTP %{http_code}\n" -o run/invalid_response.json -X POST http://127.0.0.1:8000/predict \
+     -H "Content-Type: application/json" -d @run/invalid_payload.json
+jq -c '.detail[] | {loc, msg}' run/invalid_response.json
+HTTP 422
+{"loc":["body","customers",0,"contract"],"msg":"Input should be 'Month-to-month', 'One year' or 'Two year'"}
+{"loc":["body","customers",0,"internet_service"],"msg":"Input should be 'DSL', 'Fiber optic' or 'None'"}
+Step 6.4: Troubleshooting drill (a failed deployment)
+Simulate a misconfigured deployment. Then diagnose it from the service output alone.
+pkill -f "uvicorn serve.app:app"; sleep 1
+MODEL_DIR=/tmp/no-such-dir nohup uvicorn serve.app:app --host 127.0.0.1 --port 8000 > run/api.out 2>&1 &
+sleep 3
+curl -s http://127.0.0.1:8000/health || echo "API not reachable"
+tail -n 3 run/api.out
+API not reachable
+    raise RuntimeError(f"Model artifacts not found in {MODEL_DIR.resolve()} "
+RuntimeError: Model artifacts not found in /tmp/no-such-dir (expected churn_model.joblib and metadata.json). Check MODEL_DIR.
+The process exited at import time. That is deliberate: failing fast is better than serving without a model. Fix it by restarting with the correct directory (the default models):
+nohup uvicorn serve.app:app --host 127.0.0.1 --port 8000 > run/api.out 2>&1 &
+sleep 3
+curl -s http://127.0.0.1:8000/model-info | jq '{model_version, decision_threshold, roc_auc: .test_metrics.roc_auc}'
+{
+  "model_version": "1.0.0",
+  "decision_threshold": 0.1x,
+  "roc_auc": 0.80xx
+}
+Leave this local API running. Task 7 compares it with the container.
+Verification
+ss -ltn | grep 127.0.0.1:8000
+curl -s -X POST localhost:8000/predict -H "Content-Type: application/json" -d @run/sample_payload.json | jq -r '.predictions[] | "\(.customer_id) \(.risk_band)"'
+curl -s -o /dev/null -w "%{http_code}\n" -X POST localhost:8000/predict -H "Content-Type: application/json" -d @run/invalid_payload.json
+curl -s -o /dev/null -w "%{http_code}\n" -X POST localhost:8000/predict -H "Content-Type: application/json" -d '{"customers": []}'
+LISTEN 0      2048       127.0.0.1:8000       0.0.0.0:*
+A-HIGH high
+B-LOW low
+422
+422
+
+Task 7: Containerising the Service
+You will package the API and model into a Docker image. The image will:
+• use pinned dependencies,
+• run as a non-root user,
+• include a built-in health check.
+You will then run it with a memory limit and prove it returns identical predictions to the local service.
+Step 7.1: Install Docker Engine
+sudo apt-get install -y docker.io
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+newgrp docker
+newgrp starts a new shell with the docker group active. Re-enter the project in that shell:
+cd ~/ml-lab && source .venv/bin/activate
+docker version --format 'client {{.Client.Version}} / server {{.Server.Version}}'
+docker run --rm hello-world | head -2
+client 24.0.x / server 24.0.x
+Unable to find image 'hello-world:latest' locally   (first run only)
+Hello from Docker!
+Step 7.2: Write the .dockerignore and Dockerfile
+The .dockerignore keeps the virtual environment and data out of the build context.
+cat <<'EOF' > .dockerignore
+.venv
+data
+reports
+run
+src
+**/__pycache__
+*.pyc
+EOF
+cat <<'EOF' > Dockerfile
+FROM python:3.10-slim
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    MODEL_DIR=/app/models
+WORKDIR /app
+# Same pinned versions as training: the pickled model requires scikit-learn 1.4.2
+COPY serve/requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+COPY serve/ ./serve/
+COPY models/ ./models/
+RUN useradd --create-home --uid 10001 appuser && chown -R appuser /app
+USER appuser
+EXPOSE 8000
+HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=3 \
+  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)"
+CMD ["uvicorn", "serve.app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+EOF
+Step 7.3: Build and run
+The build takes about 2 to 4 minutes on first run.
+docker build -t northstar/churn-api:1.0.0 .
+With the classic builder that ships with docker.io you will see a deprecation notice about BuildKit. It is harmless. You will also see pip's "running as root" warning during the install layer, which is equally harmless. The build ends with:
+Successfully built <image-id>
+Successfully tagged northstar/churn-api:1.0.0
+Start the container and wait for it to report healthy:
+docker run -d --name churn-api -p 8001:8000 --memory 1g --restart unless-stopped northstar/churn-api:1.0.0
+for i in $(seq 1 30); do
+  s=$(docker inspect -f '{{.State.Health.Status}}' churn-api)
+  echo "health: $s"; [ "$s" = "healthy" ] && break; sleep 2
+done
+health: starting
+...
+health: healthy
+Step 7.4: Prove parity with the local service and check the runtime
+curl -s localhost:8001/health | jq -c
+diff <(curl -s -X POST localhost:8000/predict -H "Content-Type: application/json" -d @run/sample_payload.json | jq -S .predictions) \
+     <(curl -s -X POST localhost:8001/predict -H "Content-Type: application/json" -d @run/sample_payload.json | jq -S .predictions) \
+  && echo "IDENTICAL predictions: local vs container"
+docker exec churn-api id
+docker stats --no-stream --format '{{.Name}} mem={{.MemUsage}} cpu={{.CPUPerc}}' churn-api
+docker images northstar/churn-api --format '{{.Repository}}:{{.Tag}} {{.Size}}'
+docker logs --tail 5 churn-api
+{"status":"ok","model_version":"1.0.0","sklearn_runtime":"1.4.2","sklearn_trained":"1.4.2","sklearn_match":true}
+IDENTICAL predictions: local vs container
+uid=10001(appuser) gid=10001(appuser) groups=10001(appuser)
+churn-api mem=~150MiB / 1GiB cpu=0.xx%
+northstar/churn-api:1.0.0 ~500MB
+INFO:     127.0.0.1:xxxxx - "GET /health HTTP/1.1" 200 OK
+...
+Once parity is confirmed, stop the local development server. The container is now the "production" instance.
+pkill -f "uvicorn serve.app:app"
+Why parity matters. Suppose the image installed a different scikit-learn version, for example by leaving out the pins. joblib.load would emit InconsistentVersionWarning, could produce different results or fail outright, and /health would report "sklearn_match": false. Exposing this in the health endpoint lets operators catch it during deployment.
+Verification
+docker inspect -f '{{.State.Health.Status}} {{.Config.User}}' churn-api
+curl -s -X POST localhost:8001/predict -H "Content-Type: application/json" -d @run/sample_payload.json | jq '.predictions | length'
+curl -s -o /dev/null -w "%{http_code}\n" -X POST localhost:8001/predict -H "Content-Type: application/json" -d @run/invalid_payload.json
+healthy appuser
+2
+422
+
+Task 8: Batch Scoring and Drift Monitoring
+A month has passed and the July batch has arrived. It has no labels, because churn outcomes are not known yet. You will:
+1. Score the batch.
+2. Compute the Population Stability Index (PSI) of every feature, using the training data as the reference.
+3. Compare the mean predicted churn probability against the reference.
+4. Decide whether to recommend retraining.
+PSI is calculated as:
+PSI = sum over bins of (cur% - ref%) * ln(cur% / ref%)
+The usual rule of thumb:
+PSI	Interpretation
+< 0.1	Stable
+0.1 to 0.2	Moderate shift
+>= 0.2	Major shift
+Step 8.1: Create the monitoring script (contains a TODO)
+Specification for psi_numeric(ref, cur, bins=10):
+1. Convert both inputs to float numpy arrays and drop NaNs.
+2. Compute bin edges from reference quantiles: np.quantile(ref, np.linspace(0, 1, bins + 1)). Pass them through np.unique to remove ties.
+3. Replace the first edge with -np.inf and the last with np.inf, so that out-of-range current values are still counted.
+4. Compute the share of ref and of cur in each bin with np.histogram. Clip shares to a minimum of 1e-6 to avoid log(0).
+5. Return the PSI as a Python float.
+Discrete columns (10 or fewer distinct values) and categorical columns use the provided psi_categorical.
+cat <<'EOF' > src/monitor.py
+#!/usr/bin/env python3
+"""Task 8: score an incoming batch and check data/prediction drift with PSI."""
+import json
+import sys
+import joblib
+import numpy as np
+import pandas as pd
+from features import ALL_FEATURES, CATEGORICAL_FEATURES
+PSI_MODERATE = 0.10
+PSI_MAJOR = 0.20
+PRED_SHIFT_LIMIT = 0.05  # absolute change in mean predicted churn probability
+BATCH = "data/incoming/batch_2024_07.csv"
+def psi_categorical(ref, cur):
+    ref = pd.Series(ref).astype(object).where(pd.Series(ref).notna(), "__missing__").astype(str)
+    cur = pd.Series(cur).astype(object).where(pd.Series(cur).notna(), "__missing__").astype(str)
+    cats = sorted(set(ref) | set(cur))
+    r = np.clip(ref.value_counts(normalize=True).reindex(cats, fill_value=0).to_numpy(), 1e-6, None)
+    c = np.clip(cur.value_counts(normalize=True).reindex(cats, fill_value=0).to_numpy(), 1e-6, None)
+    return float(np.sum((c - r) * np.log(c / r)))
+def psi_numeric(ref, cur, bins=10):
+    """Quantile-binned PSI for continuous features."""
+    # TODO: implement according to the specification
+    raise NotImplementedError("psi_numeric is not implemented yet")
+def feature_psi(ref, cur):
+    if ref.name in CATEGORICAL_FEATURES or ref.dropna().nunique() <= 10:
+        return psi_categorical(ref, cur), "categorical"
+    return psi_numeric(ref, cur), "binned"
+def main():
+    meta = json.load(open("models/metadata.json"))
+    model = joblib.load("models/churn_model.joblib")
+    ref = pd.read_csv("data/processed/train.csv")
+    batch = pd.read_csv(BATCH)
+missing = set(ALL_FEATURES) - set(batch.columns)
+    if missing:
+        sys.exit(f"schema check failed, batch is missing columns: {sorted(missing)}")
+print(f"Feature drift (reference=training data n={len(ref)}, current={BATCH} n={len(batch)})")
+    features = {}
+    for col in ALL_FEATURES:
+        psi, method = feature_psi(ref[col], batch[col])
+        status = "MAJOR" if psi >= PSI_MAJOR else "MODERATE" if psi >= PSI_MODERATE else "OK"
+        features[col] = {"psi": round(psi, 4), "method": method, "status": status}
+        print(f"  {col:18s} psi={psi:6.3f} [{method:11s}] {status}")
+proba = model.predict_proba(batch[ALL_FEATURES])[:, 1]
+    thr = float(meta["decision_threshold"])
+    ref_mean = float(meta["reference_stats"]["mean_predicted_proba_test"])
+    batch_mean = float(proba.mean())
+    contact_rate = float((proba >= thr).mean())
+    print("\nPrediction drift")
+    print(f"  mean churn probability: reference={ref_mean:.3f} batch={batch_mean:.3f} "
+          f"(delta={batch_mean - ref_mean:+.3f})")
+    print(f"  contact rate at threshold {thr:.2f}: reference="
+          f"{meta['reference_stats']['contact_rate_test']:.3f} batch={contact_rate:.3f}")
+scored = batch[["customer_id"]].copy()
+    scored["churn_probability"] = proba.round(4)
+    scored["contact_customer"] = proba >= thr
+    scored.to_csv("data/incoming/batch_2024_07_scored.csv", index=False)
+major = [c for c, v in features.items() if v["status"] == "MAJOR"]
+    retrain = bool(major) or abs(batch_mean - ref_mean) > PRED_SHIFT_LIMIT
+    report = {
+        "model_version": meta["model_version"],
+        "batch": BATCH,
+        "rows": int(len(batch)),
+        "features": features,
+        "prediction": {"reference_mean": ref_mean, "batch_mean": round(batch_mean, 4),
+                       "batch_contact_rate": round(contact_rate, 4)},
+        "major_drift_features": major,
+        "recommendation": "RETRAIN_RECOMMENDED" if retrain else "NO_ACTION",
+    }
+    with open("reports/drift_report.json", "w") as f:
+        json.dump(report, f, indent=2)
+sample = json.loads(batch.head(3).to_json(orient="records"))
+    with open("run/batch_sample_request.json", "w") as f:
+        json.dump({"customers": sample}, f, indent=2)
+print(f"\nrecommendation: {report['recommendation']} (major drift: {major})")
+    print("saved reports/drift_report.json and data/incoming/batch_2024_07_scored.csv")
+if __name__ == "__main__":
+    main()
+EOF
+Reference solution. Replace the raise NotImplementedError(...) line in psi_numeric with:
+    ref = np.asarray(ref, dtype=float)
+    cur = np.asarray(cur, dtype=float)
+    ref = ref[~np.isnan(ref)]
+    cur = cur[~np.isnan(cur)]
+    edges = np.unique(np.quantile(ref, np.linspace(0, 1, bins + 1)))
+    edges[0], edges[-1] = -np.inf, np.inf
+    r = np.clip(np.histogram(ref, bins=edges)[0] / len(ref), 1e-6, None)
+    c = np.clip(np.histogram(cur, bins=edges)[0] / len(cur), 1e-6, None)
+    return float(np.sum((c - r) * np.log(c / r)))
+Step 8.2: Sanity-check your PSI function
+Identical distributions should give a PSI near 0. A shift of one standard deviation should give a PSI of roughly 1.
+PYTHONPATH=src python -c "
+import numpy as np
+from monitor import psi_numeric
+rng = np.random.default_rng(0)
+a = rng.normal(0, 1, 20000)
+print('same   :', round(psi_numeric(a, rng.normal(0, 1, 5000)), 3))
+print('shifted:', round(psi_numeric(a, rng.normal(1, 1, 5000)), 3))
+"
+same   : 0.00x
+shifted: ~0.9-1.1
+Step 8.3: Run the monitoring job
+python src/monitor.py
+Feature drift (reference=training data n=6400, current=data/incoming/batch_2024_07.csv n=2000)
+  tenure_months      psi= 0.0xx [binned     ] OK
+  monthly_charges    psi= ~0.3  [binned     ] MAJOR
+  total_charges      psi= ~0.05-0.1 [binned ] OK or MODERATE
+  support_calls      psi= ~0.5  [categorical] MAJOR
+  senior_citizen     psi= 0.00x [categorical] OK
+  num_products       psi= 0.00x [categorical] OK
+  last_login_days    psi= 0.0xx [binned     ] OK
+  contract           psi= ~0.1  [categorical] MODERATE or OK (borderline)
+  internet_service   psi= 0.00x [categorical] OK
+  payment_method     psi= 0.00x [categorical] OK
+Prediction drift
+  mean churn probability: reference=~0.24 batch=~0.40 (delta=~+0.15)
+  contact rate at threshold 0.1x: reference=~0.6 batch=~0.8
+recommendation: RETRAIN_RECOMMENDED (major drift: ['monthly_charges', 'support_calls'])
+saved reports/drift_report.json and data/incoming/batch_2024_07_scored.csv
+Step 8.4: Score part of the batch through the production container
+curl -s -X POST localhost:8001/predict -H "Content-Type: application/json" \
+     -d @run/batch_sample_request.json | jq -c '.predictions[]'
+{"customer_id":"NS007-000000","churn_probability":0.xxx,"contact_customer":...,"risk_band":"..."}
+{"customer_id":"NS007-000001","churn_probability":0.xxx,"contact_customer":...,"risk_band":"..."}
+{"customer_id":"NS007-000002","churn_probability":0.xxx,"contact_customer":...,"risk_band":"..."}
+Step 8.5: Interpret the result
+1. Data drift vs concept drift. Prices rose (monthly_charges) and support load rose (support_calls). PSI detects input drift without needing labels. Whether the input-to-churn relationship itself changed (concept drift) can only be confirmed once July's churn labels arrive.
+2. Operational impact. The contact rate at the fixed threshold has jumped. The retention team may not have the capacity for that. This is an operational signal that matters as much as the model metrics.
+3. Action. The job recommends retraining. The champion/challenger process in the Challenge Extension is the controlled way to do it.
+Verification
+jq -r '.recommendation, (.major_drift_features | join(","))' reports/drift_report.json
+jq -e '.features.monthly_charges.status == "MAJOR" and .features.support_calls.status == "MAJOR" and .features.num_products.status == "OK"' reports/drift_report.json
+wc -l data/incoming/batch_2024_07_scored.csv
+RETRAIN_RECOMMENDED
+monthly_charges,support_calls
+true
+2001 data/incoming/batch_2024_07_scored.csv
+
+Troubleshooting
+Symptom	Likely cause	Fix
+ModuleNotFoundError: No module named 'sklearn' (or pandas)	Virtual environment not active in this shell, for example after newgrp or a new SSH session	cd ~/ml-lab && source .venv/bin/activate
+ModuleNotFoundError: No module named 'features'	Running a python -c or heredoc snippet without src on the path	Prefix with PYTHONPATH=src, or run scripts as python src/<script>.py from ~/ml-lab
+AttributeError: 'NoneType' object has no attribute 'fit' / 'fit_transform'	build_preprocessor() TODOs not completed, so it returns None	Complete TODO 1-3 in src/features.py (see the Task 2 reference)
+TypeError: ... sparse ... from HistGradientBoostingClassifier	OneHotEncoder left with default sparse output	Use OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+NotImplementedError: find_best_threshold ... or psi_numeric ...	TODO in tune.py or monitor.py not implemented	Implement it per the specification, then re-run the unit check in Step 4.2 or 8.2
+FileNotFoundError: reports/tuning.json when running train_final.py	Task 4 was skipped or failed	Run python src/tune.py first
+QUALITY GATE FAILED and exit code 1	Bad hyperparameters, leaked or missing features, or a changed split	Check reports/tuning.json and confirm ALL_FEATURES has not been edited. Re-run Tasks 2-5 in order
+ValueError: The feature names should match those that were passed during fit	Columns sent to the model in a different order or with different names	Always select df[FEATURE_ORDER] (API) or df[ALL_FEATURES] (scripts)
+API returns HTTP 200 for "contract": "Weekly"	Schema still uses str for categoricals	Implement TODO A/B with Literal[...] and restart uvicorn
+curl: (7) Failed to connect to 127.0.0.1 port 8000	Uvicorn crashed at startup (often a wrong MODEL_DIR) or was never started	tail -n 20 run/api.out, fix the cause, restart with nohup uvicorn ... &
+[Errno 98] address already in use	An old uvicorn is still bound to port 8000	pkill -f "uvicorn serve.app:app", or find it with ss -ltnp | grep 8000
+permission denied while trying to connect to the Docker daemon socket	User not yet in the docker group in the current shell	newgrp docker, or log out and back in. Check with id | grep docker
+Container health stays starting, then becomes unhealthy	App failed inside the container (missing models/, wrong CMD)	docker logs churn-api. Confirm models/ is not listed in .dockerignore, rebuild
+InconsistentVersionWarning on model load, or "sklearn_match": false	Runtime scikit-learn differs from the training version	Keep serve/requirements.txt identical to the training pins, then rebuild the image
+docker build very slow or "Sending build context" in the hundreds of MB	.venv or data included in the build context	Make sure .dockerignore exists in ~/ml-lab with the entries from Step 7.2
+Bind for 0.0.0.0:8001 failed: port is already allocated	A previous churn-api container exists	docker rm -f churn-api, then re-run docker run ...
+Process killed during tune.py (Killed)	Out of memory on small VMs	Close other workloads. Reduce n_iter to 10. Keep n_jobs=1
+Challenge Extension
+Champion/challenger retraining with a capacity constraint.
+The drift report recommends retraining, and July's churn labels have now arrived. Your goal is to build src/retrain.py, which promotes a new model only if it is demonstrably better, and then perform a zero-downtime swap of the container.
+Specification
+1. Generate the labelled July data:
+python src/generate_data.py --n 4000 --seed 7 --drift --out data/raw/july_labelled.csv
+
+Split it 50/50 (stratified, random_state=42) into july_train and july_holdout. Drop retention_call_made.
+2. Champion. Load the current models/churn_model.joblib.
+3. Challenger. Retrain using the same pipeline and best_params on train.csv concatenated with july_train.
+4. Capacity-constrained evaluation. Score both models on july_holdout. The retention team can contact at most 30% of customers per month. For each model, contact the top 30% by predicted probability (a rank-based threshold rather than a fixed one). Compute recall and business cost under that policy.
+5. Promotion rule. Promote the challenger only if both of these hold:
+• Its ROC AUC on july_holdout is at least 0.01 higher than the champion's.
+• Its capacity-constrained business cost is lower.
+If promoted, write models/churn_model.joblib and models/metadata.json with model_version 1.1.0, a new training_data_sha256 and updated reference_stats. Write reports/promotion_decision.json in both cases.
+6. Zero-downtime swap.
+• Build northstar/churn-api:1.1.0.
+• Start it as churn-api-v2 on port 8002 and wait for healthy.
+• Verify /health reports 1.1.0 and /predict works.
+• Only then remove the old churn-api container.
+7. Re-run monitoring. Re-run src/monitor.py against the new reference. The first July batch should now show substantially lower PSI, because the reference now includes July data.
+Hint. The rank-based threshold is np.quantile(proba, 0.70).
+Expected result. The challenger should improve both ROC AUC and cost on July data, because the drifted pricing interaction is now represented in training. Promotion should occur, and curl -s localhost:8002/health | jq -r .model_version should print 1.1.0.
+Validation Checklist
+Create and run the final validation script. Every line should read [PASS].
+cat <<'EOF' > validate.sh
+#!/usr/bin/env bash
+# Final validation for the U006 Practical Applications of Machine Learning lab
+cd "$HOME/ml-lab" || exit 1
+source .venv/bin/activate
+PASS=0; FAIL=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "[PASS] $desc"; PASS=$((PASS+1))
+  else echo "[FAIL] $desc"; FAIL=$((FAIL+1)); fi
+}
+check "Setup: scikit-learn 1.4.2 pinned in venv" \
+  python -c "import sklearn; assert sklearn.__version__ == '1.4.2'"
+check "Task 1: raw extract has 8060 data rows" \
+  bash -c '[ "$(($(wc -l < data/raw/customers.csv) - 1))" -eq 8060 ]'
+check "Task 1: clean data has 8000 unique rows" \
+  python -c "import pandas as pd; d=pd.read_csv('data/processed/customers_clean.csv'); assert len(d)==8000 and d.duplicated().sum()==0"
+check "Task 2: preprocessor yields 17 dense features on train" \
+  env PYTHONPATH=src python -c "import pandas as pd; from features import build_preprocessor, ALL_FEATURES; d=pd.read_csv('data/processed/train.csv'); assert build_preprocessor().fit_transform(d[ALL_FEATURES]).shape==(6400,17)"
+check "Task 2: leakage demonstrated (leaky AUC > 0.95 > honest AUC > 0.70)" \
+  python -c "import json; r={x['model']:x for x in json.load(open('reports/baseline.json'))}; assert r['logreg_WITH_LEAK']['roc_auc']>0.95>r['logreg']['roc_auc']>0.70"
+check "Task 3: five models compared incl. knn" \
+  python -c "import pandas as pd; d=pd.read_csv('reports/model_comparison.csv'); assert len(d)==5 and 'knn' in set(d.model)"
+check "Task 4: cost-optimal threshold < 0.5 and beats naive policies" \
+  python -c "import json; t=json.load(open('reports/tuning.json')); assert 0<t['threshold']<0.5 and t['oof_cost_at_threshold']<min(t['oof_cost_at_0.5'], t['cost_contact_all'], t['cost_contact_none'])"
+check "Task 5: model artifact, metadata and model card exist" \
+  test -f models/churn_model.joblib -a -f models/metadata.json -a -f reports/model_card.md
+check "Task 5: hold-out ROC AUC passes quality gate, leak column excluded" \
+  python -c "import json; m=json.load(open('models/metadata.json')); assert m['test_metrics']['roc_auc']>=0.75 and 'retention_call_made' not in m['feature_order']"
+check "Task 6: schema restricts contract with Literal" \
+  grep -Eq "contract: *Literal" serve/app.py
+check "Task 7: container churn-api is healthy" \
+  bash -c '[ "$(docker inspect -f "{{.State.Health.Status}}" churn-api)" = "healthy" ]'
+check "Task 7: container runs as non-root" \
+  bash -c '[ "$(docker exec churn-api id -u)" != "0" ]'
+check "Task 7: /predict returns 2 predictions" \
+  bash -c 'curl -sf -X POST http://127.0.0.1:8001/predict -H "Content-Type: application/json" -d @run/sample_payload.json | jq -e ".predictions | length == 2"'
+check "Task 7: invalid categories rejected with HTTP 422" \
+  bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:8001/predict -H "Content-Type: application/json" -d @run/invalid_payload.json)" = "422" ]'
+check "Task 8: major drift on monthly_charges and support_calls" \
+  jq -e '.features.monthly_charges.status == "MAJOR" and .features.support_calls.status == "MAJOR"' reports/drift_report.json
+check "Task 8: retraining recommended" \
+  jq -e '.recommendation == "RETRAIN_RECOMMENDED"' reports/drift_report.json
+check "Task 8: scored batch has 2000 rows" \
+  bash -c '[ "$(($(wc -l < data/incoming/batch_2024_07_scored.csv) - 1))" -eq 2000 ]'
+echo
+echo "Passed: $PASS  Failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x validate.sh
+./validate.sh
+[PASS] Setup: scikit-learn 1.4.2 pinned in venv
+[PASS] Task 1: raw extract has 8060 data rows
+[PASS] Task 1: clean data has 8000 unique rows
+[PASS] Task 2: preprocessor yields 17 dense features on train
+[PASS] Task 2: leakage demonstrated (leaky AUC > 0.95 > honest AUC > 0.70)
+[PASS] Task 3: five models compared incl. knn
+[PASS] Task 4: cost-optimal threshold < 0.5 and beats naive policies
+[PASS] Task 5: model artifact, metadata and model card exist
+[PASS] Task 5: hold-out ROC AUC passes quality gate, leak column excluded
+[PASS] Task 6: schema restricts contract with Literal
+[PASS] Task 7: container churn-api is healthy
+[PASS] Task 7: container runs as non-root
+[PASS] Task 7: /predict returns 2 predictions
+[PASS] Task 7: invalid categories rejected with HTTP 422
+[PASS] Task 8: major drift on monthly_charges and support_calls
+[PASS] Task 8: retraining recommended
+[PASS] Task 8: scored batch has 2000 rows
+Passed: 17  Failed: 0
+Cleanup
+1. Stop the services and remove the images. Include churn-api-v2 and the 1.1.0 image if you did the Challenge Extension.
+pkill -f "uvicorn serve.app:app" 2>/dev/null || true
+docker rm -f churn-api churn-api-v2 2>/dev/null || true
+docker rmi northstar/churn-api:1.0.0 northstar/churn-api:1.1.0 2>/dev/null || true
+docker rmi python:3.10-slim hello-world 2>/dev/null || true
+docker system df
+2. Leave the virtual environment. Optionally remove the whole project (this is irreversible):
+deactivate 2>/dev/null || true
+# rm -rf ~/ml-lab
+3. Optionally remove Docker Engine:
+# sudo apt-get purge -y docker.io && sudo apt-get autoremove -y
+Summary and Key Takeaways
+• Frame the problem in business terms first. A false negative cost 10 times more than a contact, which pushed the optimal threshold far below 0.5. Measured against "contact nobody" and "contact everybody", the cost-optimised model delivered real savings.
+• Audit before you model.
+• Duplicates and missing values are routine.
+• Target leakage is the costly trap. A post-outcome column produced an AUC around 0.97 that would have collapsed in production.
+• A single-feature AUC screen and domain questioning ("would this value exist at prediction time?") catch most leakage.
+• Pipelines prevent subtle leakage. Imputers, scalers and encoders inside a Pipeline/ColumnTransformer learn only from training folds. The same pipeline object then travels into production unchanged.
+• Use the right metrics for imbalance. Accuracy rewarded a useless dummy model. ROC AUC and PR AUC measure ranking quality; recall and precision at a chosen threshold measure operational behaviour. Report cross-validation variance before declaring a winner.
+• Keep the test set sacred. Model selection, hyperparameter search and threshold choice used only training data (cross-validation and out-of-fold predictions). The hold-out set was used once, behind a quality gate.
+• Explain and check subgroups. Permutation importance confirmed the model relies on sensible drivers. A subgroup slice is the minimum responsible check before deployment. Document findings and limits in a model card.
+• Package reproducibly.
+• Pinned library versions, a data hash, metadata and a fixed feature order make a model artifact traceable.
+• Exposing a version-match flag in /health turns a silent failure mode into a visible one.
+• Validate at the service boundary. One-hot encoders that ignore unknown categories will happily score nonsense. Strict schemas (Literal, numeric ranges) turn silent garbage into an explicit HTTP 422.
+• Containerise for parity. A non-root image with a health check and resource limits produced byte-identical predictions to the development service. That parity is what makes deployments trustworthy.
+• Monitor after deployment. PSI detected input drift in pricing and support load without labels, and prediction drift showed the operational impact. Monitoring closes the lifecycle loop by triggering controlled, evidence-based retraining.
+
+ 
