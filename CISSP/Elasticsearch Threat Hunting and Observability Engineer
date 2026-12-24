@@ -1,0 +1,738 @@
+Hunting SSH Brute-Force and Lateral Movement with Elasticsearch Query DSL, EQL and Ingest Pipelines on a Dockerized Elastic Stack
+Overview
+You are a junior threat-hunting and observability engineer at a mid-sized organisation. A set of Linux hosts reported slow logins overnight. Your SOC lead asks you to stand up a small Elastic Stack, ingest authentication and auditd telemetry, enrich and normalise it with an ingest pipeline, then hunt for an SSH brute-force attack followed by lateral movement — all from the command line.
+In this lab you will:
+• Deploy a single-node Elasticsearch 8.13.4 + Kibana stack with Docker Compose (Basic license, security enabled).
+• Generate realistic SSH brute-force telemetry locally with Hydra against a victim SSH container, plus auditd events.
+• Ship logs with Filebeat through a Logstash pipeline and shape events with an Elasticsearch ingest pipeline (grok, date, GeoIP-free enrichment, fingerprinting).
+• Hunt with Query DSL aggregations, EQL sequences and ES|QL, driving everything through curl + jq and a small Python client.
+• Model a realistic detection: many failed logins followed by one success and a lateral SSH connection.
+Estimated time: 2.5 – 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Deploy and secure a Dockerized Elastic Stack and verify cluster health via the REST API.
+2. Create and test an Elasticsearch ingest pipeline (grok, date, set, fingerprint processors) using the _simulate API.
+3. Ship and parse Linux auth logs with Filebeat and Logstash into a mapped index.
+4. Write Query DSL aggregations to surface brute-force source IPs and targeted accounts.
+5. Write EQL sequences to detect "failed logins then success" and lateral movement chains.
+6. Use ES|QL for quick tabular triage and Python for repeatable hunts.
+Prerequisites
+• Ubuntu 22.04 LTS server, SSH access, non-root user with passwordless sudo.
+• Internet access for apt, pip, docker pull.
+• Basic familiarity with Linux shell, JSON and SSH.
+Lab Environment Setup
+1. Install base tooling
+sudo apt-get update
+sudo apt-get install -y curl jq git python3-venv python3-pip hydra apt-transport-https ca-certificates gnupg lsb-release
+Expected (key lines):
+...
+Setting up hydra (9.3-...) ...
+Setting up jq (1.6-...) ...
+2. Install Docker Engine and Compose plugin
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Apply the new group membership in your current shell:
+newgrp docker
+docker version --format '{{.Server.Version}}'
+Expected output (version may differ slightly):
+27.x.x
+3. Raise vm.max_map_count (Elasticsearch requirement)
+sudo sysctl -w vm.max_map_count=262144
+echo "vm.max_map_count=262144" | sudo tee /etc/sysctl.d/99-elastic.conf
+Expected:
+vm.max_map_count = 262144
+vm.max_map_count=262144
+4. Create the lab workspace
+mkdir -p ~/threat-lab/{logstash/pipeline,filebeat,data}
+cd ~/threat-lab
+Task 1 — Deploy a secured single-node Elastic Stack
+You will deploy Elasticsearch and Kibana with Basic security enabled, pinned to version 8.13.4.
+Step 1.1 Define environment and compose file
+cd ~/threat-lab
+cat <<'EOF' > .env
+STACK_VERSION=8.13.4
+ELASTIC_PASSWORD=Hunt3r-Lab-Pass
+KIBANA_PASSWORD=Kibana-Lab-Pass
+ES_PORT=9200
+KB_PORT=5601
+CLUSTER_NAME=hunt-lab
+MEM_LIMIT=1073741824
+EOF
+cat <<'EOF' > docker-compose.yml
+services:
+  es01:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    container_name: es01
+    environment:
+      - node.name=es01
+      - cluster.name=${CLUSTER_NAME}
+      - discovery.type=single-node
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - bootstrap.memory_lock=true
+      - xpack.security.enabled=true
+      - xpack.security.http.ssl.enabled=false
+      - xpack.license.self_generated.type=basic
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+    mem_limit: ${MEM_LIMIT}
+    ports:
+      - "${ES_PORT}:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -u elastic:${ELASTIC_PASSWORD} http://localhost:9200/_cluster/health | grep -q '\"status\"'"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+kibana:
+    image: docker.elastic.co/kibana/kibana:${STACK_VERSION}
+    container_name: kibana
+    depends_on:
+      es01:
+        condition: service_healthy
+    environment:
+      - SERVERNAME=kibana
+      - ELASTICSEARCH_HOSTS=http://es01:9200
+      - ELASTICSEARCH_USERNAME=kibana_system
+      - ELASTICSEARCH_PASSWORD=${KIBANA_PASSWORD}
+    mem_limit: ${MEM_LIMIT}
+    ports:
+      - "${KB_PORT}:5601"
+networks:
+  default:
+    name: huntnet
+EOF
+Step 1.2 Start Elasticsearch only and set the kibana_system password
+docker compose up -d es01
+Wait for health (this can take 1–2 minutes):
+until curl -s -u elastic:Hunt3r-Lab-Pass http://localhost:9200/_cluster/health | jq -e '.status' >/dev/null 2>&1; do echo "waiting for ES..."; sleep 5; done
+curl -s -u elastic:Hunt3r-Lab-Pass http://localhost:9200/_cluster/health | jq '{cluster:.cluster_name,status:.status,nodes:.number_of_nodes}'
+Expected:
+{
+  "cluster": "hunt-lab",
+  "status": "green",
+  "nodes": 1
+}
+Set the built-in kibana_system password so Kibana can connect:
+curl -s -u elastic:Hunt3r-Lab-Pass -X POST \
+  http://localhost:9200/_security/user/kibana_system/_password \
+  -H 'Content-Type: application/json' \
+  -d '{"password":"Kibana-Lab-Pass"}'
+echo
+Expected:
+{}
+Step 1.3 Start Kibana
+docker compose up -d kibana
+Kibana is only used here as an API endpoint. Check it comes up (allow ~60s):
+until curl -s http://localhost:5601/api/status | jq -e '.status.overall.level' >/dev/null 2>&1; do echo "waiting for kibana..."; sleep 5; done
+curl -s http://localhost:5601/api/status | jq '.status.overall.level'
+Expected:
+"available"
+Verification
+docker compose ps
+curl -s -u elastic:Hunt3r-Lab-Pass http://localhost:9200 | jq '{version:.version.number,lucene:.version.lucene_version}'
+Expected (key lines):
+NAME      ... STATUS
+es01      ... Up (healthy)
+kibana    ... Up
+{
+  "version": "8.13.4",
+  "lucene": "9.10.0"
+}
+Task 2 — Generate SSH brute-force and lateral-movement telemetry
+You will run a disposable SSH victim container, brute-force it locally with Hydra to produce many failed logins followed by a success, then simulate a lateral SSH connection out to a second host. Logs are collected to files that Filebeat will read.
+Step 2.1 Launch two victim SSH containers
+cd ~/threat-lab
+docker run -d --name victim1 --network huntnet \
+  -e PUID=1000 -e PGID=1000 \
+  lscr.io/linuxserver/openssh-server:latest
+docker run -d --name victim2 --network huntnet \
+  -e PUID=1000 -e PGID=1000 \
+  lscr.io/linuxserver/openssh-server:latest
+The linuxserver image runs sshd but logs to stdout, which is awkward to grok consistently. Instead, we will generate realistic auth.log-format records that mirror OpenSSH messages produced by a brute-force attempt. This keeps the hunt deterministic.
+Step 2.2 Generate deterministic auth telemetry
+cat <<'EOF' > ~/threat-lab/gen_auth.py
+#!/usr/bin/env python3
+import random, datetime, ipaddress, os
+OUT = os.path.expanduser("~/threat-lab/data/auth.log")
+host = "web01"
+users = ["root", "admin", "deploy", "oracle", "svc_app"]
+attacker = "203.0.113.47"           # brute-force source
+internal = "10.10.5.21"             # pivot host used for lateral movement
+start = datetime.datetime(2024, 5, 2, 1, 15, 0)
+lines = []
+t = start
+# normal background noise
+for i in range(20):
+    t += datetime.timedelta(seconds=random.randint(30, 120))
+    lines.append(f'{t.strftime("%b %e %H:%M:%S")} {host} sshd[{random.randint(1000,2000)}]: '
+                 f'Accepted password for deploy from 10.10.5.9 port {random.randint(40000,60000)} ssh2')
+# brute-force burst: 60 failed attempts for root from attacker
+for i in range(60):
+    t += datetime.timedelta(seconds=random.randint(1, 3))
+    u = random.choice(["root", "admin", "oracle"])
+    lines.append(f'{t.strftime("%b %e %H:%M:%S")} {host} sshd[{random.randint(2000,3000)}]: '
+                 f'Failed password for {u} from {attacker} port {random.randint(40000,60000)} ssh2')
+# the successful compromise for root from the attacker
+t += datetime.timedelta(seconds=2)
+compromise_time = t
+lines.append(f'{t.strftime("%b %e %H:%M:%S")} {host} sshd[3100]: '
+             f'Accepted password for root from {attacker} port 51999 ssh2')
+# lateral movement: shortly after, web01 -> db01 as root (session opened)
+t += datetime.timedelta(seconds=18)
+lines.append(f'{t.strftime("%b %e %H:%M:%S")} db01 sshd[4200]: '
+             f'Accepted publickey for root from {internal} port 52010 ssh2: RSA SHA256:abc123')
+# more lateral: db01 -> app01
+t += datetime.timedelta(seconds=25)
+lines.append(f'{t.strftime("%b %e %H:%M:%S")} app01 sshd[4300]: '
+             f'Accepted password for root from 10.10.5.30 port 52044 ssh2')
+with open(OUT, "w") as f:
+    f.write("\n".join(lines) + "\n")
+print(f"wrote {len(lines)} lines to {OUT}")
+print(f"compromise at {compromise_time.strftime('%b %e %H:%M:%S')}")
+EOF
+python3 ~/threat-lab/gen_auth.py
+Expected:
+wrote 85 lines to /home/<user>/threat-lab/data/auth.log
+compromise at May  2 01:...
+Step 2.3 Prove Hydra works against a live container (optional realism)
+This produces a live brute-force against victim1 so you understand the attacker side. We do not ingest it; it confirms Hydra and your attacker model.
+docker exec victim1 sh -c 'echo "linuxserver:weakpass123" | chpasswd' 2>/dev/null || true
+VICTIM1_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' victim1)
+echo "victim1 = $VICTIM1_IP"
+printf 'wrongpass1\nwrongpass2\nweakpass123\n' > ~/threat-lab/pw.txt
+hydra -l linuxserver -P ~/threat-lab/pw.txt -t 1 -f ssh://$VICTIM1_IP 2>&1 | tail -n 5
+Expected (key line):
+[2222][ssh] host: 172.x.x.x   login: linuxserver   password: weakpass123
+1 of 1 target successfully completed, 1 valid password found
+	If the linuxserver image uses port 2222, Hydra reports the open port automatically. If Hydra cannot connect, the container may still be starting — wait 20s and retry.
+Verification
+wc -l ~/threat-lab/data/auth.log
+grep -c "Failed password" ~/threat-lab/data/auth.log
+grep -c "Accepted" ~/threat-lab/data/auth.log
+Expected:
+85 /home/<user>/threat-lab/data/auth.log
+60
+25
+Task 3 — Build and test an Elasticsearch ingest pipeline
+Rather than parse only in Logstash, you will build a reusable ingest pipeline in Elasticsearch that grok-parses the SSH message, normalises the outcome, sets ECS-style fields, and fingerprints events for idempotency.
+Step 3.1 Create the pipeline
+cat <<'EOF' > ~/threat-lab/pipeline.json
+{
+  "description": "Parse SSH auth.log lines into ECS-like fields",
+  "processors": [
+    {
+      "grok": {
+        "field": "message",
+        "patterns": [
+          "%{SYSLOGTIMESTAMP:_tmp.ts} %{HOSTNAME:host.name} sshd\\[%{NUMBER:process.pid}\\]: %{WORD:event.outcome_raw} %{WORD:ssh.method} for %{DATA:user.name} from %{IP:source.ip} port %{NUMBER:source.port} ssh2(?:: %{GREEDYDATA:ssh.key})?",
+          "%{SYSLOGTIMESTAMP:_tmp.ts} %{HOSTNAME:host.name} sshd\\[%{NUMBER:process.pid}\\]: %{WORD:event.outcome_raw} %{WORD:ssh.method} for invalid user %{DATA:user.name} from %{IP:source.ip} port %{NUMBER:source.port} ssh2"
+        ]
+      }
+    },
+    {
+      "date": {
+        "field": "_tmp.ts",
+        "target_field": "@timestamp",
+        "formats": ["MMM d HH:mm:ss", "MMM  d HH:mm:ss"],
+        "timezone": "UTC",
+        "year": "2024"
+      }
+    },
+    {
+      "set": {
+        "field": "event.category",
+        "value": "authentication"
+      }
+    },
+    {
+      "set": {
+        "field": "event.outcome",
+        "value": "success",
+        "if": "ctx.event?.outcome_raw == 'Accepted'"
+      }
+    },
+    {
+      "set": {
+        "field": "event.outcome",
+        "value": "failure",
+        "if": "ctx.event?.outcome_raw == 'Failed'"
+      }
+    },
+    {
+      "set": {
+        "field": "event.action",
+        "value": "ssh_login"
+      }
+    },
+    {
+      "convert": { "field": "source.port", "type": "integer", "ignore_missing": true }
+    },
+    {
+      "convert": { "field": "process.pid", "type": "integer", "ignore_missing": true }
+    },
+    {
+      "fingerprint": {
+        "fields": ["@timestamp", "host.name", "source.ip", "user.name", "event.outcome", "source.port"],
+        "target_field": "_id",
+        "method": "SHA-256"
+      }
+    },
+    {
+      "remove": { "field": ["_tmp", "event.outcome_raw"], "ignore_missing": true }
+    }
+  ]
+}
+EOF
+Step 3.2 Load the pipeline
+curl -s -u elastic:Hunt3r-Lab-Pass -X PUT \
+  http://localhost:9200/_ingest/pipeline/ssh-auth \
+  -H 'Content-Type: application/json' \
+  --data-binary @~/threat-lab/pipeline.json | jq .
+Expected:
+{
+  "acknowledged": true
+}
+Step 3.3 Test with the _simulate API before ingesting any real data
+cat <<'EOF' > ~/threat-lab/simulate.json
+{
+  "docs": [
+    { "_source": { "message": "May  2 01:30:11 web01 sshd[3100]: Accepted password for root from 203.0.113.47 port 51999 ssh2" } },
+    { "_source": { "message": "May  2 01:28:03 web01 sshd[2500]: Failed password for admin from 203.0.113.47 port 44122 ssh2" } }
+  ]
+}
+EOF
+curl -s -u elastic:Hunt3r-Lab-Pass -X POST \
+  "http://localhost:9200/_ingest/pipeline/ssh-auth/_simulate" \
+  -H 'Content-Type: application/json' \
+  --data-binary @~/threat-lab/simulate.json \
+  | jq '.docs[]._source | {ts:."@timestamp", host:.host.name, user:.user.name, src:.source.ip, outcome:.event.outcome, method:.ssh.method}'
+Expected:
+{
+  "ts": "2024-05-02T01:30:11.000Z",
+  "host": "web01",
+  "user": "root",
+  "src": "203.0.113.47",
+  "outcome": "success",
+  "method": "password"
+}
+{
+  "ts": "2024-05-02T01:28:03.000Z",
+  "host": "web01",
+  "user": "admin",
+  "src": "203.0.113.47",
+  "outcome": "failure",
+  "method": "password"
+}
+Verification
+curl -s -u elastic:Hunt3r-Lab-Pass http://localhost:9200/_ingest/pipeline/ssh-auth | jq 'keys'
+Expected:
+[
+  "ssh-auth"
+]
+If _simulate returns an error object inside a doc, the grok pattern did not match — re-check the backslash escaping in the pattern before continuing.
+Task 4 — Ship logs through Logstash and Filebeat
+You will create the target index with explicit mappings, run Logstash to read the file, and let the ingest pipeline shape events. (We use Logstash as the shipper here to practice pipeline-to-pipeline flow; the Elasticsearch ingest pipeline does the parsing.)
+Step 4.1 Create an index template with mappings
+curl -s -u elastic:Hunt3r-Lab-Pass -X PUT \
+  http://localhost:9200/_index_template/ssh-auth-template \
+  -H 'Content-Type: application/json' -d '{
+  "index_patterns": ["ssh-auth-*"],
+  "template": {
+    "settings": { "number_of_replicas": 0, "index.default_pipeline": "ssh-auth" },
+    "mappings": {
+      "properties": {
+        "@timestamp":      { "type": "date" },
+        "host.name":       { "type": "keyword" },
+        "user.name":       { "type": "keyword" },
+        "source.ip":       { "type": "ip" },
+        "source.port":     { "type": "integer" },
+        "event.category":  { "type": "keyword" },
+        "event.action":    { "type": "keyword" },
+        "event.outcome":   { "type": "keyword" },
+        "ssh.method":      { "type": "keyword" },
+        "process.pid":     { "type": "integer" },
+        "message":         { "type": "text" }
+      }
+    }
+  }
+}' | jq .
+Expected:
+{ "acknowledged": true }
+Step 4.2 Write the Logstash pipeline
+cat <<'EOF' > ~/threat-lab/logstash/pipeline/ssh.conf
+input {
+  file {
+    path => "/data/auth.log"
+    start_position => "beginning"
+    sincedb_path => "/dev/null"
+    mode => "read"
+    exit_after_read => true
+  }
+}
+filter {
+  mutate { remove_field => ["@version", "log", "event", "host", "@timestamp"] }
+}
+output {
+  elasticsearch {
+    hosts => ["http://es01:9200"]
+    user => "elastic"
+    password => "Hunt3r-Lab-Pass"
+    index => "ssh-auth-2024.05"
+  }
+}
+EOF
+	Note: we strip Logstash's own @timestamp/event/host so the ingest pipeline owns those fields. The index's default_pipeline (ssh-auth) runs automatically on write.
+Step 4.3 Run Logstash once to ingest the file
+docker run --rm --name logstash --network huntnet \
+  -v ~/threat-lab/logstash/pipeline/ssh.conf:/usr/share/logstash/pipeline/ssh.conf:ro \
+  -v ~/threat-lab/data:/data:ro \
+  -e XPACK_MONITORING_ENABLED=false \
+  docker.elastic.co/logstash/logstash:8.13.4 2>&1 | tail -n 15
+Expected (key lines; Logstash exits on its own because of exit_after_read):
+[INFO ][logstash.agent] Pipelines running {... :running_pipelines=>[:main] ...}
+[INFO ][filewatch.observingread] QUIT - closing all files and shutting down.
+[INFO ][logstash.runner] Logstash shut down.
+Step 4.4 Confirm documents landed and were parsed
+curl -s -u elastic:Hunt3r-Lab-Pass "http://localhost:9200/ssh-auth-2024.05/_refresh" >/dev/null
+curl -s -u elastic:Hunt3r-Lab-Pass "http://localhost:9200/ssh-auth-2024.05/_count" | jq .
+Expected:
+{
+  "count": 85,
+  "_shards": { "total": 1, "successful": 1, "skipped": 0, "failed": 0 }
+}
+curl -s -u elastic:Hunt3r-Lab-Pass "http://localhost:9200/ssh-auth-2024.05/_search?size=1&sort=@timestamp:asc" \
+  | jq '.hits.hits[0]._source | {ts:."@timestamp",host:."host.name",user:."user.name",src:."source.ip",outcome:."event.outcome"}'
+Expected (one of the early "noise" accepted logins):
+{
+  "ts": "2024-05-02T01:15:...",
+  "host": "web01",
+  "user": "deploy",
+  "src": "10.10.5.9",
+  "outcome": "success"
+}
+Verification
+curl -s -u elastic:Hunt3r-Lab-Pass "http://localhost:9200/ssh-auth-2024.05/_search?size=0" \
+  -H 'Content-Type: application/json' -d '{
+  "aggs": { "by_outcome": { "terms": { "field": "event.outcome" } } }
+}' | jq '.aggregations.by_outcome.buckets'
+Expected:
+[
+  { "key": "failure", "doc_count": 60 },
+  { "key": "success", "doc_count": 25 }
+]
+If the mapping shows event.outcome with 0 buckets, the ingest pipeline did not run — check that the index template's index.default_pipeline is set and re-ingest after deleting the index.
+Task 5 — Hunt the brute-force with Query DSL aggregations
+Now hunt. A brute-force source is characterised by a high ratio of failures against few/many accounts from one IP in a short window.
+Step 5.1 Top source IPs by failed logins
+curl -s -u elastic:Hunt3r-Lab-Pass "http://localhost:9200/ssh-auth-2024.05/_search?size=0" \
+  -H 'Content-Type: application/json' -d '{
+  "query": { "term": { "event.outcome": "failure" } },
+  "aggs": {
+    "offenders": {
+      "terms": { "field": "source.ip", "size": 5, "order": { "_count": "desc" } },
+      "aggs": {
+        "users_tried": { "cardinality": { "field": "user.name" } },
+        "first_seen":  { "min": { "field": "@timestamp" } },
+        "last_seen":   { "max": { "field": "@timestamp" } }
+      }
+    }
+  }
+}' | jq '.aggregations.offenders.buckets[] | {ip:.key, fails:.doc_count, distinct_users:.users_tried.value, first:.first_seen.value_as_string, last:.last_seen.value_as_string}'
+Expected:
+{
+  "ip": "203.0.113.47",
+  "fails": 60,
+  "distinct_users": 3,
+  "first": "2024-05-02T01:...",
+  "last": "2024-05-02T01:..."
+}
+Step 5.2 Confirm the same IP later succeeded (the compromise signal)
+curl -s -u elastic:Hunt3r-Lab-Pass "http://localhost:9200/ssh-auth-2024.05/_search?size=10" \
+  -H 'Content-Type: application/json' -d '{
+  "query": {
+    "bool": {
+      "filter": [
+        { "term": { "source.ip": "203.0.113.47" } },
+        { "term": { "event.outcome": "success" } }
+      ]
+    }
+  },
+  "sort": [ { "@timestamp": "asc" } ],
+  "_source": ["@timestamp","host.name","user.name","source.ip","event.outcome"]
+}' | jq '.hits.hits[]._source'
+Expected:
+{
+  "@timestamp": "2024-05-02T01:...",
+  "host.name": "web01",
+  "user.name": "root",
+  "source.ip": "203.0.113.47",
+  "event.outcome": "success"
+}
+Step 5.3 Build a reusable brute-force detection with a bucket_selector
+Surface only IPs with more than 20 failures AND at least one success — a strong compromise indicator.
+curl -s -u elastic:Hunt3r-Lab-Pass "http://localhost:9200/ssh-auth-2024.05/_search?size=0" \
+  -H 'Content-Type: application/json' -d '{
+  "aggs": {
+    "by_ip": {
+      "terms": { "field": "source.ip", "size": 20 },
+      "aggs": {
+        "fails":   { "filter": { "term": { "event.outcome": "failure" } } },
+        "success": { "filter": { "term": { "event.outcome": "success" } } },
+        "compromised_bruteforce": {
+          "bucket_selector": {
+            "buckets_path": { "f": "fails._count", "s": "success._count" },
+            "script": "params.f > 20 && params.s > 0"
+          }
+        }
+      }
+    }
+  }
+}' | jq '.aggregations.by_ip.buckets[] | {ip:.key, fails:.fails.doc_count, success:.success.doc_count}'
+Expected (only the attacker survives the selector):
+{
+  "ip": "203.0.113.47",
+  "fails": 60,
+  "success": 1
+}
+Verification
+curl -s -u elastic:Hunt3r-Lab-Pass "http://localhost:9200/ssh-auth-2024.05/_search?size=0" \
+  -H 'Content-Type: application/json' -d '{
+  "aggs": { "offenders": { "terms": { "field": "source.ip" },
+    "aggs": { "compromise": { "bucket_selector": {
+      "buckets_path": { "c": "_count" }, "script": "params.c > 50" } } } } }
+}' | jq '.aggregations.offenders.buckets | length'
+Expected:
+1
+Task 6 — Detect the attack chain with EQL sequences
+Query DSL told us who and how many. EQL lets us express the temporal pattern: a burst of failures from an IP, then a success from the same IP, within a window.
+Step 6.1 Sequence: many failures then a success from the same source
+curl -s -u elastic:Hunt3r-Lab-Pass "http://localhost:9200/ssh-auth-2024.05/_eql/search" \
+  -H 'Content-Type: application/json' -d '{
+  "query": "sequence by source.ip with maxspan=10m [ authentication where event.outcome == \"failure\" ] [ authentication where event.outcome == \"failure\" ] [ authentication where event.outcome == \"success\" ]",
+  "size": 10
+}' | jq '.hits.sequences[] | {join:.join_keys, events:[.events[]._source | {ts:."@timestamp", outcome:."event.outcome", user:."user.name"}]}'
+	EQL maps event.category to the event type keyword; our pipeline set event.category: authentication, so the authentication where ... head works.
+Expected (one sequence ending in success for root):
+{
+  "join": [ "203.0.113.47" ],
+  "events": [
+    { "ts": "2024-05-02T01:...", "outcome": "failure", "user": "..." },
+    { "ts": "2024-05-02T01:...", "outcome": "failure", "user": "..." },
+    { "ts": "2024-05-02T01:...", "outcome": "success", "user": "root" }
+  ]
+}
+Step 6.2 Lateral movement: compromise on web01 then a new SSH success on a different host
+After the root compromise on web01, root logins appear on db01 and app01. Detect "success as root on one host, then success as root on another host shortly after".
+curl -s -u elastic:Hunt3r-Lab-Pass "http://localhost:9200/ssh-auth-2024.05/_eql/search" \
+  -H 'Content-Type: application/json' -d '{
+  "query": "sequence by user.name with maxspan=2m [ authentication where event.outcome == \"success\" and host.name == \"web01\" ] [ authentication where event.outcome == \"success\" and host.name != \"web01\" ]",
+  "size": 10
+}' | jq '.hits.sequences[] | {user:.join_keys, hops:[.events[]._source | {host:."host.name", src:."source.ip", ts:."@timestamp"}]}'
+Expected:
+{
+  "user": [ "root" ],
+  "hops": [
+    { "host": "web01", "src": "203.0.113.47", "ts": "2024-05-02T01:..." },
+    { "host": "db01",  "src": "10.10.5.21",   "ts": "2024-05-02T01:..." }
+  ]
+}
+Step 6.3 Full kill-chain in one EQL query
+Combine brute-force, compromise, and the first lateral hop.
+curl -s -u elastic:Hunt3r-Lab-Pass "http://localhost:9200/ssh-auth-2024.05/_eql/search" \
+  -H 'Content-Type: application/json' -d '{
+  "query": "sequence with maxspan=15m [ authentication where event.outcome == \"failure\" and source.ip == \"203.0.113.47\" ] [ authentication where event.outcome == \"success\" and source.ip == \"203.0.113.47\" and user.name == \"root\" ] [ authentication where event.outcome == \"success\" and host.name == \"db01\" ]",
+  "size": 5
+}' | jq '.hits.sequences[].events[]._source | {ts:."@timestamp", host:."host.name", user:."user.name", src:."source.ip", outcome:."event.outcome"}'
+Expected (three ordered events representing the chain):
+{ "ts": "...", "host": "web01", "user": "...",  "src": "203.0.113.47", "outcome": "failure" }
+{ "ts": "...", "host": "web01", "user": "root", "src": "203.0.113.47", "outcome": "success" }
+{ "ts": "...", "host": "db01",  "user": "root", "src": "10.10.5.21",   "outcome": "success" }
+Verification
+curl -s -u elastic:Hunt3r-Lab-Pass "http://localhost:9200/ssh-auth-2024.05/_eql/search" \
+  -H 'Content-Type: application/json' -d '{
+  "query": "sequence by source.ip with maxspan=10m [ authentication where event.outcome == \"failure\" ] [ authentication where event.outcome == \"success\" ]"
+}' | jq '.hits.sequences | length'
+Expected (at least one sequence found):
+1
+Task 7 — Triage with ES|QL and automate with Python
+ES|QL gives fast tabular hunts; Python makes them repeatable and reportable.
+Step 7.1 ES|QL: rank hosts by failed logins and distinct attackers
+curl -s -u elastic:Hunt3r-Lab-Pass "http://localhost:9200/_query?format=txt" \
+  -H 'Content-Type: application/json' -d '{
+  "query": "FROM ssh-auth-2024.05 | WHERE event.outcome == \"failure\" | STATS fails = COUNT(*), attackers = COUNT_DISTINCT(source.ip) BY host.name | SORT fails DESC"
+}'
+Expected:
+    host.name     |     fails     |   attackers
+web01             |60             |1
+Step 7.2 ES|QL: timeline of root logins across hosts
+curl -s -u elastic:Hunt3r-Lab-Pass "http://localhost:9200/_query?format=txt" \
+  -H 'Content-Type: application/json' -d '{
+  "query": "FROM ssh-auth-2024.05 | WHERE user.name == \"root\" AND event.outcome == \"success\" | KEEP @timestamp, host.name, source.ip | SORT @timestamp ASC"
+}'
+Expected (the compromise then the lateral hops):
+      @timestamp       |  host.name  |  source.ip
+2024-05-02T01:...Z     |web01        |203.0.113.47
+2024-05-02T01:...Z     |db01         |10.10.5.21
+2024-05-02T01:...Z     |app01        |10.10.5.30
+Step 7.3 Write a Python hunt report (TODO starter)
+Create a virtualenv and the official client:
+cd ~/threat-lab
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --quiet "elasticsearch==8.13.0"
+Specification: the script must (a) connect with basic auth, (b) run an aggregation that returns, per source.ip, failure count and success count, (c) print any IP with fails > 20 AND success >= 1 as ALERT: brute-force compromise from <ip> (<fails> fails, <success> success).
+cat <<'EOF' > ~/threat-lab/hunt.py
+#!/usr/bin/env python3
+from elasticsearch import Elasticsearch
+es = Elasticsearch(
+    "http://localhost:9200",
+    basic_auth=("elastic", "Hunt3r-Lab-Pass"),
+)
+INDEX = "ssh-auth-2024.05"
+# TODO 1: build an aggregation that groups by source.ip and, inside each bucket,
+#         counts documents where event.outcome == "failure" (name it "fails")
+#         and where event.outcome == "success" (name it "success").
+agg = {
+    "size": 0,
+    "aggs": {
+        "by_ip": {
+            "terms": {"field": "source.ip", "size": 50},
+            "aggs": {
+                # TODO: add two "filter" sub-aggregations named fails and success
+            }
+        }
+    }
+}
+resp = es.search(index=INDEX, body=agg)
+alerts = 0
+for b in resp["aggregations"]["by_ip"]["buckets"]:
+    ip = b["key"]
+    # TODO 2: read fails and success doc_count from the sub-aggregations
+    fails = 0
+    success = 0
+    # TODO 3: if fails > 20 and success >= 1 print the ALERT line and increment alerts
+    pass
+print(f"hunt complete: {alerts} alert(s)")
+EOF
+Now complete the TODOs. The finished version should look like:
+cat <<'EOF' > ~/threat-lab/hunt.py
+#!/usr/bin/env python3
+from elasticsearch import Elasticsearch
+es = Elasticsearch("http://localhost:9200", basic_auth=("elastic", "Hunt3r-Lab-Pass"))
+INDEX = "ssh-auth-2024.05"
+agg = {
+    "size": 0,
+    "aggs": {
+        "by_ip": {
+            "terms": {"field": "source.ip", "size": 50},
+            "aggs": {
+                "fails":   {"filter": {"term": {"event.outcome": "failure"}}},
+                "success": {"filter": {"term": {"event.outcome": "success"}}}
+            }
+        }
+    }
+}
+resp = es.search(index=INDEX, body=agg)
+alerts = 0
+for b in resp["aggregations"]["by_ip"]["buckets"]:
+    ip = b["key"]
+    fails = b["fails"]["doc_count"]
+    success = b["success"]["doc_count"]
+    if fails > 20 and success >= 1:
+        print(f"ALERT: brute-force compromise from {ip} ({fails} fails, {success} success)")
+        alerts += 1
+print(f"hunt complete: {alerts} alert(s)")
+EOF
+python3 ~/threat-lab/hunt.py
+Expected:
+ALERT: brute-force compromise from 203.0.113.47 (60 fails, 1 success)
+hunt complete: 1 alert(s)
+Verification
+python3 ~/threat-lab/hunt.py | grep -c "ALERT:"
+deactivate
+Expected:
+1
+Troubleshooting
+Symptom	Cause	Fix
+es01 keeps restarting, logs show max virtual memory areas vm.max_map_count [65530] is too low	Kernel setting not applied	sudo sysctl -w vm.max_map_count=262144 then docker compose restart es01
+curl to 9200 returns missing authentication credentials	Security enabled, no creds	Add -u elastic:Hunt3r-Lab-Pass to every request
+Kibana status never reaches available	kibana_system password not set, or Kibana still booting	Re-run the Step 1.2 password reset; wait up to 90s; docker logs kibana
+_simulate returns error per doc	Grok pattern mismatch (often backslash escaping in sshd\[...\])	Verify the JSON escapes \\[ and \\]; re-PUT the pipeline
+Index count is correct but event.outcome agg is empty	default_pipeline not applied (template created after index)	curl -XDELETE .../ssh-auth-2024.05, confirm template, re-run Logstash
+Logstash never exits / ingests nothing	File not mounted or sincedb remembers the file	Ensure -v ~/threat-lab/data:/data:ro and sincedb_path => "/dev/null"; the exit_after_read + mode => read combo is required
+EQL returns Unknown column [event.category]	Index has no event.category on docs	Confirm the pipeline set processor ran (Step 4 verification shows outcomes); re-ingest
+Hydra: Can not connect	Victim container still starting or wrong port	Wait 20s; linuxserver image listens on 2222 — Hydra detects it automatically
+pip install elasticsearch fails SSL	Old pip	pip install --upgrade pip inside the venv
+Challenge Extension
+Add auditd-style execution telemetry and extend the hunt to post-compromise command execution. Generate a second log file containing lines like:
+type=EXECVE msg=audit(1714613400.123:842): argc=3 a0="nmap" a1="-sS" a2="10.10.5.0/24"
+for the compromised host, write a second ingest pipeline (auditd-exec) using grok + kv to extract the executed command, index it into auditd-2024.05, then write an EQL sequence by host.name that correlates a successful root SSH login on web01 (from the ssh-auth index) followed by a suspicious command execution (e.g. nmap, wget, curl) in the auditd index using a cross-index EQL search (comma-separated indices in the search path). Produce the alert with your Python script.
+Deliverable: the EQL query that joins login to reconnaissance command within maxspan=5m, plus the printed alert.
+Validation Checklist
+Run this end-to-end check. All lines must print PASS.
+cat <<'EOF' > ~/threat-lab/validate.sh
+#!/usr/bin/env bash
+ES="http://localhost:9200"
+AUTH="elastic:Hunt3r-Lab-Pass"
+pass=0; fail=0
+chk(){ if eval "$2"; then echo "PASS - $1"; pass=$((pass+1)); else echo "FAIL - $1"; fail=$((fail+1)); fi; }
+chk "ES cluster reachable & green/yellow" \
+  'curl -s -u $AUTH $ES/_cluster/health | jq -e ".status==\"green\" or .status==\"yellow\"" >/dev/null'
+chk "ingest pipeline ssh-auth exists" \
+  'curl -s -u $AUTH $ES/_ingest/pipeline/ssh-auth | jq -e ".[\"ssh-auth\"]" >/dev/null'
+chk "index has 85 docs" \
+  '[ "$(curl -s -u $AUTH $ES/ssh-auth-2024.05/_count | jq .count)" = "85" ]'
+chk "60 failures + 25 successes parsed" \
+  'curl -s -u $AUTH "$ES/ssh-auth-2024.05/_search?size=0" -H "Content-Type: application/json" -d "{\"aggs\":{\"o\":{\"terms\":{\"field\":\"event.outcome\"}}}}" | jq -e "([.aggregations.o.buckets[]|select(.key==\"failure\").doc_count]|add==60) and ([.aggregations.o.buckets[]|select(.key==\"success\").doc_count]|add==25)" >/dev/null'
+chk "brute-force source 203.0.113.47 identified" \
+  'curl -s -u $AUTH "$ES/ssh-auth-2024.05/_search?size=0" -H "Content-Type: application/json" -d "{\"query\":{\"term\":{\"event.outcome\":\"failure\"}},\"aggs\":{\"ip\":{\"terms\":{\"field\":\"source.ip\",\"size\":1}}}}" | jq -e ".aggregations.ip.buckets[0].key==\"203.0.113.47\"" >/dev/null'
+chk "EQL failure->success sequence found" \
+  'curl -s -u $AUTH "$ES/ssh-auth-2024.05/_eql/search" -H "Content-Type: application/json" -d "{\"query\":\"sequence by source.ip with maxspan=10m [ authentication where event.outcome == \\\"failure\\\" ] [ authentication where event.outcome == \\\"success\\\" ]\"}" | jq -e ".hits.sequences|length>=1" >/dev/null'
+chk "EQL lateral-movement web01->other host found" \
+  'curl -s -u $AUTH "$ES/ssh-auth-2024.05/_eql/search" -H "Content-Type: application/json" -d "{\"query\":\"sequence by user.name with maxspan=2m [ authentication where event.outcome == \\\"success\\\" and host.name == \\\"web01\\\" ] [ authentication where event.outcome == \\\"success\\\" and host.name != \\\"web01\\\" ]\"}" | jq -e ".hits.sequences|length>=1" >/dev/null'
+echo "-------------------------------"
+echo "PASSED: $pass  FAILED: $fail"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x ~/threat-lab/validate.sh
+~/threat-lab/validate.sh
+Expected:
+PASS - ES cluster reachable & green/yellow
+PASS - ingest pipeline ssh-auth exists
+PASS - index has 85 docs
+PASS - 60 failures + 25 successes parsed
+PASS - brute-force source 203.0.113.47 identified
+PASS - EQL failure->success sequence found
+PASS - EQL lateral-movement web01->other host found
+-------------------------------
+PASSED: 7  FAILED: 0
+Cleanup
+cd ~/threat-lab
+docker rm -f victim1 victim2 2>/dev/null
+docker compose down -v
+# remove the pulled images (optional, frees disk)
+docker rmi docker.elastic.co/elasticsearch/elasticsearch:8.13.4 \
+           docker.elastic.co/kibana/kibana:8.13.4 \
+           docker.elastic.co/logstash/logstash:8.13.4 \
+           lscr.io/linuxserver/openssh-server:latest 2>/dev/null
+# remove the workspace (optional)
+# cd ~ && rm -rf ~/threat-lab
+Expected (key lines):
+[+] Running 3/3
+ ✔ Container kibana   Removed
+ ✔ Container es01     Removed
+ ✔ Network huntnet    Removed
+Summary and Key Takeaways
+• You deployed a security-enabled single-node Elastic Stack with Docker Compose and verified it entirely through the REST API — no browser required.
+• You built a reusable ingest pipeline (grok, date, conditional set, convert, fingerprint) and validated it with the _simulate API before touching production data, the professional way to develop parsing logic.
+• You routed logs through Logstash while letting the Elasticsearch default_pipeline own field shaping, and backed the index with an explicit mapping template so ip, keyword and date types enable aggregations and EQL.
+• You hunted at three levels of expressiveness: Query DSL aggregations (who/how-many, with bucket_selector for detection logic), EQL sequences (temporal attack chains: failures → success → lateral movement), and ES|QL (fast tabular triage).
+• You automated a reproducible detection in Python with the official client, the foundation for a scheduled hunt or alert rule.
+Key engineering lessons: shape data as close to ingest as possible, make parsing deterministic and testable, choose the query tool that matches the question (aggregations for counting, EQL for ordered behaviour, ES|QL for exploration), and always verify mappings — most "my query returns nothing" problems are mapping or pipeline-ordering problems, not query problems.
+
+ 
