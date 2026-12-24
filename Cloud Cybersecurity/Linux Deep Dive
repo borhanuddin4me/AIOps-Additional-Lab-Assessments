@@ -1,0 +1,1707 @@
+Linux Deep Dive: Administering, Automating and Troubleshooting an Ubuntu Server from the Command Line
+Overview
+Scenario. You are a newly hired Linux administrator at Northwind Analytics, a small data consultancy. A colleague left a half-built Ubuntu 22.04 server behind. Your job is to turn it into a production-ready host for ReportApp, an internal reporting API, using only an SSH terminal. The work builds up in stages:
+1. Create the team's identities and give the DevOps group narrowly scoped sudo rights.
+2. Build shared project directories with correct ownership, special permission bits and POSIX ACLs.
+3. Add storage. Two virtual disks (loop devices) are combined into an LVM volume group. You create ext4 and XFS filesystems, mount them persistently through /etc/fstab, and grow a volume online when it fills up.
+4. Deploy ReportApp as a hardened systemd service. You diagnose a broken first start and use strace to debug an undocumented helper tool.
+5. Inspect the network stack and harden SSH. You configure a host firewall and test it from a simulated "office LAN" client built with a network namespace.
+6. Analyse web access logs with grep, sed, awk, sort and uniq. You configure logrotate and use lsof to find a classic rotation bug.
+7. Automate backups (rsync and tar) with retention, using a systemd timer. You also schedule a report with cron.
+8. Respond to two performance incidents: a CPU-hogging process and a "disk full but du disagrees" mystery. You use ps, top, nice/renice, kill, vmstat, iostat, sar, pidstat, strace and lsof.
+What you will build:
+Component	Location / name
+Users and groups	alice (devops), bob, carol (analysts), dave (auditors), system user reportapp
+Shared directories	/srv/projects/reports (setgid + ACLs), /srv/projects/dropbox (setgid + sticky)
+Storage	VG vg_data on two loop disks: lv_app (ext4, /srv/app), lv_logs (XFS, /srv/applogs), lv_backup (ext4, /srv/backup)
+Service	reportapp.service on TCP 8080 with sandboxing and resource limits
+Security	SSH hardening drop-in, ufw default-deny with a LAN-only rule for 8080
+Automation	reportapp-backup.timer, /etc/cron.d/reportapp-report, /etc/logrotate.d/reportapp
+Estimated time: 2.5 to 3 hours (setup 10 min, Tasks 1 to 8 about 20 min each, validation and cleanup 10 min).
+Learning Objectives
+By the end of this lab you will be able to:
+• Manage local users, groups, password ageing and account expiry, and delegate least-privilege sudo rules that are validated before installation.
+• Combine standard permissions, setgid and sticky bits, umask and default ACLs to build collaborative directories, and audit permissions with find.
+• Partition disks, build and extend LVM storage, create ext4/XFS filesystems, and configure safe persistent mounts by UUID.
+• Write, sandbox and resource-limit systemd services, and troubleshoot failures with systemctl, journalctl and strace.
+• Inspect interfaces, routes and sockets with ip and ss, harden sshd without locking yourself out, and build a host firewall with ufw (nftables backend).
+• Process logs with text tools, configure logrotate, and explain why rotation can break long-running daemons.
+• Automate jobs with systemd timers and cron, and implement backups with retention and integrity checks.
+• Diagnose CPU, I/O and disk-space incidents with sysstat tools, process signals, scheduling priority and open-file analysis.
+Prerequisites
+• Comfortable with basic shell use: navigating, editing with nano or vim, pipes, redirection, and exit codes ($?).
+• Understands Linux file permissions (rwx, octal notation) and what sudo does.
+• Has seen systemd units and package installation with apt before.
+• Access: one Ubuntu 22.04 LTS server over SSH, as a non-root user with passwordless sudo, plus internet access for apt.
+	Safety rules for this lab. You will change SSH and firewall settings on the only server you can reach. Keep your current SSH session open throughout Task 5. Always test a new connection before you log out. Never skip a validation step (visudo -c, sshd -t, findmnt --verify) that the lab asks for.
+Lab Environment Setup
+Step S.1 - Create a working directory
+mkdir -p ~/lab
+cd ~/lab
+Step S.2 - Install the required packages
+All tools come from the Ubuntu 22.04 (jammy) archive. NEEDRESTART_MODE=a and DEBIAN_FRONTEND=noninteractive stop the interactive "restart services?" and debconf dialogs from blocking the installation.
+sudo apt-get update
+sudo NEEDRESTART_MODE=a DEBIAN_FRONTEND=noninteractive apt-get install -y \
+  acl lvm2 xfsprogs parted sysstat lsof strace htop rsync logrotate cron \
+  ufw curl netcat-openbsd psmisc iproute2 openssh-server python3
+Step S.3 - Practise package queries with dpkg and apt
+Before you start, confirm what is installed and which package owns each tool. You will use these queries whenever you meet an unfamiliar binary on a server.
+dpkg-query -W -f='${Package}\t${Version}\n' acl lvm2 xfsprogs sysstat strace ufw logrotate rsync
+dpkg -S "$(command -v iostat)"
+dpkg -L acl | grep '/bin/'
+apt-cache policy sysstat | head -n 3
+Expected output (versions may be newer point releases; any jammy version works):
+acl	2.3.1-1
+lvm2	2.03.11-2.1ubuntu4
+xfsprogs	5.13.0-1ubuntu2
+sysstat	12.5.2-2ubuntu0.2
+strace	5.16-0ubuntu3
+ufw	0.36.1-4ubuntu0.1
+logrotate	3.19.0-1ubuntu1.1
+rsync	3.2.7-0ubuntu0.22.04.2
+sysstat: /usr/bin/iostat
+/usr/bin/chacl
+/usr/bin/getfacl
+/usr/bin/setfacl
+sysstat:
+  Installed: 12.5.2-2ubuntu0.2
+  Candidate: 12.5.2-2ubuntu0.2
+Step S.4 - Run a preflight check
+cat <<'EOF' > ~/lab/preflight.sh
+#!/usr/bin/env bash
+# Preflight checks for the U003 Linux Deep Dive lab
+ok()   { printf '[ OK ] %s\n' "$1"; }
+warn() { printf '[WARN] %s\n' "$1"; }
+fail() { printf '[FAIL] %s\n' "$1"; }
+. /etc/os-release
+[[ "$VERSION_ID" == "22.04" ]] && ok "Ubuntu $VERSION_ID" || warn "Expected Ubuntu 22.04, found $PRETTY_NAME"
+sudo -n true 2>/dev/null && ok "passwordless sudo" || fail "sudo needs a password or is unavailable"
+avail=$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')
+(( avail >= 4 )) && ok "${avail}G free on /" || fail "need at least 4G free on / (have ${avail}G)"
+sudo vgs vg_data >/dev/null 2>&1 && fail "volume group vg_data already exists" || ok "no existing vg_data"
+for d in /srv/app /srv/applogs /srv/backup /srv/projects; do
+  [[ -e $d ]] && warn "$d already exists" || ok "$d is free"
+done
+ss -ltn | grep -q ':8080 ' && fail "TCP port 8080 already in use" || ok "TCP port 8080 is free"
+for u in alice bob carol dave reportapp; do
+  id "$u" >/dev/null 2>&1 && fail "user $u already exists"
+done
+ok "ufw before lab: $(sudo ufw status | head -n 1)"
+ok "CPUs: $(nproc), RAM: $(free -h | awk '/^Mem:/{print $2}')"
+EOF
+chmod +x ~/lab/preflight.sh
+~/lab/preflight.sh
+sudo ufw status | head -n 1 > ~/lab/ufw-before.txt
+Expected output (CPU and RAM values will match your server):
+[ OK ] Ubuntu 22.04
+[ OK ] passwordless sudo
+[ OK ] 21G free on /
+[ OK ] no existing vg_data
+[ OK ] /srv/app is free
+[ OK ] /srv/applogs is free
+[ OK ] /srv/backup is free
+[ OK ] /srv/projects is free
+[ OK ] TCP port 8080 is free
+[ OK ] ufw before lab: Status: inactive
+[ OK ] CPUs: 2, RAM: 3.8Gi
+If any line shows [FAIL], fix it before continuing. If ufw is already active, write down your existing rules (sudo ufw status numbered) so you can restore them after cleanup.
+
+Task 1: Identities, Password Policy and Delegated sudo
+Goal: Create the team's accounts, enforce password ageing, and let the devops group restart and inspect ReportApp without full root access.
+Step 1.1 - Create groups and users
+sudo groupadd analysts
+sudo groupadd devops
+sudo groupadd auditors
+sudo useradd -m -s /bin/bash -c "Alice Admin (DevOps)"          -G devops   alice
+sudo useradd -m -s /bin/bash -c "Bob Berg (Analyst)"            -G analysts bob
+sudo useradd -m -s /bin/bash -c "Carol Chen (Contract Analyst)" -G analysts carol
+sudo useradd -m -s /bin/bash -c "Dave Diaz (Auditor)"           -G auditors dave
+sudo chpasswd <<'EOF'
+alice:U003-Alice-Pass!
+bob:U003-Bob-Pass!
+carol:U003-Carol-Pass!
+dave:U003-Dave-Pass!
+EOF
+getent group analysts devops auditors
+id alice; id bob
+Expected output (numeric IDs will differ):
+analysts:x:1001:bob,carol
+devops:x:1002:alice
+auditors:x:1003:dave
+uid=1001(alice) gid=1004(alice) groups=1004(alice),1002(devops)
+uid=1002(bob) gid=1005(bob) groups=1005(bob),1001(analysts)
+Step 1.2 - The usermod -G trap
+Alice also needs read/write access to the analysts' share. Run the common mistake on purpose so you see its effect:
+sudo usermod -G analysts alice      # WRONG: -G without -a REPLACES supplementary groups
+id -nG alice
+sudo usermod -aG devops alice       # fix: -a appends
+id -nG alice
+Expected output:
+alice analysts
+alice analysts devops
+The first id shows that devops was silently removed. In production, that mistake can revoke someone's sudo access. Always use -aG.
+Step 1.3 - Password ageing, forced change and account expiry
+Policy:
+• Every human account has a maximum password age of 90 days, a minimum of 1 day and a 14-day warning.
+• Bob must change his password at next login.
+• Carol is a contractor whose account expires in 90 days.
+for u in alice bob carol dave; do
+  sudo chage -M 90 -m 1 -W 14 "$u"
+done
+sudo chage -d 0 bob
+sudo chage -E "$(date -d '+90 days' +%F)" carol
+sudo chage -l carol
+sudo chage -l bob | head -n 2
+Expected output (dates will match today):
+Last password change					: Mar 10, 2025
+Password expires					: Jun 08, 2025
+Password inactive					: never
+Account expires						: Jun 08, 2025
+Minimum number of days between password change		: 1
+Maximum number of days between password change		: 90
+Number of days of warning before password expires	: 14
+Last password change					: password must be changed
+Password expires					: password must be changed
+Step 1.4 - Lock and unlock an account
+Carol is going on leave. Lock her password temporarily, check the status, then unlock it:
+sudo usermod -L carol
+sudo passwd -S carol | cut -d' ' -f1,2
+sudo usermod -U carol
+sudo passwd -S carol | cut -d' ' -f1,2
+Expected output:
+carol L
+carol P
+Step 1.5 - Write, validate and install a sudoers drop-in
+The DevOps group may restart ReportApp and read its status and journal, and nothing else. Use full paths: sudo matches the command line exactly as written.
+The rules include --no-pager because an interactive pager running as root (for example less) can be used to escape to a root shell.
+Start by writing a deliberately broken file and confirming that visudo catches it:
+cat <<'EOF' > ~/lab/broken.sudoers
+%devops ALL=(root) /usr/bin/systemctl restart reportapp.service,
+EOF
+sudo visudo -cf ~/lab/broken.sudoers; echo "exit=$?"
+Expected output (exact wording varies by sudo version; the key points are "syntax error" and exit=1):
+/home/<you>/lab/broken.sudoers:2:1: syntax error
+exit=1
+Now write the real file:
+cat <<'EOF' > ~/lab/devops.sudoers
+# /etc/sudoers.d/devops-reportapp - delegated ReportApp operations (U003 lab)
+# Full paths are mandatory; arguments must match exactly as written.
+Cmnd_Alias REPORTAPP_OPS = /usr/bin/systemctl restart reportapp.service, \
+                           /usr/bin/systemctl status reportapp.service --no-pager, \
+                           /usr/bin/journalctl -u reportapp.service --no-pager
+%devops ALL=(root) REPORTAPP_OPS
+EOF
+sudo visudo -cf ~/lab/devops.sudoers
+sudo install -o root -g root -m 0440 ~/lab/devops.sudoers /etc/sudoers.d/devops-reportapp
+sudo visudo -c
+Expected output:
+/home/<you>/lab/devops.sudoers: parsed OK
+/etc/sudoers: parsed OK
+/etc/sudoers.d/README: parsed OK
+/etc/sudoers.d/devops-reportapp: parsed OK
+Your server may list other drop-ins as well, such as 90-cloud-init-users.
+	Why validate first? A syntax error in any file under /etc/sudoers.d/ breaks sudo for everyone. Note also that the file name has no dot. sudo silently ignores drop-in files whose names contain a . or end in ~.
+Verification
+sudo -l -U alice
+sudo -l -U alice /usr/bin/systemctl restart reportapp.service; echo "exit=$?"
+sudo -l -U alice /usr/bin/systemctl restart ssh.service; echo "exit=$?"
+sudo -l -U bob | tail -n 1
+Expected key lines:
+User alice may run the following commands on <hostname>:
+    (root) /usr/bin/systemctl restart reportapp.service, /usr/bin/systemctl status reportapp.service --no-pager, /usr/bin/journalctl -u reportapp.service --no-pager
+/usr/bin/systemctl restart reportapp.service
+exit=0
+exit=1
+User bob is not allowed to run sudo on <hostname>.
+
+Task 2: Collaborative Directories with Special Bits and ACLs
+Goal: Analysts share /srv/projects/reports. Every analyst can edit every file there, auditors can only read, and nobody else has access. The /srv/projects/dropbox directory lets analysts upload files without being able to delete each other's uploads.
+	Run this task from /tmp (cd /tmp). When you use sudo -u bob ..., the test user then does not start inside your private home directory.
+Step 2.1 - Create the directories with setgid and sticky bits
+cd /tmp
+sudo mkdir -p /srv/projects/reports /srv/projects/dropbox
+sudo chown root:analysts /srv/projects/reports /srv/projects/dropbox
+sudo chmod 2770 /srv/projects/reports      # setgid: new files inherit group "analysts"
+sudo chmod 3770 /srv/projects/dropbox      # setgid + sticky: only owners may delete their files
+stat -c '%A %a %U:%G %n' /srv/projects/reports /srv/projects/dropbox
+Expected output:
+drwxrws--- 2770 root:analysts /srv/projects/reports
+drwxrws--T 3770 root:analysts /srv/projects/dropbox
+The capital T means the sticky bit is set while "others" have no execute permission.
+Step 2.2 - Reproduce the umask problem
+umask
+sudo -u bob bash -c 'echo "Q1 revenue draft" > /srv/projects/reports/q1.txt'
+sudo ls -l /srv/projects/reports/q1.txt
+sudo -u carol bash -c 'echo "reviewed by carol" >> /srv/projects/reports/q1.txt'
+Expected output:
+0002
+-rw-r--r-- 1 bob analysts 17 Mar 10 10:05 /srv/projects/reports/q1.txt
+bash: line 1: /srv/projects/reports/q1.txt: Permission denied
+Your own umask may be 0022. Setgid worked: the file's group is analysts. However, the creating process's umask (sudo applies at least 0022) removed group write, so Carol cannot edit Bob's file. Asking every user to change their umask does not scale. Default ACLs solve the problem at the directory level.
+Step 2.3 - Add access and default ACLs, and repair the existing files
+# Access ACL on the directory itself: auditors may list and enter it
+sudo setfacl -m g:auditors:rx /srv/projects/reports
+# Default ACL: inherited by everything created inside, overriding the umask
+sudo setfacl -d -m u::rwx,g::rwx,g:auditors:rx,o::--- /srv/projects/reports
+# Repair what already exists (capital X = execute only on directories)
+sudo setfacl -R -m g::rwX,g:auditors:rX,o::--- /srv/projects/reports
+sudo getfacl /srv/projects/reports
+Expected output:
+getfacl: Removing leading '/' from absolute path names
+# file: srv/projects/reports
+# owner: root
+# group: analysts
+# flags: -s-
+user::rwx
+group::rwx
+group:auditors:r-x
+mask::rwx
+other::---
+default:user::rwx
+default:group::rwx
+default:group:auditors:r-x
+default:mask::rwx
+default:other::---
+Step 2.4 - Test inheritance and the access matrix
+sudo -u bob bash -c 'echo "Q2 forecast" > /srv/projects/reports/q2.txt'
+sudo ls -l /srv/projects/reports/
+sudo getfacl -p /srv/projects/reports/q2.txt
+sudo -u carol bash -c 'echo "reviewed by carol" >> /srv/projects/reports/q1.txt' && echo "carol edit q1: OK"
+sudo -u carol bash -c 'echo "carol note" >> /srv/projects/reports/q2.txt' && echo "carol edit q2: OK"
+sudo -u dave cat /srv/projects/reports/q2.txt
+sudo -u dave touch /srv/projects/reports/dave.txt
+Expected output:
+total 8
+-rw-rw----+ 1 bob analysts 35 Mar 10 10:07 q1.txt
+-rw-rw----+ 1 bob analysts 12 Mar 10 10:07 q2.txt
+# file: /srv/projects/reports/q2.txt
+# owner: bob
+# group: analysts
+user::rw-
+group::rwx			#effective:rw-
+group:auditors:r-x		#effective:r--
+mask::rw-
+other::---
+carol edit q1: OK
+carol edit q2: OK
+Q2 forecast
+touch: cannot touch '/srv/projects/reports/dave.txt': Permission denied
+The + in the ls output marks an ACL. The #effective comments show the mask at work: the file was created with mode 0666, so the mask became rw-, and execute is masked out for every group entry. The listing above was taken before Carol's edits, so your q2.txt size may be larger.
+Step 2.5 - Test the sticky-bit dropbox
+sudo -u bob   bash -c 'echo "id,value" > /srv/projects/dropbox/bob-upload.csv'
+sudo -u carol rm -f /srv/projects/dropbox/bob-upload.csv
+sudo -u bob   rm -f /srv/projects/dropbox/bob-upload.csv && echo "bob removed his own file"
+Expected output:
+rm: cannot remove '/srv/projects/dropbox/bob-upload.csv': Operation not permitted
+bob removed his own file
+Step 2.6 - Audit permissions with find, and back up the ACLs
+# Directories carrying setgid under /srv/projects
+sudo find /srv/projects -type d -perm -2000
+# Files in the share NOT owned by group analysts (should be none)
+sudo find /srv/projects -type f ! -group analysts
+# World-writable directories WITHOUT the sticky bit on the root filesystem (should be none)
+sudo find / -xdev -type d -perm -0002 ! -perm -1000 2>/dev/null
+# setuid-root binaries: know what is normal on your system
+sudo find /usr/bin /usr/sbin -type f -perm -4000 | sort | head -n 8
+# Back up ACLs, remove them, then restore
+sudo getfacl -R -p /srv/projects > ~/lab/projects-acl.bak
+sudo setfacl -b /srv/projects/reports
+sudo getfacl -p /srv/projects/reports | grep -c auditors
+sudo setfacl --restore="$HOME/lab/projects-acl.bak"
+sudo getfacl -p /srv/projects/reports | grep -c auditors
+Expected output (the setuid list varies slightly between images):
+/srv/projects/reports
+/srv/projects/dropbox
+/usr/bin/chfn
+/usr/bin/chsh
+/usr/bin/fusermount3
+/usr/bin/gpasswd
+/usr/bin/mount
+/usr/bin/newgrp
+/usr/bin/passwd
+/usr/bin/su
+0
+2
+Verification
+stat -c '%a %U:%G %n' /srv/projects/reports /srv/projects/dropbox
+sudo getfacl -p /srv/projects/reports | grep '^default:group:auditors'
+sudo -u carol test -w /srv/projects/reports/q2.txt && echo "carol can write"
+sudo -u dave  test -w /srv/projects/reports/q2.txt || echo "dave cannot write"
+sudo -u dave  test -r /srv/projects/reports/q2.txt && echo "dave can read"
+Expected output:
+2770 root:analysts /srv/projects/reports
+3770 root:analysts /srv/projects/dropbox
+default:group:auditors:r-x
+carol can write
+dave cannot write
+dave can read
+
+Task 3: Storage with Partitions, LVM, Filesystems and fstab
+Goal: Add two 1 GiB "disks", build LVM storage for ReportApp, mount it persistently and safely, and grow the application volume online when it fills up.
+Step 3.1 - Create virtual disks as loop devices
+sudo mkdir -p /var/lib/lab-disks
+sudo truncate -s 1G /var/lib/lab-disks/disk1.img
+sudo truncate -s 1G /var/lib/lab-disks/disk2.img
+DISK1=$(sudo losetup -fP --show /var/lib/lab-disks/disk1.img)
+DISK2=$(sudo losetup -fP --show /var/lib/lab-disks/disk2.img)
+printf 'DISK1=%s\nDISK2=%s\n' "$DISK1" "$DISK2" | tee ~/lab/disks.env
+losetup -l | grep lab-disks
+Expected output (loop numbers vary, because snap packages already use some loop devices):
+DISK1=/dev/loop3
+DISK2=/dev/loop4
+/dev/loop3         0      0         0  0 /var/lib/lab-disks/disk1.img   0     512
+/dev/loop4         0      0         0  0 /var/lib/lab-disks/disk2.img   0     512
+	In a new shell, reload the variables with source ~/lab/disks.env before any command that uses $DISK1 or $DISK2.
+Step 3.2 - Partition disk 1 with a GPT label and inspect it
+source ~/lab/disks.env
+sudo parted -s "$DISK1" mklabel gpt
+sudo parted -s "$DISK1" mkpart lvdata 1MiB 100%
+sudo parted -s "$DISK1" set 1 lvm on
+sudo parted -s "$DISK1" print
+sudo fdisk -l "$DISK1" | grep -E '^Disk /|^Disklabel|^/dev'
+lsblk "$DISK1"
+Expected key lines:
+Partition Table: gpt
+Number  Start   End     Size    File system  Name    Flags
+ 1      1049kB  1073MB  1072MB               lvdata  lvm
+Disk /dev/loop3: 1 GiB, 1073741824 bytes, 2097152 sectors
+Disklabel type: gpt
+/dev/loop3p1  2048 2095103 2093056 1022M Linux LVM
+NAME      MAJ:MIN RM  SIZE RO TYPE MOUNTPOINT
+loop3       7:3    0    1G  0 loop
+└─loop3p1 259:0    0 1022M  0 part
+
+Disk 2 is used as a whole-disk physical volume later. Both styles are common in practice.
+Step 3.3 - Build the LVM stack
+sudo pvcreate "${DISK1}p1"
+sudo vgcreate vg_data "${DISK1}p1"
+sudo lvcreate -n lv_app    -L 300M vg_data
+sudo lvcreate -n lv_logs   -L 300M vg_data
+sudo lvcreate -n lv_backup -L 300M vg_data
+sudo pvs; sudo vgs; sudo lvs vg_data
+Expected output (sizes approximate):
+  Physical volume "/dev/loop3p1" successfully created.
+  Volume group "vg_data" successfully created
+  Logical volume "lv_app" created.
+  Logical volume "lv_logs" created.
+  Logical volume "lv_backup" created.
+  PV           VG      Fmt  Attr PSize    PFree
+  /dev/loop3p1 vg_data lvm2 a--  1020.00m 120.00m
+  VG      #PV #LV #SN Attr   VSize    VFree
+  vg_data   1   3   0 wz--n- 1020.00m 120.00m
+  LV        VG      Attr       LSize
+  lv_app    vg_data -wi-a----- 300.00m
+  lv_backup vg_data -wi-a----- 300.00m
+  lv_logs   vg_data -wi-a----- 300.00m
+Step 3.4 - Create filesystems
+sudo mkfs.ext4 -L appdata /dev/vg_data/lv_app
+sudo mkfs.xfs  -L applogs /dev/vg_data/lv_logs
+sudo mkfs.ext4 -L backup  /dev/vg_data/lv_backup
+sudo blkid /dev/vg_data/lv_app /dev/vg_data/lv_logs /dev/vg_data/lv_backup
+Expected key lines:
+Creating filesystem with 307200 1k blocks and 76800 inodes
+/dev/vg_data/lv_app: LABEL="appdata" UUID="..." BLOCK_SIZE="1024" TYPE="ext4"
+/dev/vg_data/lv_logs: LABEL="applogs" UUID="..." BLOCK_SIZE="512" TYPE="xfs"
+/dev/vg_data/lv_backup: LABEL="backup" UUID="..." BLOCK_SIZE="1024" TYPE="ext4"
+Step 3.5 - Mount persistently via fstab, using UUIDs and safe options
+nofail stops the boot from hanging if these devices are missing, and x-systemd.device-timeout bounds how long systemd waits for them. The heredoc below is deliberately unquoted (<<EOF) so the shell substitutes the UUID variables.
+sudo mkdir -p /srv/app /srv/applogs /srv/backup
+sudo cp /etc/fstab /etc/fstab.bak-lab
+UUID_APP=$(sudo blkid -s UUID -o value /dev/vg_data/lv_app)
+UUID_LOGS=$(sudo blkid -s UUID -o value /dev/vg_data/lv_logs)
+UUID_BKP=$(sudo blkid -s UUID -o value /dev/vg_data/lv_backup)
+sudo tee -a /etc/fstab > /dev/null <<EOF
+# U003 lab - LVM volumes on loop-device disks
+UUID=${UUID_APP}  /srv/app      ext4  defaults,nofail,nodev,nosuid,x-systemd.device-timeout=10s         0 2
+UUID=${UUID_LOGS} /srv/applogs  xfs   defaults,nofail,nodev,nosuid,noexec,x-systemd.device-timeout=10s  0 0
+UUID=${UUID_BKP}  /srv/backup   ext4  defaults,nofail,nodev,nosuid,noexec,x-systemd.device-timeout=10s  0 2
+EOF
+tail -n 4 /etc/fstab
+sudo findmnt --verify
+sudo systemctl daemon-reload
+sudo mount -a
+df -hT /srv/app /srv/applogs /srv/backup
+Expected key lines:
+• findmnt --verify must report 0 errors for the three /srv entries. Warnings about pre-existing entries such as /boot/efi can be ignored.
+• df shows output similar to the following (sizes approximate):
+Filesystem                    Type  Size  Used Avail Use% Mounted on
+/dev/mapper/vg_data-lv_app    ext4  271M   14K  251M   1% /srv/app
+/dev/mapper/vg_data-lv_logs   xfs   296M   18M  279M   6% /srv/applogs
+/dev/mapper/vg_data-lv_backup ext4  271M   14K  251M   1% /srv/backup
+Prove that fstab really works, not just that the current mounts are up:
+sudo umount /srv/app /srv/applogs /srv/backup
+sudo mount -a
+findmnt -no SOURCE,FSTYPE,OPTIONS /srv/backup
+Expected output:
+/dev/mapper/vg_data-lv_backup ext4 rw,nosuid,nodev,noexec,relatime
+Step 3.6 - Incident: /srv/app is filling up, so grow it online
+Simulate a large dataset arriving:
+sudo fallocate -l 200M /srv/app/dataset.bin
+df -h /srv/app
+Expected output (approximate):
+Filesystem                  Size  Used Avail Use% Mounted on
+/dev/mapper/vg_data-lv_app  271M  201M   51M  80% /srv/app
+Try to add 500 MiB. This first attempt fails on purpose:
+sudo lvextend -r -L +500M /dev/vg_data/lv_app
+Expected key line:
+  Insufficient free space: 125 extents needed, but only 30 available
+The volume group needs more physical space. Add disk 2 as a whole-disk PV, then extend the LV. The -r flag also resizes the filesystem online.
+source ~/lab/disks.env
+sudo pvcreate "$DISK2"
+sudo vgextend vg_data "$DISK2"
+sudo vgs vg_data
+sudo lvextend -r -L +500M /dev/vg_data/lv_app
+df -h /srv/app
+lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT "$DISK1" "$DISK2"
+Expected key lines (approximate):
+  Physical volume "/dev/loop4" successfully created.
+  Volume group "vg_data" successfully extended
+  VG      #PV #LV #SN Attr   VSize VFree
+  vg_data   2   3   0 wz--n- 1.99g <1.12g
+  Size of logical volume vg_data/lv_app changed from 300.00 MiB (75 extents) to 800.00 MiB (200 extents).
+  Logical volume vg_data/lv_app successfully resized.
+Filesystem at /dev/mapper/vg_data-lv_app is mounted on /srv/app; on-line resizing required
+The filesystem on /dev/mapper/vg_data-lv_app is now 819200 (1k) blocks long.
+Filesystem                  Size  Used Avail Use% Mounted on
+/dev/mapper/vg_data-lv_app  736M  201M  497M  29% /srv/app
+lsblk now shows vg_data-lv_app spanning both loop3p1 and loop4. ext4 and XFS can both grow online, but XFS cannot be shrunk. Keep this in mind when you choose a filesystem.
+Step 3.7 - Make the loop disks reboot-safe
+Loop devices do not survive a reboot. A small oneshot unit re-attaches them early in boot, before the fstab mounts run. Enable it, but do not start it now: the disks are already attached, and starting it would attach them a second time.
+sudo tee /etc/systemd/system/lab-loopdisks.service > /dev/null <<'EOF'
+[Unit]
+Description=Attach U003 lab loop-device disk images
+DefaultDependencies=no
+After=systemd-udevd.service
+Wants=systemd-udevd.service
+Before=local-fs-pre.target
+ConditionPathExists=/var/lib/lab-disks/disk1.img
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/losetup -fP /var/lib/lab-disks/disk1.img
+ExecStart=/usr/sbin/losetup -fP /var/lib/lab-disks/disk2.img
+ExecStart=/usr/bin/udevadm settle
+ExecStart=/usr/sbin/vgchange -ay vg_data
+[Install]
+WantedBy=local-fs.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable lab-loopdisks.service
+systemctl is-enabled lab-loopdisks.service
+Expected output:
+Created symlink /etc/systemd/system/local-fs.target.wants/lab-loopdisks.service → /etc/systemd/system/lab-loopdisks.service.
+enabled
+
+LVM finds PVs by their metadata UUIDs and fstab uses filesystem UUIDs, so changing loop numbers after a reboot does not matter. A reboot test is optional: sudo reboot, reconnect, then run df -h /srv/app.
+Verification
+sudo vgs --noheadings -o vg_name,pv_count,lv_count vg_data
+sudo lvs --noheadings --units m -o lv_name,lv_size vg_data
+findmnt -no TARGET,FSTYPE /srv/app /srv/applogs /srv/backup
+grep -cE '^UUID=.*/srv/(app|applogs|backup)[[:space:]]' /etc/fstab
+Expected output:
+  vg_data 2 3
+  lv_app    800.00m
+  lv_backup 300.00m
+  lv_logs   300.00m
+/srv/app ext4
+/srv/applogs xfs
+/srv/backup ext4
+3
+
+Task 4: Deploy and Troubleshoot ReportApp as a systemd Service
+Goal: Run ReportApp under a dedicated system account with sandboxing and resource limits. You will diagnose a failing first start from the journal, then use strace to debug a helper tool that fails without printing any message.
+Step 4.1 - Check the runtime dependency with dpkg and apt
+readlink -f /usr/bin/python3
+dpkg -S "$(readlink -f /usr/bin/python3)"
+apt-cache policy python3 | head -n 3
+Expected output (patch versions vary):
+/usr/bin/python3.10
+python3.10-minimal: /usr/bin/python3.10
+python3:
+  Installed: 3.10.6-1~22.04.1
+  Candidate: 3.10.6-1~22.04.1
+Step 4.2 - Create the service account, data and configuration
+sudo useradd --system --user-group --home-dir /srv/app/reportapp --no-create-home \
+  --shell /usr/sbin/nologin reportapp
+getent passwd reportapp
+sudo install -d -o reportapp -g reportapp -m 0750 /srv/app/reportapp
+# The previous admin created the log directory like this; leave it as it is for now:
+sudo install -d -o root -g root -m 0755 /srv/applogs/reportapp
+printf 'region,revenue\nnorth,120000\nsouth,98000\n'  | sudo tee /srv/app/reportapp/sales-2025-q1.csv > /dev/null
+printf 'region,revenue\nnorth,131000\nsouth,102500\n' | sudo tee /srv/app/reportapp/sales-2025-q2.csv > /dev/null
+printf 'dept,staff\nanalytics,12\ndevops,4\n'         | sudo tee /srv/app/reportapp/headcount.csv     > /dev/null
+sudo chown reportapp:reportapp /srv/app/reportapp/*.csv
+sudo ls -l /srv/app/reportapp
+Expected output:
+reportapp:x:998:998::/srv/app/reportapp:/usr/sbin/nologin
+total 12
+-rw-r--r-- 1 reportapp reportapp 33 Mar 10 10:30 headcount.csv
+-rw-r--r-- 1 reportapp reportapp 40 Mar 10 10:30 sales-2025-q1.csv
+-rw-r--r-- 1 reportapp reportapp 41 Mar 10 10:30 sales-2025-q2.csv
+Create the configuration files:
+sudo install -d -m 0755 /etc/reportapp
+sudo tee /etc/reportapp/reportapp.conf > /dev/null <<'EOF'
+# ReportApp configuration
+bind=0.0.0.0
+port=8080
+access_log=/srv/applogs/reportapp/access.log
+data_dir=/srv/app/reportapp
+EOF
+sudo tee /etc/default/reportapp > /dev/null <<'EOF'
+REPORTAPP_CONF=/etc/reportapp/reportapp.conf
+PYTHONUNBUFFERED=1
+EOF
+Step 4.3 - Install the application
+sudo install -d -m 0755 /opt/reportapp
+sudo tee /opt/reportapp/app.py > /dev/null <<'EOF'
+#!/usr/bin/env python3
+"""ReportApp - minimal internal reporting API for the U003 lab."""
+import json
+import os
+import socket
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+CONF_PATH = os.environ.get("REPORTAPP_CONF", "/etc/reportapp/reportapp.conf")
+def load_conf(path):
+    conf = {}
+    with open(path, encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, _, value = line.partition("=")
+            conf[key.strip()] = value.strip()
+    return conf
+CONF = load_conf(CONF_PATH)
+BIND = CONF.get("bind", "127.0.0.1")
+PORT = int(CONF.get("port", "8080"))
+ACCESS_LOG = CONF.get("access_log", "/srv/applogs/reportapp/access.log")
+DATA_DIR = CONF.get("data_dir", "/srv/app/reportapp")
+# The log file is opened ONCE and kept open, like many real daemons.
+LOG_FH = open(ACCESS_LOG, "a", buffering=1, encoding="utf-8")
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ReportApp/1.0"
+def _reply(self, code, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        stamp = time.strftime("%d/%b/%Y:%H:%M:%S %z")
+        agent = self.headers.get("User-Agent", "-")
+        LOG_FH.write('%s - - [%s] "%s" %d %d "-" "%s"\n' % (
+            self.client_address[0], stamp, self.requestline, code, len(body), agent))
+def do_GET(self):
+        if self.path == "/health":
+            self._reply(200, {"status": "ok", "host": socket.gethostname()})
+        elif self.path == "/reports":
+            files = sorted(f for f in os.listdir(DATA_DIR) if f.endswith(".csv"))
+            self._reply(200, {"reports": files})
+        else:
+            self._reply(404, {"error": "not found", "path": self.path})
+def log_message(self, fmt, *args):
+        # Silence the default stderr access log; we write our own file.
+        pass
+def main():
+    httpd = ThreadingHTTPServer((BIND, PORT), Handler)
+    print("reportapp listening on %s:%d, data_dir=%s" % (BIND, PORT, DATA_DIR), flush=True)
+    httpd.serve_forever()
+if __name__ == "__main__":
+    main()
+EOF
+sudo chmod 0644 /opt/reportapp/app.py
+Step 4.4 - Write a sandboxed unit file and start it
+sudo tee /etc/systemd/system/reportapp.service > /dev/null <<'EOF'
+[Unit]
+Description=ReportApp internal reporting API
+Documentation=file:/opt/reportapp/app.py
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/srv/app /srv/applogs
+StartLimitIntervalSec=30
+StartLimitBurst=3
+[Service]
+Type=simple
+User=reportapp
+Group=reportapp
+EnvironmentFile=/etc/default/reportapp
+ExecStart=/usr/bin/python3 /opt/reportapp/app.py
+Restart=on-failure
+RestartSec=2
+# --- Sandboxing ---
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ReadWritePaths=/srv/applogs/reportapp
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now reportapp.service
+Expected output:
+Created symlink /etc/systemd/system/multi-user.target.wants/reportapp.service → /etc/systemd/system/reportapp.service.
+
+No error appears. With Type=simple, systemd reports success as soon as it has forked the process. Now check whether the service actually works:
+sleep 10
+curl -sS -m 3 http://127.0.0.1:8080/health
+systemctl status reportapp.service --no-pager | head -n 5
+Expected key lines:
+curl: (7) Failed to connect to 127.0.0.1 port 8080 after 0 ms: Connection refused
+× reportapp.service - ReportApp internal reporting API
+     Loaded: loaded (/etc/systemd/system/reportapp.service; enabled; vendor preset: enabled)
+     Active: failed (Result: exit-code) since Mon 2025-03-10 10:35:12 UTC; 4s ago
+Step 4.5 - Diagnose with the journal and fix the fault
+Work out the cause yourself before reading the explanation after the next block.
+sudo journalctl -u reportapp.service -n 25 --no-pager
+Expected key lines:
+python3[4312]: PermissionError: [Errno 13] Permission denied: '/srv/applogs/reportapp/access.log'
+systemd[1]: reportapp.service: Main process exited, code=exited, status=1/FAILURE
+systemd[1]: reportapp.service: Scheduled restart job, restart counter is at 3.
+systemd[1]: reportapp.service: Start request repeated too quickly.
+systemd[1]: reportapp.service: Failed with result 'exit-code'.
+Analysis: The service runs as reportapp, but the log directory is root:root 0755. Restart=on-failure retried three times within 30 seconds, then StartLimitBurst stopped further restarts. Fix the ownership, then clear the start-limit counter. Without reset-failed, an immediate start can be refused.
+sudo chown reportapp:reportapp /srv/applogs/reportapp
+sudo chmod 0750 /srv/applogs/reportapp
+sudo systemctl reset-failed reportapp.service
+sudo systemctl start reportapp.service
+systemctl is-active reportapp.service
+curl -s http://127.0.0.1:8080/health; echo
+curl -s http://127.0.0.1:8080/reports | python3 -m json.tool
+sudo journalctl -u reportapp.service -n 2 --no-pager
+Expected output:
+active
+{"status": "ok", "host": "<your-hostname>"}
+{
+    "reports": [
+        "headcount.csv",
+        "sales-2025-q1.csv",
+        "sales-2025-q2.csv"
+    ]
+}
+... systemd[1]: Started ReportApp internal reporting API.
+... python3[4401]: reportapp listening on 0.0.0.0:8080, data_dir=/srv/app/reportapp
+Step 4.6 - Add resource limits with a drop-in, and review the sandbox
+A drop-in in reportapp.service.d/ overrides the unit without editing the original file. This is the non-interactive equivalent of systemctl edit.
+sudo mkdir -p /etc/systemd/system/reportapp.service.d
+sudo tee /etc/systemd/system/reportapp.service.d/10-resources.conf > /dev/null <<'EOF'
+[Service]
+MemoryMax=200M
+CPUQuota=50%
+TasksMax=64
+EOF
+sudo systemctl daemon-reload
+sudo systemctl restart reportapp.service
+systemctl show reportapp.service -p MemoryMax -p CPUQuotaPerSecUSec -p TasksMax
+systemd-delta --type=extended --no-pager | grep reportapp
+systemd-analyze security reportapp.service --no-pager | tail -n 1
+systemd-analyze security ssh.service --no-pager | tail -n 1
+Expected key lines (the order of show properties may differ):
+MemoryMax=209715200
+CPUQuotaPerSecUSec=500ms
+TasksMax=64
+[EXTENDED]   /etc/systemd/system/reportapp.service → /etc/systemd/system/reportapp.service.d/10-resources.conf
+→ Overall exposure level for reportapp.service: 5.0 MEDIUM
+→ Overall exposure level for ssh.service: 9.6 UNSAFE
+
+Your exact scores may differ. What matters is that the sandboxed ReportApp scores far better (lower) than an unsandboxed daemon.
+Step 4.7 - Debug a tool that fails without a message, using strace
+The previous admin left a helper, report-summary, that "just stops working". Install it as found:
+sudo tee /usr/local/bin/report-summary > /dev/null <<'EOF'
+#!/usr/bin/env python3
+"""report-summary - print a one-line summary of ReportApp data (lab tool)."""
+import json
+import os
+import sys
+CANDIDATES = [
+    "/etc/reportapp/summary.json",
+    os.path.expanduser("~/.config/reportapp/summary.json"),
+]
+cfg = None
+for path in CANDIDATES:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        break
+    except OSError:
+        continue
+if cfg is None:
+    sys.exit(3)   # the original author never printed a message here
+data_dir = cfg.get("data_dir", "/srv/app/reportapp")
+reports = [f for f in sorted(os.listdir(data_dir)) if f.endswith(".csv")]
+total = sum(os.path.getsize(os.path.join(data_dir, f)) for f in reports)
+print("%s: %d report(s), %d bytes in %s" % (cfg.get("title", "ReportApp"), len(reports), total, data_dir))
+EOF
+sudo chmod 0755 /usr/local/bin/report-summary
+report-summary; echo "exit=$?"
+Expected output:
+exit=3
+It prints nothing and exits with status 3. Trace the file-open system calls to see what it is looking for:
+strace -f -e trace=openat -o ~/lab/rs.trace report-summary
+grep -n 'reportapp' ~/lab/rs.trace
+Expected key lines (PIDs and line numbers differ):
+41:4567  openat(AT_FDCWD, "/etc/reportapp/summary.json", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)
+42:4567  openat(AT_FDCWD, "/home/<you>/.config/reportapp/summary.json", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)
+Your turn. Create /etc/reportapp/summary.json as valid JSON with two keys: "title" set to "Northwind ReportApp" and "data_dir" set to /srv/app/reportapp. Use a heredoc with sudo tee, and give the file mode 0644. Then run the tool with sudo, because the data directory is 0750 reportapp.
+# TODO: create /etc/reportapp/summary.json with "title" and "data_dir" keys
+python3 -m json.tool /etc/reportapp/summary.json
+sudo report-summary
+Expected output of sudo report-summary:
+Northwind ReportApp: 3 report(s), 114 bytes in /srv/app/reportapp
+If you see a PermissionError traceback instead, you ran the tool without sudo. strace would show openat(... "/srv/app/reportapp" ...) = -1 EACCES.
+Verification
+systemctl is-enabled reportapp.service; systemctl is-active reportapp.service
+stat -c '%U:%G %a' /srv/applogs/reportapp
+curl -s http://127.0.0.1:8080/health | grep -o '"status": "ok"'
+systemctl show -p MemoryMax --value reportapp.service
+sudo report-summary
+Expected output:
+enabled
+active
+reportapp:reportapp 750
+"status": "ok"
+209715200
+Northwind ReportApp: 3 report(s), 114 bytes in /srv/app/reportapp
+
+Task 5: Network Inspection, SSH Hardening and Host Firewall
+Goal: Map the server's network state, harden sshd without locking yourself out, and enforce a default-deny firewall. ReportApp must be reachable only from the office LAN, which you simulate with a network namespace.
+Step 5.1 - Inspect interfaces, routes and listening sockets
+ip -br addr
+ip route
+sudo ss -tlnp
+ss -tn state established '( sport = :22 )'
+Expected key lines (interface names and addresses vary):
+lo               UNKNOWN        127.0.0.1/8 ::1/128
+eth0             UP             10.0.0.15/24 fe80::.../64
+default via 10.0.0.1 dev eth0 proto dhcp src 10.0.0.15 metric 100
+State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+LISTEN 0      5            0.0.0.0:8080      0.0.0.0:*     users:(("python3",pid=4401,fd=4))
+LISTEN 0      128          0.0.0.0:22        0.0.0.0:*     users:(("sshd",pid=812,fd=3))
+LISTEN 0      4096   127.0.0.53%lo:53        0.0.0.0:*     users:(("systemd-resolve",pid=601,fd=14))
+Note the SSH port in your output. If it is not 22, substitute your port wherever this task refers to SSH.
+Step 5.2 - Build a simulated office-LAN client with a network namespace
+sudo ip netns add client
+sudo ip link add veth-host type veth peer name veth-client
+sudo ip link set veth-client netns client
+sudo ip addr add 192.168.77.1/24 dev veth-host
+sudo ip link set veth-host up
+sudo ip netns exec client ip addr add 192.168.77.10/24 dev veth-client
+sudo ip netns exec client ip link set veth-client up
+sudo ip netns exec client ip link set lo up
+sudo ip netns exec client ip -br addr
+sudo ip netns exec client curl -sS -m 5 http://192.168.77.1:8080/health; echo
+Expected output:
+lo               UNKNOWN        127.0.0.1/8 ::1/128
+veth-client@if7  UP             192.168.77.10/24 fe80::.../64
+{"status": "ok", "host": "<your-hostname>"}
+Before the firewall is enabled, the "LAN client" reaches ReportApp.
+Step 5.3 - Harden sshd with a drop-in
+On Ubuntu 22.04, /etc/ssh/sshd_config includes /etc/ssh/sshd_config.d/*.conf at the top. For most keywords, the first value found wins, so a file named 10-... takes precedence over 50-cloud-init.conf.
+The settings below do not disable password authentication and do not restrict which users may log in. This keeps your own access path intact.
+sudo tee /etc/ssh/reportapp-banner.txt > /dev/null <<'EOF'
+******************************************************************
+  Northwind Analytics - authorised users only.
+  Disconnect now if you are not an authorised user.
+******************************************************************
+EOF
+sudo tee /etc/ssh/sshd_config.d/10-lab-hardening.conf > /dev/null <<'EOF'
+# U003 lab - SSH hardening baseline
+PermitRootLogin no
+MaxAuthTries 3
+LoginGraceTime 30
+X11Forwarding no
+AllowAgentForwarding no
+ClientAliveInterval 300
+ClientAliveCountMax 2
+Banner /etc/ssh/reportapp-banner.txt
+EOF
+sudo sshd -t && echo "sshd config OK"
+sudo sshd -T | grep -E '^(permitrootlogin|maxauthtries|logingracetime|x11forwarding|clientaliveinterval|banner) '
+sudo systemctl reload ssh
+Expected output (the order of the sshd -T lines may differ):
+sshd config OK
+logingracetime 30
+x11forwarding no
+maxauthtries 3
+permitrootlogin no
+clientaliveinterval 300
+banner /etc/ssh/reportapp-banner.txt
+Keep this session open. Test a brand-new SSH connection with a dedicated key:
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+ssh-keygen -q -t ed25519 -N '' -C 'lab-u003' -f ~/.ssh/lab_u003_ed25519
+cat ~/.ssh/lab_u003_ed25519.pub >> ~/.ssh/authorized_keys
+chmod 600 ~/.ssh/authorized_keys
+ssh -i ~/.ssh/lab_u003_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
+    localhost 'echo "SSH-OK as $(whoami)"'
+Expected output:
+Warning: Permanently added 'localhost' (ED25519) to the list of known hosts.
+******************************************************************
+  Northwind Analytics - authorised users only.
+  Disconnect now if you are not an authorised user.
+******************************************************************
+SSH-OK as <you>
+Step 5.4 - Enable a default-deny firewall (SSH first)
+ufw on Ubuntu 22.04 drives the kernel's nftables through the iptables-nft backend. Allow SSH before you enable the firewall.
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow OpenSSH
+sudo ufw logging low
+sudo ufw --force enable
+sudo ufw status verbose
+Expected output:
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), deny (routed)
+New profiles: skip
+To                         Action      From
+--                         ------      ----
+OpenSSH                    ALLOW IN    Anywhere
+OpenSSH (v6)               ALLOW IN    Anywhere (v6)
+Now test from the LAN client. SSH should be reachable and ReportApp blocked:
+sudo ip netns exec client nc -zvw3 192.168.77.1 22
+sudo ip netns exec client curl -sS -m 5 http://192.168.77.1:8080/health; echo "exit=$?"
+curl -s http://127.0.0.1:8080/health; echo
+Expected output:
+Connection to 192.168.77.1 22 port [tcp/ssh] succeeded!
+curl: (28) Connection timed out after 5001 milliseconds
+exit=28
+{"status": "ok", "host": "<your-hostname>"}
+Local curl still works because ufw always accepts loopback traffic. Find the evidence of the block in the logs:
+sudo grep 'DPT=8080' /var/log/ufw.log | tail -n 1
+sudo journalctl -k --since '-5 min' --no-pager | grep 'UFW BLOCK' | tail -n 1
+Expected key fields:
+... [UFW BLOCK] IN=veth-host OUT= MAC=... SRC=192.168.77.10 DST=192.168.77.1 ... PROTO=TCP SPT=xxxxx DPT=8080 ... SYN URGP=0
+Step 5.5 - Allow ReportApp only from the office LAN
+sudo ufw allow from 192.168.77.0/24 to any port 8080 proto tcp comment 'reportapp office LAN'
+sudo ufw status numbered
+sudo ip netns exec client curl -sS -m 5 http://192.168.77.1:8080/health; echo
+sudo nft list ruleset | grep 'dport 8080'
+Expected key lines:
+[ 2] 8080/tcp                   ALLOW IN    192.168.77.0/24            # reportapp office LAN
+{"status": "ok", "host": "<your-hostname>"}
+        ip saddr 192.168.77.0/24 tcp dport 8080 counter packets 1 bytes 60 accept
+The exact nft rendering may differ slightly. Look for the source network, dport 8080 and accept.
+Verification
+sudo ufw status | grep -E '^Status|8080/tcp'
+sudo sshd -T | grep -E '^(permitrootlogin|maxauthtries) '
+sudo ip netns exec client curl -fsS -m 5 http://192.168.77.1:8080/health > /dev/null && echo "LAN client allowed"
+Expected output:
+Status: active
+8080/tcp                   ALLOW       192.168.77.0/24            # reportapp office LAN
+maxauthtries 3
+permitrootlogin no
+LAN client allowed
+
+Task 6: Log Analysis with Text Tools, and Log Rotation
+Goal: Answer real operational questions from an access log using grep, sed, awk, sort and uniq. Package the analysis as a reusable script, then configure logrotate correctly for a daemon that keeps its log file open.
+Step 6.1 - Generate a deterministic sample log
+This generator always produces the same 3,050-line log, so your results can be compared exactly with the expected output.
+cat <<'EOF' > ~/lab/gen_access_log.py
+#!/usr/bin/env python3
+"""Generate a deterministic ReportApp access log (one day) for analysis practice."""
+import random
+import sys
+import time
+START = 1741564800  # 2025-03-10 00:00:00 UTC
+NORMAL = [
+    ("10.20.1.15", "GET", "/reports", 200, 512, "Mozilla/5.0 (X11; Linux x86_64) Firefox/123.0", 1200),
+    ("10.20.1.22", "GET", "/health", 200, 34, "monitoring-agent/2.1", 800),
+    ("10.20.3.7", "GET", "/reports", 200, 512, "python-requests/2.31.0", 450),
+    ("10.20.3.7", "POST", "/reports/upload", 201, 64, "python-requests/2.31.0", 100),
+    ("192.0.2.66", "GET", "/admin", 404, 22, "sqlmap/1.7.2", 180),
+    ("192.0.2.66", "GET", "/wp-login.php", 404, 22, "sqlmap/1.7.2", 120),
+    ("198.51.100.23", "GET", "/.env", 404, 22, "curl/7.88.1", 50),
+]
+INCIDENT = ("10.20.2.40", "GET", "/reports/export", 500, 87, "Mozilla/5.0 (Windows NT 10.0) Edge/122.0", 150)
+def fmt(ts, ip, method, path, status, size, agent):
+    stamp = time.strftime("%d/%b/%Y:%H:%M:%S +0000", time.gmtime(ts))
+    return '%s - - [%s] "%s %s HTTP/1.1" %d %d "-" "%s"' % (ip, stamp, method, path, status, size, agent)
+rng = random.Random(2025)
+normal = []
+for ip, method, path, status, size, agent, count in NORMAL:
+    normal.extend([(ip, method, path, status, size, agent)] * count)
+rng.shuffle(normal)
+events = [(START + i * 29, rec) for i, rec in enumerate(normal)]
+ip, method, path, status, size, agent, count = INCIDENT
+events += [(START + 14 * 3600 + i * 12, (ip, method, path, status, size, agent)) for i in range(count)]
+events.sort(key=lambda e: e[0])
+out = sys.argv[1] if len(sys.argv) > 1 else "access-sample.log"
+with open(out, "w", encoding="utf-8") as fh:
+    for ts, rec in events:
+        fh.write(fmt(ts, *rec) + "\n")
+print("wrote %d lines to %s" % (len(events), out))
+EOF
+python3 ~/lab/gen_access_log.py ~/lab/access-sample.log
+head -n 2 ~/lab/access-sample.log
+Expected output (the first two client lines depend on the fixed shuffle, but the timestamps are exact):
+wrote 3050 lines to /home/<you>/lab/access-sample.log
+10.20.x.x - - [10/Mar/2025:00:00:00 +0000] "GET /... HTTP/1.1" ...
+10.20.x.x - - [10/Mar/2025:00:00:29 +0000] "GET /... HTTP/1.1" ...
+Field map for awk (space-separated): $1 client IP, $4 [date:time, $7 path, $9 status, $10 bytes. If you split on " instead (awk -F'"'), $6 is the user agent.
+Step 6.2 - Answer operational questions
+cd ~/lab
+L=access-sample.log
+# Q1: How many requests, and over what time span?
+wc -l < $L
+awk 'NR==1{print "first:", $4} END{print "last: ", $4}' $L
+# Q2: Distribution of status codes
+awk '{print $9}' $L | sort | uniq -c | sort -rn
+# Q3: Top 5 clients
+awk '{print $1}' $L | sort | uniq -c | sort -rn | awk 'NR<=5'
+# Q4: When did the 5xx errors happen? (hour buckets)
+awk '$9 ~ /^5/ {split($4, t, ":"); print t[2] ":00"}' $L | sort | uniq -c
+# Q5: Who is probing for non-existent admin pages?
+awk '$9 == 404 {print $1, $7}' $L | sort | uniq -c | sort -rn
+grep -cE '"GET /(admin|wp-login\.php|\.env) ' $L
+# Q6: User agents (split on double quotes)
+awk -F'"' '{print $6}' $L | sort | uniq -c | sort -rn
+# Q7: Total bytes served, in human-readable form
+awk '{sum += $10} END {print sum}' $L | numfmt --to=iec
+Expected output:
+3050
+first: [10/Mar/2025:00:00:00
+last:  [10/Mar/2025:23:21:11
+   2450 200
+    350 404
+    150 500
+    100 201
+   1200 10.20.1.15
+    800 10.20.1.22
+    550 10.20.3.7
+    300 192.0.2.66
+    150 10.20.2.40
+    150 14:00
+    180 192.0.2.66 /admin
+    120 192.0.2.66 /wp-login.php
+     50 198.51.100.23 /.env
+350
+   1200 Mozilla/5.0 (X11; Linux x86_64) Firefox/123.0
+    800 monitoring-agent/2.1
+    550 python-requests/2.31.0
+    300 sqlmap/1.7.2
+    150 Mozilla/5.0 (Windows NT 10.0) Edge/122.0
+     50 curl/7.88.1
+879K
+Interpretation:
+• All 150 server errors came from one client calling /reports/export between 14:00 and 14:30. That points to a bug in the export path, not a general outage.
+• 192.0.2.66 (sqlmap) and 198.51.100.23 are scanners. They are candidates for a firewall deny rule.
+Step 6.3 - Anonymise the log before sharing it, using sed
+Privacy policy requires the last octet of every IP to be zeroed before logs leave the server:
+sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+)\.[0-9]+ /\1.0 /' access-sample.log > access-anon.log
+awk '{print $1}' access-anon.log | sort -u
+cmp -s access-sample.log access-anon.log || echo "files differ as expected"
+wc -l < access-anon.log
+Expected output:
+10.20.1.0
+10.20.2.0
+10.20.3.0
+192.0.2.0
+198.51.100.0
+files differ as expected
+3050
+Step 6.4 - Write the traffic report script (your code)
+Specification for /usr/local/bin/reportapp-traffic-report:
+• It takes an optional log file argument. The default is /srv/applogs/reportapp/access.log.
+• If the file is unreadable, it prints ERROR: cannot read <file> to stderr and exits with status 2.
+• It prints a header, total requests, total bytes, the status-code distribution, the top 5 clients and the 5xx error rate as a percentage with two decimals. An empty log gives 0.00%.
+• It must be safe under set -euo pipefail. Avoid head at the end of a pipeline, because SIGPIPE can then abort the script; use awk 'NR<=5' instead.
+Starter:
+cat <<'EOF' > ~/lab/reportapp-traffic-report
+#!/usr/bin/env bash
+# reportapp-traffic-report - summarise a ReportApp access log
+# Usage: reportapp-traffic-report [LOGFILE]
+set -euo pipefail
+LOG="${1:-/srv/applogs/reportapp/access.log}"
+# TODO 1: if "$LOG" is not readable, print "ERROR: cannot read $LOG" to stderr and exit 2
+echo "=== ReportApp traffic report: $LOG ==="
+echo "Generated      : $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+# TODO 2: ONE awk command printing "Total requests : N" and "Total bytes    : N" (field 10)
+echo "Status codes:"
+# TODO 3: requests per status code (field 9), most frequent first
+echo "Top 5 clients:"
+# TODO 4: top 5 client IPs (field 1) - use awk 'NR<=5', not head
+# TODO 5: print "5xx error rate : X.XX%" (two decimals, 0.00% for an empty log)
+EOF
+Complete the TODOs. Then install and test the script:
+sudo install -m 0755 ~/lab/reportapp-traffic-report /usr/local/bin/reportapp-traffic-report
+reportapp-traffic-report ~/lab/access-sample.log
+reportapp-traffic-report /nonexistent.log; echo "exit=$?"
+Expected output (apart from the Generated timestamp):
+=== ReportApp traffic report: /home/<you>/lab/access-sample.log ===
+Generated      : 2025-03-10 11:02:41 UTC
+Total requests : 3050
+Total bytes    : 899150
+Status codes:
+   2450 200
+    350 404
+    150 500
+    100 201
+Top 5 clients:
+   1200 10.20.1.15
+    800 10.20.1.22
+    550 10.20.3.7
+    300 192.0.2.66
+    150 10.20.2.40
+5xx error rate : 4.92%
+ERROR: cannot read /nonexistent.log
+exit=2
+Reference solution. Try the script yourself first, then compare:
+cat <<'EOF' > ~/lab/reportapp-traffic-report.solution
+#!/usr/bin/env bash
+# reportapp-traffic-report - summarise a ReportApp access log
+# Usage: reportapp-traffic-report [LOGFILE]
+set -euo pipefail
+LOG="${1:-/srv/applogs/reportapp/access.log}"
+if [[ ! -r "$LOG" ]]; then
+  echo "ERROR: cannot read $LOG" >&2
+  exit 2
+fi
+echo "=== ReportApp traffic report: $LOG ==="
+echo "Generated      : $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+awk '{n++; b += $10} END {printf "Total requests : %d\nTotal bytes    : %d\n", n, b}' "$LOG"
+echo "Status codes:"
+awk '{print $9}' "$LOG" | sort | uniq -c | sort -rn
+echo "Top 5 clients:"
+awk '{print $1}' "$LOG" | sort | uniq -c | sort -rn | awk 'NR<=5'
+awk '{n++; if ($9 ~ /^5/) e++} END {printf "5xx error rate : %.2f%%\n", (n ? e * 100 / n : 0)}' "$LOG"
+EOF
+Run the report against the live log as the service account. Generate some traffic first:
+for i in $(seq 1 20); do curl -s -o /dev/null http://127.0.0.1:8080/health; done
+for i in 1 2 3; do curl -s -o /dev/null http://127.0.0.1:8080/does-not-exist; done
+sudo -u reportapp /usr/local/bin/reportapp-traffic-report | sed -n '3,8p'
+Expected key lines (counts include your earlier requests from Tasks 4 and 5):
+Total requests : 31
+Total bytes    : 1342
+Status codes:
+     27 200
+      4 404
+Step 6.5 - Correlate with the system journal
+The same text tools work on journalctl output. Count successful SSH logins per user and source address:
+sudo journalctl -u ssh --since today --no-pager \
+  | grep -E 'Accepted (publickey|password) for' \
+  | awk '{print $9, $11}' | sort | uniq -c
+Expected output (your own logins, for example):
+      2 <you> 127.0.0.1
+      1 <you> 203.0.113.50
+Step 6.6 - Configure logrotate and find the rotation bug with lsof
+Start with a typical first attempt at a configuration:
+sudo tee /etc/logrotate.d/reportapp > /dev/null <<'EOF'
+/srv/applogs/reportapp/*.log {
+    daily
+    rotate 7
+    maxsize 50M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 0640 reportapp reportapp
+    su reportapp reportapp
+}
+EOF
+sudo logrotate -d /etc/logrotate.d/reportapp 2>&1 | grep -E 'rotating pattern|error' | head -n 3
+sudo logrotate -f /etc/logrotate.d/reportapp
+for i in $(seq 1 5); do curl -s -o /dev/null http://127.0.0.1:8080/health; done
+sudo ls -l /srv/applogs/reportapp/
+PID=$(systemctl show -p MainPID --value reportapp.service)
+sudo lsof -p "$PID" | grep applogs
+Expected key lines:
+rotating pattern: /srv/applogs/reportapp/*.log  after 1 days (7 rotations)
+-rw-r----- 1 reportapp reportapp    0 Mar 10 11:10 access.log
+-rw-r--r-- 1 reportapp reportapp 2611 Mar 10 11:10 access.log.1
+python3 4688 reportapp    3w   REG  253,1     2611  132 /srv/applogs/reportapp/access.log.1
+Diagnosis: logrotate renamed the file and created a new, empty access.log. The daemon still holds a file descriptor to the old inode, so it keeps writing to access.log.1. On the next rotation that file is compressed and deleted while it is still open, and the log lines are lost.
+There are two standard fixes:
+• copytruncate: copy the file, then truncate it in place. This works for any daemon that opens its log with O_APPEND, which Python's "a" mode does.
+• A postrotate command that tells the daemon to reopen its logs (a signal or a reload).
+ReportApp has no reopen signal, so use copytruncate. It ignores create, so remove that line:
+sudo tee /etc/logrotate.d/reportapp > /dev/null <<'EOF'
+/srv/applogs/reportapp/*.log {
+    daily
+    rotate 7
+    maxsize 50M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    su reportapp reportapp
+}
+EOF
+sudo systemctl restart reportapp.service      # reopen access.log after the earlier mistake
+for i in $(seq 1 5); do curl -s -o /dev/null http://127.0.0.1:8080/health; done
+sudo logrotate -f /etc/logrotate.d/reportapp
+for i in $(seq 1 3); do curl -s -o /dev/null http://127.0.0.1:8080/health; done
+PID=$(systemctl show -p MainPID --value reportapp.service)
+sudo lsof -p "$PID" | grep applogs
+sudo ls -l /srv/applogs/reportapp/
+sudo wc -l /srv/applogs/reportapp/access.log
+Expected key lines:
+python3 4790 reportapp    3w   REG  253,1      306  132 /srv/applogs/reportapp/access.log
+-rw-r----- 1 reportapp reportapp  306 Mar 10 11:14 access.log
+-rw-r----- 1 reportapp reportapp  510 Mar 10 11:14 access.log.1
+-rw-r--r-- 1 reportapp reportapp  498 Mar 10 11:10 access.log.2.gz
+3 /srv/applogs/reportapp/access.log
+Verification
+grep -E 'copytruncate|su reportapp' /etc/logrotate.d/reportapp
+sudo logrotate -d /etc/logrotate.d/reportapp 2>&1 | grep -ci '^error'
+reportapp-traffic-report ~/lab/access-sample.log | grep -E 'Total requests|5xx'
+Expected output:
+    copytruncate
+    su reportapp reportapp
+0
+Total requests : 3050
+5xx error rate : 4.92%
+
+Task 7: Automating Backups and Reports with systemd Timers and cron
+Goal: Back up ReportApp's data and configuration every night. The backup keeps an rsync mirror plus compressed, checksummed tar archives with a retention limit, and runs from a systemd timer. You also schedule the traffic report with cron and compare the two schedulers.
+Step 7.1 - Write the backup script (your code)
+Specification for /usr/local/sbin/reportapp-backup:
+1. Refuse to run (exit 1) if /srv/backup is not a mounted filesystem. Use mountpoint -q. This guards against filling the root filesystem when the backup disk is missing.
+2. Mirror /srv/app/reportapp/ to /srv/backup/mirror/ with rsync -a --delete. Note the trailing slashes.
+3. Create /srv/backup/archive/reportapp-YYYYmmdd-HHMMSS.tar.gz containing srv/app/reportapp and etc/reportapp, with relative paths (tar -C /).
+4. Verify that the archive is readable (tar -tzf) and write a sha256sum file next to it.
+5. Keep only the newest KEEP archives (default 5), removing older archives together with their .sha256 files.
+6. Log progress to stdout with the prefix [reportapp-backup]. Under systemd this output goes to the journal.
+Starter:
+cat <<'EOF' > ~/lab/reportapp-backup
+#!/usr/bin/env bash
+# reportapp-backup - mirror + archive ReportApp data with retention
+set -euo pipefail
+SRC_DATA="/srv/app/reportapp"
+SRC_CONF="/etc/reportapp"
+DEST="/srv/backup"
+MIRROR="$DEST/mirror"
+ARCHIVE_DIR="$DEST/archive"
+KEEP="${KEEP:-5}"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+ARCHIVE="$ARCHIVE_DIR/reportapp-$STAMP.tar.gz"
+log() { echo "[reportapp-backup] $*"; }
+# TODO 1: exit 1 with an ERROR log line if $DEST is not a mountpoint
+mkdir -p "$MIRROR" "$ARCHIVE_DIR"
+log "rsync mirror -> $MIRROR"
+# TODO 2: rsync the data directory contents into $MIRROR, deleting removed files
+log "creating $ARCHIVE"
+# TODO 3: tar+gzip SRC_DATA and SRC_CONF with paths relative to /
+# TODO 4: verify the archive lists cleanly and write "$ARCHIVE.sha256"
+log "applying retention (keep $KEEP)"
+# TODO 5: delete all but the newest $KEEP archives (and their .sha256 files), logging each removal
+log "done: $(du -h "$ARCHIVE" | cut -f1) $ARCHIVE"
+EOF
+Reference solution. Try it yourself first:
+cat <<'EOF' > ~/lab/reportapp-backup.solution
+#!/usr/bin/env bash
+# reportapp-backup - mirror + archive ReportApp data with retention
+set -euo pipefail
+SRC_DATA="/srv/app/reportapp"
+SRC_CONF="/etc/reportapp"
+DEST="/srv/backup"
+MIRROR="$DEST/mirror"
+ARCHIVE_DIR="$DEST/archive"
+KEEP="${KEEP:-5}"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+ARCHIVE="$ARCHIVE_DIR/reportapp-$STAMP.tar.gz"
+log() { echo "[reportapp-backup] $*"; }
+if ! mountpoint -q "$DEST"; then
+  log "ERROR: $DEST is not a mounted filesystem - refusing to back up"
+  exit 1
+fi
+mkdir -p "$MIRROR" "$ARCHIVE_DIR"
+log "rsync mirror -> $MIRROR"
+rsync -a --delete "$SRC_DATA/" "$MIRROR/"
+log "creating $ARCHIVE"
+tar -czf "$ARCHIVE" -C / "${SRC_DATA#/}" "${SRC_CONF#/}"
+tar -tzf "$ARCHIVE" > /dev/null
+sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+log "applying retention (keep $KEEP)"
+ls -1t "$ARCHIVE_DIR"/reportapp-*.tar.gz | tail -n +"$((KEEP + 1))" | while read -r old; do
+  rm -f -- "$old" "$old.sha256"
+  log "removed $old"
+done
+log "done: $(du -h "$ARCHIVE" | cut -f1) $ARCHIVE"
+EOF
+Install your version (or the solution) and test it:
+sudo install -m 0750 ~/lab/reportapp-backup /usr/local/sbin/reportapp-backup
+sudo /usr/local/sbin/reportapp-backup
+Expected output:
+[reportapp-backup] rsync mirror -> /srv/backup/mirror
+[reportapp-backup] creating /srv/backup/archive/reportapp-20250310-112001.tar.gz
+[reportapp-backup] applying retention (keep 5)
+[reportapp-backup] done: 4.0K /srv/backup/archive/reportapp-20250310-112001.tar.gz
+Step 7.2 - Prove retention, integrity and restore
+for i in 1 2 3 4 5 6; do sudo /usr/local/sbin/reportapp-backup > /dev/null; sleep 1; done
+ls /srv/backup/archive/*.tar.gz | wc -l
+NEWEST=$(ls -1t /srv/backup/archive/reportapp-*.tar.gz | head -n 1)
+sha256sum -c "$NEWEST.sha256"
+tar -tzf "$NEWEST"
+mkdir -p ~/lab/restore-test
+sudo tar -xzf "$NEWEST" -C ~/lab/restore-test
+sudo diff -r /srv/app/reportapp ~/lab/restore-test/srv/app/reportapp && echo "RESTORE OK"
+Expected output (timestamps differ):
+5
+/srv/backup/archive/reportapp-20250310-112015.tar.gz: OK
+srv/app/reportapp/
+srv/app/reportapp/sales-2025-q2.csv
+srv/app/reportapp/headcount.csv
+srv/app/reportapp/sales-2025-q1.csv
+etc/reportapp/
+etc/reportapp/reportapp.conf
+etc/reportapp/summary.json
+RESTORE OK
+The order of entries inside the archive may differ.
+Step 7.3 - Schedule the backup with a systemd timer
+sudo tee /etc/systemd/system/reportapp-backup.service > /dev/null <<'EOF'
+[Unit]
+Description=Backup ReportApp data
+RequiresMountsFor=/srv/app /srv/backup
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/reportapp-backup
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=strict
+ReadWritePaths=/srv/backup
+ProtectHome=yes
+PrivateTmp=yes
+EOF
+sudo tee /etc/systemd/system/reportapp-backup.timer > /dev/null <<'EOF'
+[Unit]
+Description=Nightly ReportApp backup
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=10min
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
+systemd-analyze calendar --iterations=2 '*-*-* 02:30:00'
+sudo systemctl daemon-reload
+sudo systemctl enable --now reportapp-backup.timer
+systemctl list-timers reportapp-backup.timer --no-pager
+Expected key lines:
+  Original form: *-*-* 02:30:00
+Normalized form: *-*-* 02:30:00
+    Next elapse: Tue 2025-03-11 02:30:00 UTC
+       From now: 15h left
+NEXT                        LEFT     LAST PASSED UNIT                   ACTIVATES
+Tue 2025-03-11 02:3x:xx UTC 15h left n/a  n/a    reportapp-backup.timer reportapp-backup.service
+Persistent=true means a run missed while the server was off is executed at the next boot. RandomizedDelaySec spreads load when many servers share the same schedule. Trigger the service once by hand and read its journal:
+sudo systemctl start reportapp-backup.service
+systemctl is-active reportapp-backup.service
+sudo journalctl -u reportapp-backup.service -n 6 --no-pager
+Expected key lines:
+inactive
+... reportapp-backup[5120]: [reportapp-backup] rsync mirror -> /srv/backup/mirror
+... reportapp-backup[5120]: [reportapp-backup] done: 4.0K /srv/backup/archive/reportapp-...tar.gz
+... systemd[1]: reportapp-backup.service: Deactivated successfully.
+... systemd[1]: Finished Backup ReportApp data.
+inactive is correct for a successful Type=oneshot service that has finished.
+Step 7.4 - Schedule the traffic report with cron
+System cron files in /etc/cron.d/ have a user field, must be owned by root and not writable by others, must not contain a dot in the name, and must end with a newline. Start with an every-minute schedule so you can test it quickly:
+sudo tee /etc/cron.d/reportapp-report > /dev/null <<'EOF'
+# ReportApp traffic report (U003 lab)
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+* * * * * reportapp /usr/local/bin/reportapp-traffic-report > /srv/applogs/reportapp/traffic-report.txt 2>&1
+EOF
+sudo chmod 0644 /etc/cron.d/reportapp-report
+echo "waiting 70 seconds for cron..."; sleep 70
+sudo journalctl -u cron --since '-2 min' --no-pager | grep reportapp
+sudo head -n 3 /srv/applogs/reportapp/traffic-report.txt
+Expected key lines:
+... CRON[5301]: (reportapp) CMD (/usr/local/bin/reportapp-traffic-report > /srv/applogs/reportapp/traffic-report.txt 2>&1)
+=== ReportApp traffic report: /srv/applogs/reportapp/access.log ===
+Generated      : 2025-03-10 11:31:01 UTC
+Total requests : 3
+The job runs even though reportapp has /usr/sbin/nologin as its shell, because cron uses the SHELL variable set in the file. Now set the production schedule (every 15 minutes):
+sudo tee /etc/cron.d/reportapp-report > /dev/null <<'EOF'
+# ReportApp traffic report (U003 lab)
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+*/15 * * * * reportapp /usr/local/bin/reportapp-traffic-report > /srv/applogs/reportapp/traffic-report.txt 2>&1
+EOF
+Add a personal (user) crontab entry that records disk usage hourly. A user crontab has no user field. In any crontab, a literal % must be escaped as \% (for example date +\%F).
+( crontab -l 2>/dev/null; echo '@hourly df -h /srv/app /srv/applogs /srv/backup >> $HOME/lab/df-history.log 2>&1' ) | crontab -
+crontab -l
+Expected output:
+@hourly df -h /srv/app /srv/applogs /srv/backup >> $HOME/lab/df-history.log 2>&1
+cron or systemd timer?
+Aspect	cron	systemd timer
+Logging	Mail or redirect; only the CMD line goes to syslog	Full stdout/stderr in journalctl -u
+Missed runs (machine off)	Lost (unless anacron is used)	Persistent=true catches up
+Dependencies and sandboxing	None	RequiresMountsFor=, ProtectSystem=, Nice=, ...
+Manual test run	Copy and paste the command	systemctl start <unit>.service
+Portability and simplicity	Everywhere, one line	systemd systems only, two files
+Verification
+systemctl is-enabled reportapp-backup.timer; systemctl is-active reportapp-backup.timer
+ls /srv/backup/archive/*.tar.gz | wc -l
+grep -E '^\*/15' /etc/cron.d/reportapp-report
+crontab -l | grep -c df-history
+Expected output:
+enabled
+active
+5
+*/15 * * * * reportapp /usr/local/bin/reportapp-traffic-report > /srv/applogs/reportapp/traffic-report.txt 2>&1
+1
+
+Task 8: Performance Troubleshooting and Incident Response
+Goal: Collect performance history, then work through two realistic incidents:
+• Incident A: a runaway CPU-bound process.
+• Incident B: a filesystem reported as nearly full while du cannot find the data.
+Use evidence from the tools at each step, not guesswork.
+Step 8.1 - Enable sysstat history collection
+grep ^ENABLED /etc/default/sysstat
+sudo sed -i 's/^ENABLED=.*/ENABLED="true"/' /etc/default/sysstat
+sudo systemctl enable --now sysstat
+grep ^ENABLED /etc/default/sysstat
+systemctl list-timers 'sysstat*' --no-pager | grep sysstat
+Expected key lines:
+ENABLED="false"
+ENABLED="true"
+... sysstat-collect.timer        sysstat-collect.service
+... sysstat-summary.timer        sysstat-summary.service
+History samples (sar without arguments) appear every 10 minutes. Live sampling (sar -u 1 3) works immediately.
+Step 8.2 - Incident A: inject a runaway process
+The script below simulates a buggy indexer that never sleeps. It uses #!/bin/bash directly rather than /usr/bin/env bash, so the process name shown by ps and top is report-indexer. The lab starts one more copy than you have CPUs, so the CPUs are oversubscribed:
+sudo tee /usr/local/bin/report-indexer > /dev/null <<'EOF'
+#!/bin/bash
+# Simulated indexer with a bug: it never sleeps between passes.
+n=0
+while :; do
+  n=$((n + 1))
+done
+EOF
+sudo chmod 0755 /usr/local/bin/report-indexer
+for i in $(seq 1 $(( $(nproc) + 1 ))); do
+  sudo systemd-run --quiet --unit="indexer-$i" --uid=bob /usr/local/bin/report-indexer
+done
+sleep 5
+Now act as the on-call administrator who only knows that "the server is slow".
+Step 8.3 - Triage: load, CPU breakdown and the culprit
+uptime
+vmstat 1 5
+top -b -n 1 -o %CPU | head -n 12
+ps -eo pid,user,ni,pcpu,stat,etime,comm --sort=-pcpu | head -n 5
+Expected key lines (on 2 vCPUs, so 3 hogs):
+ 11:40:12 up 2:10,  1 user,  load average: 2.10, 0.80, 0.35
+procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
+ r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st
+ 3  0      0 2810000  52000 640000    0    0     0     0  900  150 99  1  0  0  0
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+   5402 bob       20   0    7236   3420   3160 R  66.7   0.1   0:04.02 report-indexer
+   5405 bob       20   0    7236   3416   3156 R  66.7   0.1   0:04.01 report-indexer
+   5408 bob       20   0    7236   3424   3164 R  66.7   0.1   0:03.98 report-indexer
+How to read it:
+• r (the run queue) is greater than nproc, us is about 100% and id is about 0. The system is CPU-bound in user space.
+• wa is 0, so I/O is not the problem.
+Find out who started the processes and how:
+pgrep -a -u bob report-indexer
+P1=$(pgrep -u bob -x report-indexer | head -n 1)
+systemctl status "$P1" --no-pager | head -n 3
+sudo timeout 3 strace -p "$P1"
+Expected key lines:
+5402 /bin/bash /usr/local/bin/report-indexer
+5405 /bin/bash /usr/local/bin/report-indexer
+5408 /bin/bash /usr/local/bin/report-indexer
+● indexer-1.service - /usr/local/bin/report-indexer
+     Loaded: loaded (/run/systemd/transient/indexer-1.service; transient)
+     Active: active (running) since Mon 2025-03-10 11:40:01 UTC; 20s ago
+strace: Process 5402 attached
+strace: Process 5402 detached
+
+systemctl status <PID> reveals the owning unit. strace shows no system calls at all: the process spins purely in user space, which is consistent with an infinite loop and not with an I/O wait.
+Step 8.4 - Contain with renice, then measure
+Lower the priority of the first process. Only root may raise priority again, that is, lower the nice value. ps reports average CPU over a process's whole lifetime, so use pidstat for a current measurement:
+sudo renice -n 19 -p "$P1"
+ps -o pid,ni,comm -p "$P1"
+pidstat -u -p "$(pgrep -d, -x report-indexer)" 5 1 | grep -E 'Average|UID'
+sar -u 1 3
+Expected key lines:
+5402 (process ID) old priority 0, new priority 19
+    PID  NI COMMAND
+   5402  19 report-indexer
+Average:      UID       PID    %usr %system  %guest   %wait    %CPU   CPU  Command
+Average:     1002      5402    2.40    0.00    0.00   97.60    2.40     -  report-indexer
+Average:     1002      5405   99.80    0.00    0.00    0.20   99.80     -  report-indexer
+Average:     1002      5408   99.60    0.00    0.00    0.40   99.60     -  report-indexer
+11:41:30        CPU     %user     %nice   %system   %iowait    %steal     %idle
+Average:        all     98.50      1.20      0.30      0.00      0.00      0.00
+The niced process now gets only a few percent, and its CPU time appears under %nice. Nice values only matter when processes compete for CPU. On an idle machine, a process with nice 19 still uses a whole core.
+Step 8.5 - Resolve: signal the processes in the correct order
+Always try SIGTERM (graceful shutdown) first. Use SIGKILL only if the process ignores SIGTERM.
+kill -l 15; kill -l 9
+sudo kill -TERM "$P1"
+sleep 1; pgrep -c -x report-indexer
+sudo pkill -TERM -u bob -x report-indexer
+sleep 1; pgrep -x report-indexer || echo "no report-indexer processes left"
+systemctl list-units 'indexer-*' --all --no-pager --no-legend | wc -l
+uptime
+Expected output (the load average is still falling):
+TERM
+KILL
+2
+no report-indexer processes left
+0
+ 11:42:40 up 2:12,  1 user,  load average: 1.95, 1.30, 0.62
+htop is an optional interactive alternative to the commands above. It works over SSH: F6 sorts, F7/F8 change the nice value, F9 sends a signal, and q quits.
+Step 8.6 - Incident B: a disk that is "full" when du disagrees
+A colleague runs a one-off export job. Start it exactly as they did:
+df -h /srv/app
+sudo systemd-run --quiet --unit=report-exporter --uid=reportapp --gid=reportapp \
+  /bin/bash -c 'exec 3>/srv/app/reportapp/export.tmp; head -c 400M /dev/zero >&3; rm -f /srv/app/reportapp/export.tmp; exec sleep infinity'
+sleep 8
+df -h /srv/app
+sudo du -sh /srv/app
+sudo du -xh --max-depth=1 /srv/app | sort -h
+Expected key lines (approximate):
+/dev/mapper/vg_data-lv_app  736M  201M  497M  29% /srv/app
+/dev/mapper/vg_data-lv_app  736M  601M   97M  87% /srv/app
+201M	/srv/app
+12K	/srv/app/lost+found
+24K	/srv/app/reportapp
+201M	/srv/app
+df reports about 600 MiB in use, but du can only find about 200 MiB. df asks the filesystem how many blocks are allocated, while du walks directory entries. The gap is a file that has been deleted but is still open: its directory entry is gone, but its blocks stay allocated until the last file descriptor closes.
+sudo lsof +L1 /srv/app
+Expected output:
+COMMAND  PID      USER   FD   TYPE DEVICE  SIZE/OFF NLINK NODE NAME
+sleep   5620 reportapp    3w   REG  253,0 419430400     0   14 /srv/app/reportapp/export.tmp (deleted)
+NLINK 0 means the file has no names left. Identify the owner, reclaim the space without killing the process (useful when the holder is a critical daemon), then stop the faulty job:
+PID=$(sudo lsof -t +L1 /srv/app | head -n 1)
+systemctl status "$PID" --no-pager | head -n 1
+sudo truncate -s 0 "/proc/$PID/fd/3"
+df -h /srv/app
+sudo systemctl stop report-exporter.service
+sudo lsof +L1 /srv/app || echo "no deleted-but-open files on /srv/app"
+Expected key lines:
+● report-exporter.service - /bin/bash -c exec 3>/srv/app/reportapp/export.tmp; ...
+/dev/mapper/vg_data-lv_app  736M  201M  497M  29% /srv/app
+no deleted-but-open files on /srv/app
+
+Step 8.7 - Read I/O pressure with iostat
+Map the backup LV to its device-mapper name, then watch it while a direct-I/O write runs:
+ls -l /dev/mapper/vg_data-lv_backup
+sudo dd if=/dev/zero of=/srv/backup/io-test.bin bs=1M count=150 oflag=direct status=none &
+iostat -dxm 1 4
+wait
+sudo rm -f /srv/backup/io-test.bin
+Expected key lines:
+lrwxrwxrwx 1 root root 7 Mar 10 10:20 /dev/mapper/vg_data-lv_backup -> ../dm-2
+Device            r/s     rMB/s ...     w/s     wMB/s ... %util
+dm-2             0.00      0.00 ...  310.00    155.00 ...  98.40
+loop3            0.00      0.00 ...  310.00    155.00 ...  97.90
+During the write, dm-2 and its backing loop device show high wMB/s and %util, which indicates a saturated device. Throughput figures depend on your host's storage.
+Verification
+pgrep -x report-indexer || echo "PASS: no runaway indexers"
+systemctl is-active report-exporter.service || echo "PASS: exporter stopped"
+sudo lsof +L1 /srv/app > /dev/null || echo "PASS: no deleted-but-open files"
+grep '^ENABLED' /etc/default/sysstat
+df -h --output=pcent /srv/app | tail -n 1
+Expected output:
+PASS: no runaway indexers
+inactive
+PASS: exporter stopped
+PASS: no deleted-but-open files
+ENABLED="true"
+ 29%
+
+Troubleshooting
+Symptom	Likely cause	Fix
+sudo: parse error in /etc/sudoers.d/... and sudo no longer works	A drop-in was installed without being validated	Prevent it: always run visudo -cf file before install. To recover, use pkexec rm /etc/sudoers.d/<file> (asks for your password) or the provider's recovery console.
+sudo -l -U alice <cmd> returns exit 1 for a rule you wrote	Arguments do not match exactly, or the path is not absolute	Copy the command exactly as listed in sudo -l -U alice, including --no-pager and the .service suffix.
+New files in the share are -rw-r--r--	The default ACL is missing, so the umask applies	sudo setfacl -d -m u::rwx,g::rwx,g:auditors:rx,o::--- /srv/projects/reports. Check with getfacl.
+getfacl shows #effective:r-- where you expected rw-	The ACL mask limits the named entries	sudo setfacl -m m::rw <file>. Note that a chmod g-w also lowers the mask.
+losetup: failed to set up loop device	No free loop devices, or a restricted container environment	sudo modprobe loop. Check with losetup -l. The lab requires a VM, not an unprivileged container.
+/dev/loopNp1 does not exist after parted	The loop device was attached without partition scanning	sudo partprobe "$DISK1", or detach and re-attach with losetup -fP.
+pvcreate reports device is partitioned or excluded by a filter	Wrong target (the whole disk instead of p1), or old signatures on the device	Use "${DISK1}p1". For a reused image, run sudo wipefs -a <device> first.
+mount -a hints "your fstab has been modified, but systemd still uses the old version"	systemd-generated mount units are stale	sudo systemctl daemon-reload, then sudo mount -a.
+lvextend: Insufficient free space	The VG has no free extents	Add a PV (pvcreate, vgextend) or extend by -l +100%FREE.
+Mounts missing after a reboot	Loop devices not re-attached	systemctl status lab-loopdisks.service, then sudo systemctl enable lab-loopdisks.service.
+reportapp.service fails with status=226/NAMESPACE	A ReadWritePaths= directory does not exist	Create /srv/applogs/reportapp, then sudo systemctl reset-failed reportapp && sudo systemctl start reportapp.
+Journal shows PermissionError ... access.log	The log directory is not owned by the service user	sudo chown reportapp:reportapp /srv/applogs/reportapp, then reset-failed and start.
+Start request repeated too quickly and the service will not start	Start limit reached	Fix the root cause, then sudo systemctl reset-failed reportapp.service.
+curl from the namespace times out with code 28	ufw rule missing or wrong source subnet; app bound only to 127.0.0.1	sudo ufw status numbered; check bind=0.0.0.0 and `sudo ss -tlnp
+Cannot open network namespace "client"	Namespaces do not survive a reboot	Repeat Step 5.2.
+A new SSH connection is refused after hardening	Invalid config or firewall rule missing	From the still-open session: sudo sshd -t, sudo ufw allow OpenSSH, or remove the drop-in and sudo systemctl reload ssh.
+logrotate: "skipping ... because parent directory has insecure permissions"	The log directory is group- or world-writable by a non-root group, and there is no su directive	Keep the directory at 0750 and keep su reportapp reportapp in the config.
+The daemon keeps writing to access.log.1 after rotation	It holds the old file descriptor open	Use copytruncate or a postrotate reload. Check with lsof -p <PID>.
+A cron job never runs	Dot in the /etc/cron.d file name, missing user field, missing trailing newline, or an unescaped %	Rename the file without a dot, add the user column, end the file with a newline, escape % as \%, and check journalctl -u cron.
+The timer is not listed by list-timers	Not enabled, or no daemon-reload after editing	sudo systemctl daemon-reload && sudo systemctl enable --now reportapp-backup.timer.
+df and du disagree by hundreds of MB	Deleted-but-open files	sudo lsof +L1 <mountpoint>. Truncate through /proc/<PID>/fd/<N> or restart the holder.
+sar reports "Cannot open /var/log/sysstat/saDD"	No history collected yet	Wait 10 minutes after enabling sysstat, or use live mode: sar -u 1 3.
+Challenge Extension
+Crash-consistent backups with LVM snapshots and failure alerting.
+The current backup reads /srv/app/reportapp while ReportApp may be writing to it. Upgrade the backup as follows:
+1. Write /usr/local/sbin/reportapp-snapshot-backup, which:
+• creates a 100 MiB LVM snapshot: lvcreate -s -n lv_app_snap -L 100M vg_data/lv_app;
+• mounts it read-only at /mnt/app-snap. ext4 needs -o ro,noload so the journal is not replayed onto the snapshot;
+• archives reportapp/ from the snapshot to /srv/backup/archive/reportapp-snap-<stamp>.tar.gz, with a .sha256 file;
+• always unmounts and removes the snapshot, even if tar fails. Use trap ... EXIT.
+2. Create a template unit reportapp-alert@.service that runs logger -p user.err -t reportapp-alert "unit %i failed". Add OnFailure=reportapp-alert@%n.service to a new reportapp-snapshot-backup.service.
+3. Give the snapshot service its own timer at *-*-* 03:00:00 with Persistent=true.
+Acceptance tests:
+sudo systemctl start reportapp-snapshot-backup.service
+sudo lvs vg_data | grep -c lv_app_snap                       # expect 0 (snapshot cleaned up)
+findmnt /mnt/app-snap || echo "not mounted"                  # expect "not mounted"
+ls /srv/backup/archive/reportapp-snap-*.tar.gz | wc -l       # expect >= 1
+# Force a failure: create a conflicting LV name, run the service, then clean up
+sudo lvcreate -n lv_app_snap -L 8M vg_data
+sudo systemctl start reportapp-snapshot-backup.service; echo "exit=$?"     # expect non-zero
+sudo journalctl -t reportapp-alert -p err --since '-5 min' --no-pager     # expect "unit reportapp-snapshot-backup.service failed"
+sudo lvremove -y vg_data/lv_app_snap
+Hints:
+• lvs -o lv_name,origin,data_percent vg_data shows how full the snapshot is. A snapshot that reaches 100% becomes invalid.
+• In the OnFailure= template, %n expands to the full name of the failing unit.
+Validation Checklist
+Save and run this script to check every task. Run it with sudo.
+cat <<'EOF' > ~/lab/validate.sh
+#!/usr/bin/env bash
+# U003 Linux Deep Dive - end-of-lab validation. Run with: sudo bash ~/lab/validate.sh
+set -u
+if [[ $EUID -ne 0 ]]; then echo "Please run with sudo"; exit 1; fi
+LAB_USER="${SUDO_USER:-root}"
+LAB_HOME="$(getent passwd "$LAB_USER" | cut -d: -f6)"
+export LAB_HOME
+PASS=0; FAIL=0
+check() {
+  local desc="$1"; shift
+  if "$@" > /dev/null 2>&1; then
+    printf '  [PASS] %s\n' "$desc"; PASS=$((PASS + 1))
+  else
+    printf '  [FAIL] %s\n' "$desc"; FAIL=$((FAIL + 1))
+  fi
+}
+echo "Task 1 - Users, groups, sudo"
+check "groups analysts/devops/auditors exist"   getent group analysts devops auditors
+check "bob is in analysts"                      bash -c 'id -nG bob | grep -qw analysts'
+check "alice is in devops AND analysts"         bash -c 'id -nG alice | grep -qw devops && id -nG alice | grep -qw analysts'
+check "alice max password age = 90"             bash -c 'chage -l alice | grep -Eq "^Maximum number of days.*: 90$"'
+check "carol account has an expiry date"        bash -c '! chage -l carol | grep -Eq "^Account expires[[:space:]]*: never"'
+check "sudoers configuration parses"            visudo -c
+check "alice may restart reportapp"             sudo -l -U alice /usr/bin/systemctl restart reportapp.service
+check "alice may NOT restart ssh"               bash -c '! sudo -l -U alice /usr/bin/systemctl restart ssh.service'
+echo "Task 2 - Permissions and ACLs"
+check "reports is 2770 root:analysts"           bash -c '[ "$(stat -c %a:%U:%G /srv/projects/reports)" = "2770:root:analysts" ]'
+check "dropbox is 3770 (setgid+sticky)"         bash -c '[ "$(stat -c %a /srv/projects/dropbox)" = "3770" ]'
+check "default ACL grants auditors r-x"         bash -c 'getfacl -p /srv/projects/reports | grep -qx "default:group:auditors:r-x"'
+check "carol can write q2.txt"                  sudo -u carol test -w /srv/projects/reports/q2.txt
+check "dave can read q2.txt"                    sudo -u dave test -r /srv/projects/reports/q2.txt
+check "dave cannot write q2.txt"                bash -c '! sudo -u dave test -w /srv/projects/reports/q2.txt'
+echo "Task 3 - Storage"
+check "vg_data has 2 PVs"                       bash -c '[ "$(vgs --noheadings -o pv_count vg_data | tr -d " ")" = "2" ]'
+check "lv_app is at least 790 MiB"              bash -c 'lvs --noheadings --units m --nosuffix -o lv_size vg_data/lv_app | awk "{exit !(\$1 >= 790)}"'
+check "/srv/app mounted (ext4)"                 bash -c 'findmnt -n -o FSTYPE /srv/app | grep -qx ext4'
+check "/srv/applogs mounted (xfs)"              bash -c 'findmnt -n -o FSTYPE /srv/applogs | grep -qx xfs'
+check "/srv/backup mounted noexec"              bash -c 'findmnt -n -o OPTIONS /srv/backup | grep -q noexec'
+check "3 UUID entries in /etc/fstab"            bash -c '[ "$(grep -cE "^UUID=.*/srv/(app|applogs|backup)[[:space:]]" /etc/fstab)" = 3 ]'
+check "lab-loopdisks.service enabled"           systemctl is-enabled --quiet lab-loopdisks.service
+echo "Task 4 - systemd service"
+check "reportapp.service active"                systemctl is-active --quiet reportapp.service
+check "reportapp.service enabled"               systemctl is-enabled --quiet reportapp.service
+check "/health returns ok"                      bash -c 'curl -fsS -m 5 http://127.0.0.1:8080/health | grep -q "\"status\": \"ok\""'
+check "log dir owned by reportapp"              bash -c '[ "$(stat -c %U /srv/applogs/reportapp)" = reportapp ]'
+check "MemoryMax drop-in applied (200M)"        bash -c '[ "$(systemctl show -p MemoryMax --value reportapp.service)" = 209715200 ]'
+check "report-summary finds 3 reports"          bash -c '/usr/local/bin/report-summary | grep -q "3 report(s), 114 bytes"'
+echo "Task 5 - Network, SSH, firewall"
+check "ufw is active"                           bash -c 'ufw status | grep -q "^Status: active"'
+check "ufw: 8080/tcp only from 192.168.77.0/24" bash -c 'ufw status | grep -Eq "^8080/tcp +ALLOW +192\.168\.77\.0/24"'
+check "sshd: permitrootlogin no"                bash -c 'sshd -T | grep -qx "permitrootlogin no"'
+check "sshd: maxauthtries 3"                    bash -c 'sshd -T | grep -qx "maxauthtries 3"'
+check "LAN namespace reaches reportapp"         ip netns exec client curl -fsS -m 5 http://192.168.77.1:8080/health
+echo "Task 6 - Logs and logrotate"
+check "logrotate uses copytruncate"             grep -Eq '^[[:space:]]*copytruncate' /etc/logrotate.d/reportapp
+check "logrotate config has no errors"          bash -c '! logrotate -d /etc/logrotate.d/reportapp 2>&1 | grep -qi "^error"'
+check "report: 3050 requests in sample"         bash -c '/usr/local/bin/reportapp-traffic-report "$LAB_HOME/lab/access-sample.log" | grep -q "Total requests : 3050"'
+check "report: 5xx rate 4.92%"                  bash -c '/usr/local/bin/reportapp-traffic-report "$LAB_HOME/lab/access-sample.log" | grep -q "5xx error rate : 4.92%"'
+check "report: exit 2 on unreadable file"       bash -c '/usr/local/bin/reportapp-traffic-report /nonexistent.log; [ $? -eq 2 ]'
+echo "Task 7 - Automation"
+check "backup timer enabled"                    systemctl is-enabled --quiet reportapp-backup.timer
+check "backup timer active"                     systemctl is-active --quiet reportapp-backup.timer
+check "1 to 5 archives retained"                bash -c 'n=$(ls /srv/backup/archive/reportapp-*.tar.gz 2>/dev/null | wc -l); [ "$n" -ge 1 ] && [ "$n" -le 5 ]'
+check "newest archive checksum valid"           bash -c 'f=$(ls -1t /srv/backup/archive/reportapp-*.tar.gz | head -n 1); sha256sum -c "$f.sha256"'
+check "cron.d job every 15 min as reportapp"    grep -Eq '^\*/15 \* \* \* \* reportapp ' /etc/cron.d/reportapp-report
+echo "Task 8 - Performance and incidents"
+check "no runaway report-indexer processes"     bash -c '! pgrep -x report-indexer'
+check "report-exporter not running"             bash -c '! systemctl is-active --quiet report-exporter.service'
+check "no deleted-but-open files on /srv/app"   bash -c '! lsof +L1 /srv/app'
+check "sysstat collection enabled"              grep -q '^ENABLED="true"' /etc/default/sysstat
+echo
+echo "Result: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
+EOF
+sudo bash ~/lab/validate.sh
+Expected final lines when everything is complete:
+Task 8 - Performance and incidents
+  [PASS] no runaway report-indexer processes
+  [PASS] report-exporter not running
+  [PASS] no deleted-but-open files on /srv/app
+  [PASS] sysstat collection enabled
+Result: 45 passed, 0 failed
+The network-namespace check fails after a reboot, because namespaces are not persistent. Repeat Step 5.2 if necessary.
+Cleanup
+Run these commands in order. They return the server to its pre-lab state.
+# 1. Stop services, timers and leftover transient units
+sudo systemctl disable --now reportapp-backup.timer reportapp.service 2>/dev/null
+sudo systemctl stop report-exporter.service 2>/dev/null
+sudo pkill -x report-indexer 2>/dev/null
+sudo rm -f /etc/systemd/system/reportapp.service \
+           /etc/systemd/system/reportapp-backup.service \
+           /etc/systemd/system/reportapp-backup.timer
+sudo rm -rf /etc/systemd/system/reportapp.service.d
+# 2. Remove automation, tools and configuration
+sudo rm -f /etc/cron.d/reportapp-report /etc/logrotate.d/reportapp /etc/sudoers.d/devops-reportapp
+sudo rm -f /usr/local/bin/report-summary /usr/local/bin/reportapp-traffic-report \
+           /usr/local/bin/report-indexer /usr/local/sbin/reportapp-backup
+sudo rm -rf /opt/reportapp /etc/reportapp /etc/default/reportapp
+crontab -l 2>/dev/null | grep -v 'df-history' | crontab -
+sudo visudo -c
+# 3. Storage: unmount, restore fstab, remove LVM, detach loops
+sudo umount /srv/app /srv/applogs /srv/backup
+sudo cp /etc/fstab.bak-lab /etc/fstab && sudo systemctl daemon-reload
+PVS=$(sudo vgs --noheadings -o pv_name vg_data)
+sudo lvremove -y vg_data
+sudo vgremove -y vg_data
+sudo pvremove -y $PVS
+sudo systemctl disable lab-loopdisks.service
+sudo rm -f /etc/systemd/system/lab-loopdisks.service && sudo systemctl daemon-reload
+for img in /var/lib/lab-disks/disk*.img; do
+  for dev in $(sudo losetup -j "$img" | cut -d: -f1); do sudo losetup -d "$dev"; done
+done
+sudo rm -rf /var/lib/lab-disks /srv/app /srv/applogs /srv/backup /srv/projects
+# 4. Network and SSH
+sudo ip netns del client 2>/dev/null          # also removes the veth pair
+sudo ufw --force reset                        # disables ufw and removes all rules
+sudo rm -f /etc/ssh/sshd_config.d/10-lab-hardening.conf /etc/ssh/reportapp-banner.txt
+sudo sshd -t && sudo systemctl reload ssh
+sed -i '/lab-u003/d' ~/.ssh/authorized_keys
+rm -f ~/.ssh/lab_u003_ed25519 ~/.ssh/lab_u003_ed25519.pub
+# 5. Users and groups
+for u in alice bob carol dave; do sudo userdel -r "$u" 2>/dev/null; done
+sudo userdel reportapp
+sudo groupdel analysts; sudo groupdel devops; sudo groupdel auditors
+# 6. sysstat back to default, remove the lab directory
+sudo sed -i 's/^ENABLED=.*/ENABLED="false"/' /etc/default/sysstat
+sudo systemctl disable --now sysstat
+cat ~/lab/ufw-before.txt
+rm -rf ~/lab
+If ~/lab/ufw-before.txt showed Status: active, re-create the firewall rules you had before the lab, which you noted during setup. userdel -r may warn mail spool (/var/mail/<user>) not found; this is harmless.
+Final check:
+sudo vgs vg_data 2>&1 | head -n 1
+id alice 2>&1
+systemctl list-unit-files 'reportapp*' --no-legend | wc -l
+Expected output:
+  Volume group "vg_data" not found
+id: 'alice': no such user
+0
+Summary and Key Takeaways
+• Identity and privilege. Use usermod -aG, never -G alone. Enforce password ageing with chage. Delegate exact, full-path commands in a sudoers.d drop-in that is always validated with visudo -c before installation. Avoid granting root pagers.
+• Collaboration and permissions. setgid directories fix group ownership, and sticky bits stop users deleting each other's files. Only default ACLs reliably override individual umasks. The ACL mask determines effective permissions. Audit permissions regularly with find -perm, and back up ACLs with getfacl -R.
+• Storage. LVM separates filesystems from physical disks. Growing a volume is pvcreate, vgextend, lvextend -r, and it can be done online. Mount by UUID with nofail and a device timeout, and check /etc/fstab with findmnt --verify and mount -a before any reboot.
+• Services. Type=simple can hide start failures, so check systemctl status and journalctl -u. Clear start limits with reset-failed. Sandbox services (ProtectSystem=strict, ReadWritePaths=) and limit resources (MemoryMax=, CPUQuota=) through drop-ins. When a program fails without a message, strace -e trace=openat usually shows which file it was looking for.
+• Network security. Inspect with ip and ss -tlnp. Harden SSH through an early-sorted sshd_config.d drop-in, validated with sshd -t and sshd -T, and always test a new session before logging out. Allow SSH before enabling a default-deny firewall. Network namespaces let you test firewall rules from a "remote" client on a single machine.
+• Logs. awk, sort, uniq -c and sed turn raw logs into answers, such as when errors happened, who is scanning, and what volume was served. A daemon that keeps its log file open needs copytruncate or a reopen signal. lsof shows the file it is really writing to.
+• Automation. Backups need a mountpoint guard, integrity checks, retention and a tested restore. systemd timers add catch-up runs, journal logging and sandboxing. cron remains simple and universal, with known pitfalls: dots in file names, the user field, and % escaping.
+• Performance and incidents. Read vmstat columns (r, us, wa) before acting. Use pidstat for current CPU usage, since ps shows lifetime averages. renice only matters under contention. Escalate signals from TERM to KILL. When df and du disagree, look for deleted-but-open files with lsof +L1, and reclaim the space through /proc/<PID>/fd.
+
