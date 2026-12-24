@@ -1,0 +1,1659 @@
+End-to-End Data Analysis and Modelling with pandas and scikit-learn in the Terminal
+Overview
+Scenario. You are a junior data scientist at a small analytics consultancy. A maritime-history museum is building an exhibit called "Who survived the Titanic, and why?". The curators want five things:
+• A clean, documented version of the passenger manifest.
+• Statistical evidence for the claims on their information panels.
+• Publication-ready charts.
+• A predictive model that visitors can try on invented passengers.
+• An automatically generated evaluation report they can re-run whenever the analysis changes.
+The consultancy also expects every analyst to show competence with regression and clustering. For that part you use the benchmark datasets that ship with scikit-learn.
+You only have an SSH terminal on an Ubuntu 22.04 server. There is no desktop, no browser and no Jupyter web UI. You will produce every chart, notebook and report headlessly, and you will check each one with command-line tools.
+What you will build:
+1. A pinned, reproducible Python 3.10 virtual environment with a registered Jupyter kernel.
+2. A data acquisition and profiling workflow using curl, sha256sum and csvkit.
+3. A pandas cleaning and feature-engineering script that merges a semicolon-delimited lookup file and enforces quality gates.
+4. An exploratory analysis with NumPy, pandas group-bys and pivots, plus SciPy hypothesis tests.
+5. A set of headless matplotlib/seaborn figures.
+6. A scikit-learn Pipeline with ColumnTransformer, compared against a baseline using stratified cross-validation.
+7. A tuned, persisted model with a command-line prediction tool.
+8. Regression (diabetes) and unsupervised learning (wine: PCA plus k-means) on built-in datasets.
+9. A parameterised report notebook executed by papermill and rendered by nbconvert, plus a one-command pipeline script.
+Estimated time: 2.5 to 3 hours.
+Part	Time
+Environment setup	15 min
+Task 1: Acquire and profile the data	15 min
+Task 2: Clean and engineer features	25 min
+Task 3: Exploratory statistics	20 min
+Task 4: Headless visualisation	20 min
+Task 5: Classification pipelines	20 min
+Task 6: Tuning, persistence and prediction	25 min
+Task 7: Regression and clustering	20 min
+Task 8: Automated reporting	20 min
+Learning Objectives
+By the end of this lab you will be able to:
+• Create an isolated, version-pinned Python data science environment and register it as a Jupyter kernel.
+• Acquire public data reproducibly, verify its integrity and profile it from the shell with csvkit.
+• Use pandas to:
+• load CSV files with non-default delimiters and decimal separators;
+• handle missing values with group-aware imputation;
+• engineer features with string methods, pd.cut and np.log1p;
+• merge tables safely with validate=.
+• Summarise data with groupby, pivot_table and crosstab, and compare loop-based Python against vectorised NumPy with IPython %timeit.
+• Apply and interpret SciPy hypothesis tests: chi-square test of independence, Cramér's V, Mann-Whitney U, Welch's t-test and point-biserial correlation.
+• Produce figures with matplotlib's Agg backend and seaborn on a machine with no display.
+• Build leakage-free scikit-learn pipelines and compare models against a dummy baseline with stratified k-fold cross-validation.
+• Tune hyperparameters with GridSearchCV, evaluate on a held-out set, explain the model with permutation importance, and persist it with joblib.
+• Fit and evaluate regression models (R², RMSE, MAE) and unsupervised models (PCA, k-means, silhouette score, adjusted Rand index).
+• Automate a parameterised notebook report with papermill and nbconvert, and chain every step into one reproducible pipeline.
+Prerequisites
+• Comfortable with the Linux shell: cd, ls, editing files, pipes, environment variables.
+• Basic Python: functions, lists, dictionaries, imports.
+• Introductory familiarity with pandas DataFrames and the idea of training and testing a model.
+• An Ubuntu 22.04 server with:
+• sudo rights;
+• internet access;
+• at least 3 GB of free disk space;
+• at least 4 GB of RAM.
+Check your free disk space and memory before you start:
+df -h ~ | tail -n 1
+free -h | head -n 2
+Lab Environment Setup
+Step 1: Install system packages
+Install the operating-system packages the lab needs:
+sudo apt-get update
+sudo apt-get install -y python3-venv python3-pip curl jq file tree
+python3 --version
+Expected output (the patch number may differ):
+Python 3.10.12
+Step 2: Create the project layout
+Create the project directory tree:
+mkdir -p ~/ds-lab/{data/raw,data/processed,data/new,src,reports/figures,models,notebooks}
+cd ~/ds-lab
+tree -d .
+Expected output:
+.
+├── data
+│   ├── new
+│   ├── processed
+│   └── raw
+├── models
+├── notebooks
+├── reports
+│   └── figures
+└── src
+
+9 directories
+Step 3: Create the virtual environment and pin the toolchain
+Create and activate a virtual environment, then upgrade the packaging tools:
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip==24.2 setuptools wheel
+Write the pinned requirements file:
+cat <<'EOF' > requirements.txt
+numpy==1.26.4
+pandas==2.2.2
+scipy==1.13.1
+matplotlib==3.8.4
+seaborn==0.13.2
+scikit-learn==1.5.1
+joblib==1.4.2
+ipython==8.26.0
+ipykernel==6.29.5
+nbformat==5.10.4
+nbconvert==7.16.4
+papermill==2.6.0
+csvkit==2.0.1
+EOF
+Install the requirements (this takes 2 to 5 minutes):
+pip install -r requirements.txt
+The last line of the installation should start with:
+Successfully installed ...
+Step 4: Force a headless plotting backend
+The Agg backend renders figures straight to image files and never needs a display. Add it to the venv activation script so every new session gets it, then re-activate:
+echo 'export MPLBACKEND=Agg' >> .venv/bin/activate
+deactivate
+source .venv/bin/activate
+echo "$MPLBACKEND"
+Expected output:
+Agg
+Step 5: Register the venv as a Jupyter kernel
+papermill will use this kernel in Task 8:
+python -m ipykernel install --user --name ds-lab --display-name "Python 3.10 (ds-lab)"
+jupyter kernelspec list
+Expected output (key lines):
+Installed kernelspec ds-lab in /home/<you>/.local/share/jupyter/kernels/ds-lab
+Available kernels:
+  ds-lab     /home/<you>/.local/share/jupyter/kernels/ds-lab
+  python3    /home/<you>/ds-lab/.venv/share/jupyter/kernels/python3
+Step 6: Write and run an environment check script
+cat <<'EOF' > src/check_env.py
+"""Print the versions of every library used in the lab."""
+import importlib
+import sys
+import matplotlib
+PACKAGES = ["numpy", "pandas", "scipy", "matplotlib", "seaborn", "sklearn",
+            "joblib", "IPython", "nbformat", "nbconvert", "papermill"]
+print(f"{'Python':<12}{sys.version.split()[0]}")
+for name in PACKAGES:
+    module = importlib.import_module(name)
+    print(f"{name:<12}{module.__version__}")
+print(f"{'MPL backend':<12}{matplotlib.get_backend()}")
+EOF
+python src/check_env.py
+csvlook --version
+Expected output:
+Python      3.10.12
+numpy       1.26.4
+pandas      2.2.2
+scipy       1.13.1
+matplotlib  3.8.4
+seaborn     0.13.2
+sklearn     1.5.1
+joblib      1.4.2
+IPython     8.26.0
+nbformat    5.10.4
+nbconvert   7.16.4
+papermill   2.6.0
+MPL backend Agg
+csvlook 2.0.1
+	Every new SSH session: run cd ~/ds-lab && source .venv/bin/activate before continuing. All commands in this lab assume you are in ~/ds-lab with the venv active.
+Task 1: Acquire and Profile the Data from the Command Line
+The museum's manifest is the widely used 891-passenger Titanic training set. Before writing any Python, you will download it reproducibly, record a checksum and profile it with csvkit. Then you will meet a second, awkward file: a port lookup table exported from a European spreadsheet.
+Step 1: Download the manifest with a fallback mirror
+The command tries GitHub first and falls back to the jsDelivr CDN mirror of the same repository:
+curl -fsSL --retry 3 -o data/raw/titanic.csv \
+  https://raw.githubusercontent.com/datasciencedojo/datasets/master/titanic.csv \
+|| curl -fsSL --retry 3 -o data/raw/titanic.csv \
+  https://cdn.jsdelivr.net/gh/datasciencedojo/datasets@master/titanic.csv
+ls -l data/raw/titanic.csv
+head -n 3 data/raw/titanic.csv
+Expected output (the file size is about 60 KB):
+-rw-rw-r-- 1 <you> <you> 61194 ... data/raw/titanic.csv
+PassengerId,Survived,Pclass,Name,Sex,Age,SibSp,Parch,Ticket,Fare,Cabin,Embarked
+1,0,3,"Braund, Mr. Owen Harris",male,22,1,0,A/5 21171,7.25,,S
+2,1,1,"Cumings, Mrs. John Bradley (Florence Briggs Thayer)",female,38,1,0,PC 17599,71.2833,C85,C
+Notice that the Name field contains commas inside quotes. Naive tools such as cut -d, will split those names incorrectly. csvkit and pandas handle the quoting properly.
+Step 2: Record a checksum for reproducibility
+sha256sum data/raw/titanic.csv | tee data/raw/SHA256SUMS
+sha256sum -c data/raw/SHA256SUMS
+Expected output (the hash itself is not shown here; the check line is what matters):
+<64 hex characters>  data/raw/titanic.csv
+data/raw/titanic.csv: OK
+If the upstream file ever changes, this check fails. That tells you that any downstream results may differ.
+Step 3: Profile the file with csvkit
+List the columns:
+csvcut -n data/raw/titanic.csv
+Expected output:
+  1: PassengerId
+  2: Survived
+  3: Pclass
+  4: Name
+  5: Sex
+  6: Age
+  7: SibSp
+  8: Parch
+  9: Ticket
+ 10: Fare
+ 11: Cabin
+ 12: Embarked
+Count the passengers. This counts rows properly even if the file lacks a trailing newline:
+csvcut -c PassengerId data/raw/titanic.csv | tail -n +2 | wc -l
+Expected output:
+891
+Summarise the Age column:
+csvstat -c Age data/raw/titanic.csv
+Expected key lines (labels can vary slightly between csvkit versions):
+  6. "Age"
+Type of data:          Number
+    Contains null values:  True (excluded from calculations)
+    Non-null values:       714
+    Smallest value:        0.42
+    Largest value:         80
+    Mean:                  29.699
+    Median:                28
+    StDev:                 14.526
+Step 4: Query the CSV with SQL and find problem rows
+csvsql loads the file into an in-memory SQLite table named after the file (titanic):
+csvsql --query "SELECT Pclass, COUNT(*) AS n, ROUND(AVG(Survived), 3) AS survival_rate
+                FROM titanic GROUP BY Pclass ORDER BY Pclass" data/raw/titanic.csv | csvlook
+Expected output:
+| Pclass |   n | survival_rate |
+| ------ | --- | ------------- |
+|      1 | 216 |         0.630 |
+|      2 | 184 |         0.473 |
+|      3 | 491 |         0.242 |
+Find the passengers with no port of embarkation:
+csvgrep -c Embarked -r '^$' data/raw/titanic.csv | csvcut -c PassengerId,Name,Embarked | csvlook
+Expected output:
+| PassengerId | Name                                      | Embarked |
+| ----------- | ----------------------------------------- | -------- |
+|          62 | Icard, Miss. Amelie                       |          |
+|         830 | Stone, Mrs. George Nelson (Martha Evelyn) |          |
+Step 5: Create the port lookup file (semicolon delimiter, decimal comma)
+The museum's European office supplies port metadata exported from a spreadsheet. It uses ; as the delimiter and , as the decimal separator:
+cat <<'EOF' > data/raw/ports.csv
+code;port_name;country;latitude;longitude
+S;Southampton;England;50,9097;-1,4044
+C;Cherbourg;France;49,6337;-1,6221
+Q;Queenstown;Ireland;51,8503;-8,2967
+EOF
+Reproduce the two classic mistakes, so you recognise them later. First, read the file with default settings:
+python -c "import pandas as pd; print(pd.read_csv('data/raw/ports.csv').columns.tolist())"
+Expected output:
+['code;port_name;country;latitude;longitude']
+Second, set the delimiter but forget the decimal separator:
+python -c "import pandas as pd; print(pd.read_csv('data/raw/ports.csv', sep=';').dtypes.to_string())"
+Expected output:
+code         object
+port_name    object
+country      object
+latitude     object
+longitude    object
+The first mistake gives one giant column. The second gives coordinates stored as text (object). You will fix both in Task 2.
+Step 6: Profile the manifest with pandas
+cat <<'EOF' > src/profile_raw.py
+"""Quick data-quality profile of the raw manifest."""
+import pandas as pd
+df = pd.read_csv("data/raw/titanic.csv")
+print("Shape:", df.shape)
+print("\nData types:")
+print(df.dtypes.to_string())
+missing = df.isna().sum()
+report = pd.DataFrame({"missing": missing, "pct": (missing / len(df) * 100).round(1)})
+print("\nMissing values (count and %):")
+print(report[report["missing"] > 0].sort_values("missing", ascending=False).to_string())
+print("\nDuplicate PassengerId values:", int(df["PassengerId"].duplicated().sum()))
+print("Target balance (Survived):")
+print(df["Survived"].value_counts(normalize=True).round(3).to_string())
+EOF
+python src/profile_raw.py
+Expected output:
+Shape: (891, 12)
+Data types:
+PassengerId      int64
+Survived         int64
+Pclass           int64
+Name            object
+Sex             object
+Age            float64
+SibSp            int64
+Parch            int64
+Ticket          object
+Fare           float64
+Cabin           object
+Embarked        object
+Missing values (count and %):
+          missing   pct
+Cabin         687  77.1
+Age           177  19.9
+Embarked        2   0.2
+Duplicate PassengerId values: 0
+Target balance (Survived):
+Survived
+0    0.616
+1    0.384
+Record these findings. They drive the cleaning decisions in Task 2:
+• Cabin is mostly missing, so turn it into a "has cabin" flag and a deck letter rather than imputing it.
+• Age is about 20% missing, so impute it carefully.
+• Embarked is missing in only 2 rows, so the mode is fine.
+• The classes are imbalanced (62/38), so accuracy alone can mislead.
+Verification
+sha256sum -c data/raw/SHA256SUMS
+python -c "import pandas as pd; d=pd.read_csv('data/raw/titanic.csv'); print(d.shape, int(d['Age'].isna().sum()))"
+python -c "import pandas as pd; p=pd.read_csv('data/raw/ports.csv', sep=';', decimal=','); print(p.shape, p['latitude'].dtype)"
+Expected output:
+data/raw/titanic.csv: OK
+(891, 12) 177
+(3, 5) float64
+Task 2: Clean and Engineer Features with pandas
+You will now complete a cleaning script. It contains five TODO markers, each a single expression. The rest of the script is complete, including quality gates (assert statements) that stop the pipeline if the output is wrong.
+Step 1: Create the starter script
+cat <<'EOF' > src/clean.py
+"""Clean and feature-engineer the Titanic passenger manifest.
+Run from the project root:  python src/clean.py
+"""
+from pathlib import Path
+import numpy as np
+import pandas as pd
+RAW = Path("data/raw/titanic.csv")
+PORTS = Path("data/raw/ports.csv")
+OUT = Path("data/processed/titanic_clean.csv")
+TITLE_MAP = {"Mlle": "Miss", "Ms": "Miss", "Mme": "Mrs"}
+COMMON_TITLES = {"Mr", "Mrs", "Miss", "Master"}
+AGE_BINS = [0, 12, 18, 35, 60, 120]
+AGE_LABELS = ["child", "teen", "young_adult", "adult", "senior"]
+def load_ports(path: Path) -> pd.DataFrame:
+    """Read the semicolon-delimited, decimal-comma port lookup file."""
+    # TODO 1: read `path` so that 5 columns are produced and latitude/longitude are float64
+    raise NotImplementedError("TODO 1: load_ports")
+def add_title(df: pd.DataFrame) -> pd.DataFrame:
+    """Extract the honorific (Mr, Mrs, Miss, Master, ...) from Name."""
+    df = df.copy()
+    # TODO 2: extract the text between ", " and the next "." in Name, e.g.
+    #         "Braund, Mr. Owen Harris" -> "Mr"; result must be a Series (not a DataFrame)
+    raise NotImplementedError("TODO 2: add_title")
+    df["Title"] = df["Title"].replace(TITLE_MAP)
+    df.loc[~df["Title"].isin(COMMON_TITLES), "Title"] = "Rare"
+    return df
+def impute(df: pd.DataFrame) -> pd.DataFrame:
+    """Fill missing values. Requires the Title column."""
+    df = df.copy()
+    df["Embarked"] = df["Embarked"].fillna(df["Embarked"].mode()[0])
+    # TODO 3: fill missing Age with the MEDIAN age of the passenger's Title group
+    #         (hint: groupby(...).transform("median") keeps the original row index)
+    raise NotImplementedError("TODO 3: impute Age")
+    df["Fare"] = df["Fare"].fillna(df["Fare"].median())
+    return df
+def engineer(df: pd.DataFrame) -> pd.DataFrame:
+    """Create model-ready features. Safe to call on new, unseen passengers."""
+    df = df.copy()
+    # TODO 4: FamilySize = siblings/spouses + parents/children + the passenger
+    raise NotImplementedError("TODO 4: FamilySize")
+    df["IsAlone"] = (df["FamilySize"] == 1).astype(int)
+    df["HasCabin"] = df["Cabin"].notna().astype(int)
+    df["Deck"] = df["Cabin"].fillna("U").astype(str).str[0]
+    df["AgeBand"] = pd.cut(df["Age"], bins=AGE_BINS, labels=AGE_LABELS)
+    df["LogFare"] = np.log1p(df["Fare"])
+    return df
+def merge_ports(df: pd.DataFrame, ports: pd.DataFrame) -> pd.DataFrame:
+    """Attach port metadata; every passenger must keep exactly one row."""
+    # TODO 5: LEFT merge df with ports where df.Embarked == ports.code,
+    #         and make pandas raise an error if the lookup is not many-to-one
+    raise NotImplementedError("TODO 5: merge_ports")
+    return merged.drop(columns=["code"])
+def main() -> None:
+    raw = pd.read_csv(RAW)
+    ports = load_ports(PORTS)
+df = raw.pipe(add_title).pipe(impute).pipe(engineer)
+    df = merge_ports(df, ports)
+    df = df.drop(columns=["Cabin", "Ticket"])
+# Quality gates: fail loudly rather than silently write bad data
+    assert len(df) == len(raw) == 891, f"row count changed: {len(df)}"
+    assert df["PassengerId"].is_unique, "duplicate passengers after merge"
+    assert df["Age"].isna().sum() == 0, "Age still has missing values"
+    assert df["Embarked"].isna().sum() == 0, "Embarked still has missing values"
+    assert df["port_name"].isna().sum() == 0, "unmatched port codes"
+    assert df["latitude"].dtype == "float64", "latitude is not numeric"
+OUT.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(OUT, index=False)
+print(f"Rows: {len(df)}  Columns: {df.shape[1]}")
+    print(f"Remaining missing values: {int(df.isna().sum().sum())}")
+    print("\nTitle counts:")
+    print(df["Title"].value_counts().to_string())
+    print("\nEmbarked counts:")
+    print(df["Embarked"].value_counts().to_string())
+    print("\nMedian age by Title:")
+    print(df.groupby("Title")["Age"].median().round(1).to_string())
+    print(f"\nTravelling alone: {df['IsAlone'].sum()}  With cabin record: {df['HasCabin'].sum()}")
+    print(f"Wrote {OUT}")
+if __name__ == "__main__":
+    main()
+EOF
+Step 2: Run the starter to see the failure mode
+python src/clean.py
+Expected output (last line):
+NotImplementedError: TODO 1: load_ports
+Step 3: Complete the TODOs
+Open the file in your editor (nano src/clean.py or vim src/clean.py). Replace each raise NotImplementedError(...) line with your implementation.
+Specification:
+TODO	Requirement
+1	Assign the result to a variable named ports and return ports. It must be a 3x5 DataFrame with float latitude/longitude.
+2	Assign to df["Title"]. Use Series.str.extract with a regular expression and expand=False. Strip surrounding whitespace.
+3	Assign to df["Age"]. Only missing values may change. Known ages must be untouched.
+4	Assign to df["FamilySize"].
+5	Assign to a variable named merged. Use how="left", left_on, right_on and validate="many_to_one".
+Run the script again when you think you are done:
+python src/clean.py
+Expected output:
+Rows: 891  Columns: 21
+Remaining missing values: 0
+Title counts:
+Title
+Mr        517
+Miss      185
+Mrs       126
+Master     40
+Rare       23
+Embarked counts:
+Embarked
+S    646
+C    168
+Q     77
+Median age by Title:
+Title
+Master     3.5
+Miss      21.x
+Mr        30.0
+Mrs       35.0
+Rare      48.x
+Travelling alone: 537  With cabin record: 204
+Wrote data/processed/titanic_clean.csv
+The x digits for Miss and Rare depend on exact tie handling; values within one year are correct.
+Reference answers (use only if stuck)
+# TODO 1
+ports = pd.read_csv(path, sep=";", decimal=",")
+return ports
+# TODO 2
+df["Title"] = df["Name"].str.extract(r",\s*([^.]+)\.", expand=False).str.strip()
+# TODO 3
+df["Age"] = df["Age"].fillna(df.groupby("Title")["Age"].transform("median"))
+# TODO 4
+df["FamilySize"] = df["SibSp"] + df["Parch"] + 1
+# TODO 5
+merged = df.merge(ports, how="left", left_on="Embarked", right_on="code",
+                  validate="many_to_one")
+Step 4: Understand the design decisions
+• Why impute Age by Title? Title encodes age group much better than the overall median does. The median age is about 3.5 for "Master" (boys) and 30 for "Mr". A single global median of 28 would wrongly age every boy.
+• Why validate="many_to_one"? If the lookup table ever contained a duplicate port code, a plain merge would silently duplicate passengers. With validate, pandas raises MergeError instead.
+• Why engineer() is separate from impute(). In Task 6 you will reuse add_title() and engineer() on brand-new passengers. Imputation statistics must come from the training data, not from the new batch, so that step will move inside the scikit-learn pipeline.
+• Why fillna("U").astype(str).str[0] for Deck? If every Cabin value in a new batch is empty, pandas reads the column as float64. In that case .str raises AttributeError: Can only use .str accessor with string values!. Filling first and casting to str avoids that error.
+Verification
+Check the shape, missing values, engineered features and dtypes of the cleaned file:
+python - <<'EOF'
+import pandas as pd
+d = pd.read_csv("data/processed/titanic_clean.csv")
+print(d.shape, int(d.isna().sum().sum()))
+print(sorted(d["Deck"].unique()))
+print((d["FamilySize"] == d["SibSp"] + d["Parch"] + 1).all(), d["latitude"].dtype)
+EOF
+Check that tricky titles are mapped correctly:
+python - <<'EOF'
+import sys
+import pandas as pd
+sys.path.insert(0, "src")
+from clean import add_title
+names = ["Rothes, the Countess. of (Lucy Noel Martha Dyer-Edwards)",
+         "Aubart, Mme. Leontine Pauline", "Palsson, Master. Gosta Leonard",
+         "Reuchlin, Jonkheer. John George"]
+print(add_title(pd.DataFrame({"Name": names}))["Title"].tolist())
+EOF
+Expected output:
+(891, 21) 0
+['A', 'B', 'C', 'D', 'E', 'F', 'G', 'T', 'U']
+True float64
+['Rare', 'Mrs', 'Master', 'Rare']
+Task 3: Exploratory Statistics with NumPy, pandas and SciPy
+Curators want defensible statements such as "women were far more likely to survive" and "class mattered". In this task you will turn those claims into numbers and hypothesis tests. You will also measure why vectorised NumPy beats Python loops.
+Step 1: Vectorisation benchmark with IPython
+IPython .ipy files can use magics such as %timeit:
+cat <<'EOF' > src/bench.ipy
+import numpy as np
+import pandas as pd
+df = pd.read_csv("data/processed/titanic_clean.csv")
+fares = df["Fare"].to_numpy()
+big = np.tile(fares, 1000)          # 891,000 values
+def loop_mean(values):
+    total = 0.0
+    for v in values:
+        total += v
+    return total / len(values)
+print("loop mean :", round(loop_mean(fares), 4))
+print("numpy mean:", round(float(fares.mean()), 4))
+print("Timing on 891,000 values:")
+%timeit -n 3 -r 3 loop_mean(big)
+%timeit -n 20 -r 3 big.mean()
+EOF
+ipython src/bench.ipy
+Expected output (timings vary by machine; the NumPy result is typically 50 to 200 times faster):
+loop mean : 32.2042
+numpy mean: 32.2042
+Timing on 891,000 values:
+85.1 ms ± 1.9 ms per loop (mean ± std. dev. of 3 runs, 3 loops each)
+612 µs ± 20.3 µs per loop (mean ± std. dev. of 3 runs, 20 loops each)
+Step 2: Create the exploration script
+cat <<'EOF' > src/explore.py
+"""Descriptive statistics and hypothesis tests for the museum exhibit."""
+import json
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from scipy import stats
+df = pd.read_csv("data/processed/titanic_clean.csv")
+raw = pd.read_csv("data/raw/titanic.csv")       # un-imputed ages for the t-test
+results = {}
+print("=== Descriptive statistics ===")
+print(df[["Age", "Fare", "FamilySize"]].describe().round(2).to_string())
+print("\n=== Survival by sex ===")
+print(df.groupby("Sex")["Survived"].agg(["count", "mean"]).round(3).to_string())
+print("\n=== Survival rate: Sex x Pclass (pivot table) ===")
+pivot = df.pivot_table(index="Sex", columns="Pclass", values="Survived", aggfunc="mean")
+print(pivot.round(3).to_string())
+print("\n=== Outcome share by Title (row-normalised crosstab) ===")
+print(pd.crosstab(df["Title"], df["Survived"], normalize="index").round(3).to_string())
+print("\n=== NumPy summaries ===")
+survived = df["Survived"].to_numpy()
+fare = df["Fare"].to_numpy()
+print("Overall survival rate:", round(float(np.mean(survived)), 3))
+print("Fare percentiles 25/50/75/99:", np.round(np.percentile(fare, [25, 50, 75, 99]), 2))
+z = (fare - fare.mean()) / fare.std(ddof=1)
+print("Fares with |z| > 3:", int(np.sum(np.abs(z) > 3)))
+print("Pearson r(Fare, Survived):", round(float(np.corrcoef(fare, survived)[0, 1]), 3))
+print("\n=== Hypothesis tests (alpha = 0.05) ===")
+ct_sex = pd.crosstab(df["Sex"], df["Survived"])
+chi2, p, dof, _ = stats.chi2_contingency(ct_sex)
+cramers_v = np.sqrt(chi2 / (ct_sex.to_numpy().sum() * (min(ct_sex.shape) - 1)))
+results.update(chi2_sex=float(chi2), p_sex=float(p), cramers_v_sex=float(cramers_v))
+print(f"Chi-square Sex vs Survived:    chi2={chi2:.3f} dof={dof} p={p:.3e} Cramer's V={cramers_v:.3f}")
+ct_class = pd.crosstab(df["Pclass"], df["Survived"])
+chi2, p, dof, _ = stats.chi2_contingency(ct_class)
+results.update(chi2_pclass=float(chi2), p_pclass=float(p))
+print(f"Chi-square Pclass vs Survived: chi2={chi2:.3f} dof={dof} p={p:.3e}")
+mw = stats.mannwhitneyu(df.loc[df["Survived"] == 1, "Fare"],
+                        df.loc[df["Survived"] == 0, "Fare"], alternative="two-sided")
+results.update(mw_fare_u=float(mw.statistic), mw_fare_p=float(mw.pvalue))
+print(f"Mann-Whitney Fare (survived vs died): U={mw.statistic:.1f} p={mw.pvalue:.3e}")
+ages = raw.dropna(subset=["Age"])
+tt = stats.ttest_ind(ages.loc[ages["Survived"] == 1, "Age"],
+                     ages.loc[ages["Survived"] == 0, "Age"], equal_var=False)
+results.update(welch_age_t=float(tt.statistic), welch_age_p=float(tt.pvalue))
+print(f"Welch t-test Age (raw ages):   t={tt.statistic:.3f} p={tt.pvalue:.3f}")
+pb = stats.pointbiserialr(survived, df["LogFare"])
+results.update(pointbiserial_logfare_r=float(pb.statistic), pointbiserial_logfare_p=float(pb.pvalue))
+print(f"Point-biserial r(LogFare, Survived): r={pb.statistic:.3f} p={pb.pvalue:.3e}")
+# TODO (Task 3, Step 3): chi-square test of independence for Embarked vs Survived.
+# Store the p-value as a Python float in results["p_embarked"] and the degrees
+# of freedom as a Python int in results["dof_embarked"], then print one line
+# in the same style as the tests above.
+results["p_embarked"] = None
+results["dof_embarked"] = None
+Path("reports").mkdir(exist_ok=True)
+Path("reports/stats.json").write_text(json.dumps(results, indent=2))
+print("\nWrote reports/stats.json")
+EOF
+Step 3: Complete the TODO and run the script
+Replace the two None assignments.
+Specification:
+• Build a crosstab of Embarked against Survived.
+• Run stats.chi2_contingency on it.
+• Store float(p) in results["p_embarked"] and int(dof) in results["dof_embarked"].
+• Print a line starting Chi-square Embarked vs Survived:.
+Then run the script and keep a copy of its output:
+python src/explore.py | tee reports/explore.txt
+Expected key output (lines marked "approx." may differ in the last digits):
+=== Survival by sex ===
+        count   mean
+Sex
+female    314  0.742
+male      577  0.189
+=== Survival rate: Sex x Pclass (pivot table) ===
+Pclass      1      2      3
+Sex
+female  0.968  0.921  0.500
+male    0.369  0.157  0.135
+=== Outcome share by Title (row-normalised crosstab) ===
+Survived      0      1
+Title
+Master    0.425  0.575
+Miss      0.297  0.703
+Mr        0.843  0.157
+Mrs       0.206  0.794
+Rare      0.652  0.348
+=== NumPy summaries ===
+Overall survival rate: 0.384
+Fare percentiles 25/50/75/99: [  7.91  14.45  31.   249.01]
+Fares with |z| > 3: 20
+Pearson r(Fare, Survived): 0.257
+=== Hypothesis tests (alpha = 0.05) ===
+Chi-square Sex vs Survived:    chi2=260.717 dof=1 p=1.197e-58 Cramer's V=0.541
+Chi-square Pclass vs Survived: chi2=102.889 dof=2 p=4.549e-23
+Mann-Whitney Fare (survived vs died): U=... p=  (approx. 1e-21 or smaller)
+Welch t-test Age (raw ages):   t=-2.05 p=0.04 (approx.)
+Point-biserial r(LogFare, Survived): r=0.33 (approx.) p=...
+Chi-square Embarked vs Survived: chi2=... dof=2 p=  (approx. 1e-6)
+Reference answer
+ct_emb = pd.crosstab(df["Embarked"], df["Survived"])
+chi2, p, dof, _ = stats.chi2_contingency(ct_emb)
+results["p_embarked"] = float(p)
+results["dof_embarked"] = int(dof)
+print(f"Chi-square Embarked vs Survived: chi2={chi2:.3f} dof={dof} p={p:.3e}")
+Step 4: Interpret the results
+Write three exhibit-ready findings into a small markdown file, then compare them with the model answers below. Edit the bracketed parts first if you want to word them yourself:
+cat <<'EOF' > reports/findings.md
+# Statistical findings (draft for curators)
+1. Sex: [your sentence, include survival rates and the test result]
+2. Class: [your sentence]
+3. Age: [your sentence - is the difference practically large?]
+EOF
+Model answers:
+1. Women survived at 74% versus 19% for men. The association is overwhelming (chi-square p about 1e-58) and strong (Cramér's V about 0.54).
+2. Survival falls from 63% in first class to 24% in third class (p about 5e-23). Even among women, third-class survival was only 50%.
+3. Survivors were on average about 2 years younger (Welch p about 0.04). This is statistically significant at 5% but a small effect. Age matters mainly for children, which the "Master" title already captures.
+Two further points to note:
+• Fare is heavily right-skewed: the 99th percentile is about 249 and 20 fares sit beyond 3 standard deviations. That is why a rank-based test (Mann-Whitney) and a log transform (LogFare) are used. The log transform raises the linear correlation from 0.26 to about 0.33.
+• A t-test on raw, skewed fares would be dominated by a handful of very expensive tickets.
+Verification
+python - <<'EOF'
+import json
+s = json.load(open("reports/stats.json"))
+print("p_sex < 1e-50:", s["p_sex"] < 1e-50)
+print("Cramer's V:", round(s["cramers_v_sex"], 3))
+print("Embarked test complete:", isinstance(s["p_embarked"], float) and s["dof_embarked"] == 2)
+print("Embarked significant:", isinstance(s["p_embarked"], float) and s["p_embarked"] < 0.001)
+EOF
+Expected output:
+p_sex < 1e-50: True
+Cramer's V: 0.541
+Embarked test complete: True
+Embarked significant: True
+Task 4: Headless Visualisation with matplotlib and seaborn
+You cannot look at a screen, so you will render figures to PNG files. You will check them by their metadata, and by printing the numbers behind each chart. Printing the underlying data is a habit worth keeping even when you do have a display.
+Step 1: Create the plotting script
+cat <<'EOF' > src/plots.py
+"""Render exhibit figures to PNG without a display."""
+from pathlib import Path
+import matplotlib
+matplotlib.use("Agg")                       # must happen before pyplot is imported
+import matplotlib.pyplot as plt
+import pandas as pd
+import seaborn as sns
+FIG_DIR = Path("reports/figures")
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+sns.set_theme(style="whitegrid", context="notebook")
+ORDER = ["died", "survived"]
+df = pd.read_csv("data/processed/titanic_clean.csv")
+raw = pd.read_csv("data/raw/titanic.csv")
+for frame in (df, raw):
+    frame["Outcome"] = frame["Survived"].map({0: "died", 1: "survived"})
+def save(fig, name):
+    path = FIG_DIR / name
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)              # no bbox_inches="tight": keeps exact pixel size
+    plt.close(fig)                          # free memory; never call plt.show() on Agg
+    print(f"saved {path}")
+# Figure 1: survival rate by class and sex with bootstrap confidence intervals
+fig, ax = plt.subplots(figsize=(8, 5))
+sns.barplot(data=df, x="Pclass", y="Survived", hue="Sex", errorbar=("ci", 95), seed=42, ax=ax)
+ax.set(title="Survival rate by class and sex (95% CI)", xlabel="Passenger class",
+       ylabel="Survival rate", ylim=(0, 1))
+save(fig, "01_survival_by_class_sex.png")
+# Figure 2: age distribution by outcome (raw, un-imputed ages)
+fig, ax = plt.subplots(figsize=(8, 5))
+sns.histplot(data=raw.dropna(subset=["Age"]), x="Age", hue="Outcome", hue_order=ORDER,
+             bins=30, stat="density", common_norm=False, element="step", ax=ax)
+ax.set(title="Age distribution by outcome (known ages only)", xlabel="Age (years)")
+save(fig, "02_age_distribution.png")
+# Figure 3: correlation heatmap of numeric features
+cols = ["Survived", "Pclass", "Age", "SibSp", "Parch", "LogFare", "FamilySize", "IsAlone", "HasCabin"]
+fig, ax = plt.subplots(figsize=(9, 7))
+sns.heatmap(df[cols].corr(), annot=True, fmt=".2f", cmap="vlag", center=0, vmin=-1, vmax=1, ax=ax)
+ax.set_title("Pearson correlation of numeric features")
+save(fig, "03_correlation_heatmap.png")
+# Figure 4: two panels - log fare by class, and passenger counts by title
+fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+sns.boxplot(data=df, x="Pclass", y="LogFare", hue="Outcome", hue_order=ORDER, ax=axes[0])
+axes[0].set(title="log(1 + Fare) by class and outcome", xlabel="Passenger class")
+sns.countplot(data=df, x="Title", hue="Outcome", hue_order=ORDER,
+              order=["Mr", "Miss", "Mrs", "Master", "Rare"], ax=axes[1])
+axes[1].set(title="Passengers by title and outcome", ylabel="Passengers")
+save(fig, "04_fare_and_title.png")
+# TODO (Task 4, Step 3): Figure 5 - survival rate by FamilySize.
+# Spec: figsize=(8, 5); seaborn pointplot (or barplot) of Survived by FamilySize
+# with errorbar=None; title "Survival rate by family size"; y-axis limited to 0..1;
+# save with save(fig, "05_survival_by_family_size.png").
+print("\nData behind figure 5 (survival rate by family size):")
+print(df.groupby("FamilySize")["Survived"].mean().round(3).to_string())
+EOF
+Step 2: Run the script before completing the TODO
+python src/plots.py
+Expected output:
+saved reports/figures/01_survival_by_class_sex.png
+saved reports/figures/02_age_distribution.png
+saved reports/figures/03_correlation_heatmap.png
+saved reports/figures/04_fare_and_title.png
+Data behind figure 5 (survival rate by family size):
+FamilySize
+1     0.304
+2     0.553
+3     0.578
+4     0.724
+5     0.200
+6     0.136
+7     0.333
+8     0.000
+11    0.000
+Step 3: Complete the TODO
+Add the code for figure 5 where the TODO comment is, following the specification in the comment. Then rerun the script:
+python src/plots.py
+You should now see an extra saved reports/figures/05_survival_by_family_size.png line. The printed data shows a non-linear pattern: survival rises up to a family size of 4, then collapses. This is why tree models, or explicit features such as IsAlone, help.
+Reference answer
+fig, ax = plt.subplots(figsize=(8, 5))
+sns.pointplot(data=df, x="FamilySize", y="Survived", errorbar=None, ax=ax)
+ax.set(title="Survival rate by family size", xlabel="Family size (SibSp + Parch + 1)",
+       ylabel="Survival rate", ylim=(0, 1))
+save(fig, "05_survival_by_family_size.png")
+Step 4: Inspect the images without a display
+file reports/figures/*.png
+du -h reports/figures/*.png
+Expected output:
+reports/figures/01_survival_by_class_sex.png:   PNG image data, 960 x 600, 8-bit/color RGBA, non-interlaced
+reports/figures/02_age_distribution.png:        PNG image data, 960 x 600, 8-bit/color RGBA, non-interlaced
+reports/figures/03_correlation_heatmap.png:     PNG image data, 1080 x 840, 8-bit/color RGBA, non-interlaced
+reports/figures/04_fare_and_title.png:          PNG image data, 1440 x 600, 8-bit/color RGBA, non-interlaced
+reports/figures/05_survival_by_family_size.png: PNG image data, 960 x 600, 8-bit/color RGBA, non-interlaced
+Pixel size equals figsize multiplied by dpi: 8 x 120 = 960 and 5 x 120 = 600. This is a quick sanity check that the right figure size was used.
+If you want to look at the images, copy them to your own computer from a terminal there. This is optional and is not required by the lab:
+scp <you>@<server>:~/ds-lab/reports/figures/*.png .
+You can also check that an image is not blank by computing its pixel variance:
+python -c "import matplotlib.image as m; a=m.imread('reports/figures/01_survival_by_class_sex.png'); print(a.shape, 'non-blank:', float(a.std()) > 0.01)"
+Expected output:
+(600, 960, 4) non-blank: True
+Verification
+ls reports/figures/*.png | wc -l
+file reports/figures/05_survival_by_family_size.png | grep -o '960 x 600'
+Expected output:
+5
+960 x 600
+Task 5: Build Leakage-Free Classification Pipelines
+You will compare several classifiers fairly. They all get the same preprocessing inside a Pipeline, the same stratified 5-fold cross-validation, and a dummy baseline to beat.
+Step 1: See why raw DataFrames cannot be fed to a model
+python - <<'EOF'
+import pandas as pd
+from sklearn.linear_model import LogisticRegression
+df = pd.read_csv("data/processed/titanic_clean.csv")
+LogisticRegression().fit(df.drop(columns=["Survived"]), df["Survived"])
+EOF
+Expected output (last line; the quoted string may differ):
+ValueError: could not convert string to float: 'Braund, Mr. Owen Harris'
+This call has two problems:
+• Text columns. scikit-learn needs numbers, so categorical text must be encoded.
+• Wrong columns. It passed columns that must never be features:
+• PassengerId is an identifier.
+• Name is free text.
+• port_name and country duplicate Embarked.
+A ColumnTransformer solves both problems explicitly.
+	Why preprocessing goes inside the pipeline. If you fit a scaler or imputer on the whole dataset before splitting, test-fold statistics leak into training and your scores become optimistic. Inside a Pipeline, cross_validate refits the scaler and imputer on each training fold only.
+Step 2: Create the training script
+cat <<'EOF' > src/train.py
+"""Compare a baseline and candidate classifiers with stratified cross-validation."""
+import warnings
+from pathlib import Path
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.exceptions import UndefinedMetricWarning
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_validate, train_test_split
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+DATA = Path("data/processed/titanic_clean.csv")
+TARGET = "Survived"
+NUMERIC = ["Age", "SibSp", "Parch", "LogFare", "FamilySize"]
+CATEGORICAL = ["Pclass", "Sex", "Embarked", "Title", "Deck"]
+BINARY = ["IsAlone", "HasCabin"]
+FEATURES = NUMERIC + CATEGORICAL + BINARY
+RANDOM_STATE = 42
+def load_xy(path=DATA):
+    df = pd.read_csv(path)
+    return df, df[FEATURES], df[TARGET]
+def split(X, y):
+    """Single, fixed hold-out split shared by every script."""
+    return train_test_split(X, y, test_size=0.2, stratify=y, random_state=RANDOM_STATE)
+def build_preprocessor():
+    numeric = Pipeline([("impute", SimpleImputer(strategy="median")),
+                        ("scale", StandardScaler())])
+    categorical = Pipeline([("impute", SimpleImputer(strategy="most_frequent")),
+                            ("onehot", OneHotEncoder(handle_unknown="ignore"))])
+    return ColumnTransformer([("num", numeric, NUMERIC),
+                              ("cat", categorical, CATEGORICAL),
+                              ("bin", "passthrough", BINARY)])
+def candidate_models():
+    return {
+        "dummy_most_frequent": DummyClassifier(strategy="most_frequent"),
+        "logistic_regression": LogisticRegression(max_iter=1000),
+        "knn_15": KNeighborsClassifier(n_neighbors=15),
+        "random_forest": RandomForestClassifier(n_estimators=300, random_state=RANDOM_STATE, n_jobs=-1),
+    }
+def main():
+    # The dummy model never predicts "survived", so precision/F1 are undefined for it.
+    warnings.filterwarnings("ignore", category=UndefinedMetricWarning)
+    _, X, y = load_xy()
+    X_train, X_test, y_train, y_test = split(X, y)
+    print(f"Train: {X_train.shape}  Test: {X_test.shape}")
+    print(f"Train survival rate: {y_train.mean():.3f}  Test survival rate: {y_test.mean():.3f}\n")
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
+    rows = []
+    for name, model in candidate_models().items():
+        pipe = Pipeline([("prep", build_preprocessor()), ("model", model)])
+        s = cross_validate(pipe, X_train, y_train, cv=cv, scoring=["accuracy", "f1", "roc_auc"])
+        rows.append({"model": name,
+                     "accuracy": s["test_accuracy"].mean(),
+                     "accuracy_std": s["test_accuracy"].std(),
+                     "f1": s["test_f1"].mean(),
+                     "roc_auc": s["test_roc_auc"].mean()})
+results = pd.DataFrame(rows).sort_values("roc_auc", ascending=False)
+    print(results.round(3).to_string(index=False))
+    Path("reports").mkdir(exist_ok=True)
+    results.to_csv("reports/cv_results.csv", index=False)
+    print("\nWrote reports/cv_results.csv")
+if __name__ == "__main__":
+    main()
+EOF
+python src/train.py
+Expected output (model scores may vary by about ±0.02, and LR, KNN and RF may swap places):
+Train: (712, 12)  Test: (179, 12)
+Train survival rate: 0.383  Test survival rate: 0.385
+model  accuracy  accuracy_std    f1  roc_auc
+logistic_regression     0.83          0.02   0.77     0.87
+             knn_15     0.81          0.02   0.74     0.86
+      random_forest     0.81          0.02   0.75     0.86
+dummy_most_frequent     0.617         0.002  0.000    0.500
+Wrote reports/cv_results.csv
+Step 3: Interpret the comparison
+• The dummy baseline scores about 62% accuracy by always predicting "died". Any model must beat this clearly. Its ROC AUC of 0.5 equals random ranking.
+• F1 and ROC AUC are better guides than accuracy here because the classes are imbalanced. ROC AUC measures how well the model ranks survivors above non-survivors, independently of the 0.5 threshold.
+• Stratification keeps the survival rate in train and test almost identical (0.383 versus 0.385). Without it, a small test set could end up with a noticeably different class balance.
+• The 179-row test set has not been touched yet. Keep it that way until the model is chosen and tuned.
+Step 4: Inspect the transformed feature matrix
+Look inside the fitted preprocessor to see what the models actually receive:
+python - <<'EOF'
+import sys
+sys.path.insert(0, "src")
+from train import build_preprocessor, load_xy, split
+_, X, y = load_xy()
+X_train, *_ = split(X, y)
+prep = build_preprocessor().fit(X_train)
+names = prep.get_feature_names_out()
+print(len(names), "model columns")
+print(list(names[:7]), "...")
+EOF
+Expected output (the column count is close to 30; the exact number depends on which decks appear in the training fold):
+30 model columns
+['num__Age', 'num__SibSp', 'num__Parch', 'num__LogFare', 'num__FamilySize', 'cat__Pclass_1', 'cat__Pclass_2'] ...
+Verification
+python - <<'EOF'
+import pandas as pd
+r = pd.read_csv("reports/cv_results.csv").set_index("model")
+print("LR beats baseline AUC:", r.loc["logistic_regression", "roc_auc"] > 0.83)
+print("Baseline accuracy ~0.617:", abs(r.loc["dummy_most_frequent", "accuracy"] - 0.617) < 0.01)
+EOF
+Expected output:
+LR beats baseline AUC: True
+Baseline accuracy ~0.617: True
+Task 6: Tune, Evaluate, Explain and Persist the Model
+Step 1: Create the tuning script
+cat <<'EOF' > src/tune.py
+"""Tune a random forest, evaluate once on the hold-out set, and persist it."""
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+import joblib
+import pandas as pd
+import sklearn
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import (accuracy_score, classification_report, confusion_matrix,
+                             f1_score, precision_score, recall_score, roc_auc_score)
+from sklearn.model_selection import GridSearchCV, StratifiedKFold
+from sklearn.pipeline import Pipeline
+from train import FEATURES, RANDOM_STATE, build_preprocessor, load_xy, split
+MODEL_PATH = Path("models/titanic_rf.joblib")
+META_PATH = Path("models/titanic_rf.json")
+THRESHOLD = 0.5
+def main():
+    df, X, y = load_xy()
+    X_train, X_test, y_train, y_test = split(X, y)
+pipe = Pipeline([("prep", build_preprocessor()),
+                     ("model", RandomForestClassifier(n_estimators=200, random_state=RANDOM_STATE, n_jobs=1))])
+    grid = {"model__max_depth": [4, 6, 8, None],
+            "model__min_samples_leaf": [1, 3, 5],
+            "model__max_features": ["sqrt", 0.5]}
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
+    search = GridSearchCV(pipe, grid, scoring="roc_auc", cv=cv, n_jobs=-1, refit=True, verbose=1)
+    search.fit(X_train, y_train)
+    print(f"Best CV ROC AUC: {search.best_score_:.4f}")
+    print(f"Best params: {search.best_params_}")
+best = search.best_estimator_
+    proba = best.predict_proba(X_test)[:, 1]
+    pred = (proba >= THRESHOLD).astype(int)
+    metrics = {"test_accuracy": accuracy_score(y_test, pred),
+               "test_precision": precision_score(y_test, pred),
+               "test_recall": recall_score(y_test, pred),
+               "test_f1": f1_score(y_test, pred),
+               "test_roc_auc": roc_auc_score(y_test, proba)}
+    print("\nHold-out metrics:", {k: round(v, 3) for k, v in metrics.items()})
+    print("\nConfusion matrix [[TN FP] [FN TP]]:")
+    print(confusion_matrix(y_test, pred))
+    print()
+    print(classification_report(y_test, pred, target_names=["died", "survived"]))
+perm = permutation_importance(best, X_test, y_test, scoring="roc_auc",
+                                  n_repeats=10, random_state=RANDOM_STATE, n_jobs=-1)
+    imp = pd.Series(perm.importances_mean, index=FEATURES).sort_values(ascending=False)
+    print("Permutation importance (mean drop in hold-out ROC AUC):")
+    print(imp.round(4).head(6).to_string())
+MODEL_PATH.parent.mkdir(exist_ok=True)
+    joblib.dump(best, MODEL_PATH)
+    meta = {"created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "sklearn_version": sklearn.__version__,
+            "features": FEATURES,
+            "threshold": THRESHOLD,
+            "best_params": search.best_params_,
+            "cv_roc_auc": search.best_score_,
+            **metrics,
+            "permutation_importance": imp.round(4).to_dict(),
+            "test_passenger_ids": df.loc[X_test.index, "PassengerId"].astype(int).tolist()}
+    META_PATH.write_text(json.dumps(meta, indent=2))
+    print(f"\nSaved {MODEL_PATH} and {META_PATH}")
+if __name__ == "__main__":
+    main()
+EOF
+time python src/tune.py
+Expected output (1 to 3 minutes on 2 vCPU; scores are approximate):
+Fitting 5 folds for each of 24 candidates, totalling 120 fits
+Best CV ROC AUC: 0.87xx
+Best params: {'model__max_depth': ..., 'model__max_features': ..., 'model__min_samples_leaf': ...}
+Hold-out metrics: {'test_accuracy': 0.8x, 'test_precision': 0.8x, 'test_recall': 0.7x, 'test_f1': 0.7x, 'test_roc_auc': 0.8x}
+Confusion matrix [[TN FP] [FN TP]]:
+[[~98 ~12]
+ [~20 ~49]]
+precision    recall  f1-score   support
+died       0.8x      0.8x      0.8x       110
+    survived       0.8x      0.7x      0.7x        69
+...
+Permutation importance (mean drop in hold-out ROC AUC):
+Title    0.0x
+Sex      0.0x
+Pclass   0.0x
+...
+Saved models/titanic_rf.joblib and models/titanic_rf.json
+Note these points about the results:
+• The support column always shows 110 died and 69 survived. That confirms you are evaluating the same fixed hold-out set every time.
+• Sex and Title carry overlapping information, so permutation importance splits the credit between them. When you shuffle one, the other partially compensates.
+• The test set was used once, after the model was chosen by cross-validation. That is what makes the hold-out estimate honest.
+Step 2: Confirm the model reloads
+python -c "import joblib; m=joblib.load('models/titanic_rf.joblib'); print(type(m).__name__, list(m.named_steps))"
+jq '{sklearn_version, threshold, cv_roc_auc, test_roc_auc, n_test: (.test_passenger_ids | length)}' models/titanic_rf.json
+Expected output:
+Pipeline ['prep', 'model']
+{
+  "sklearn_version": "1.5.1",
+  "threshold": 0.5,
+  "cv_roc_auc": 0.87...,
+  "test_roc_auc": 0.8...,
+  "n_test": 179
+}
+The metadata records the scikit-learn version because pickled models are only guaranteed to load correctly with the same library version.
+Step 3: Create new passengers to score
+Some values are deliberately missing (Age, Embarked, Fare) to test robustness:
+cat <<'EOF' > data/new/new_passengers.csv
+PassengerId,Pclass,Name,Sex,Age,SibSp,Parch,Ticket,Fare,Cabin,Embarked
+9001,1,"Hartley, Mrs. Eleanor",female,34,1,0,PC 9001,89.5,C42,C
+9002,3,"Okafor, Mr. Daniel",male,27,0,0,A/5 9002,7.9,,S
+9003,3,"Lindqvist, Master. Erik",male,4,1,1,347090,21.1,,S
+9004,2,"Moreau, Miss. Claire",female,,0,0,SC 9004,13,,
+9005,3,"Brennan, Mr. Patrick",male,45,0,0,370300,,,Q
+EOF
+csvlook data/new/new_passengers.csv
+Step 4: Write the prediction CLI (student TODOs)
+cat <<'EOF' > src/predict.py
+"""Score new passengers with the persisted Titanic model.
+Usage (from the project root):
+    python src/predict.py INPUT_CSV OUTPUT_CSV [--threshold 0.5]
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+import joblib
+import pandas as pd
+from clean import add_title, engineer
+MODEL = Path("models/titanic_rf.joblib")
+META = Path("models/titanic_rf.json")
+REQUIRED = ["PassengerId", "Pclass", "Name", "Sex", "Age", "SibSp", "Parch", "Fare", "Cabin", "Embarked"]
+def prepare(raw: pd.DataFrame) -> pd.DataFrame:
+    missing = [c for c in REQUIRED if c not in raw.columns]
+    if missing:
+        sys.exit(f"ERROR: input is missing columns: {missing}")
+    # No impute() here: missing values are handled by the imputers fitted on training data
+    return raw.pipe(add_title).pipe(engineer)
+def main():
+    parser = argparse.ArgumentParser(description="Score new passengers with the Titanic survival model.")
+    parser.add_argument("input", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--threshold", type=float, default=None,
+                        help="decision threshold (default: value stored in the model metadata)")
+    args = parser.parse_args()
+model = joblib.load(MODEL)
+    meta = json.loads(META.read_text())
+    features = meta["features"]
+    threshold = args.threshold if args.threshold is not None else meta["threshold"]
+df = prepare(pd.read_csv(args.input))
+# TODO 1: probability of survival (class 1) for every row, passing ONLY the
+    #         training feature columns, in training order, to the model
+    raise NotImplementedError("TODO 1: predict probabilities")
+# TODO 2: DataFrame `out` with columns PassengerId, Name,
+    #         survival_probability (rounded to 3 dp) and predicted (int 0/1, proba >= threshold)
+    raise NotImplementedError("TODO 2: build output table")
+args.output.parent.mkdir(parents=True, exist_ok=True)
+    out.to_csv(args.output, index=False)
+    print(f"Threshold: {threshold}")
+    print(out.to_string(index=False))
+if __name__ == "__main__":
+    main()
+EOF
+Specification:
+• TODO 1 assigns a 1-D NumPy array named proba.
+• TODO 2 assigns a DataFrame named out with exactly four columns, in this order: PassengerId, Name, survival_probability, predicted.
+Run it after completing the TODOs:
+python src/predict.py data/new/new_passengers.csv reports/predictions.csv
+Expected output (exact probabilities depend on the tuned parameters):
+Threshold: 0.5
+ PassengerId                    Name  survival_probability  predicted
+        9001   Hartley, Mrs. Eleanor                 >0.85          1
+        9002      Okafor, Mr. Daniel                 <0.20          0
+        9003 Lindqvist, Master. Erik            (0.3-0.7)        0 or 1
+        9004    Moreau, Miss. Claire                 >0.70          1
+        9005    Brennan, Mr. Patrick                 <0.20          0
+The model handles row 9004 (no Age, no Embarked) and row 9005 (no Fare) because the imputers learned the training medians and modes. Those statistics travel inside the saved pipeline.
+Reference answers
+# TODO 1
+proba = model.predict_proba(df[features])[:, 1]
+# TODO 2
+out = pd.DataFrame({"PassengerId": df["PassengerId"],
+                    "Name": df["Name"],
+                    "survival_probability": proba.round(3),
+                    "predicted": (proba >= threshold).astype(int)})
+Step 5: Exercise the error handling
+Build a file with an incomplete header and pass it to the CLI:
+head -n 1 data/new/new_passengers.csv | cut -d, -f1-4 > /tmp/bad.csv
+python src/predict.py /tmp/bad.csv /tmp/out.csv; echo "exit code: $?"
+Expected output:
+ERROR: input is missing columns: ['Age', 'SibSp', 'Parch', 'Fare', 'Cabin', 'Embarked']
+exit code: 1
+Next, lower the threshold and see what changes:
+python src/predict.py data/new/new_passengers.csv /tmp/pred_low.csv --threshold 0.3
+A lower threshold labels more passengers as survivors. That raises recall and usually lowers precision. You will quantify this trade-off in Task 8.
+Verification
+python - <<'EOF'
+import json
+import pandas as pd
+meta = json.load(open("models/titanic_rf.json"))
+p = pd.read_csv("reports/predictions.csv")
+print("CV AUC > 0.84:", meta["cv_roc_auc"] > 0.84, "| Test AUC > 0.80:", meta["test_roc_auc"] > 0.80)
+print("Predictions:", len(p), "rows, columns =", list(p.columns))
+print("Probabilities in [0,1]:", p["survival_probability"].between(0, 1).all())
+print("9001 survives, 9002 does not:", p.set_index("PassengerId").loc[[9001, 9002], "predicted"].tolist() == [1, 0])
+EOF
+Expected output:
+CV AUC > 0.84: True | Test AUC > 0.80: True
+Predictions: 5 rows, columns = ['PassengerId', 'Name', 'survival_probability', 'predicted']
+Probabilities in [0,1]: True
+9001 survives, 9002 does not: True
+Task 7: Regression and Unsupervised Learning on Built-in Datasets
+The consultancy's skills check also covers continuous targets and unlabelled data. scikit-learn ships small benchmark datasets that need no download.
+Step 1: Regression on the diabetes dataset
+cat <<'EOF' > src/regression.py
+"""Predict disease progression (continuous target) on sklearn's diabetes dataset."""
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from sklearn.datasets import load_diabetes
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import LinearRegression, RidgeCV
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import KFold, cross_val_score, train_test_split
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+data = load_diabetes(as_frame=True)
+X, y = data.data, data.target
+print(f"Diabetes dataset: {X.shape[0]} rows, {X.shape[1]} features")
+print("Target summary:", y.describe()[["mean", "std", "min", "max"]].round(1).to_dict())
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+models = {
+    "linear": LinearRegression(),
+    "ridge_cv": make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-3, 3, 13))),
+    "random_forest": RandomForestRegressor(n_estimators=300, min_samples_leaf=3, random_state=42, n_jobs=-1),
+}
+cv = KFold(n_splits=5, shuffle=True, random_state=42)
+rows, preds = [], {}
+for name, model in models.items():
+    cv_r2 = cross_val_score(model, X_train, y_train, cv=cv, scoring="r2")
+    model.fit(X_train, y_train)
+    pred = model.predict(X_test)
+    preds[name] = pred
+    rows.append({"model": name, "cv_r2_mean": cv_r2.mean(), "cv_r2_std": cv_r2.std(),
+                 "test_r2": r2_score(y_test, pred),
+                 "test_rmse": float(np.sqrt(mean_squared_error(y_test, pred))),
+                 "test_mae": mean_absolute_error(y_test, pred)})
+results = pd.DataFrame(rows).sort_values("cv_r2_mean", ascending=False)
+print()
+print(results.round(4).to_string(index=False))
+results.to_csv("reports/regression_results.csv", index=False)
+ridge = models["ridge_cv"][-1]
+coefs = pd.Series(ridge.coef_, index=X.columns).sort_values(key=np.abs, ascending=False)
+print(f"\nRidge chosen alpha: {ridge.alpha_}")
+print("Standardised Ridge coefficients (largest first):")
+print(coefs.round(2).head(5).to_string())
+best = results.iloc[0]["model"]          # chosen by CV, never by test score
+fig, ax = plt.subplots(figsize=(6, 6))
+ax.scatter(y_test, preds[best], alpha=0.7)
+lims = [y.min(), y.max()]
+ax.plot(lims, lims, "r--", label="perfect prediction")
+ax.set(xlabel="Actual progression", ylabel="Predicted progression",
+       title=f"Diabetes: {best} on hold-out set")
+ax.legend()
+fig.tight_layout()
+fig.savefig("reports/figures/diabetes_pred_vs_actual.png", dpi=120)
+print(f"\nBest model by CV: {best}; figure saved to reports/figures/diabetes_pred_vs_actual.png")
+EOF
+python src/regression.py
+Expected output (the linear row is deterministic; the other rows are approximate):
+Diabetes dataset: 442 rows, 10 features
+Target summary: {'mean': 152.1, 'std': 77.1, 'min': 25.0, 'max': 346.0}
+model  cv_r2_mean  cv_r2_std  test_r2  test_rmse  test_mae
+...
+       linear      ~0.48       ...    0.4526    53.8534   42.7941
+     ridge_cv      ~0.48       ...    ~0.45     ~54        ~43
+random_forest      ~0.43       ...    ~0.44     ~54        ~44
+Ridge chosen alpha: ...
+Standardised Ridge coefficients (largest first):
+(bmi and s5 appear among the top entries)
+...
+Best model by CV: ...
+How to read these results:
+• An R² of about 0.45 means the 10 baseline measurements explain less than half the variance in disease progression. That is normal for this dataset.
+• RMSE is in the units of the target. Compare about 54 with the target's standard deviation of 77.
+• The best model is selected by cross-validated R². Choosing it by test score would turn the test set into a second validation set and inflate the reported performance.
+Step 2: Unsupervised learning on the wine dataset (student TODO)
+cat <<'EOF' > src/cluster.py
+"""PCA and k-means on sklearn's wine dataset; labels used only for evaluation."""
+import json
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import pandas as pd
+from sklearn.cluster import KMeans
+from sklearn.datasets import load_wine
+from sklearn.decomposition import PCA
+from sklearn.metrics import adjusted_rand_score, silhouette_score
+from sklearn.preprocessing import StandardScaler
+data = load_wine(as_frame=True)
+X, y_true = data.data, data.target
+print(f"Wine dataset: {X.shape[0]} rows, {X.shape[1]} features, {y_true.nunique()} true cultivars")
+X_scaled = StandardScaler().fit_transform(X)        # k-means and PCA are scale-sensitive
+pca = PCA(n_components=2)
+X_pca = pca.fit_transform(X_scaled)
+evr = pca.explained_variance_ratio_
+print(f"Explained variance ratio PC1, PC2: {evr.round(3)}  cumulative: {evr.sum():.3f}")
+scores = {}
+for k in range(2, 7):
+    # TODO: fit KMeans(n_clusters=k, n_init=10, random_state=42) on X_scaled,
+    #       compute silhouette_score(X_scaled, labels) and store it in scores[k] as a float
+    raise NotImplementedError("TODO: silhouette loop")
+print("Silhouette score by k:")
+for k, s in scores.items():
+    print(f"  k={k}  {s:.3f}")
+best_k = max(scores, key=scores.get)
+km = KMeans(n_clusters=best_k, n_init=10, random_state=42).fit(X_scaled)
+ari = adjusted_rand_score(y_true, km.labels_)
+print(f"Best k by silhouette: {best_k}")
+print(f"Adjusted Rand Index vs true cultivar: {ari:.3f}")
+print("\nCultivar (rows) vs cluster (columns):")
+print(pd.crosstab(y_true, km.labels_, rownames=["cultivar"], colnames=["cluster"]).to_string())
+fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+axes[0].scatter(X_pca[:, 0], X_pca[:, 1], c=y_true, cmap="viridis", s=25)
+axes[0].set(title="True cultivar", xlabel="PC1", ylabel="PC2")
+axes[1].scatter(X_pca[:, 0], X_pca[:, 1], c=km.labels_, cmap="viridis", s=25)
+axes[1].set(title=f"k-means clusters (k={best_k})", xlabel="PC1", ylabel="PC2")
+fig.tight_layout()
+fig.savefig("reports/figures/wine_pca_kmeans.png", dpi=120)
+with open("reports/cluster_results.json", "w") as fh:
+    json.dump({"explained_variance": evr.round(4).tolist(),
+               "silhouette": {str(k): round(v, 4) for k, v in scores.items()},
+               "best_k": int(best_k), "ari": round(float(ari), 4)}, fh, indent=2)
+print("\nWrote reports/cluster_results.json and reports/figures/wine_pca_kmeans.png")
+EOF
+Replace the raise line inside the loop with your implementation, then run:
+python src/cluster.py
+Expected output (silhouette values are approximate; the ranking is what matters):
+Wine dataset: 178 rows, 13 features, 3 true cultivars
+Explained variance ratio PC1, PC2: [0.362 0.192]  cumulative: 0.554
+Silhouette score by k:
+  k=2  0.26
+  k=3  0.28   (highest)
+  k=4  0.2x
+  k=5  0.2x
+  k=6  0.1x-0.2x
+Best k by silhouette: 3
+Adjusted Rand Index vs true cultivar: 0.897 (approx.)
+Cultivar (rows) vs cluster (columns):
+(one dominant cluster per cultivar, with only a handful of wines misassigned)
+Reference answer
+for k in range(2, 7):
+    labels = KMeans(n_clusters=k, n_init=10, random_state=42).fit_predict(X_scaled)
+    scores[k] = float(silhouette_score(X_scaled, labels))
+The silhouette score chose k=3 without ever seeing the labels. The ARI of about 0.9 then confirms that those clusters closely match the three real cultivars. Two principal components keep only about 55% of the variance, so the 2-D plot is a projection that is helpful for viewing but lossy.
+Verification
+python - <<'EOF'
+import json
+import pandas as pd
+r = pd.read_csv("reports/regression_results.csv").set_index("model")
+c = json.load(open("reports/cluster_results.json"))
+print("Linear test R2 =", round(r.loc["linear", "test_r2"], 4))
+print("best_k =", c["best_k"], "| ARI > 0.85:", c["ari"] > 0.85)
+EOF
+file reports/figures/diabetes_pred_vs_actual.png reports/figures/wine_pca_kmeans.png
+Expected output:
+Linear test R2 = 0.4526
+best_k = 3 | ARI > 0.85: True
+reports/figures/diabetes_pred_vs_actual.png: PNG image data, 720 x 720, 8-bit/color RGBA, non-interlaced
+reports/figures/wine_pca_kmeans.png:         PNG image data, 1440 x 600, 8-bit/color RGBA, non-interlaced
+Task 8: Automated, Parameterised Reporting with papermill and nbconvert
+Curators want a report they can regenerate with a different decision threshold, without editing code. You will:
+1. Build a notebook programmatically, with no Jupyter UI.
+2. Execute it headlessly with papermill, injecting parameters.
+3. Render it to HTML and Markdown with nbconvert, hiding the code.
+4. Wrap the whole project in one pipeline script.
+Step 1: Generate the template notebook with nbformat
+cat <<'EOF' > src/build_notebook.py
+"""Generate the parameterised report notebook used by papermill."""
+from pathlib import Path
+from textwrap import dedent
+import nbformat
+from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook
+def code(src, tags=None):
+    cell = new_code_cell(dedent(src).strip())
+    if tags:
+        cell.metadata["tags"] = tags
+    return cell
+def md(src):
+    return new_markdown_cell(dedent(src).strip())
+nb = new_notebook()
+nb.metadata["kernelspec"] = {"name": "ds-lab", "display_name": "Python 3.10 (ds-lab)", "language": "python"}
+nb.metadata["language_info"] = {"name": "python"}
+nb.cells = [
+    md("""
+        # Titanic survival model: hold-out evaluation report
+        This report is generated automatically by papermill. Change the parameters, not the code.
+    """),
+    code("""
+        # Parameters (papermill overrides these values)
+        model_path = "models/titanic_rf.joblib"
+        meta_path = "models/titanic_rf.json"
+        data_path = "data/processed/titanic_clean.csv"
+        threshold = 0.5
+        run_label = "default"
+    """, tags=["parameters"]),
+    code("""
+        %matplotlib inline
+        import json
+        import joblib
+        import matplotlib.pyplot as plt
+        import pandas as pd
+        from sklearn.metrics import (ConfusionMatrixDisplay, RocCurveDisplay, accuracy_score,
+                                     classification_report, f1_score, precision_score,
+                                     recall_score, roc_auc_score)
+    """),
+    code("""
+        model = joblib.load(model_path)
+        with open(meta_path) as fh:
+            meta = json.load(fh)
+        df = pd.read_csv(data_path)
+        test = df[df["PassengerId"].isin(meta["test_passenger_ids"])]
+        X_test, y_test = test[meta["features"]], test["Survived"]
+        proba = model.predict_proba(X_test)[:, 1]
+        pred = (proba >= threshold).astype(int)
+        print(f"Run label: {run_label}")
+        print(f"Model trained with scikit-learn {meta['sklearn_version']} at {meta['created_utc']}")
+        print(f"Hold-out passengers: {len(test)}  threshold: {threshold}")
+    """),
+    md("## Metrics at the chosen threshold"),
+    code("""
+        summary = pd.Series({
+            "accuracy": accuracy_score(y_test, pred),
+            "precision": precision_score(y_test, pred, zero_division=0),
+            "recall": recall_score(y_test, pred),
+            "f1": f1_score(y_test, pred),
+            "roc_auc": roc_auc_score(y_test, proba),
+        }).round(3)
+        summary
+    """),
+    code("""
+        print(classification_report(y_test, pred, target_names=["died", "survived"]))
+    """),
+    md("## Confusion matrix and ROC curve"),
+    code("""
+        fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
+        ConfusionMatrixDisplay.from_predictions(y_test, pred, display_labels=["died", "survived"],
+                                                ax=axes[0], colorbar=False)
+        RocCurveDisplay.from_predictions(y_test, proba, ax=axes[1])
+        axes[1].plot([0, 1], [0, 1], "k--", linewidth=1)
+        plt.tight_layout()
+        plt.show()
+    """),
+    md("## Threshold trade-off"),
+    code("""
+        rows = []
+        for t in [0.3, 0.4, 0.5, 0.6, 0.7]:
+            p = (proba >= t).astype(int)
+            rows.append({"threshold": t,
+                         "precision": precision_score(y_test, p, zero_division=0),
+                         "recall": recall_score(y_test, p),
+                         "f1": f1_score(y_test, p)})
+        pd.DataFrame(rows).round(3)
+    """),
+    code("""
+        out = {"run_label": run_label, "threshold": threshold, **summary.to_dict()}
+        with open(f"reports/report_metrics_{run_label}.json", "w") as fh:
+            json.dump(out, fh, indent=2)
+        print(json.dumps(out, indent=2))
+    """),
+]
+nbformat.validate(nb)
+out_path = Path("notebooks/report_template.ipynb")
+out_path.parent.mkdir(exist_ok=True)
+nbformat.write(nb, str(out_path))
+print(f"Wrote {out_path} with {len(nb.cells)} cells")
+EOF
+python src/build_notebook.py
+jq '[.cells[] | {type: .cell_type, tags: .metadata.tags}] | .[0:3]' notebooks/report_template.ipynb
+Expected output:
+Wrote notebooks/report_template.ipynb with 12 cells
+[
+  {
+    "type": "markdown",
+    "tags": null
+  },
+  {
+    "type": "code",
+    "tags": [
+      "parameters"
+    ]
+  },
+  {
+    "type": "code",
+    "tags": null
+  }
+]
+Step 2: Execute the notebook headlessly with papermill
+First, a default run with the template's own parameters:
+papermill notebooks/report_template.ipynb reports/report_default.ipynb \
+  -k ds-lab --cwd "$HOME/ds-lab"
+Then a curator-requested run with a lower threshold. The parameters are injected at run time:
+papermill notebooks/report_template.ipynb reports/report_thr035.ipynb \
+  -k ds-lab --cwd "$HOME/ds-lab" \
+  -p threshold 0.35 -p run_label thr035
+Expected output for each run (key lines; the progress bar format varies):
+Input Notebook:  notebooks/report_template.ipynb
+Output Notebook: reports/report_thr035.ipynb
+Executing notebook with kernel: ds-lab
+Executing: 100%|..........| 13/13 [00:0x<00:00, ...cell/s]
+The second run shows 13 cells because papermill inserted an injected-parameters cell after the parameters cell. A run without -p options injects nothing.
+Compare the two runs:
+grep -c '"injected-parameters"' reports/report_thr035.ipynb
+jq -r '[.run_label, .threshold, .precision, .recall, .f1, .roc_auc] | @tsv' \
+  reports/report_metrics_default.json reports/report_metrics_thr035.json
+Expected output (exact values vary; the pattern does not):
+1
+default	0.5	0.8x	0.7x	0.7x	0.8x
+thr035	0.35	lower	higher	...	same
+ROC AUC is identical across the two runs because it does not depend on the threshold. Recall rises at 0.35 because more passengers are labelled as survivors.
+Step 3: Render client-facing reports without code
+jupyter nbconvert --to html --no-input reports/report_default.ipynb \
+  --output-dir reports --output titanic_report
+jupyter nbconvert --to markdown --no-input reports/report_default.ipynb \
+  --output-dir reports --output titanic_report
+ls reports/titanic_report* reports/titanic_report_files/
+Expected output (key lines):
+[NbConvertApp] Converting notebook reports/report_default.ipynb to html
+[NbConvertApp] Writing ... bytes to reports/titanic_report.html
+[NbConvertApp] Converting notebook reports/report_default.ipynb to markdown
+[NbConvertApp] Support files will be in titanic_report_files/
+[NbConvertApp] Writing ... bytes to reports/titanic_report.md
+reports/titanic_report.html  reports/titanic_report.md
+reports/titanic_report_files/:
+titanic_report_8_0.png
+The PNG file name contains the cell index, so it may differ slightly. Read the Markdown report directly in the terminal:
+sed -n '1,40p' reports/titanic_report.md
+Step 4: One-command reproducible pipeline
+cat <<'EOF' > run_pipeline.sh
+#!/usr/bin/env bash
+# Rebuild every artefact of the lab from the raw data.
+set -euo pipefail
+cd "$(dirname "$0")"
+export PATH="$PWD/.venv/bin:$PATH"
+export MPLBACKEND=Agg
+step() { printf '\n==> %s\n' "$*"; }
+step "Verify raw data integrity";  sha256sum -c data/raw/SHA256SUMS
+step "Clean";                      python src/clean.py
+step "Explore";                    python src/explore.py > reports/explore.txt
+step "Plots";                      python src/plots.py
+step "Cross-validate";             python src/train.py
+step "Tune and persist";           python src/tune.py
+step "Score new passengers";       python src/predict.py data/new/new_passengers.csv reports/predictions.csv
+step "Regression";                 python src/regression.py
+step "Clustering";                 python src/cluster.py
+step "Build report notebook";      python src/build_notebook.py
+step "Execute report";             papermill notebooks/report_template.ipynb reports/report_default.ipynb -k ds-lab --cwd "$PWD"
+step "Render report";              jupyter nbconvert --to html --no-input reports/report_default.ipynb --output-dir reports --output titanic_report
+echo
+echo "Pipeline finished OK"
+EOF
+chmod +x run_pipeline.sh
+time ./run_pipeline.sh > /tmp/pipeline.out 2>&1; echo "exit code: $?"
+tail -n 5 /tmp/pipeline.out
+Expected output (the run takes 2 to 5 minutes):
+exit code: 0
+...
+Pipeline finished OK
+If any step fails, set -e stops the pipeline with a non-zero exit code. Run grep -n '==>' /tmp/pipeline.out to see which step was last reached.
+Verification
+grep -c 'data:image/png;base64' reports/titanic_report.html
+python - <<'EOF'
+import json
+meta = json.load(open("models/titanic_rf.json"))
+rep = json.load(open("reports/report_metrics_default.json"))
+print("Report AUC matches model metadata:", abs(rep["roc_auc"] - meta["test_roc_auc"]) < 0.001)
+EOF
+Expected output:
+1
+Report AUC matches model metadata: True
+Troubleshooting
+Symptom	Likely cause	Fix
+The virtual environment was not created successfully because ensurepip is not available	python3-venv is not installed	sudo apt-get install -y python3-venv, then rm -rf .venv and recreate it
+pip install compiles from source for a long time or fails with compiler errors	Old pip, or the venv is not using Python 3.10	python --version must show 3.10; then python -m pip install --upgrade pip==24.2 and retry
+ModuleNotFoundError: No module named 'pandas'	The venv is not active in this shell	cd ~/ds-lab && source .venv/bin/activate
+curl: (22) The requested URL returned error: 404 or (6) Could not resolve host	Upstream URL moved or DNS/network issue	The command already falls back to the jsDelivr mirror. Check connectivity with curl -I https://cdn.jsdelivr.net
+sha256sum: WARNING: 1 computed checksum did NOT match	data/raw/titanic.csv was edited or re-downloaded from a changed source	Re-download, then regenerate SHA256SUMS deliberately and note that results may change
+ports file loads as one column named code;port_name;...	Default comma delimiter	pd.read_csv(path, sep=";", decimal=",")
+latitude has dtype object; the assertion latitude is not numeric fails	Decimal comma not declared	Add decimal=","
+pandas.errors.MergeError: Merge keys are not unique in right dataset	Duplicate port codes in the lookup table	Fix the lookup file. The validate= guard is doing its job
+KeyError: 'Title' in impute()	Pipe order wrong: impute ran before add_title	Use raw.pipe(add_title).pipe(impute).pipe(engineer)
+AttributeError: Can only use .str accessor with string values!	A text column is entirely empty in a batch, so pandas read it as float64	Fill first and cast: .fillna("U").astype(str).str[0]
+UserWarning: FigureCanvasAgg is non-interactive, and thus cannot be shown	plt.show() called in a script using Agg	Remove plt.show(); use fig.savefig() and plt.close(fig)
+_tkinter.TclError: no display name and no $DISPLAY environment variable	A GUI backend was selected	export MPLBACKEND=Agg, or call matplotlib.use("Agg") before importing pyplot
+PNG size is not the expected 960 x 600	bbox_inches="tight" used, or a different figsize/dpi	Save with dpi=120 and no bbox_inches
+ValueError: could not convert string to float: ... when fitting	Raw text columns passed to the estimator	Select FEATURES and use the ColumnTransformer
+ValueError: columns are missing: {'LogFare', ...} at prediction time	engineer() was not applied to the new data, or a feature was renamed	Run prepare() and pass df[meta["features"]]
+ConvergenceWarning: lbfgs failed to converge	Unscaled features or too few iterations	Keep StandardScaler in the numeric branch; use max_iter=1000
+UndefinedMetricWarning: Precision is ill-defined	Dummy model predicts no positives	Expected for the baseline; filtered in train.py
+Grid search is very slow, or the process is Killed	Too many parallel workers for the available RAM/CPU	Check free -h; set n_jobs=1 in GridSearchCV or shrink the grid
+InconsistentVersionWarning: Trying to unpickle estimator ... from version X when using version Y	Model saved with a different scikit-learn version	Use the pinned requirements.txt, or retrain with python src/tune.py
+FileNotFoundError: models/titanic_rf.joblib	Script run from the wrong directory	Run every script from ~/ds-lab as python src/<script>.py
+jupyter_client.kernelspec.NoSuchKernel: No such kernel named ds-lab	Kernel not registered, or registered for another user	python -m ipykernel install --user --name ds-lab
+PapermillExecutionError	A cell raised an exception during execution	Open the partially executed output notebook: jq -r '.cells[].outputs[]? | select(.output_type=="error") | .evalue' reports/report_default.ipynb
+Notebook figure missing from the HTML report	Figure not rendered inline	Keep %matplotlib inline in the setup cell and call plt.show() in the notebook (correct there, unlike scripts)
+DeprecationWarning: Jupyter is migrating its paths to use standard platformdirs	Informational message from jupyter_core	Harmless. Set export JUPYTER_PLATFORM_DIRS=1 to silence it
+Challenge Extension
+Goal: Replace the random forest with a calibrated gradient-boosting model. Choose the decision threshold from out-of-fold predictions only, not from the test set. Then publish a report using that threshold.
+Specification for src/challenge.py:
+1. Reuse load_xy, split and build_preprocessor from train.py.
+2. Build a pipeline with HistGradientBoostingClassifier(random_state=42). HistGradientBoosting needs a dense input matrix, so build the preprocessor and then call set_params(cat__onehot__sparse_output=False) on it.
+3. Tune learning_rate, max_depth and max_leaf_nodes with RandomizedSearchCV (n_iter=15, scoring="roc_auc", stratified 5-fold).
+4. Wrap the best pipeline in CalibratedClassifierCV(method="isotonic", cv=5) and fit it on the training data.
+5. Use cross_val_predict(..., method="predict_proba") on the training data to get out-of-fold probabilities. Choose the threshold in np.arange(0.2, 0.81, 0.01) that maximises F1 on those probabilities.
+6. Report hold-out ROC AUC, Brier score (brier_score_loss) and F1 at the chosen threshold. Compare them with the random forest from Task 6.
+7. Save the model to models/titanic_hgb.joblib, with metadata in the same format as models/titanic_rf.json (including features, threshold and test_passenger_ids).
+8. Run papermill with -p model_path models/titanic_hgb.joblib -p meta_path models/titanic_hgb.json -p threshold <chosen> -p run_label hgb.
+Starter:
+cat <<'EOF' > src/challenge.py
+"""Challenge: calibrated gradient boosting with an out-of-fold threshold."""
+import json
+from pathlib import Path
+import joblib
+import numpy as np
+import sklearn
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import brier_score_loss, f1_score, roc_auc_score
+from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold, cross_val_predict
+from sklearn.pipeline import Pipeline
+from train import FEATURES, RANDOM_STATE, build_preprocessor, load_xy, split
+df, X, y = load_xy()
+X_train, X_test, y_train, y_test = split(X, y)
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
+prep = build_preprocessor().set_params(cat__onehot__sparse_output=False)
+pipe = Pipeline([("prep", prep), ("model", HistGradientBoostingClassifier(random_state=RANDOM_STATE))])
+# TODO 1: RandomizedSearchCV over model__learning_rate, model__max_depth, model__max_leaf_nodes
+# TODO 2: calibrated = CalibratedClassifierCV(search.best_estimator_, method="isotonic", cv=5)
+# TODO 3: out-of-fold probabilities on the training set -> choose the threshold maximising F1
+# TODO 4: fit calibrated on the training set; compute hold-out ROC AUC, Brier score and F1 at the threshold
+# TODO 5: joblib.dump + metadata JSON at models/titanic_hgb.json (same keys as titanic_rf.json)
+EOF
+Acceptance criteria:
+• The chosen threshold is printed and lies between 0.2 and 0.8. It was computed without using X_test.
+• Hold-out ROC AUC is at least 0.82, and the Brier score is printed. Lower is better; about 0.13 to 0.15 is typical.
+• reports/report_metrics_hgb.json exists and its threshold equals the chosen threshold.
+• In one or two sentences in reports/findings.md, explain why choosing the threshold on the test set would bias the reported F1.
+Validation Checklist
+Create and run the final validation script. It checks every task and prints PASS or FAIL for each item:
+cat <<'EOF' > validate_lab.sh
+#!/usr/bin/env bash
+# Final validation for the pandas / scikit-learn terminal lab
+cd "$HOME/ds-lab" || { echo "Project directory ~/ds-lab not found"; exit 1; }
+PY="$HOME/ds-lab/.venv/bin/python"
+PASS=0
+FAIL=0
+check() {
+  local desc="$1"
+  shift
+  if "$@" >/dev/null 2>&1; then
+    printf 'PASS  %s\n' "$desc"
+    PASS=$((PASS + 1))
+  else
+    printf 'FAIL  %s\n' "$desc"
+    FAIL=$((FAIL + 1))
+  fi
+}
+pycheck() {
+  check "$1" "$PY" -c "$2"
+}
+pycheck "Setup: Python 3.10 in venv" 'import sys; assert sys.version_info[:2] == (3, 10)'
+pycheck "Setup: pinned core versions" 'import numpy, pandas, scipy, sklearn; assert (numpy.__version__, pandas.__version__, scipy.__version__, sklearn.__version__) == ("1.26.4", "2.2.2", "1.13.1", "1.5.1")'
+check   "Setup: ds-lab kernel registered" test -f "$HOME/.local/share/jupyter/kernels/ds-lab/kernel.json"
+check   "Task 1: raw data checksum OK" sha256sum -c data/raw/SHA256SUMS
+pycheck "Task 1: manifest is 891 x 12" 'import pandas as pd; assert pd.read_csv("data/raw/titanic.csv").shape == (891, 12)'
+pycheck "Task 1: ports file parses (decimal comma)" 'import pandas as pd; p = pd.read_csv("data/raw/ports.csv", sep=";", decimal=","); assert p.shape == (3, 5) and p["latitude"].dtype.kind == "f"'
+pycheck "Task 2: clean data 891 x 21, no missing" 'import pandas as pd; d = pd.read_csv("data/processed/titanic_clean.csv"); assert d.shape == (891, 21) and int(d.isna().sum().sum()) == 0'
+pycheck "Task 2: title grouping" 'import pandas as pd; d = pd.read_csv("data/processed/titanic_clean.csv"); assert d["Title"].value_counts().to_dict() == {"Mr": 517, "Miss": 185, "Mrs": 126, "Master": 40, "Rare": 23}'
+pycheck "Task 2: engineered features" 'import pandas as pd; d = pd.read_csv("data/processed/titanic_clean.csv"); assert d["IsAlone"].sum() == 537 and d["HasCabin"].sum() == 204 and (d["FamilySize"] == d["SibSp"] + d["Parch"] + 1).all()'
+pycheck "Task 3: hypothesis tests saved" 'import json; s = json.load(open("reports/stats.json")); assert s["p_sex"] < 1e-50 and abs(s["cramers_v_sex"] - 0.541) < 0.005'
+pycheck "Task 3: Embarked TODO completed" 'import json; s = json.load(open("reports/stats.json")); assert isinstance(s["p_embarked"], float) and s["p_embarked"] < 1e-3 and s["dof_embarked"] == 2'
+for f in 01_survival_by_class_sex 02_age_distribution 03_correlation_heatmap 04_fare_and_title 05_survival_by_family_size; do
+  check "Task 4: $f.png is a PNG" bash -c "file reports/figures/$f.png | grep -q 'PNG image data'"
+done
+check   "Task 4: figure 5 is 960 x 600" bash -c "file reports/figures/05_survival_by_family_size.png | grep -q '960 x 600'"
+pycheck "Task 5: models beat dummy baseline" 'import pandas as pd; r = pd.read_csv("reports/cv_results.csv").set_index("model"); assert r.loc["logistic_regression", "roc_auc"] > 0.83 and abs(r.loc["dummy_most_frequent", "accuracy"] - 0.617) < 0.01'
+pycheck "Task 6: tuned model persisted and evaluated" 'import json, joblib; joblib.load("models/titanic_rf.joblib"); m = json.load(open("models/titanic_rf.json")); assert m["cv_roc_auc"] > 0.84 and m["test_roc_auc"] > 0.80 and len(m["test_passenger_ids"]) == 179'
+pycheck "Task 6: prediction CLI output" 'import pandas as pd; p = pd.read_csv("reports/predictions.csv"); assert list(p.columns) == ["PassengerId", "Name", "survival_probability", "predicted"] and len(p) == 5 and p["survival_probability"].between(0, 1).all()'
+pycheck "Task 7: diabetes regression" 'import pandas as pd; r = pd.read_csv("reports/regression_results.csv").set_index("model"); assert 0.40 < r.loc["linear", "test_r2"] < 0.50'
+pycheck "Task 7: wine clustering" 'import json; c = json.load(open("reports/cluster_results.json")); assert c["best_k"] == 3 and c["ari"] > 0.85'
+check   "Task 8: papermill injected parameters" grep -q '"injected-parameters"' reports/report_thr035.ipynb
+check   "Task 8: HTML report has embedded figure" grep -q 'data:image/png;base64' reports/titanic_report.html
+check   "Task 8: markdown report rendered" test -s reports/titanic_report.md
+pycheck "Task 8: report metrics match model" 'import json; a = json.load(open("reports/report_metrics_default.json")); b = json.load(open("models/titanic_rf.json")); assert abs(a["roc_auc"] - b["test_roc_auc"]) < 0.001'
+check   "Task 8: pipeline script executable" test -x run_pipeline.sh
+echo
+echo "Passed: $PASS  Failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x validate_lab.sh
+./validate_lab.sh
+Expected output:
+PASS  Setup: Python 3.10 in venv
+PASS  Setup: pinned core versions
+PASS  Setup: ds-lab kernel registered
+PASS  Task 1: raw data checksum OK
+PASS  Task 1: manifest is 891 x 12
+PASS  Task 1: ports file parses (decimal comma)
+PASS  Task 2: clean data 891 x 21, no missing
+PASS  Task 2: title grouping
+PASS  Task 2: engineered features
+PASS  Task 3: hypothesis tests saved
+PASS  Task 3: Embarked TODO completed
+PASS  Task 4: 01_survival_by_class_sex.png is a PNG
+PASS  Task 4: 02_age_distribution.png is a PNG
+PASS  Task 4: 03_correlation_heatmap.png is a PNG
+PASS  Task 4: 04_fare_and_title.png is a PNG
+PASS  Task 4: 05_survival_by_family_size.png is a PNG
+PASS  Task 4: figure 5 is 960 x 600
+PASS  Task 5: models beat dummy baseline
+PASS  Task 6: tuned model persisted and evaluated
+PASS  Task 6: prediction CLI output
+PASS  Task 7: diabetes regression
+PASS  Task 7: wine clustering
+PASS  Task 8: papermill injected parameters
+PASS  Task 8: HTML report has embedded figure
+PASS  Task 8: markdown report rendered
+PASS  Task 8: report metrics match model
+PASS  Task 8: pipeline script executable
+Passed: 27  Failed: 0
+If an item fails, run the matching Python one-liner by hand without the redirection to see the assertion or traceback.
+Cleanup
+Step 1: Archive your deliverables (optional)
+cd ~/ds-lab
+tar czf ~/ds-lab-deliverables.tgz src reports models requirements.txt run_pipeline.sh validate_lab.sh
+ls -lh ~/ds-lab-deliverables.tgz
+Step 2: Remove the Jupyter kernel while the venv is still active
+jupyter kernelspec uninstall -y ds-lab
+Expected output:
+[RemoveKernelSpec] Removed /home/<you>/.local/share/jupyter/kernels/ds-lab
+Step 3: Deactivate and delete the project and pip cache
+deactivate
+cd ~
+rm -rf ~/ds-lab ~/.cache/pip
+Step 4: Confirm removal
+ls ~/ds-lab 2>&1 | head -n 1
+Expected output:
+ls: cannot access '/home/<you>/ds-lab': No such file or directory
+The apt packages (python3-venv, jq, tree and the others) are small and generally useful. Remove them only if your environment policy requires it, using sudo apt-get remove.
+Summary and Key Takeaways
+• Reproducibility starts before the first line of analysis.
+• A venv with pinned versions, a registered kernel and a checksum of the raw data mean anyone can rebuild your results.
+• run_pipeline.sh turns the whole project into one command.
+• Profile first, then clean.
+• csvkit gives fast, quote-aware insight from the shell.
+• The missing-value profile (Cabin 77%, Age 20%, Embarked 2 rows) drove three different, justified strategies.
+• pandas details matter in real data:
+• sep and decimal for regional exports;
+• group-aware imputation with transform;
+• safe merges with validate;
+• quality gates with assert.
+• Statistics back up the story.
+• Chi-square tests with Cramér's V quantify categorical associations.
+• Rank-based tests and log transforms handle skewed variables such as Fare.
+• Statistical significance and practical size are different questions, as the age finding showed.
+• Headless visualisation is a normal workflow:
+• Agg backend;
+• savefig plus close;
+• verify with file;
+• always print the data behind each chart.
+• Honest model evaluation:
+• beat a dummy baseline;
+• keep preprocessing inside a Pipeline to avoid leakage;
+• select models with stratified cross-validation;
+• use the hold-out set exactly once.
+• Models are artefacts.
+• Persist the whole pipeline, including imputers and encoders, with version metadata.
+• Reuse the same feature code at prediction time.
+• The same evaluation discipline applies to regression and clustering.
+• Use R², RMSE and MAE with model selection by cross-validation.
+• Silhouette chooses k without labels; ARI validates clusters when labels exist.
+• papermill and nbconvert turn notebooks into parameterised, automatable reports.
+• Stakeholders can change a threshold and regenerate the analysis without touching code.
+
+ 
