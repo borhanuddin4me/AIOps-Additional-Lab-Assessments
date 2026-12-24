@@ -1,0 +1,1270 @@
+
+Advanced Bash Automation for AIOps: Building a Robust Log-Anomaly Detection and Alerting Script
+Overview
+Scenario. You are an AIOps engineer at a mid-sized e-commerce company. The operations team needs a lightweight anomaly detector that runs on every Linux host. It should not need a heavy agent. Its job is to:
+• read application events from three places: log files, the systemd journal, and Docker container logs;
+• find abnormal minutes, either error spikes (by z-score) or latency degradation (by threshold);
+• send alerts to a webhook, with retry, de-duplication and an offline spool;
+• record alerts in the system journal;
+• be tested, linted and scheduled like production code.
+What you will build in ~/aiops-lab:
+Component	Purpose
+bin/aiops-detect	Main CLI. Uses strict mode, traps, getopts, a config file and documented exit codes.
+bin/gen-logs	Deterministic generator that creates a synthetic log containing an injected incident.
+lib/common.sh	Logging, error handling and dependency checks.
+lib/detect.sh	Normalisation (sed/grep), per-minute aggregation (awk), z-score detection (awk), JSON rendering (jq).
+lib/collect.sh	Collectors for files, journalctl and docker logs.
+lib/alert.sh	Webhook delivery (curl) with exponential backoff, logger, flock, de-duplication and spooling.
+webhook/receiver.py	Local webhook receiver running in a container. It stands in for a paging service.
+tests/detect.bats	bats-core test suite.
+systemd service and timer	Scheduled execution. cron is shown for comparison.
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Write production-grade Bash with set -Eeuo pipefail, ERR/EXIT traps, safe IFS, meaningful exit codes and getopts-based CLIs.
+2. Find and fix common Bash defects with ShellCheck, and explain the pipefail, set -u and ((i++)) pitfalls.
+3. Parse and transform semi-structured logs with grep -E, sed -E, awk (associative arrays, multi-pass statistics) and jq.
+4. Implement a statistical anomaly rule (population z-score) together with a static threshold rule.
+5. Collect events from files, the systemd journal (journalctl -o json) and Docker (docker logs --since).
+6. Deliver alerts reliably with curl, retries with exponential backoff, idempotency keys, flock locking and logger.
+7. Unit-test and integration-test shell code with bats-core.
+8. Schedule the detector with systemd timers (and cron), using SuccessExitStatus= and the journal to operate it.
+Prerequisites
+• Comfortable with the Linux command line, file permissions, pipes and redirection.
+• Basic Bash scripting: variables, functions, if/case/loops.
+• Basic familiarity with Docker (docker run, docker logs) and systemd (systemctl).
+• A terminal editor (nano or vim) for the TODO exercises.
+Lab Environment Setup
+Step 1: Install packages
+sudo apt-get update
+sudo apt-get install -y shellcheck jq curl git docker.io cron util-linux bsdutils coreutils
+Step 2: Install bats-core (pinned to v1.11.0)
+git clone --depth 1 --branch v1.11.0 https://github.com/bats-core/bats-core.git /tmp/bats-core
+sudo /tmp/bats-core/install.sh /usr/local
+Step 3: Grant your user access to Docker and the journal
+sudo systemctl enable --now docker cron
+sudo usermod -aG docker,systemd-journal "$USER"
+Group membership only applies to new logins. Log out of SSH (exit) and reconnect, then continue.
+Step 4: Check versions and group membership
+id -nG
+shellcheck --version | sed -n '2p'
+jq --version
+bats --version
+docker version --format 'Docker server {{.Server.Version}}'
+Expected output (Docker version may differ slightly):
+student adm sudo docker systemd-journal
+version: 0.8.0
+jq-1.6
+Bats 1.11.0
+Docker server 24.0.7
+Step 5: Pull the pinned container images
+docker pull alpine:3.19
+docker pull python:3.12-slim
+Step 6: Create the project layout
+mkdir -p ~/aiops-lab/{bin,lib,etc,data,tests,state,scratch,webhook/data}
+cd ~/aiops-lab
+
+Task 1: Strict-Mode CLI Skeleton, Configuration and ShellCheck
+In this task you will see the strict-mode pitfalls for yourself, lint some code, and then build the main CLI. Later tasks plug libraries into this CLI.
+Step 1: See why strict mode matters
+bash -c 'false | true; echo "without pipefail: $?"'
+bash -c 'set -o pipefail; false | true; echo "with pipefail: $?"'
+bash -c 'set -u; echo "$UNDEFINED_VAR"'; echo "rc=$?"
+bash -c 'set -e; i=0; ((i++)); echo reached'; echo "rc=$?"
+without pipefail: 0
+with pipefail: 1
+bash: line 1: UNDEFINED_VAR: unbound variable
+rc=1
+rc=1
+The last line is a classic production bug. ((i++)) evaluates to the old value, 0. That counts as "false", so set -e kills the script. Use i=$((i + 1)) instead.
+Step 2: Lint a defective script
+cat <<'EOF' > ~/aiops-lab/scratch/bad.sh
+#!/bin/bash
+dir=$1
+for f in $(ls $dir/*.log); do
+  count=`grep -c ERROR $f`
+  if [ $count -gt 0 ]; then
+    echo "$f has $count errors"
+  fi
+done
+cd $dir
+rm -rf $dir/tmp/*
+EOF
+shellcheck -f gcc ~/aiops-lab/scratch/bad.sh | grep -o 'SC[0-9]*' | sort -u
+You should see at least these codes:
+SC2006
+SC2045
+SC2086
+SC2164
+What each code means:
+• SC2045: iterating over ls output.
+• SC2086: unquoted variable expansion.
+• SC2006: backticks used instead of $(...).
+• SC2164: cd without || exit.
+Run shellcheck ~/aiops-lab/scratch/bad.sh to see the full explanations. Note that rm -rf $dir/tmp/* with an empty $dir would delete /tmp/*.
+Step 3: Write the fixed version
+cat <<'EOF' > ~/aiops-lab/scratch/good.sh
+#!/usr/bin/env bash
+set -euo pipefail
+dir="${1:?usage: $0 DIR}"
+for f in "$dir"/*.log; do
+  [[ -e "$f" ]] || continue
+  count="$(grep -c ERROR "$f" || true)"
+  if (( count > 0 )); then
+    echo "$f has $count errors"
+  fi
+done
+cd "$dir" || exit 1
+rm -rf -- "${dir:?}/tmp/"*
+EOF
+shellcheck ~/aiops-lab/scratch/good.sh && echo "shellcheck: clean"
+shellcheck: clean
+Step 4: Create the common library
+cat <<'EOF' > ~/aiops-lab/lib/common.sh
+# shellcheck shell=bash
+# Common helpers: levelled logging to stderr, fatal errors, dependency checks.
+: "${LOG_LEVEL:=INFO}"
+_level_num() {
+  case "$1" in
+    DEBUG) echo 10 ;;
+    INFO)  echo 20 ;;
+    WARN)  echo 30 ;;
+    ERROR) echo 40 ;;
+    *)     echo 20 ;;
+  esac
+}
+# log LEVEL message... -> stderr, so stdout stays clean for data.
+log() {
+  local level="$1"
+  shift
+  if (( $(_level_num "$level") >= $(_level_num "$LOG_LEVEL") )); then
+    printf '%s [%s] %s: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$level" "${SCRIPT_NAME:-aiops}" "$*" >&2
+  fi
+}
+die() {
+  log ERROR "$*"
+  exit 1
+}
+# require_cmd cmd... -> exit 3 if any command is missing.
+require_cmd() {
+  local c missing=0
+  for c in "$@"; do
+    if ! command -v "$c" >/dev/null 2>&1; then
+      log ERROR "missing dependency: $c"
+      missing=1
+    fi
+  done
+  (( missing == 0 )) || exit 3
+}
+EOF
+Step 5: Create the main CLI
+The CLI is complete from the start. It refuses to run stages whose library functions do not exist yet, so you can enable features task by task.
+cat <<'EOF' > ~/aiops-lab/bin/aiops-detect
+#!/usr/bin/env bash
+# aiops-detect - log anomaly detection and alerting.
+# Exit codes: 0 = no anomalies, 1 = runtime error, 2 = anomalies detected,
+#             3 = missing dependency, 64 = usage error.
+set -Eeuo pipefail
+IFS=$'\n\t'
+SCRIPT_NAME="$(basename "$0")"
+LAB_ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+TMP_DIR=""
+# Load every library present; later tasks add features incrementally.
+for lib in "$LAB_ROOT"/lib/*.sh; do
+  if [[ -r "$lib" ]]; then
+    # shellcheck source=/dev/null
+    source "$lib"
+  fi
+done
+# shellcheck disable=SC2034  # several variables are consumed by sourced libraries
+set_defaults() {
+  SOURCE="file"
+  LOG_FILE="$LAB_ROOT/data/app.log"
+  CONTAINER="aiops-app"
+  JOURNAL_TAG="aiops-demo"
+  SINCE_MINUTES=10
+  Z_THRESHOLD=3
+  MIN_ERRORS=3
+  LATENCY_MS=500
+  OUTPUT_FORMAT="json"
+  DRY_RUN=0
+  PRINT_CONFIG=0
+  WEBHOOK_URL="http://127.0.0.1:8080/alert"
+  ALERT_RETRIES=3
+  STATE_DIR="$LAB_ROOT/state"
+  AIOPS_CONFIG="${AIOPS_CONFIG:-$LAB_ROOT/etc/aiops.conf}"
+}
+on_err() {
+  local rc=$? line="$1"
+  log ERROR "unexpected failure (exit $rc) at line $line: $BASH_COMMAND"
+}
+cleanup() {
+  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+    rm -rf -- "$TMP_DIR"
+  fi
+}
+trap cleanup EXIT
+trap 'on_err $LINENO' ERR
+usage() {
+  cat <<USAGE
+Usage: $SCRIPT_NAME [options]
+  -s SOURCE   log source: file | journal | docker   (default: $SOURCE)
+  -f FILE     log file for source=file              (default: $LOG_FILE)
+  -c NAME     container for source=docker           (default: $CONTAINER)
+  -t TAG      syslog identifier for source=journal  (default: $JOURNAL_TAG)
+  -m MINUTES  look-back window for journal/docker   (default: $SINCE_MINUTES)
+  -z Z        z-score threshold for error spikes    (default: $Z_THRESHOLD)
+  -e N        minimum errors in a minute to alert   (default: $MIN_ERRORS)
+  -l MS       average latency threshold in ms       (default: $LATENCY_MS)
+  -o FORMAT   output: json | tsv                    (default: $OUTPUT_FORMAT)
+  -n          dry run: detect but do not alert
+  -p          print effective configuration and exit
+  -h          show this help
+Precedence: built-in defaults < config file (\$AIOPS_CONFIG) < command line.
+Exit codes: 0 ok, 1 error, 2 anomalies detected, 3 missing dependency, 64 usage error
+USAGE
+}
+usage_error() {
+  log ERROR "$*"
+  usage >&2
+  exit 64
+}
+need_fn() {
+  declare -F "$1" >/dev/null || die "function $1 not available yet (implemented in $2)"
+}
+load_config() {
+  if [[ -f "$AIOPS_CONFIG" ]]; then
+    # shellcheck source=/dev/null
+    source "$AIOPS_CONFIG"
+    log DEBUG "loaded config $AIOPS_CONFIG"
+  else
+    log DEBUG "no config file at $AIOPS_CONFIG, using defaults"
+  fi
+}
+parse_args() {
+  local opt
+  OPTIND=1
+  while getopts ":s:f:c:t:m:z:e:l:o:nph" opt; do
+    case "$opt" in
+      s) SOURCE="$OPTARG" ;;
+      f) LOG_FILE="$OPTARG" ;;
+      c) CONTAINER="$OPTARG" ;;
+      t) JOURNAL_TAG="$OPTARG" ;;
+      m) SINCE_MINUTES="$OPTARG" ;;
+      z) Z_THRESHOLD="$OPTARG" ;;
+      e) MIN_ERRORS="$OPTARG" ;;
+      l) LATENCY_MS="$OPTARG" ;;
+      o) OUTPUT_FORMAT="$OPTARG" ;;
+      n) DRY_RUN=1 ;;
+      p) PRINT_CONFIG=1 ;;
+      h) usage; exit 0 ;;
+      :) usage_error "option -$OPTARG requires an argument" ;;
+      \?) usage_error "unknown option -$OPTARG" ;;
+    esac
+  done
+  shift $((OPTIND - 1))
+  (( $# == 0 )) || usage_error "unexpected argument(s): $*"
+}
+validate_config() {
+  [[ "$SOURCE" =~ ^(file|journal|docker)$ ]] || usage_error "invalid source: $SOURCE"
+  [[ "$OUTPUT_FORMAT" =~ ^(json|tsv)$ ]] || usage_error "invalid output format: $OUTPUT_FORMAT"
+  [[ "$SINCE_MINUTES" =~ ^[0-9]+$ ]] || usage_error "-m must be an integer: $SINCE_MINUTES"
+  [[ "$MIN_ERRORS" =~ ^[0-9]+$ ]] || usage_error "-e must be an integer: $MIN_ERRORS"
+  [[ "$LATENCY_MS" =~ ^[0-9]+$ ]] || usage_error "-l must be an integer: $LATENCY_MS"
+  [[ "$ALERT_RETRIES" =~ ^[1-9][0-9]*$ ]] || usage_error "ALERT_RETRIES must be >= 1"
+  [[ "$Z_THRESHOLD" =~ ^[0-9]+([.][0-9]+)?$ ]] || usage_error "-z must be a positive number: $Z_THRESHOLD"
+}
+print_config() {
+  local v
+  for v in SOURCE LOG_FILE CONTAINER JOURNAL_TAG SINCE_MINUTES Z_THRESHOLD MIN_ERRORS \
+           LATENCY_MS OUTPUT_FORMAT DRY_RUN WEBHOOK_URL ALERT_RETRIES STATE_DIR AIOPS_CONFIG; do
+    printf '%s=%s\n' "$v" "${!v}"
+  done
+}
+render_output() {
+  local file="$1"
+  if [[ "$OUTPUT_FORMAT" == "tsv" ]]; then
+    printf 'minute\terrors\ttotal\tavg_latency_ms\tzscore\treasons\n'
+    cat -- "$file"
+  else
+    anomalies_to_json < "$file"
+  fi
+}
+main() {
+  set_defaults
+  load_config
+  parse_args "$@"
+  validate_config
+  if (( PRINT_CONFIG )); then
+    print_config
+    exit 0
+  fi
+  require_cmd awk sed grep sort jq date
+need_fn normalize_logs "Task 3"
+  need_fn aggregate_minutes "Task 3"
+  need_fn detect_anomalies "Task 3"
+  need_fn anomalies_to_json "Task 3"
+  need_fn check_source "Task 4"
+  need_fn collect_logs "Task 4"
+check_source
+  TMP_DIR="$(mktemp -d)"
+  collect_logs | normalize_logs > "$TMP_DIR/events.log"
+local events count
+  events="$(wc -l < "$TMP_DIR/events.log")"
+  log INFO "source=$SOURCE events=$events"
+aggregate_minutes < "$TMP_DIR/events.log" > "$TMP_DIR/minutes.tsv"
+  detect_anomalies < "$TMP_DIR/minutes.tsv" > "$TMP_DIR/anomalies.tsv"
+  count="$(wc -l < "$TMP_DIR/anomalies.tsv")"
+render_output "$TMP_DIR/anomalies.tsv"
+if (( count == 0 )); then
+    log INFO "no anomalies detected"
+    exit 0
+  fi
+  log WARN "$count anomalous minute(s) detected"
+if (( DRY_RUN )); then
+    log INFO "dry run: alerting skipped"
+  elif declare -F send_alerts >/dev/null; then
+    if ! send_alerts "$TMP_DIR/anomalies.tsv"; then
+      log WARN "some alerts could not be delivered and were spooled"
+    fi
+  else
+    log WARN "alerting not configured yet (Task 5)"
+  fi
+  exit 2
+}
+main "$@"
+EOF
+chmod +x ~/aiops-lab/bin/aiops-detect
+Design notes:
+• IFS=$'\n\t' stops accidental word splitting on spaces.
+• set -E makes the ERR trap fire inside functions too.
+• exit 2 instead of return 2. Under set -e, a non-zero return from main would trigger errexit and the ERR trap. Using exit avoids that.
+• Logs go to stderr and data goes to stdout, so the output can be piped into jq.
+Step 6: Create the configuration file
+cat <<'EOF' > ~/aiops-lab/etc/aiops.conf
+# aiops-detect configuration. Sourced by bash: KEY=value, no spaces around '='.
+Z_THRESHOLD=3
+MIN_ERRORS=3
+LATENCY_MS=500
+SINCE_MINUTES=10
+JOURNAL_TAG=aiops-demo
+CONTAINER=aiops-app
+WEBHOOK_URL=http://127.0.0.1:8080/alert
+ALERT_RETRIES=3
+EOF
+Step 7: Try the CLI
+cd ~/aiops-lab
+bin/aiops-detect -z 2.5 -p
+SOURCE=file
+LOG_FILE=/home/student/aiops-lab/data/app.log
+CONTAINER=aiops-app
+JOURNAL_TAG=aiops-demo
+SINCE_MINUTES=10
+Z_THRESHOLD=2.5
+MIN_ERRORS=3
+LATENCY_MS=500
+OUTPUT_FORMAT=json
+DRY_RUN=0
+WEBHOOK_URL=http://127.0.0.1:8080/alert
+ALERT_RETRIES=3
+STATE_DIR=/home/student/aiops-lab/state
+AIOPS_CONFIG=/home/student/aiops-lab/etc/aiops.conf
+Now run it without -p:
+bin/aiops-detect; echo "rc=$?"
+2025-01-01T09:00:00Z [ERROR] aiops-detect: function normalize_logs not available yet (implemented in Task 3)
+rc=1
+Verification
+cd ~/aiops-lab
+shellcheck -x -S warning bin/aiops-detect lib/common.sh && echo "lint OK"
+bin/aiops-detect -z abc >/dev/null 2>&1; echo "bad value rc=$?"
+bin/aiops-detect -q >/dev/null 2>&1; echo "bad option rc=$?"
+bin/aiops-detect -m >/dev/null 2>&1; echo "missing arg rc=$?"
+bin/aiops-detect -p | grep -E '^(Z_THRESHOLD|LATENCY_MS)='
+lint OK
+bad value rc=64
+bad option rc=64
+missing arg rc=64
+Z_THRESHOLD=3
+LATENCY_MS=500
+
+Task 2: Generate Realistic Sample Data and Explore It with grep, sed, awk and jq
+You need a reproducible dataset with a known incident, so detection results can be checked exactly. The generator uses arithmetic instead of $RANDOM, so every student gets an identical file.
+Step 1: Create the generator
+cat <<'EOF' > ~/aiops-lab/bin/gen-logs
+#!/usr/bin/env bash
+# gen-logs - deterministic synthetic application log for the AIOps lab.
+# 60 minutes x 20 events. Minutes 30-32 contain an injected incident
+# (error burst + latency spike). Two malformed lines are appended at the end.
+set -Eeuo pipefail
+hour="${1:-10}"
+[[ "$hour" =~ ^([01][0-9]|2[0-3])$ ]] || { echo "usage: $0 [HH]" >&2; exit 64; }
+for ((m = 0; m < 60; m++)); do
+  for ((j = 0; j < 20; j++)); do
+    printf -v ts '2024-05-01T%s:%02d:%02dZ' "$hour" "$m" "$((j * 3))"
+    lat=$((50 + (j * 13) % 50))
+    if (( m >= 30 && m <= 32 )); then
+      lat=$((lat + 900))
+      if (( j % 2 == 0 )); then err=1; else err=0; fi
+    else
+      if (( j == 7 )); then err=1; else err=0; fi
+    fi
+    case $((j % 3)) in
+      0) svc=checkout ;;
+      1) svc=payment ;;
+      *) svc=inventory ;;
+    esac
+    if (( err )); then
+      printf '%s level=ERROR service=%s status=500 latency_ms=%d msg="upstream timeout"\n' "$ts" "$svc" "$lat"
+    else
+      printf '%s level=INFO service=%s status=200 latency_ms=%d msg="request ok"\n' "$ts" "$svc" "$lat"
+    fi
+  done
+done
+printf '%s\n' '### logrotate: file reopened ###'
+printf 'Traceback (most recent call last):\r\n'
+EOF
+chmod +x ~/aiops-lab/bin/gen-logs
+cd ~/aiops-lab
+bin/gen-logs > data/app.log
+printf -v ts writes straight into a variable. This avoids starting a subshell for every one of the 1200 lines, which ts=$(printf ...) would do.
+Step 2: Look at the data
+wc -l data/app.log
+sed -n '1,2p;8p' data/app.log
+tail -n 2 data/app.log | cat -A | cut -c1-60
+1202 data/app.log
+2024-05-01T10:00:00Z level=INFO service=checkout status=200 latency_ms=50 msg="request ok"
+2024-05-01T10:00:03Z level=INFO service=payment status=200 latency_ms=63 msg="request ok"
+2024-05-01T10:00:21Z level=ERROR service=payment status=500 latency_ms=91 msg="upstream timeout"
+### logrotate: file reopened ###$
+Traceback (most recent call last):^M$
+cat -A exposes the carriage return (^M). This is a common cause of "invisible" parsing failures.
+Step 3: Count errors per service with grep, sed, sort and uniq
+grep -c 'level=ERROR' data/app.log
+grep -vcE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' data/app.log
+grep 'level=ERROR' data/app.log | sed -E 's/.*service=([a-z]+).*/\1/' | sort | uniq -c | sort -rn
+87
+2
+     66 payment
+     12 checkout
+      9 inventory
+Step 4: Rank the noisiest minutes with awk
+awk '/^20[0-9][0-9]-/ && /status=5/ { print substr($1, 1, 16) }' data/app.log | sort | uniq -c | sort -rn | head -5
+     10 2024-05-01T10:32
+     10 2024-05-01T10:31
+     10 2024-05-01T10:30
+      1 2024-05-01T10:59
+      1 2024-05-01T10:58
+Step 5: Convert key=value lines to JSON with sed and jq
+head -3 data/app.log \
+  | sed -E 's/^([^ ]+) level=([A-Z]+) service=([a-z]+) status=([0-9]+) latency_ms=([0-9]+) msg="(.*)"$/{"ts":"\1","level":"\2","service":"\3","status":\4,"latency_ms":\5,"msg":"\6"}/' \
+  | jq -c .
+{"ts":"2024-05-01T10:00:00Z","level":"INFO","service":"checkout","status":200,"latency_ms":50,"msg":"request ok"}
+{"ts":"2024-05-01T10:00:03Z","level":"INFO","service":"payment","status":200,"latency_ms":63,"msg":"request ok"}
+{"ts":"2024-05-01T10:00:06Z","level":"INFO","service":"inventory","status":200,"latency_ms":76,"msg":"request ok"}
+Step 6: Exercise on your own
+Write a one-liner that prints the average latency of the incident minutes (10:30 to 10:32) and of all other minutes. Expected result:
+incident 973.5
+normal 73.5
+One possible solution:
+awk '/^20/ { split($5, kv, "="); k = (substr($1,12,5) >= "10:30" && substr($1,12,5) <= "10:32") ? "incident" : "normal"; s[k] += kv[2]; n[k]++ }
+     END { printf "incident %.1f\nnormal %.1f\n", s["incident"]/n["incident"], s["normal"]/n["normal"] }' data/app.log
+Verification
+cd ~/aiops-lab
+shellcheck -S warning bin/gen-logs && echo "lint OK"
+[ "$(bin/gen-logs | wc -l)" -eq 1202 ] && echo "line count OK"
+cmp <(bin/gen-logs) data/app.log && echo "generator is deterministic"
+lint OK
+line count OK
+generator is deterministic
+
+Task 3: Build the Detection Engine (awk Statistics and jq Rendering)
+Specification for lib/detect.sh:
+Function	Input (stdin)	Output (stdout)
+normalize_logs	Raw lines	Only lines that start with YYYY-MM-DDTHH:MM:SSZ , CR and trailing spaces stripped, sorted by timestamp. Must succeed even if nothing matches.
+aggregate_minutes	Normalised events	TSV minute errors total avg_latency in time order. errors counts status>=500. avg_latency is printed with %.1f.
+detect_anomalies	Minute TSV	TSV minute errors total avg_latency zscore reasons for anomalous minutes only.
+anomalies_to_json	Anomaly TSV	JSON array of objects. An empty input gives [].
+Detection rules:
+• Compute the mean and the population standard deviation of errors across all minutes.
+• Calculate z = (errors - mean) / sd. If sd == 0, then z = 0.
+• error_spike applies when z >= Z_THRESHOLD and errors >= MIN_ERRORS.
+• high_latency applies when avg_latency >= LATENCY_MS.
+• When both apply, reasons is error_spike,high_latency. Print z with %.2f.
+Step 1: Create the starter file
+cat <<'EOF' > ~/aiops-lab/lib/detect.sh
+# shellcheck shell=bash
+# Detection engine: normalise raw events, aggregate per minute, flag anomalies.
+normalize_logs() {
+  sed -E 's/\r$//; s/[[:space:]]+$//' \
+    | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z ' \
+    | LC_ALL=C sort -s -k1,1 \
+    || true
+}
+aggregate_minutes() {
+  awk '
+  {
+    minute = substr($1, 1, 16)
+    if (!(minute in total)) order[++n] = minute
+    total[minute]++
+    status = 0; lat = 0
+    for (i = 2; i <= NF; i++) {
+      split($i, kv, "=")
+      if (kv[1] == "status") status = kv[2] + 0
+      else if (kv[1] == "latency_ms") lat = kv[2] + 0
+    }
+    if (status >= 500) err[minute]++
+    latsum[minute] += lat
+  }
+  END {
+    for (k = 1; k <= n; k++) {
+      m = order[k]
+      printf "%s\t%d\t%d\t%.1f\n", m, err[m] + 0, total[m], latsum[m] / total[m]
+    }
+  }'
+}
+detect_anomalies() {
+  awk -F'\t' \
+    -v zt="${Z_THRESHOLD:-3}" -v minerr="${MIN_ERRORS:-3}" -v latms="${LATENCY_MS:-500}" '
+  { m[NR] = $1; e[NR] = $2; t[NR] = $3; l[NR] = $4; sum += $2; sq += $2 * $2 }
+  END {
+    if (NR == 0) exit 0
+    # TODO 1: mean = average of e[]
+    # TODO 2: population variance = sq/NR - mean^2 (clamp at 0), sd = sqrt(variance)
+    for (i = 1; i <= NR; i++) {
+      # TODO 3: z = (e[i] - mean) / sd, or 0 when sd == 0
+      reason = ""
+      # TODO 4: set reason to "error_spike" when z >= zt and e[i] >= minerr
+      # TODO 5: append "high_latency" (comma-separated) when l[i] >= latms
+      if (reason != "") printf "%s\t%d\t%d\t%.1f\t%.2f\t%s\n", m[i], e[i], t[i], l[i], z, reason
+    }
+  }'
+}
+anomalies_to_json() {
+  jq -R -s '
+    split("\n") | map(select(length > 0) | split("\t") | {
+      minute: .[0],
+      errors: (.[1] | tonumber),
+      total: (.[2] | tonumber),
+      avg_latency_ms: (.[3] | tonumber),
+      zscore: (.[4] | tonumber),
+      reasons: (.[5] | split(","))
+    })'
+}
+EOF
+Step 2: Check the aggregation (already implemented)
+Run the functions in a subshell ( ... ) so your interactive shell is not polluted.
+cd ~/aiops-lab
+( source lib/common.sh; source lib/detect.sh
+  normalize_logs < data/app.log | wc -l
+  normalize_logs < data/app.log | aggregate_minutes | wc -l
+  normalize_logs < data/app.log | aggregate_minutes | sed -n '29,34p' )
+1200
+60
+2024-05-01T10:28	1	20	73.5
+2024-05-01T10:29	1	20	73.5
+2024-05-01T10:30	10	20	973.5
+2024-05-01T10:31	10	20	973.5
+2024-05-01T10:32	10	20	973.5
+2024-05-01T10:33	1	20	73.5
+Step 3: Complete the TODOs
+Open lib/detect.sh and complete TODO 1 to TODO 5. Then check your work by hand:
+• 57 minutes have 1 error and 3 minutes have 10 errors.
+• mean = 87/60 = 1.45
+• variance = 357/60 - 1.45² = 3.8475
+• sd ≈ 1.9615
+• z(10) ≈ 4.36
+Expected result:
+( source lib/common.sh; source lib/detect.sh
+  normalize_logs < data/app.log | aggregate_minutes | detect_anomalies )
+2024-05-01T10:30	10	20	973.5	4.36	error_spike,high_latency
+2024-05-01T10:31	10	20	973.5	4.36	error_spike,high_latency
+2024-05-01T10:32	10	20	973.5	4.36	error_spike,high_latency
+Step 4: Reference implementation
+Use this to compare against your version, or if you are stuck. Replace only the END block of detect_anomalies with:
+  END {
+    if (NR == 0) exit 0
+    mean = sum / NR
+    var = sq / NR - mean * mean
+    if (var < 0) var = 0
+    sd = sqrt(var)
+    for (i = 1; i <= NR; i++) {
+      z = (sd > 0) ? (e[i] - mean) / sd : 0
+      reason = ""
+      if (z >= zt && e[i] >= minerr) reason = "error_spike"
+      if (l[i] >= latms) reason = (reason == "") ? "high_latency" : reason ",high_latency"
+      if (reason != "") printf "%s\t%d\t%d\t%.1f\t%.2f\t%s\n", m[i], e[i], t[i], l[i], z, reason
+    }
+  }'
+Step 5: Test the edge cases
+( source lib/common.sh; source lib/detect.sh
+  echo "--- flat baseline (sd = 0) ---"
+  printf '2024-01-01T00:00\t2\t10\t50.0\n2024-01-01T00:01\t2\t10\t50.0\n' | detect_anomalies
+  echo "--- z threshold 5 ---"
+  normalize_logs < data/app.log | aggregate_minutes | Z_THRESHOLD=5 detect_anomalies | cut -f1,6
+  echo "--- json ---"
+  normalize_logs < data/app.log | aggregate_minutes | detect_anomalies | anomalies_to_json | jq -c '.[0]'
+  echo "--- empty input ---"
+  printf '' | anomalies_to_json | jq -c . )
+--- flat baseline (sd = 0) ---
+--- z threshold 5 ---
+2024-05-01T10:30	high_latency
+2024-05-01T10:31	high_latency
+2024-05-01T10:32	high_latency
+--- json ---
+{"minute":"2024-05-01T10:30","errors":10,"total":20,"avg_latency_ms":973.5,"zscore":4.36,"reasons":["error_spike","high_latency"]}
+--- empty input ---
+[]
+Verification
+cd ~/aiops-lab
+shellcheck -x -S warning lib/detect.sh && echo "lint OK"
+( source lib/common.sh; source lib/detect.sh
+  normalize_logs < data/app.log | aggregate_minutes | detect_anomalies | anomalies_to_json \
+    | jq -e 'length == 3 and .[0].zscore == 4.36' )
+lint OK
+true
+
+Task 4: Multi-Source Collection (File, systemd Journal, Docker)
+Each source has its own time syntax:
+• journalctl --since accepts -10min.
+• docker logs --since accepts 10m.
+The collector hides these differences behind one variable, SINCE_MINUTES.
+Step 1: Create the collector library
+cat <<'EOF' > ~/aiops-lab/lib/collect.sh
+# shellcheck shell=bash disable=SC2154
+# Collectors: emit raw "TIMESTAMP key=value..." lines on stdout for a given source.
+check_source() {
+  case "$SOURCE" in
+    file)
+      [[ -r "$LOG_FILE" ]] || die "cannot read log file: $LOG_FILE"
+      ;;
+    journal)
+      require_cmd journalctl
+      ;;
+    docker)
+      require_cmd docker
+      docker info >/dev/null 2>&1 \
+        || die "cannot talk to the Docker daemon (is $(id -un) in group docker?)"
+      [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" == "true" ]] \
+        || die "container not running: $CONTAINER"
+      ;;
+  esac
+}
+collect_logs() {
+  case "$SOURCE" in
+    file)
+      cat -- "$LOG_FILE"
+      ;;
+    journal)
+      # journald stores the timestamp separately; rebuild "ISO8601Z message".
+      journalctl -q --no-pager -o json -t "$JOURNAL_TAG" --since "-${SINCE_MINUTES}min" \
+        | jq -r 'select(.MESSAGE | type == "string")
+                 | ((.__REALTIME_TIMESTAMP | tonumber / 1000000 | floor | todate) + " " + .MESSAGE)'
+      ;;
+    docker)
+      docker logs --since "${SINCE_MINUTES}m" "$CONTAINER" 2>&1
+      ;;
+    *)
+      die "unknown source: $SOURCE"
+      ;;
+  esac
+}
+EOF
+Step 2: Run the full pipeline against the file
+cd ~/aiops-lab
+bin/aiops-detect -s file -o tsv; echo "rc=$?"
+2025-01-01T09:10:00Z [INFO] aiops-detect: source=file events=1200
+minute	errors	total	avg_latency_ms	zscore	reasons
+2024-05-01T10:30	10	20	973.5	4.36	error_spike,high_latency
+2024-05-01T10:31	10	20	973.5	4.36	error_spike,high_latency
+2024-05-01T10:32	10	20	973.5	4.36	error_spike,high_latency
+2025-01-01T09:10:00Z [WARN] aiops-detect: 3 anomalous minute(s) detected
+2025-01-01T09:10:00Z [WARN] aiops-detect: alerting not configured yet (Task 5)
+rc=2
+Logs go to stderr, so bin/aiops-detect 2>/dev/null | jq length prints only 3.
+Step 3: Collect from the systemd journal
+Write events with logger, then collect them from the journal:
+for i in 1 2 3 4 5; do
+  logger -t aiops-demo 'level=ERROR service=auth status=500 latency_ms=800 msg="db timeout"'
+done
+journalctl -q -t aiops-demo -n 2 --no-pager -o cat
+bin/aiops-detect -s journal -m 10 -o tsv; echo "rc=$?"
+level=ERROR service=auth status=500 latency_ms=800 msg="db timeout"
+level=ERROR service=auth status=500 latency_ms=800 msg="db timeout"
+... [INFO] aiops-detect: source=journal events=5
+minute	errors	total	avg_latency_ms	zscore	reasons
+2025-01-01T09:12	5	5	800.0	0.00	high_latency
+... [WARN] aiops-detect: 1 anomalous minute(s) detected
+... [WARN] aiops-detect: alerting not configured yet (Task 5)
+rc=2
+Notes on this result:
+• The z-score is 0.00 because there is only one minute, so sd == 0. That is why the latency rule exists.
+• If the five messages straddled a minute boundary you will see two rows.
+Step 4: Collect from a live Docker container with fault injection
+Start a small service that emits healthy events. It switches to errors while /tmp/fault exists inside the container.
+docker run -d --name aiops-app --restart unless-stopped alpine:3.19 sh -c '
+while true; do
+  ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  if [ -f /tmp/fault ]; then
+    echo "$ts level=ERROR service=web status=503 latency_ms=1500 msg=\"backend unavailable\""
+  else
+    echo "$ts level=INFO service=web status=200 latency_ms=45 msg=ok"
+  fi
+  sleep 1
+done'
+sleep 5
+docker logs --tail 2 aiops-app
+bin/aiops-detect -s docker -m 2 -o tsv; echo "rc=$?"
+2025-01-01T09:13:04Z level=INFO service=web status=200 latency_ms=45 msg=ok
+2025-01-01T09:13:05Z level=INFO service=web status=200 latency_ms=45 msg=ok
+... [INFO] aiops-detect: source=docker events=6
+minute	errors	total	avg_latency_ms	zscore	reasons
+... [INFO] aiops-detect: no anomalies detected
+rc=0
+Now inject a fault and let it run for at least one full minute:
+docker exec aiops-app touch /tmp/fault
+sleep 75
+bin/aiops-detect -s docker -m 3 -o tsv; echo "rc=$?"
+docker exec aiops-app rm -f /tmp/fault
+Expected key lines (the exact counts depend on timing):
+minute	errors	total	avg_latency_ms	zscore	reasons
+2025-01-01T09:14	60	60	1500.0	1.15	high_latency
+rc=2
+Over a short window, z-scores stay low, so the high_latency rule is what fires. Think about why the current, still-incomplete minute can dilute the average.
+Step 5: Troubleshoot deliberately
+bin/aiops-detect -s file -f /nope; echo "rc=$?"
+bin/aiops-detect -s docker -c does-not-exist; echo "rc=$?"
+... [ERROR] aiops-detect: cannot read log file: /nope
+rc=1
+... [ERROR] aiops-detect: container not running: does-not-exist
+rc=1
+check_source runs before the pipeline. Validating early gives clean, actionable messages instead of a failure buried inside a pipeline subshell.
+Verification
+cd ~/aiops-lab
+shellcheck -x -S warning bin/aiops-detect lib/*.sh && echo "lint OK"
+bin/aiops-detect -s file -n 2>/dev/null | jq length
+bin/aiops-detect -s journal -m 60 -n >/dev/null 2>&1; echo "journal rc=$?"
+bin/aiops-detect -s docker -m 5 -n >/dev/null 2>&1; echo "docker rc=$?"
+lint OK
+3
+journal rc=2
+docker rc=2
+The Docker return code is 2 while the fault minute is still inside the 5-minute window, and 0 after that.
+
+Task 5: Reliable Alerting (Webhook, Retry and Backoff, De-duplication, Locking, Spooling)
+Step 1: Start a local webhook receiver
+This container stands in for a paging or ChatOps service. If the file data/FAIL exists, it returns HTTP 503 so you can simulate an outage.
+cat <<'EOF' > ~/aiops-lab/webhook/receiver.py
+#!/usr/bin/env python3
+"""Minimal webhook receiver used as a local stand-in for an alerting service."""
+import json
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+DATA_DIR = os.environ.get("DATA_DIR", "/data")
+ALERTS = os.path.join(DATA_DIR, "alerts.jsonl")
+FAIL_FLAG = os.path.join(DATA_DIR, "FAIL")
+class Handler(BaseHTTPRequestHandler):
+    def _reply(self, code, body, ctype="application/json"):
+        data = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+def do_GET(self):
+        if self.path == "/health":
+            self._reply(200, json.dumps({"status": "ok"}))
+        elif self.path == "/alerts":
+            content = ""
+            if os.path.exists(ALERTS):
+                with open(ALERTS) as fh:
+                    content = fh.read()
+            self._reply(200, content, "application/x-ndjson")
+        else:
+            self._reply(404, json.dumps({"error": "not found"}))
+def do_POST(self):
+        if self.path != "/alert":
+            self._reply(404, json.dumps({"error": "not found"}))
+            return
+        if os.path.exists(FAIL_FLAG):
+            self._reply(503, json.dumps({"error": "simulated outage"}))
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length)
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            self._reply(400, json.dumps({"error": "invalid json"}))
+            return
+        with open(ALERTS, "a") as fh:
+            fh.write(json.dumps(doc, sort_keys=True) + "\n")
+        self._reply(202, json.dumps({"status": "accepted"}))
+def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+if __name__ == "__main__":
+    HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+EOF
+docker run -d --name aiops-webhook --restart unless-stopped \
+  --user "$(id -u):$(id -g)" -p 127.0.0.1:8080:8080 \
+  -v "$HOME/aiops-lab/webhook:/app:ro" -v "$HOME/aiops-lab/webhook/data:/data" \
+  python:3.12-slim python -u /app/receiver.py
+sleep 3
+curl -s http://127.0.0.1:8080/health; echo
+{"status": "ok"}
+Step 2: Write the alerting library
+Specification for send_alerts FILE:
+9. Take an exclusive non-blocking flock on $STATE_DIR/alert.lock. If the lock is busy, log a warning and return 0.
+10. For each anomaly row, compute an idempotency key from source, minute and reasons. Skip the row if the key is already in sent.keys.
+11. Write a logger entry tagged aiops-detect with priority user.warning.
+12. POST a JSON payload. Retry up to ALERT_RETRIES times with backoff of 1 s, then 2 s, then 4 s, and so on. Only HTTP 2xx counts as success.
+13. On success, record the key. On failure, append the payload to spool.jsonl.
+14. Return non-zero if anything was spooled.
+The starter below has two TODOs in post_with_retry. Everything else is complete.
+cat <<'EOF' > ~/aiops-lab/lib/alert.sh
+# shellcheck shell=bash disable=SC2154
+# Alert delivery: webhook with retry/backoff, syslog via logger, de-duplication, spooling.
+: "${WEBHOOK_URL:=http://127.0.0.1:8080/alert}"
+: "${ALERT_RETRIES:=3}"
+: "${STATE_DIR:=${LAB_ROOT:-.}/state}"
+: "${SOURCE:=file}"
+alert_key() {
+  printf '%s|%s|%s' "$1" "$2" "$3" | sha256sum | cut -c1-16
+}
+already_alerted() {
+  local key="$1" db="$STATE_DIR/sent.keys"
+  [[ -f "$db" ]] && grep -qxF -- "$key" "$db"
+}
+mark_alerted() {
+  printf '%s\n' "$1" >> "$STATE_DIR/sent.keys"
+}
+build_payload() {
+  local minute="$1" errors="$2" total="$3" lat="$4" z="$5" reasons="$6"
+  jq -cn \
+    --arg host "$(hostname)" --arg source "$SOURCE" --arg minute "$minute" \
+    --argjson errors "$errors" --argjson total "$total" \
+    --argjson lat "$lat" --argjson z "$z" --arg reasons "$reasons" \
+    '{host: $host, source: $source, minute: $minute,
+      errors: $errors, total: $total, avg_latency_ms: $lat, zscore: $z,
+      reasons: ($reasons | split(",")),
+      severity: (if ($reasons | test("error_spike")) then "critical" else "warning" end),
+      detected_at: (now | floor | todate)}'
+}
+# post_with_retry PAYLOAD -> 0 on HTTP 2xx, 1 after ALERT_RETRIES failed attempts.
+post_with_retry() {
+  local payload="$1" attempt=1 delay=1 code
+  while :; do
+    code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 \
+      -H 'Content-Type: application/json' --data "$payload" "$WEBHOOK_URL" 2>/dev/null)" || true
+    if [[ "$code" == 2?? ]]; then
+      return 0
+    fi
+    # TODO A: if attempt >= ALERT_RETRIES, log ERROR "webhook delivery failed after N attempt(s) (last HTTP CODE)" and return 1
+    log WARN "webhook attempt $attempt/$ALERT_RETRIES failed (HTTP ${code:-000}); retrying in ${delay}s"
+    sleep "$delay"
+    # TODO B: increment attempt and double delay WITHOUT using ((x++)) (remember Task 1)
+  done
+}
+send_alerts() {
+  local file="$1" minute errors total lat z reasons key payload failed=0 sent=0
+  mkdir -p -- "$STATE_DIR"
+  exec 9>"$STATE_DIR/alert.lock"
+  if ! flock -n 9; then
+    log WARN "another instance is sending alerts; skipping this run"
+    exec 9>&-
+    return 0
+  fi
+  while IFS=$'\t' read -r minute errors total lat z reasons; do
+    [[ -n "$minute" ]] || continue
+    key="$(alert_key "$SOURCE" "$minute" "$reasons")"
+    if already_alerted "$key"; then
+      log INFO "duplicate suppressed: $minute ($reasons)"
+      continue
+    fi
+    payload="$(build_payload "$minute" "$errors" "$total" "$lat" "$z" "$reasons")"
+    logger -t aiops-detect -p user.warning -- \
+      "anomaly source=$SOURCE minute=$minute errors=$errors/$total avg_latency_ms=$lat z=$z reasons=$reasons"
+    if post_with_retry "$payload"; then
+      mark_alerted "$key"
+      sent=$((sent + 1))
+      log INFO "alert sent: $minute ($reasons)"
+    else
+      printf '%s\n' "$payload" >> "$STATE_DIR/spool.jsonl"
+      failed=$((failed + 1))
+      log WARN "alert spooled to $STATE_DIR/spool.jsonl: $minute"
+    fi
+  done < "$file"
+  exec 9>&-
+  log INFO "alerts sent=$sent spooled=$failed"
+  (( failed == 0 ))
+}
+EOF
+Step 3: Complete TODO A and TODO B
+If the loop has no exit, an outage would hang the script forever, so TODO A matters. Compare your version with the reference:
+    if (( attempt >= ALERT_RETRIES )); then
+      log ERROR "webhook delivery failed after $attempt attempt(s) (last HTTP ${code:-000})"
+      return 1
+    fi
+    attempt=$((attempt + 1))
+    delay=$((delay * 2))
+Step 4: Send alerts and confirm de-duplication
+cd ~/aiops-lab
+bin/aiops-detect -s file >/dev/null; echo "rc=$?"
+curl -s http://127.0.0.1:8080/alerts | jq -c '{minute, severity, reasons}'
+journalctl -q -t aiops-detect -n 1 --no-pager -o cat
+bin/aiops-detect -s file >/dev/null; echo "rc=$?"
+... [INFO] aiops-detect: alert sent: 2024-05-01T10:30 (error_spike,high_latency)
+... [INFO] aiops-detect: alert sent: 2024-05-01T10:31 (error_spike,high_latency)
+... [INFO] aiops-detect: alert sent: 2024-05-01T10:32 (error_spike,high_latency)
+... [INFO] aiops-detect: alerts sent=3 spooled=0
+rc=2
+{"minute":"2024-05-01T10:30","severity":"critical","reasons":["error_spike","high_latency"]}
+{"minute":"2024-05-01T10:31","severity":"critical","reasons":["error_spike","high_latency"]}
+{"minute":"2024-05-01T10:32","severity":"critical","reasons":["error_spike","high_latency"]}
+anomaly source=file minute=2024-05-01T10:32 errors=10/20 avg_latency_ms=973.5 z=4.36 reasons=error_spike,high_latency
+... [INFO] aiops-detect: duplicate suppressed: 2024-05-01T10:30 (error_spike,high_latency)
+...
+... [INFO] aiops-detect: alerts sent=0 spooled=0
+rc=2
+Step 5: Simulate a webhook outage
+touch webhook/data/FAIL
+rm -f state/sent.keys
+time bin/aiops-detect -s file >/dev/null; echo "rc=$?"
+wc -l state/spool.jsonl
+rm webhook/data/FAIL
+bin/aiops-detect -s file >/dev/null 2>&1; echo "rc=$?"
+curl -s http://127.0.0.1:8080/alerts | jq -s length
+... [WARN] aiops-detect: webhook attempt 1/3 failed (HTTP 503); retrying in 1s
+... [WARN] aiops-detect: webhook attempt 2/3 failed (HTTP 503); retrying in 2s
+... [ERROR] aiops-detect: webhook delivery failed after 3 attempt(s) (last HTTP 503)
+... [WARN] aiops-detect: alert spooled to /home/student/aiops-lab/state/spool.jsonl: 2024-05-01T10:30
+... (repeated for 10:31 and 10:32)
+... [INFO] aiops-detect: alerts sent=0 spooled=3
+... [WARN] aiops-detect: some alerts could not be delivered and were spooled
+real    0m9.1s
+rc=2
+3 state/spool.jsonl
+rc=2
+6
+The keys were only recorded after successful delivery, so the next run re-sent the three alerts. That is at-least-once delivery. Because the lock is non-blocking (flock -n), overlapping scheduled runs never send in parallel.
+Verification
+cd ~/aiops-lab
+shellcheck -x -S warning lib/alert.sh && echo "lint OK"
+curl -fsS http://127.0.0.1:8080/alerts | jq -s 'length >= 3'
+wc -l < state/sent.keys
+journalctl -q -t aiops-detect --no-pager | grep -c 'reasons=' 
+lint OK
+true
+3
+9
+The journal count is at least 9.
+
+Task 6: Automated Testing with bats-core
+Step 1: Create the test suite
+The last test is a TODO for you to write.
+cat <<'EOF' > ~/aiops-lab/tests/detect.bats
+#!/usr/bin/env bats
+# Unit and integration tests for aiops-detect.
+bats_require_minimum_version 1.5.0
+setup() {
+  LAB_ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
+  source "$LAB_ROOT/lib/common.sh"
+  source "$LAB_ROOT/lib/detect.sh"
+  source "$LAB_ROOT/lib/alert.sh"
+  FIXTURE="$BATS_TEST_TMPDIR/app.log"
+  "$LAB_ROOT/bin/gen-logs" > "$FIXTURE"
+}
+@test "normalize_logs keeps 1200 valid events and drops malformed lines" {
+  normalize_logs < "$FIXTURE" > "$BATS_TEST_TMPDIR/events.log"
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/events.log")" -eq 1200 ]
+  [ "$(grep -c '^###' "$BATS_TEST_TMPDIR/events.log")" -eq 0 ]
+}
+@test "aggregate_minutes produces 60 rows with correct incident values" {
+  normalize_logs < "$FIXTURE" | aggregate_minutes > "$BATS_TEST_TMPDIR/m.tsv"
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/m.tsv")" -eq 60 ]
+  run awk -F'\t' '$1 == "2024-05-01T10:30" {print $2, $3, $4}' "$BATS_TEST_TMPDIR/m.tsv"
+  [ "$output" = "10 20 973.5" ]
+}
+@test "detect_anomalies flags exactly the three incident minutes" {
+  normalize_logs < "$FIXTURE" | aggregate_minutes | detect_anomalies > "$BATS_TEST_TMPDIR/a.tsv"
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/a.tsv")" -eq 3 ]
+  run cut -f1,5,6 "$BATS_TEST_TMPDIR/a.tsv"
+  [ "${lines[0]}" = $'2024-05-01T10:30\t4.36\terror_spike,high_latency' ]
+  [ "${lines[2]}" = $'2024-05-01T10:32\t4.36\terror_spike,high_latency' ]
+}
+@test "detect_anomalies tolerates a flat baseline (sd = 0)" {
+  printf '2024-01-01T00:00\t2\t10\t50.0\n2024-01-01T00:01\t2\t10\t50.0\n' > "$BATS_TEST_TMPDIR/flat.tsv"
+  run detect_anomalies < "$BATS_TEST_TMPDIR/flat.tsv"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+@test "a higher z threshold leaves only the latency rule" {
+  normalize_logs < "$FIXTURE" | aggregate_minutes > "$BATS_TEST_TMPDIR/m.tsv"
+  Z_THRESHOLD=5 detect_anomalies < "$BATS_TEST_TMPDIR/m.tsv" > "$BATS_TEST_TMPDIR/a.tsv"
+  [ "$(cut -f6 "$BATS_TEST_TMPDIR/a.tsv" | sort -u)" = "high_latency" ]
+}
+@test "alert_key is deterministic and distinguishes minutes" {
+  a="$(alert_key file 2024-05-01T10:30 error_spike)"
+  b="$(alert_key file 2024-05-01T10:30 error_spike)"
+  c="$(alert_key file 2024-05-01T10:31 error_spike)"
+  [ "$a" = "$b" ]
+  [ "$a" != "$c" ]
+  [ "${#a}" -eq 16 ]
+}
+@test "post_with_retry gives up after ALERT_RETRIES attempts" {
+  WEBHOOK_URL="http://127.0.0.1:9/alert" ALERT_RETRIES=2 run post_with_retry '{}'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"failed after 2 attempt(s)"* ]]
+}
+@test "CLI rejects unknown options with exit 64" {
+  run "$LAB_ROOT/bin/aiops-detect" -q
+  [ "$status" -eq 64 ]
+}
+@test "CLI dry run exits 2 and prints a JSON array of 3 anomalies" {
+  run --separate-stderr "$LAB_ROOT/bin/aiops-detect" -s file -f "$FIXTURE" -n
+  [ "$status" -eq 2 ]
+  [ "$(jq length <<<"$output")" -eq 3 ]
+}
+@test "CLI fails with exit 1 for an unreadable file" {
+  run "$LAB_ROOT/bin/aiops-detect" -s file -f /nonexistent.log -n
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"cannot read log file"* ]]
+}
+@test "CLI tsv output has a header and three data rows" {
+  skip "TODO: implement this test"
+  # Spec: run the CLI with -s file -f "$FIXTURE" -o tsv -n using --separate-stderr,
+  # assert status 2, exactly 4 stdout lines, and the exact tab-separated header line.
+}
+EOF
+cd ~/aiops-lab
+bats tests/
+detect.bats
+ ✓ normalize_logs keeps 1200 valid events and drops malformed lines
+ ✓ aggregate_minutes produces 60 rows with correct incident values
+ ✓ detect_anomalies flags exactly the three incident minutes
+ ✓ detect_anomalies tolerates a flat baseline (sd = 0)
+ ✓ a higher z threshold leaves only the latency rule
+ ✓ alert_key is deterministic and distinguishes minutes
+ ✓ post_with_retry gives up after ALERT_RETRIES attempts
+ ✓ CLI rejects unknown options with exit 64
+ ✓ CLI dry run exits 2 and prints a JSON array of 3 anomalies
+ ✓ CLI fails with exit 1 for an unreadable file
+ - CLI tsv output has a header and three data rows (skipped: TODO: implement this test)
+11 tests, 0 failures, 1 skipped
+Step 2: Implement the TODO test
+Replace the body of the last test so it meets the spec. Reference:
+@test "CLI tsv output has a header and three data rows" {
+  run --separate-stderr "$LAB_ROOT/bin/aiops-detect" -s file -f "$FIXTURE" -o tsv -n
+  [ "$status" -eq 2 ]
+  [ "${#lines[@]}" -eq 4 ]
+  [ "${lines[0]}" = $'minute\terrors\ttotal\tavg_latency_ms\tzscore\treasons' ]
+}
+Step 3: Prove the tests catch regressions
+Break the latency rule on purpose, run the tests, then restore the file:
+cp lib/detect.sh /tmp/detect.sh.bak
+sed -i 's/if (l\[i\] >= latms)/if (l[i] > latms * 100)/' lib/detect.sh
+bats tests/ | tail -n 1
+cp /tmp/detect.sh.bak lib/detect.sh
+11 tests, 3 failures
+A bats test fails if any command in it fails. Never write ! cmd as an assertion in the middle of a test, because it does not fail the test. Use run ! cmd or compare counts instead, as test 1 does.
+Verification
+cd ~/aiops-lab
+bats tests/ | tail -n 1
+11 tests, 0 failures
+
+Task 7: Schedule and Operate the Detector (systemd Timer and cron)
+Step 1: Create the service and the timer
+The unit files are generated with an unquoted heredoc, so $HOME, $USER and the group name are expanded now.
+sudo tee /etc/systemd/system/aiops-detect.service >/dev/null <<EOF
+[Unit]
+Description=AIOps log anomaly detector (one-shot run)
+Wants=docker.service
+After=docker.service network-online.target
+[Service]
+Type=oneshot
+User=$USER
+Group=$(id -gn)
+Environment=AIOPS_CONFIG=$HOME/aiops-lab/etc/aiops.conf
+ExecStart=$HOME/aiops-lab/bin/aiops-detect -s docker -c aiops-app -m 5 -o tsv
+# Exit code 2 means "anomalies found": a normal, successful outcome for the service.
+SuccessExitStatus=2
+Nice=10
+TimeoutStartSec=120
+EOF
+sudo tee /etc/systemd/system/aiops-detect.timer >/dev/null <<'EOF'
+[Unit]
+Description=Run the AIOps anomaly detector every 2 minutes
+[Timer]
+OnCalendar=*:0/2
+AccuracySec=10s
+Persistent=true
+Unit=aiops-detect.service
+[Install]
+WantedBy=timers.target
+EOF
+systemd-analyze verify /etc/systemd/system/aiops-detect.service /etc/systemd/system/aiops-detect.timer && echo "units OK"
+systemd-analyze calendar '*:0/2' | head -n 3
+units OK
+  Original form: *:0/2
+Normalized form: *-*-* *:00/2:00
+    Next elapse: ...
+Step 2: Enable the timer, inject a fault and run once by hand
+sudo systemctl daemon-reload
+sudo systemctl enable --now aiops-detect.timer
+systemctl list-timers aiops-detect.timer --no-pager
+docker exec aiops-app touch /tmp/fault
+sleep 70
+docker exec aiops-app rm -f /tmp/fault
+sudo systemctl start aiops-detect.service
+systemctl show -p Result -p ExecMainStatus aiops-detect.service
+journalctl -u aiops-detect.service -n 8 --no-pager -o cat
+NEXT                        LEFT     LAST PASSED UNIT               ACTIVATES
+... 2025-01-01 09:30:00 UTC 1min ... n/a  n/a    aiops-detect.timer aiops-detect.service
+Result=success
+ExecMainStatus=2
+... [INFO] aiops-detect: source=docker events=298
+minute	errors	total	avg_latency_ms	zscore	reasons
+2025-01-01T09:28	60	60	1500.0	...	high_latency
+... [WARN] aiops-detect: 1 anomalous minute(s) detected
+... [INFO] aiops-detect: alert sent: 2025-01-01T09:28 (high_latency)
+... [INFO] aiops-detect: alerts sent=1 spooled=0
+aiops-detect.service: Deactivated successfully.
+Wait a few minutes and look again. The timer runs keep seeing the same incident minute inside the 5-minute window, but de-duplication suppresses repeat alerts:
+sleep 150
+journalctl -u aiops-detect.service --since "-5min" --no-pager -o cat | grep -E 'duplicate suppressed|alerts sent'
+curl -s http://127.0.0.1:8080/alerts | jq -c 'select(.source == "docker") | {minute, severity}'
+... [INFO] aiops-detect: duplicate suppressed: 2025-01-01T09:28 (high_latency)
+... [INFO] aiops-detect: alerts sent=0 spooled=0
+{"minute":"2025-01-01T09:28","severity":"warning"}
+Step 3: Compare with cron
+mkdir -p ~/aiops-lab/state
+( crontab -l 2>/dev/null; echo "*/5 * * * * flock -n /tmp/aiops-cron.lock $HOME/aiops-lab/bin/aiops-detect -s docker -c aiops-app -m 5 -o tsv >> $HOME/aiops-lab/state/cron.log 2>&1" ) | crontab -
+crontab -l | grep aiops-detect
+How cron differs from the timer:
+• cron runs with a minimal PATH (/usr/bin:/bin).
+• cron has no dependency ordering on docker.service.
+• cron does not catch up on missed runs (Persistent=true does).
+• cron has no per-run journal or exit-status tracking, so you must redirect output yourself.
+Remove the cron entry so it does not compete with the timer:
+crontab -l | grep -v aiops-detect | crontab -
+crontab -l 2>/dev/null | grep -c aiops-detect
+0
+Verification
+systemctl is-enabled aiops-detect.timer
+systemctl is-active aiops-detect.timer
+systemctl show -p Result --value aiops-detect.service
+journalctl -q -t aiops-detect --since "-15min" --no-pager -o cat | grep -c 'source=docker'
+enabled
+active
+success
+1
+The last count is at least 1.
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Group change not applied to the current session.	Log out of SSH and back in. Check id -nG shows docker.
+Journal source returns events=0	User not in systemd-journal, or messages are older than -m.	Re-login after usermod. Raise the window with -m 60. Check journalctl -t aiops-demo -n 5.
+Script stops silently right after ((count++))	The post-increment evaluates to 0, which counts as false under set -e.	Use count=$((count + 1)).
+A pipeline with grep aborts the script when nothing matches	grep exits 1 on no match and pipefail propagates it.	Add || true where "no match" is valid, as in normalize_logs.
+$'\r': command not found or values like 200\r	The file has CRLF line endings, for example after editing on Windows.	Run sed -i 's/\r$//' file. Check with cat -A.
+ShellCheck SC1091/SC1090 (not following sourced file)	Dynamic source paths.	Use -x, add # shellcheck source=... or source=/dev/null, and lint at -S warning.
+curl returns HTTP 000	Webhook container is down or the port is wrong.	Check docker ps, docker logs aiops-webhook and curl -s 127.0.0.1:8080/health.
+Alerts never arrive after an earlier test	Keys are already in state/sent.keys (de-duplication).	Delete the file only in a lab, or use a fresh minute or source.
+Service shows failed (Result: exit-code) status=2	SuccessExitStatus=2 is missing.	Add it, then run sudo systemctl daemon-reload.
+Timer listed but never fires	daemon-reload was not run, or the timer is not enabled.	Run sudo systemctl daemon-reload && sudo systemctl enable --now aiops-detect.timer.
+Docker source z-score stays near 0	The window is too short for a statistical baseline.	Expected behaviour. The latency rule covers this case. Use a longer -m for z-scores.
+bats warns about run --separate-stderr	Minimum version not declared.	Keep bats_require_minimum_version 1.5.0 at the top of the file.
+send_alerts errors inside it are not fatal	Functions called from if !/|| run with errexit disabled.	Check return codes explicitly inside such functions, as the library does.
+Challenge Extension
+Spool replay and per-service attribution.
+15. Replay option. Add a -r option to bin/aiops-detect that only replays state/spool.jsonl. Re-POST each line with post_with_retry. Remove delivered lines atomically: write the survivors to a temp file in the same directory, then mv it over the spool. Keep undelivered lines. Hold the same flock while doing this.
+16. Top-failing service. Extend aggregate_minutes and detect_anomalies to output a seventh column, top_service: the service with the most status>=500 events in that minute. Include it in the JSON output and in the payload. For the sample data, every incident minute should report checkout. Check this yourself with an awk one-liner.
+17. Bounded state. Cap sent.keys at the newest 1000 lines after each run.
+18. Tests. Add bats tests that:
+• spool alerts while webhook/data/FAIL exists, then replay them after removing it, and assert the spool is empty;
+• assert the top_service value for 10:30.
+Acceptance criteria:
+• shellcheck -x -S warning is clean.
+• bats tests/ passes.
+• bin/aiops-detect -r exits 0 when the spool drains and 1 when anything remains.
+Validation Checklist
+Run this script at the end to check every task.
+cat <<'EOF' > ~/aiops-lab/validate.sh
+#!/usr/bin/env bash
+# Final validation for the AIOps Bash lab. Runs all checks, does not stop on failure.
+set -uo pipefail
+cd "$HOME/aiops-lab" || { echo "lab directory missing"; exit 1; }
+pass=0
+fail=0
+check() {
+  local desc="$1"
+  shift
+  if "$@" >/dev/null 2>&1; then
+    printf 'PASS  %s\n' "$desc"; pass=$((pass + 1))
+  else
+    printf 'FAIL  %s\n' "$desc"; fail=$((fail + 1))
+  fi
+}
+check "T1 tools installed" command -v shellcheck jq bats docker curl logger flock
+check "T1 scripts pass shellcheck" shellcheck -x -S warning bin/aiops-detect bin/gen-logs lib/common.sh lib/detect.sh lib/collect.sh lib/alert.sh
+check "T1 config file is loaded" bash -c 'bin/aiops-detect -p | grep -qx "LATENCY_MS=500"'
+check "T1 unknown option exits 64" bash -c 'bin/aiops-detect -q; [ $? -eq 64 ]'
+check "T2 sample log has 1202 lines" bash -c '[ "$(wc -l < data/app.log)" -eq 1202 ]'
+check "T2 sample log has 87 errors" bash -c '[ "$(grep -c level=ERROR data/app.log)" -eq 87 ]'
+check "T3 detector flags 3 minutes (exit 2)" bash -c 'out=$(bin/aiops-detect -s file -f data/app.log -n 2>/dev/null); [ $? -eq 2 ] && [ "$(jq length <<<"$out")" -eq 3 ]'
+check "T3 z-score of 10:30 is 4.36" bash -c 'bin/aiops-detect -s file -f data/app.log -n 2>/dev/null | jq -e ".[0].zscore == 4.36"'
+check "T4 journal source works" bash -c 'bin/aiops-detect -s journal -m 1440 -n; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 2 ]'
+check "T4 docker source works" bash -c 'bin/aiops-detect -s docker -c aiops-app -m 2 -n; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 2 ]'
+check "T5 webhook healthy" curl -fsS http://127.0.0.1:8080/health
+check "T5 webhook received >= 3 alerts" bash -c '[ "$(curl -fsS http://127.0.0.1:8080/alerts | jq -s length)" -ge 3 ]'
+check "T5 alerts recorded in journal" bash -c 'journalctl -q -t aiops-detect --no-pager | grep -q "reasons="'
+check "T6 bats suite passes" bats tests/
+check "T7 timer is active" systemctl is-active --quiet aiops-detect.timer
+check "T7 last service run succeeded" bash -c '[ "$(systemctl show -p Result --value aiops-detect.service)" = success ]'
+printf '\n%d passed, %d failed\n' "$pass" "$fail"
+(( fail == 0 ))
+EOF
+chmod +x ~/aiops-lab/validate.sh
+~/aiops-lab/validate.sh
+PASS  T1 tools installed
+PASS  T1 scripts pass shellcheck
+PASS  T1 config file is loaded
+PASS  T1 unknown option exits 64
+PASS  T2 sample log has 1202 lines
+PASS  T2 sample log has 87 errors
+PASS  T3 detector flags 3 minutes (exit 2)
+PASS  T3 z-score of 10:30 is 4.36
+PASS  T4 journal source works
+PASS  T4 docker source works
+PASS  T5 webhook healthy
+PASS  T5 webhook received >= 3 alerts
+PASS  T5 alerts recorded in journal
+PASS  T6 bats suite passes
+PASS  T7 timer is active
+PASS  T7 last service run succeeded
+16 passed, 0 failed
+Cleanup
+sudo systemctl disable --now aiops-detect.timer
+sudo rm -f /etc/systemd/system/aiops-detect.service /etc/systemd/system/aiops-detect.timer
+sudo systemctl daemon-reload
+sudo systemctl reset-failed aiops-detect.service 2>/dev/null || true
+crontab -l 2>/dev/null | grep -v aiops-detect | crontab - || true
+docker rm -f aiops-app aiops-webhook
+docker rmi alpine:3.19 python:3.12-slim
+rm -rf ~/aiops-lab /tmp/bats-core /tmp/detect.sh.bak /tmp/aiops-cron.lock
+# Optional: remove bats-core
+sudo rm -rf /usr/local/bin/bats /usr/local/libexec/bats-core /usr/local/lib/bats-core \
+  /usr/local/share/man/man1/bats.1 /usr/local/share/man/man7/bats.7
+Summary and Key Takeaways
+• Strict mode is necessary but not sufficient. set -Eeuo pipefail catches many errors, but you must also know its traps:
+• ((i++)) returning false,
+• grep no-match under pipefail,
+• errexit being disabled inside functions called from if or ||.
+Pair strict mode with ERR/EXIT traps and early validation (check_source) to get actionable errors.
+• A shell tool needs a contract. getopts, a layered configuration (defaults < file < CLI), logs on stderr and data on stdout, and documented exit codes (0/1/2/3/64) make the script composable with jq, systemd and other automation.
+• awk is a capable analytics engine. Associative arrays, ordered keys and multi-pass statistics in END are enough for per-minute aggregation and z-score detection. Combine a statistical rule with a static threshold, because z-scores are weak on short windows or flat baselines.
+• Normalise at the edge. Each source (file, journalctl -o json, docker logs) has different time syntax and formats. Convert everything to one line format early, and drop malformed or CRLF lines before analysis.
+• Reliable alerting rests on five things: retries with exponential backoff, idempotency keys for de-duplication, flock against overlapping runs, a durable spool for outages, and logger for a local audit trail of alerts.
+• Test shell code like any other code. bats-core with deterministic fixtures, unit tests on sourced functions and CLI-level integration tests catches regressions. ShellCheck catches defects before they run.
+• Prefer systemd timers to cron for operations. You get dependency ordering, Persistent= catch-up, SuccessExitStatus= for semantic exit codes, and journal integration for every run.
+
+ 
