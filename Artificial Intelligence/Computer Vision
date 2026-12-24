@@ -1,0 +1,1635 @@
+ParcelVision: Building a Terminal-Only Computer Vision Inspection Pipeline
+Overview
+Scenario. You are a junior computer vision engineer at a regional logistics company. The sorting hub has a fixed camera above a conveyor belt. Your team needs a proof of concept that does five things:
+1. Cleans noisy camera frames and segments parcels from the belt.
+2. Detects, measures and classifies parcels by shape and colour using classical computer vision. Results are scored against ground-truth annotations.
+3. Finds and rectifies a shipping label in a frame using feature matching and a homography.
+4. Counts parcels crossing a virtual line in a video using background subtraction and tracking.
+5. Trains a small CNN shape classifier, compares it with a pretrained COCO object detector, exports the CNN to ONNX and serves it as a containerised REST API.
+There is no physical camera. The lab generates a deterministic synthetic dataset with exact ground truth, which makes every result measurable. All work happens in an SSH terminal. To look at images, you use an ASCII preview tool, numeric metrics and JSON reports.
+What you will build (all under ~/cv-lab):
+Component	Technique
+gen_dataset.py	Synthetic scenes, masks, bounding boxes, classification crops
+segmentation.py	Median denoising, HSV saturation, Otsu thresholding, morphology
+shape_rules.py + task3_detect.py	Contours, shape and colour rules, IoU, precision and recall
+matching.py + task4_label.py	ORB features, ratio test, RANSAC homography, perspective rectification
+tracker.py + task5_count.py	MOG2 background subtraction, centroid tracking, line counting
+model.py + task6_train.py	CNN training with augmentation, confusion matrix
+nms.py + task7_pretrained.py	Pretrained Faster R-CNN (COCO), score threshold, NMS
+app/	ONNX export, ONNX Runtime, FastAPI service in Docker, tested with curl
+Estimated time: 2.5 to 3 hours.
+Part	Time
+Setup	15 min
+Task 1	15 min
+Task 2	20 min
+Task 3	25 min
+Task 4	20 min
+Task 5	20 min
+Task 6	20 min
+Task 7	15 min
+Task 8	30 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Explain and manipulate the digital image representation: arrays, dtype, channels, BGR versus RGB, and the HSV colour space with its hue wrap-around.
+2. Apply and quantitatively compare noise-reduction filters using PSNR. Choose a suitable filter for a given noise type.
+3. Segment objects with automatic (Otsu) thresholding and morphological operations, and evaluate the result with mask IoU.
+4. Detect and describe objects with contours and geometric features. Evaluate a detector with IoU matching, precision and recall.
+5. Detect and match local features (ORB), estimate a homography robustly with RANSAC, and rectify a perspective-distorted region.
+6. Perform motion analysis with background subtraction, and implement simple multi-object tracking with line-crossing counting.
+7. Train and evaluate a CNN image classifier with data augmentation, a train/validation split, accuracy and a confusion matrix.
+8. Use a pretrained object detector, and implement and verify non-maximum suppression.
+9. Export a model to ONNX, verify numerical parity, benchmark latency, and deploy an inference REST API in a container.
+Prerequisites
+• Comfortable with the Linux shell: cd, ls, editing files with nano or vim, environment variables.
+• Python basics: functions, lists and dicts, NumPy indexing.
+• Conceptual knowledge of pixels, convolution and filtering, and what a neural network classifier is.
+• An Ubuntu 22.04 server with sudo, about 4 GB free RAM and about 6 GB free disk. The PyTorch CPU wheels, Docker images and model weights take roughly 3 GB.
+Lab Environment Setup
+Step 1: Install system packages and create the project
+sudo apt-get update
+sudo apt-get install -y python3-venv python3-pip jq curl
+mkdir -p ~/cv-lab/{data,out,models,app}
+cd ~/cv-lab
+python3 --version
+Python 3.10.12
+Step 2: Create a virtual environment and install pinned Python packages
+The PyTorch CPU wheels come from the official PyTorch index. Every other package comes from PyPI.
+cd ~/cv-lab
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip==24.0 wheel
+cat <<'EOF' > requirements.txt
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.2.2+cpu
+torchvision==0.17.2+cpu
+numpy==1.26.4
+opencv-python-headless==4.9.0.80
+scikit-image==0.22.0
+scikit-learn==1.4.2
+onnx==1.16.0
+onnxruntime==1.17.3
+requests==2.31.0
+EOF
+pip install -r requirements.txt
+The download is several hundred MB and takes a few minutes. Use opencv-python-headless, not opencv-python. The non-headless build needs X11/OpenGL libraries, which a server does not have.
+Step 3: Install Docker Engine
+sudo apt-get install -y docker.io
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+Group membership only applies to new logins. Disconnect (exit), reconnect over SSH, then run:
+cd ~/cv-lab
+source .venv/bin/activate
+docker run --rm hello-world | head -n 2
+
+Hello from Docker!
+Step 4: Verify the toolchain
+cat <<'EOF' > check_env.py
+import sys
+import cv2, numpy, onnxruntime, skimage, sklearn, torch, torchvision
+print("python      ", sys.version.split()[0])
+print("numpy       ", numpy.__version__)
+print("opencv      ", cv2.__version__)
+print("torch       ", torch.__version__, "| cuda available:", torch.cuda.is_available())
+print("torchvision ", torchvision.__version__)
+print("onnxruntime ", onnxruntime.__version__)
+print("scikit-image", skimage.__version__)
+print("scikit-learn", sklearn.__version__)
+EOF
+python check_env.py
+python       3.10.12
+numpy        1.26.4
+opencv       4.9.0
+torch        2.2.2+cpu | cuda available: False
+torchvision  0.17.2+cpu
+onnxruntime  1.17.3
+scikit-image 0.22.0
+scikit-learn 1.4.2
+	Every new terminal: run cd ~/cv-lab && source .venv/bin/activate before starting work.
+	File naming: never name your own scripts inspect.py, cv2.py, torch.py, onnx.py or numpy.py. They shadow real modules and cause confusing import errors.
+
+Task 1: Generate the Dataset and Explore Image Representation
+Goal. Create the synthetic ParcelVision dataset and inspect how images are stored. Then write a small dataset-audit script.
+Step 1.1: Create the deterministic dataset generator
+cat <<'EOF' > gen_dataset.py
+#!/usr/bin/env python3
+"""ParcelVision synthetic dataset generator (deterministic, seed 42).
+Outputs:
+  data/cls/{train,val}/{circle,square,triangle}/*.png  64x64 crops for CNN training
+  data/samples/*.png                                    9 crops for API tests
+  data/scenes/{clean,noisy,masks}/scene_XXX.png         640x480 belt scenes
+  data/scenes/annotations.json                          bbox [x,y,w,h], shape, colour
+"""
+import json
+import math
+import os
+import cv2
+import numpy as np
+RNG = np.random.default_rng(42)
+CLASSES = ["circle", "square", "triangle"]
+COLOURS = {"red": (40, 40, 210), "green": (50, 190, 50), "blue": (210, 80, 30)}  # BGR!
+def jitter_colour(bgr):
+    c = np.array(bgr, dtype=int) + RNG.integers(-20, 21, size=3)
+    return tuple(int(v) for v in np.clip(c, 0, 255))
+def add_gaussian(img, sigma):
+    out = img.astype(np.float32) + RNG.normal(0, sigma, img.shape)
+    return np.clip(out, 0, 255).astype(np.uint8)
+def add_salt_pepper(img, amount):
+    out = img.copy()
+    r = RNG.random(img.shape[:2])
+    out[r < amount / 2] = 0
+    out[r > 1 - amount / 2] = 255
+    return out
+def belt_background(h, w):
+    base = int(RNG.integers(70, 95))
+    bg = np.full((h, w, 3), base, np.int16)
+    for y in range(0, h, 24):          # darker belt seams every 24 px
+        bg[y:y + 2] -= 15
+    return np.clip(bg, 0, 255).astype(np.uint8)
+def polygon_points(shape, cx, cy, r, angle):
+    if shape == "square":              # square inscribed in a circle of radius r
+        side = r * math.sqrt(2)
+        box = cv2.boxPoints(((float(cx), float(cy)), (side, side), angle))
+        return np.round(box).astype(np.int32)
+    pts = []                           # equilateral triangle, circumradius r
+    for k in range(3):
+        a = math.radians(angle + 90 + 120 * k)
+        pts.append([cx + r * math.cos(a), cy - r * math.sin(a)])
+    return np.round(np.array(pts)).astype(np.int32)
+def draw_shape(img, mask, shape, cx, cy, r, angle, colour):
+    """Draw a filled shape on img and mask. Return its bbox [x, y, w, h]."""
+    if shape == "circle":
+        cv2.circle(img, (cx, cy), r, colour, -1)
+        cv2.circle(mask, (cx, cy), r, 255, -1)
+        return [cx - r, cy - r, 2 * r + 1, 2 * r + 1]
+    pts = polygon_points(shape, cx, cy, r, angle)
+    cv2.fillPoly(img, [pts], colour)
+    cv2.fillPoly(mask, [pts], 255)
+    x, y, bw, bh = cv2.boundingRect(pts)
+    return [int(x), int(y), int(bw), int(bh)]
+def make_scene(h=480, w=640):
+    img = belt_background(h, w)
+    mask = np.zeros((h, w), np.uint8)
+    objects, placed = [], []
+    target = int(RNG.integers(3, 7))
+    tries = 0
+    while len(objects) < target and tries < 1000:
+        tries += 1
+        r = int(RNG.integers(20, 45))
+        cx = int(RNG.integers(r + 10, w - r - 10))
+        cy = int(RNG.integers(r + 10, h - r - 10))
+        if any(math.hypot(cx - px, cy - py) < r + pr + 15 for px, py, pr in placed):
+            continue
+        shape = CLASSES[int(RNG.integers(0, 3))]
+        cname = list(COLOURS)[int(RNG.integers(0, 3))]
+        angle = float(RNG.uniform(0, 360))
+        bbox = draw_shape(img, mask, shape, cx, cy, r, angle, jitter_colour(COLOURS[cname]))
+        placed.append((cx, cy, r))
+        objects.append({"shape": shape, "colour": cname, "bbox": bbox})
+    return add_gaussian(img, 3), mask, objects
+def make_crop(shape, size=64):
+    img = np.full((size, size, 3), int(RNG.integers(60, 110)), np.uint8)
+    mask = np.zeros((size, size), np.uint8)
+    r = int(RNG.integers(12, 25))
+    cx = size // 2 + int(RNG.integers(-5, 6))
+    cy = size // 2 + int(RNG.integers(-5, 6))
+    cname = list(COLOURS)[int(RNG.integers(0, 3))]
+    draw_shape(img, mask, shape, cx, cy, r, float(RNG.uniform(0, 360)),
+               jitter_colour(COLOURS[cname]))
+    return add_gaussian(img, 5)
+def main():
+    for split, n in (("train", 600), ("val", 150)):
+        for shape in CLASSES:
+            d = os.path.join("data", "cls", split, shape)
+            os.makedirs(d, exist_ok=True)
+            for i in range(n):
+                cv2.imwrite(os.path.join(d, f"{shape}_{i:04d}.png"), make_crop(shape))
+    os.makedirs("data/samples", exist_ok=True)
+    for shape in CLASSES:
+        for i in range(3):
+            cv2.imwrite(f"data/samples/{shape}_{i}.png", make_crop(shape))
+    for sub in ("clean", "noisy", "masks"):
+        os.makedirs(os.path.join("data", "scenes", sub), exist_ok=True)
+    annotations, total = [], 0
+    for i in range(40):
+        clean, mask, objects = make_scene()
+        noisy = add_salt_pepper(add_gaussian(clean, 10), 0.05)
+        name = f"scene_{i:03d}.png"
+        cv2.imwrite(os.path.join("data/scenes/clean", name), clean)
+        cv2.imwrite(os.path.join("data/scenes/noisy", name), noisy)
+        cv2.imwrite(os.path.join("data/scenes/masks", name), mask)
+        annotations.append({"file": name, "objects": objects})
+        total += len(objects)
+    with open("data/scenes/annotations.json", "w") as fh:
+        json.dump(annotations, fh, indent=2)
+    print("classification crops: train=1800 val=450 samples=9")
+    print(f"scenes: 40 (clean/noisy/masks), annotated objects: {total}")
+if __name__ == "__main__":
+    main()
+EOF
+python gen_dataset.py
+classification crops: train=1800 val=450 samples=9
+scenes: 40 (clean/noisy/masks), annotated objects: 1xx
+The object total is fixed by the seed and is typically around 180.
+Step 1.2: Build a terminal image viewer
+You have no GUI, so you need another way to look at images. This tool renders an image or mask as ASCII art.
+cat <<'EOF' > ascii_view.py
+#!/usr/bin/env python3
+"""Render an image as ASCII art: python ascii_view.py <image> [width]"""
+import sys
+import cv2
+import numpy as np
+CHARS = np.array(list(" .:-=+*#%@"))
+def to_ascii(img, width=80):
+    if img.ndim == 3:
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    h, w = img.shape
+    height = max(1, int(h / w * width * 0.5))    # terminal cells are ~2x taller than wide
+    small = cv2.resize(img, (width, height), interpolation=cv2.INTER_AREA)
+    idx = (small.astype(np.float32) / 256 * len(CHARS)).astype(int)
+    return "\n".join("".join(CHARS[row]) for row in idx)
+if __name__ == "__main__":
+    image = cv2.imread(sys.argv[1], cv2.IMREAD_UNCHANGED)
+    if image is None:
+        sys.exit(f"cannot read {sys.argv[1]}")
+    print(to_ascii(image, int(sys.argv[2]) if len(sys.argv) > 2 else 80))
+EOF
+python ascii_view.py data/scenes/masks/scene_000.png 64
+The output shows blobs of @ (parcels) on blank space (belt).
+Step 1.3: Inspect the image representation
+cat <<'EOF' > inspect_image.py
+#!/usr/bin/env python3
+import json
+import cv2
+import numpy as np
+ann = json.load(open("data/scenes/annotations.json"))[0]
+img = cv2.imread("data/scenes/clean/" + ann["file"])
+print("file:", ann["file"])
+print("shape (H, W, C):", img.shape, "dtype:", img.dtype)
+print("value range:", int(img.min()), "-", int(img.max()))
+print("per-channel mean (B, G, R):", np.round(img.reshape(-1, 3).mean(0), 1).tolist())
+hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+for obj in ann["objects"]:
+    x, y, w, h = obj["bbox"]
+    cx, cy = x + w // 2, y + h // 2           # NumPy indexing is [row=y, col=x]
+    print(f"{obj['shape']:8s} {obj['colour']:5s} bbox={obj['bbox']} "
+          f"BGR={img[cy, cx].tolist()} RGB={img[cy, cx, ::-1].tolist()} "
+          f"HSV={hsv[cy, cx].tolist()} GRAY={int(gray[cy, cx])}")
+hist = cv2.calcHist([gray], [0], None, [8], [0, 256]).ravel().astype(int)
+print("gray histogram (8 bins of 32 levels):", hist.tolist())
+EOF
+python inspect_image.py
+Key lines (your exact numbers will differ):
+file: scene_000.png
+shape (H, W, C): (480, 640, 3) dtype: uint8
+value range: 4x - 24x
+square   blue  bbox=[...] BGR=[21x, 8x, 3x] RGB=[3x, 8x, 21x] HSV=[11x, 2xx, 21x] GRAY=8x
+circle   red   bbox=[...] BGR=[4x, 3x, 20x] RGB=[20x, 3x, 4x] HSV=[17x or 0-8, 2xx, 20x] GRAY=9x
+Answer these questions in your notes:
+• Channel order. OpenCV stores pixels as B, G, R.
+• Hue scale. OpenCV hue runs from 0 to 179 (degrees divided by 2). Red sits at both ends of that range, near 0 and near 179. This is the hue wrap-around.
+• Grayscale contrast. Compare the GRAY value of blue parcels with the belt background, which is around 70 to 95. Blue parcels are almost invisible in grayscale. Keep this in mind for Task 2.
+Step 1.4: Write the dataset audit script (your code)
+Specification. Read data/scenes/annotations.json and write out/task1_stats.json with these fields:
+• scenes: number of scenes.
+• objects: total number of objects.
+• by_shape and by_colour: counts per shape and per colour.
+• mean_bbox_wh: [mean width, mean height], rounded to 1 decimal place.
+• foreground_ratio: the mean, over all masks, of the fraction of non-zero pixels, rounded to 4 decimal places.
+Starter:
+cat <<'EOF' > dataset_stats.py
+#!/usr/bin/env python3
+import glob
+import json
+import cv2
+import numpy as np
+ann = json.load(open("data/scenes/annotations.json"))
+stats = {"scenes": len(ann), "objects": 0, "by_shape": {}, "by_colour": {},
+         "mean_bbox_wh": [0.0, 0.0], "foreground_ratio": 0.0}
+widths, heights = [], []
+# TODO 1: loop over every scene and every object; increment stats["objects"],
+#         stats["by_shape"][shape], stats["by_colour"][colour]; collect bbox w and h
+# TODO 2: stats["mean_bbox_wh"] = [mean width, mean height] rounded to 1 decimal
+# TODO 3: stats["foreground_ratio"] = mean of (mask > 0).mean() over
+#         data/scenes/masks/*.png (read with cv2.IMREAD_GRAYSCALE), rounded to 4 decimals
+with open("out/task1_stats.json", "w") as fh:
+    json.dump(stats, fh, indent=2)
+print(json.dumps(stats, indent=2))
+EOF
+Reference solution (use it only after you have tried, or if you are stuck):
+cat <<'EOF' > dataset_stats.py
+#!/usr/bin/env python3
+import glob
+import json
+import cv2
+import numpy as np
+ann = json.load(open("data/scenes/annotations.json"))
+stats = {"scenes": len(ann), "objects": 0, "by_shape": {}, "by_colour": {},
+         "mean_bbox_wh": [0.0, 0.0], "foreground_ratio": 0.0}
+widths, heights = [], []
+for scene in ann:
+    for obj in scene["objects"]:
+        stats["objects"] += 1
+        stats["by_shape"][obj["shape"]] = stats["by_shape"].get(obj["shape"], 0) + 1
+        stats["by_colour"][obj["colour"]] = stats["by_colour"].get(obj["colour"], 0) + 1
+        widths.append(obj["bbox"][2])
+        heights.append(obj["bbox"][3])
+stats["mean_bbox_wh"] = [round(float(np.mean(widths)), 1), round(float(np.mean(heights)), 1)]
+ratios = [float((cv2.imread(p, cv2.IMREAD_GRAYSCALE) > 0).mean())
+          for p in sorted(glob.glob("data/scenes/masks/*.png"))]
+stats["foreground_ratio"] = round(float(np.mean(ratios)), 4)
+with open("out/task1_stats.json", "w") as fh:
+    json.dump(stats, fh, indent=2)
+print(json.dumps(stats, indent=2))
+EOF
+python dataset_stats.py
+Expected: scenes is 40. The three classes are roughly balanced. mean_bbox_wh is around 50 to 65 px. foreground_ratio is around 0.02 to 0.04, which means the dataset is heavily background-dominated.
+Verification
+find data/cls/train -name '*.png' | wc -l
+find data/cls/val -name '*.png' | wc -l
+ls data/scenes/clean | wc -l
+jq '{scenes, objects, shapes: (.by_shape | add), colours: (.by_colour | add)}' out/task1_stats.json
+1800
+450
+40
+{ "scenes": 40, "objects": 1xx, "shapes": 1xx, "colours": 1xx }
+objects, shapes and colours must all be the same number.
+
+Task 2: Noise Reduction, Thresholding and Morphological Segmentation
+Goal. The camera produces salt-and-pepper noise plus Gaussian noise (data/scenes/noisy). You will:
+• Compare filters using PSNR.
+• Segment parcels with Otsu thresholding on the HSV saturation channel, followed by morphology.
+• Score the segmentation against ground-truth masks.
+• Measure why edge detection in grayscale fails for blue parcels.
+Step 2.1: Write the segmentation module (your code)
+Specification.
+• denoise(img) returns cv2.medianBlur(img, 5).
+• segment(img) returns (mask, otsu_t), where mask is uint8, has shape H x W, and contains only 0 or 255. Pipeline:
+1. Denoise the image.
+2. Convert to HSV and take the saturation channel (index 1).
+3. Apply an Otsu threshold.
+4. Apply MORPH_OPEN, then MORPH_CLOSE, both with a 5x5 elliptical kernel.
+• mask_iou(pred, gt) returns the intersection-over-union of the non-zero pixels. Return 1.0 if both masks are empty.
+Starter:
+cat <<'EOF' > segmentation.py
+"""Task 2 - denoising and saturation-based parcel segmentation."""
+import cv2
+import numpy as np
+def denoise(img_bgr):
+    """Return a denoised copy of img_bgr (5x5 median filter)."""
+    # TODO 1
+    raise NotImplementedError
+def segment(img_bgr):
+    """Return (mask, otsu_t). mask: uint8 HxW, 255 = parcel, 0 = belt."""
+    # TODO 2: den = denoise(img_bgr)
+    # TODO 3: s = saturation channel of cv2.cvtColor(den, cv2.COLOR_BGR2HSV)
+    # TODO 4: otsu_t, mask = cv2.threshold(s, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # TODO 5: open then close with cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    raise NotImplementedError
+def mask_iou(pred, gt):
+    """IoU of two binary masks (non-zero = foreground)."""
+    # TODO 6
+    raise NotImplementedError
+EOF
+Reference solution:
+cat <<'EOF' > segmentation.py
+"""Task 2 - denoising and saturation-based parcel segmentation."""
+import cv2
+import numpy as np
+_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+def denoise(img_bgr):
+    """Return a denoised copy of img_bgr (5x5 median filter)."""
+    return cv2.medianBlur(img_bgr, 5)
+def segment(img_bgr):
+    """Return (mask, otsu_t). mask: uint8 HxW, 255 = parcel, 0 = belt."""
+    den = denoise(img_bgr)
+    s = cv2.cvtColor(den, cv2.COLOR_BGR2HSV)[:, :, 1]
+    otsu_t, mask = cv2.threshold(s, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, _KERNEL)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _KERNEL)
+    return mask, otsu_t
+def mask_iou(pred, gt):
+    """IoU of two binary masks (non-zero = foreground)."""
+    p, g = pred > 0, gt > 0
+    union = np.logical_or(p, g).sum()
+    if union == 0:
+        return 1.0
+    return float(np.logical_and(p, g).sum() / union)
+EOF
+Step 2.2: Run the evaluation driver
+cat <<'EOF' > task2_preprocess.py
+#!/usr/bin/env python3
+import glob
+import json
+import os
+import cv2
+import numpy as np
+from segmentation import denoise, mask_iou, segment
+def edge_recall(edges, gt_mask):
+    """Fraction of ground-truth boundary pixels with a detected edge within 2 px."""
+    boundary = cv2.morphologyEx(gt_mask, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0
+    near = cv2.dilate(edges, np.ones((5, 5), np.uint8)) > 0
+    return float(np.logical_and(boundary, near).sum() / max(int(boundary.sum()), 1))
+def main():
+    files = sorted(glob.glob("data/scenes/clean/*.png"))
+    if not files:
+        raise SystemExit("no scenes found - run gen_dataset.py first")
+    rows = []
+    for f in files:
+        name = os.path.basename(f)
+        clean = cv2.imread(f)
+        noisy = cv2.imread(os.path.join("data/scenes/noisy", name))
+        gt = cv2.imread(os.path.join("data/scenes/masks", name), cv2.IMREAD_GRAYSCALE)
+        den = denoise(noisy)
+        mask, t = segment(noisy)
+        if mask.dtype != np.uint8 or mask.shape != gt.shape:
+            raise SystemExit(f"segment() must return uint8 {gt.shape}, got {mask.dtype} {mask.shape}")
+        gray = cv2.cvtColor(den, cv2.COLOR_BGR2GRAY)
+        sat = cv2.cvtColor(den, cv2.COLOR_BGR2HSV)[:, :, 1]
+        e_gray, e_sat = cv2.Canny(gray, 50, 150), cv2.Canny(sat, 50, 150)
+        rows.append({
+            "psnr_noisy": cv2.PSNR(clean, noisy),
+            "psnr_gauss": cv2.PSNR(clean, cv2.GaussianBlur(noisy, (5, 5), 0)),
+            "psnr_median": cv2.PSNR(clean, den),
+            "otsu": float(t),
+            "iou": mask_iou(mask, gt),
+            "edge_recall_gray": edge_recall(e_gray, gt),
+            "edge_recall_sat": edge_recall(e_sat, gt),
+        })
+        if name == "scene_000.png":
+            cv2.imwrite("out/task2_mask.png", mask)
+            cv2.imwrite("out/task2_edges_gray.png", e_gray)
+            cv2.imwrite("out/task2_edges_sat.png", e_sat)
+    m = {k: round(float(np.mean([r[k] for r in rows])), 4) for k in rows[0]}
+    metrics = {"scenes": len(rows), "psnr_noisy": m["psnr_noisy"], "psnr_gauss": m["psnr_gauss"],
+               "psnr_median": m["psnr_median"], "mean_otsu": m["otsu"], "mean_iou": m["iou"],
+               "min_iou": round(min(r["iou"] for r in rows), 4),
+               "edge_recall_gray": m["edge_recall_gray"], "edge_recall_sat": m["edge_recall_sat"]}
+    with open("out/task2_metrics.json", "w") as fh:
+        json.dump(metrics, fh, indent=2)
+    for k, v in metrics.items():
+        print(f"{k:18s}: {v}")
+if __name__ == "__main__":
+    main()
+EOF
+python task2_preprocess.py
+Expected (dB values may differ by 1 to 2 dB; the ordering is what matters):
+scenes            : 40
+psnr_noisy        : ~18
+psnr_gauss        : ~25-29
+psnr_median       : ~29-34
+mean_otsu         : ~80-140
+mean_iou          : ~0.92-0.96
+min_iou           : > 0.88
+edge_recall_gray  : clearly lower (~0.5-0.8)
+edge_recall_sat   : ~0.95+
+Step 2.3: Inspect and interpret
+python ascii_view.py out/task2_mask.png 64
+python ascii_view.py out/task2_edges_gray.png 64
+python ascii_view.py out/task2_edges_sat.png 64
+The grayscale edge map is missing outlines, mostly those of blue parcels. Their luminance (about 0.114 x 210 + 0.587 x 80 + 0.299 x 30, which is about 80) matches the belt.
+Explain in your notes:
+1. Why the median filter beats Gaussian blur on salt-and-pepper noise. A median is robust to outliers, while an average smears them.
+2. Why the saturation channel is a better segmentation feature than grayscale for this scene.
+Verification
+jq -e '.mean_iou >= 0.85 and .psnr_median > .psnr_gauss and .psnr_median > .psnr_noisy and .edge_recall_sat > .edge_recall_gray' out/task2_metrics.json
+true
+
+Task 3: Contour-Based Detection, Measurement and Evaluation
+Goal. Turn the segmentation mask into per-object detections with these attributes:
+• bounding box
+• area
+• shape class
+• colour class
+Then evaluate the detections against ground truth with IoU matching, precision and recall.
+Step 3.1: Write the rules module (your code)
+Specification.
+box_iou(a, b)
+• Boxes are [x, y, w, h].
+• Return the IoU as a float.
+• Return 0.0 when the boxes do not overlap.
+classify_shape(contour)
+• Compute fill = cv2.contourArea(contour) / (rw * rh), where (rw, rh) comes from cv2.minAreaRect(contour).
+• The ideal values are: square about 1.0, circle π/4 (about 0.785), triangle exactly 0.5. A triangle's minimal enclosing rectangle has twice its area.
+• Rules:
+• fill > 0.87 gives "square".
+• fill >= 0.68 gives "circle".
+• Anything lower gives "triangle".
+• If the rectangle area is 0, return "triangle".
+classify_colour(hsv, contour)
+1. Build a filled mask of the contour.
+2. Keep only pixels inside it with saturation > 80.
+3. Vote by hue:
+• red: h < 10 or h >= 165 (this handles the wrap-around)
+• green: 35 <= h <= 85
+• blue: 95 <= h <= 130
+4. Return the class with the most votes.
+Do not average hue. The mean of 2 and 178 is 90, which is neither red nor any other class here.
+Starter:
+cat <<'EOF' > shape_rules.py
+"""Task 3 - geometric and colour rules."""
+import cv2
+import numpy as np
+def box_iou(a, b):
+    """IoU of boxes in [x, y, w, h] format."""
+    # TODO 1
+    raise NotImplementedError
+def classify_shape(contour):
+    """'square' | 'circle' | 'triangle' from area / minAreaRect area."""
+    # TODO 2
+    raise NotImplementedError
+def classify_colour(hsv, contour):
+    """'red' | 'green' | 'blue' by hue voting inside the contour."""
+    # TODO 3
+    raise NotImplementedError
+EOF
+Reference solution:
+cat <<'EOF' > shape_rules.py
+"""Task 3 - geometric and colour rules."""
+import cv2
+import numpy as np
+def box_iou(a, b):
+    """IoU of boxes in [x, y, w, h] format."""
+    ax1, ay1, aw, ah = a
+    bx1, by1, bw, bh = b
+    iw = max(0, min(ax1 + aw, bx1 + bw) - max(ax1, bx1))
+    ih = max(0, min(ay1 + ah, by1 + bh) - max(ay1, by1))
+    inter = iw * ih
+    union = aw * ah + bw * bh - inter
+    return float(inter / union) if union > 0 else 0.0
+def classify_shape(contour):
+    """'square' | 'circle' | 'triangle' from area / minAreaRect area."""
+    area = cv2.contourArea(contour)
+    _, (rw, rh), _ = cv2.minAreaRect(contour)
+    rect_area = rw * rh
+    if rect_area <= 0:
+        return "triangle"
+    fill = area / rect_area
+    if fill > 0.87:
+        return "square"
+    if fill >= 0.68:
+        return "circle"
+    return "triangle"
+def classify_colour(hsv, contour):
+    """'red' | 'green' | 'blue' by hue voting inside the contour."""
+    m = np.zeros(hsv.shape[:2], np.uint8)
+    cv2.drawContours(m, [contour], -1, 255, -1)
+    sel = (m > 0) & (hsv[:, :, 1] > 80)
+    h = hsv[:, :, 0][sel]
+    votes = {"red": int(np.count_nonzero((h < 10) | (h >= 165))),
+             "green": int(np.count_nonzero((h >= 35) & (h <= 85))),
+             "blue": int(np.count_nonzero((h >= 95) & (h <= 130)))}
+    return max(votes, key=votes.get)
+EOF
+Step 3.2: Create and run the detector and evaluator
+cat <<'EOF' > task3_detect.py
+#!/usr/bin/env python3
+import argparse
+import json
+import time
+import cv2
+import numpy as np
+from segmentation import denoise, segment
+from shape_rules import box_iou, classify_colour, classify_shape
+MIN_AREA = 150
+MM_PER_PX = 0.8          # assumed camera calibration for size reporting
+def detect(img):
+    mask, _ = segment(img)
+    hsv = cv2.cvtColor(denoise(img), cv2.COLOR_BGR2HSV)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    dets = []
+    for c in contours:
+        area = cv2.contourArea(c)
+        if area < MIN_AREA:
+            continue
+        x, y, w, h = cv2.boundingRect(c)
+        dets.append({"bbox": [int(x), int(y), int(w), int(h)],
+                     "shape": classify_shape(c), "colour": classify_colour(hsv, c),
+                     "area_px": float(area), "area_mm2": round(float(area) * MM_PER_PX ** 2, 1)})
+    return dets
+def match(preds, gts, thr=0.5):
+    used, tp, shape_ok, colour_ok = set(), 0, 0, 0
+    for p in sorted(preds, key=lambda d: -d["area_px"]):
+        best, best_j = 0.0, -1
+        for j, g in enumerate(gts):
+            if j not in used:
+                iou = box_iou(p["bbox"], g["bbox"])
+                if iou > best:
+                    best, best_j = iou, j
+        if best >= thr:
+            used.add(best_j)
+            tp += 1
+            shape_ok += int(p["shape"] == gts[best_j]["shape"])
+            colour_ok += int(p["colour"] == gts[best_j]["colour"])
+    return tp, shape_ok, colour_ok
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--set", choices=["clean", "noisy"], default="clean")
+    args = ap.parse_args()
+    t = box_iou([0, 0, 10, 10], [5, 5, 10, 10])
+    assert abs(t - 25 / 175) < 1e-6, f"box_iou self-test failed: {t}"
+    assert box_iou([0, 0, 10, 10], [20, 20, 5, 5]) == 0.0, "non-overlap must give 0.0"
+    print(f"box_iou self-test passed ({t:.4f})")
+ann = json.load(open("data/scenes/annotations.json"))
+    n_gt = n_pred = tp = s_ok = c_ok = 0
+    times, all_preds = [], []
+    for a in ann:
+        img = cv2.imread(f"data/scenes/{args.set}/{a['file']}")
+        t0 = time.perf_counter()
+        dets = detect(img)
+        times.append((time.perf_counter() - t0) * 1000)
+        r = match(dets, a["objects"])
+        n_gt += len(a["objects"])
+        n_pred += len(dets)
+        tp += r[0]
+        s_ok += r[1]
+        c_ok += r[2]
+        all_preds.append({"file": a["file"], "detections": dets})
+        if a["file"] == "scene_000.png":
+            vis = img.copy()
+            for d in dets:
+                x, y, w, h = d["bbox"]
+                cv2.rectangle(vis, (x, y), (x + w, y + h), (255, 255, 255), 2)
+                cv2.putText(vis, f"{d['colour']} {d['shape']}", (x, max(12, y - 4)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+            cv2.imwrite(f"out/task3_{args.set}_scene000.png", vis)
+    metrics = {"set": args.set, "scenes": len(ann), "gt": n_gt, "pred": n_pred, "tp": tp,
+               "precision": round(tp / n_pred, 4) if n_pred else 0.0,
+               "recall": round(tp / n_gt, 4) if n_gt else 0.0,
+               "shape_acc": round(s_ok / tp, 4) if tp else 0.0,
+               "colour_acc": round(c_ok / tp, 4) if tp else 0.0,
+               "ms_per_image": round(float(np.mean(times)), 2)}
+    json.dump(metrics, open(f"out/task3_{args.set}_metrics.json", "w"), indent=2)
+    json.dump(all_preds, open(f"out/task3_{args.set}_predictions.json", "w"), indent=2)
+    print(json.dumps(metrics, indent=2))
+if __name__ == "__main__":
+    main()
+EOF
+python task3_detect.py --set clean
+python task3_detect.py --set noisy
+Expected for --set clean (the noisy set is similar or slightly lower):
+box_iou self-test passed (0.1429)
+{
+  "set": "clean",
+  ...
+  "precision": 0.98-1.0,
+  "recall": 0.98-1.0,
+  "shape_acc": 0.97-1.0,
+  "colour_acc": 1.0,
+  "ms_per_image": a few ms
+}
+Step 3.3: Inspect one result
+jq '.[0].detections' out/task3_noisy_predictions.json
+jq '.[0].objects' data/scenes/annotations.json
+Compare detections with ground truth by eye. Predicted boxes are usually 1 to 2 px smaller than ground truth, because median filtering and opening erode corners slightly. This is why the matching threshold is IoU 0.5, not 0.95.
+Independent problem-solving. If shape_acc is below 0.95, add a temporary print(fill) inside classify_shape. Check which class overlaps a threshold, and justify any adjustment you make.
+Verification
+jq -e '.precision >= 0.95 and .recall >= 0.95 and .shape_acc >= 0.95 and .colour_acc >= 0.95' out/task3_clean_metrics.json
+jq -e '.precision >= 0.90 and .recall >= 0.90 and .shape_acc >= 0.90 and .colour_acc >= 0.90' out/task3_noisy_metrics.json
+true
+true
+
+Task 4: Feature Matching, Homography and Label Rectification
+Goal. A shipping label sits on a parcel at an unknown perspective. You will:
+1. Locate it with ORB keypoints, Lowe's ratio test and a RANSAC homography.
+2. Rectify it (deskew it for downstream OCR).
+3. Prove that the method is rotation-invariant.
+Step 4.1: Write the matching module (your code)
+Specification. match_and_estimate(template_bgr, scene_bgr, ratio=0.75, ransac_px=5.0) returns (H, stats):
+• Detect ORB features (3000 max) on grayscale versions of both images.
+• Run knnMatch with k=2 using Hamming distance, template as query and scene as train.
+• Keep a match only if the pair has 2 entries and m.distance < ratio * n.distance.
+• If fewer than 10 good matches remain, raise RuntimeError.
+• Build src and dst as float32 arrays of shape (N, 1, 2).
+• Call cv2.findHomography(src, dst, cv2.RANSAC, ransac_px). Raise RuntimeError if H is None.
+• stats must contain kp_template, kp_scene, good_matches and inliers.
+Starter:
+cat <<'EOF' > matching.py
+"""Task 4 - ORB matching + RANSAC homography."""
+import cv2
+import numpy as np
+def match_and_estimate(template_bgr, scene_bgr, ratio=0.75, ransac_px=5.0):
+    t = cv2.cvtColor(template_bgr, cv2.COLOR_BGR2GRAY)
+    s = cv2.cvtColor(scene_bgr, cv2.COLOR_BGR2GRAY)
+    orb = cv2.ORB_create(nfeatures=3000)
+    kt, dt = orb.detectAndCompute(t, None)
+    ks, ds = orb.detectAndCompute(s, None)
+    if dt is None or ds is None:
+        raise RuntimeError("no descriptors found")
+    knn = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(dt, ds, k=2)
+    good = []
+    # TODO 1: Lowe ratio test -> fill `good`
+    # TODO 2: raise RuntimeError if len(good) < 10
+    # TODO 3: src / dst point arrays (N,1,2) float32 from kt[m.queryIdx].pt / ks[m.trainIdx].pt
+    # TODO 4: H, inlier_mask = cv2.findHomography(...); handle H is None
+    H, inliers = None, 0
+    stats = {"kp_template": len(kt), "kp_scene": len(ks),
+             "good_matches": len(good), "inliers": inliers}
+    return H, stats
+EOF
+Reference solution:
+cat <<'EOF' > matching.py
+"""Task 4 - ORB matching + RANSAC homography."""
+import cv2
+import numpy as np
+def match_and_estimate(template_bgr, scene_bgr, ratio=0.75, ransac_px=5.0):
+    t = cv2.cvtColor(template_bgr, cv2.COLOR_BGR2GRAY)
+    s = cv2.cvtColor(scene_bgr, cv2.COLOR_BGR2GRAY)
+    orb = cv2.ORB_create(nfeatures=3000)
+    kt, dt = orb.detectAndCompute(t, None)
+    ks, ds = orb.detectAndCompute(s, None)
+    if dt is None or ds is None:
+        raise RuntimeError("no descriptors found")
+    knn = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(dt, ds, k=2)
+    good = [p[0] for p in knn if len(p) == 2 and p[0].distance < ratio * p[1].distance]
+    if len(good) < 10:
+        raise RuntimeError(f"only {len(good)} good matches - cannot estimate homography")
+    src = np.float32([kt[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+    dst = np.float32([ks[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+    H, inl = cv2.findHomography(src, dst, cv2.RANSAC, ransac_px)
+    if H is None:
+        raise RuntimeError("findHomography failed")
+    stats = {"kp_template": len(kt), "kp_scene": len(ks),
+             "good_matches": len(good), "inliers": int(inl.sum())}
+    return H, stats
+EOF
+Step 4.2: Create the label scene and run the localisation
+cat <<'EOF' > task4_label.py
+#!/usr/bin/env python3
+import json
+import cv2
+import numpy as np
+from matching import match_and_estimate
+rng = np.random.default_rng(7)
+def make_label(h=200, w=300):
+    lab = np.full((h, w), 255, np.uint8)
+    cv2.rectangle(lab, (2, 2), (w - 3, h - 3), 0, 3)
+    code = (rng.integers(0, 2, size=(12, 12)) * 255).astype(np.uint8)
+    lab[16:112, 16:112] = cv2.resize(code, (96, 96), interpolation=cv2.INTER_NEAREST)
+    x = 130
+    while x < 285:                                   # pseudo barcode
+        bw = int(rng.integers(1, 5))
+        if rng.random() < 0.5:
+            lab[20:100, x:x + bw] = 0
+        x += bw
+    cv2.putText(lab, "PARCEL 7731-A", (16, 145), cv2.FONT_HERSHEY_SIMPLEX, 0.8, 0, 2)
+    cv2.putText(lab, "DEST: HUB-04  ZONE C", (16, 180), cv2.FONT_HERSHEY_SIMPLEX, 0.55, 0, 1)
+    return cv2.cvtColor(lab, cv2.COLOR_GRAY2BGR)
+def belt(h, w):
+    bg = np.full((h, w, 3), 82, np.uint8)
+    for y in range(0, h, 24):
+        bg[y:y + 2] = 67
+    return bg
+def corner_errors(H, src, truth):
+    proj = cv2.perspectiveTransform(src.reshape(-1, 1, 2), H).reshape(-1, 2)
+    return proj, np.linalg.norm(proj - truth, axis=1)
+template = make_label()
+th, tw = template.shape[:2]
+src = np.float32([[0, 0], [tw - 1, 0], [tw - 1, th - 1], [0, th - 1]])
+dst = np.float32([[230, 110], [505, 150], [480, 365], [205, 320]])   # ground truth corners
+H_true = cv2.getPerspectiveTransform(src, dst)
+scene = belt(480, 640)
+cv2.circle(scene, (90, 400), 35, (40, 40, 210), -1)
+cv2.circle(scene, (580, 60), 25, (50, 190, 50), -1)
+warped = cv2.warpPerspective(template, H_true, (640, 480))
+wmask = cv2.warpPerspective(np.full((th, tw), 255, np.uint8), H_true, (640, 480))
+scene[wmask > 0] = warped[wmask > 0]
+scene = np.clip(scene.astype(np.float32) + rng.normal(0, 4, scene.shape), 0, 255).astype(np.uint8)
+cv2.imwrite("out/task4_template.png", template)
+cv2.imwrite("out/task4_scene.png", scene)
+H, stats = match_and_estimate(template, scene)
+proj, err = corner_errors(H, src, dst)
+print("stats:", stats)
+print("estimated corners:", np.round(proj, 1).tolist())
+print("corner errors px :", np.round(err, 2).tolist(), "mean:", round(float(err.mean()), 3))
+vis = scene.copy()
+cv2.polylines(vis, [np.int32(proj)], True, (0, 255, 255), 2)
+cv2.imwrite("out/task4_located.png", vis)
+rectified = cv2.warpPerspective(scene, np.linalg.inv(H), (tw, th))
+cv2.imwrite("out/task4_rectified.png", rectified)
+psnr_rect = cv2.PSNR(cv2.cvtColor(template, cv2.COLOR_BGR2GRAY), cv2.cvtColor(rectified, cv2.COLOR_BGR2GRAY))
+print("rectified vs template PSNR (dB):", round(psnr_rect, 2))
+# Rotation invariance: rotate the whole frame 90 degrees clockwise.
+rot = cv2.rotate(scene, cv2.ROTATE_90_CLOCKWISE)          # (x, y) -> (479 - y, x)
+dst_rot = np.float32([[479 - y, x] for x, y in dst])
+H_rot, stats_rot = match_and_estimate(template, rot)
+_, err_rot = corner_errors(H_rot, src, dst_rot)
+print("rotated stats:", stats_rot, "mean corner error:", round(float(err_rot.mean()), 3))
+json.dump({"stats": stats, "mean_corner_error_px": round(float(err.mean()), 3),
+           "rotated_inliers": stats_rot["inliers"],
+           "rotated_mean_corner_error_px": round(float(err_rot.mean()), 3),
+           "rectified_psnr_db": round(psnr_rect, 2)},
+          open("out/task4_metrics.json", "w"), indent=2)
+EOF
+python task4_label.py
+python ascii_view.py out/task4_rectified.png 75
+Expected (keypoint counts vary):
+stats: {'kp_template': 4xx-1xxx, 'kp_scene': ..., 'good_matches': 1xx+, 'inliers': 1xx+}
+corner errors px : [0.x, 0.x, 0.x, 0.x] mean: < 2
+rectified vs template PSNR (dB): ~18-25
+rotated stats: {...} mean corner error: < 2
+The ASCII render of task4_rectified.png shows an upright label: a block code at the top left, stripes at the top right, and two lines of text.
+Explain in your notes:
+1. Why RANSAC is needed. Some ratio-test matches are still wrong, especially on the repetitive block pattern.
+2. Why this works after a 90 degree rotation. ORB computes an orientation for each keypoint.
+Experiment. Raise ratio to 0.95. You get more good matches but a lower inlier proportion. Lower it to 0.5 and you get fewer, cleaner matches.
+Verification
+jq -e '.stats.inliers >= 20 and .mean_corner_error_px < 3 and .rotated_mean_corner_error_px < 3' out/task4_metrics.json
+true
+
+Task 5: Motion Analysis: Background Subtraction, Tracking and Counting
+Goal. Generate a belt video with a known number of parcels. Then count the parcels crossing a virtual line at x = 160, using MOG2 background subtraction and a centroid tracker that you implement.
+Step 5.1: Generate the video
+cat <<'EOF' > task5_make_video.py
+#!/usr/bin/env python3
+import json
+import cv2
+import numpy as np
+rng = np.random.default_rng(3)
+W, H, FPS, N_FRAMES, LINE_X = 320, 240, 20, 240, 160
+# (enter_frame, lane_y, speed px/frame, width, height, BGR colour)
+PARCELS = [(20, 50, 4, 36, 28, (40, 40, 210)), (35, 120, 3, 30, 30, (50, 190, 50)),
+           (50, 190, 5, 40, 26, (210, 80, 30)), (65, 50, 4, 28, 28, (50, 190, 50)),
+           (80, 120, 3, 34, 24, (40, 40, 210))]
+bg = np.full((H, W, 3), 85, np.uint8)
+for y in range(0, H, 24):
+    bg[y:y + 2] = 70
+writer = cv2.VideoWriter("data/belt.avi", cv2.VideoWriter_fourcc(*"MJPG"), FPS, (W, H))
+if not writer.isOpened():
+    raise SystemExit("VideoWriter could not be opened")
+for f in range(N_FRAMES):
+    frame = bg.copy()
+    for f0, y, v, w, h, col in PARCELS:
+        if f < f0:
+            continue
+        x = -w + v * (f - f0)
+        if x <= W:
+            cv2.rectangle(frame, (int(x), y - h // 2), (int(x) + w, y + h // 2), col, -1)
+    frame = np.clip(frame.astype(np.float32) + rng.normal(0, 3, frame.shape), 0, 255).astype(np.uint8)
+    writer.write(frame)
+writer.release()
+json.dump({"line_x": LINE_X, "parcels": len(PARCELS), "frames": N_FRAMES},
+          open("data/belt_gt.json", "w"))
+print(f"wrote data/belt.avi: {N_FRAMES} frames {W}x{H} @ {FPS} fps, {len(PARCELS)} parcels")
+EOF
+python task5_make_video.py
+python -c "import cv2; c=cv2.VideoCapture('data/belt.avi'); print('frames:', int(c.get(cv2.CAP_PROP_FRAME_COUNT)), 'fps:', c.get(cv2.CAP_PROP_FPS))"
+wrote data/belt.avi: 240 frames 320x240 @ 20 fps, 5 parcels
+frames: 240 fps: 20.0
+Step 5.2: Implement the centroid tracker (your code)
+Specification. CentroidTracker.update(centroids) takes a list of (x, y) tuples for the current frame. For each existing track:
+1. Find the nearest still-unmatched centroid within max_distance (use math.dist).
+2. If one is found:
+• If the track is not yet counted and previous_x < line_x <= new_x, increment self.count and mark the track as counted.
+• Update the track's centroid, reset missed to 0, and remove that centroid from the unmatched list.
+3. If none is found, increment missed. Delete the track when missed > max_missed.
+Every centroid still unmatched after this loop starts a new track with id self.next_id, and next_id is then incremented. update returns {track_id: centroid}.
+Starter:
+cat <<'EOF' > tracker.py
+"""Task 5 - greedy nearest-neighbour centroid tracker with line counting."""
+import math
+class CentroidTracker:
+    def __init__(self, max_distance=30, max_missed=5, line_x=160):
+        self.max_distance = max_distance
+        self.max_missed = max_missed
+        self.line_x = line_x
+        self.tracks = {}      # id -> {"c": (x, y), "missed": int, "counted": bool}
+        self.next_id = 0
+        self.count = 0
+def update(self, centroids):
+        unmatched = list(range(len(centroids)))
+        for tid in list(self.tracks):
+            tr = self.tracks[tid]
+            # TODO 1: nearest unmatched centroid within max_distance
+            # TODO 2: if found -> crossing check, update, remove from unmatched
+            # TODO 3: else -> missed += 1, delete if missed > max_missed
+            pass
+        # TODO 4: start new tracks for remaining unmatched centroids
+        return {tid: tr["c"] for tid, tr in self.tracks.items()}
+EOF
+Reference solution:
+cat <<'EOF' > tracker.py
+"""Task 5 - greedy nearest-neighbour centroid tracker with line counting."""
+import math
+class CentroidTracker:
+    def __init__(self, max_distance=30, max_missed=5, line_x=160):
+        self.max_distance = max_distance
+        self.max_missed = max_missed
+        self.line_x = line_x
+        self.tracks = {}      # id -> {"c": (x, y), "missed": int, "counted": bool}
+        self.next_id = 0
+        self.count = 0
+def update(self, centroids):
+        unmatched = list(range(len(centroids)))
+        for tid in list(self.tracks):
+            tr = self.tracks[tid]
+            best_j, best_d = None, self.max_distance
+            for j in unmatched:
+                d = math.dist(tr["c"], centroids[j])
+                if d <= best_d:
+                    best_j, best_d = j, d
+            if best_j is not None:
+                new = centroids[best_j]
+                if not tr["counted"] and tr["c"][0] < self.line_x <= new[0]:
+                    self.count += 1
+                    tr["counted"] = True
+                tr["c"], tr["missed"] = new, 0
+                unmatched.remove(best_j)
+            else:
+                tr["missed"] += 1
+                if tr["missed"] > self.max_missed:
+                    del self.tracks[tid]
+        for j in unmatched:
+            self.tracks[self.next_id] = {"c": centroids[j], "missed": 0, "counted": False}
+            self.next_id += 1
+        return {tid: tr["c"] for tid, tr in self.tracks.items()}
+EOF
+Step 5.3: Run detection, tracking and counting
+cat <<'EOF' > task5_count.py
+#!/usr/bin/env python3
+import json
+import time
+import cv2
+from tracker import CentroidTracker
+# Unit test of the tracker on a single synthetic trajectory
+t = CentroidTracker(max_distance=30, max_missed=2, line_x=100)
+for x in range(80, 130, 5):
+    t.update([(float(x), 50.0)])
+assert t.count == 1 and t.next_id == 1, f"tracker self-test failed: count={t.count} ids={t.next_id}"
+print("tracker self-test passed")
+gt = json.load(open("data/belt_gt.json"))
+WARMUP, MIN_AREA = 15, 200
+cap = cv2.VideoCapture("data/belt.avi")
+if not cap.isOpened():
+    raise SystemExit("cannot open data/belt.avi")
+bgs = cv2.createBackgroundSubtractorMOG2(history=200, varThreshold=32, detectShadows=False)
+kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+tracker = CentroidTracker(max_distance=30, max_missed=5, line_x=gt["line_x"])
+frames, t0 = 0, time.perf_counter()
+while True:
+    ok, frame = cap.read()
+    if not ok:
+        break
+    frames += 1
+    fg = bgs.apply(frame)
+    if frames <= WARMUP:            # let the background model settle
+        continue
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, kernel)
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cents = []
+    for c in contours:
+        if cv2.contourArea(c) >= MIN_AREA:
+            m = cv2.moments(c)
+            cents.append((m["m10"] / m["m00"], m["m01"] / m["m00"]))
+    before = tracker.count
+    tracker.update(cents)
+    if tracker.count > before:
+        print(f"frame {frames:3d}: line crossed -> count = {tracker.count}")
+    if frames == 100:
+        cv2.imwrite("out/task5_fgmask_f100.png", fg)
+elapsed = time.perf_counter() - t0
+metrics = {"frames": frames, "counted": tracker.count, "ground_truth": gt["parcels"],
+           "tracks_created": tracker.next_id, "processing_fps": round(frames / elapsed, 1)}
+json.dump(metrics, open("out/task5_metrics.json", "w"), indent=2)
+print(json.dumps(metrics, indent=2))
+EOF
+python task5_count.py
+python ascii_view.py out/task5_fgmask_f100.png 64
+Expected (frame numbers are approximate):
+tracker self-test passed
+frame  4x: line crossed -> count = 1
+...
+frame 13x: line crossed -> count = 5
+{
+  "frames": 240,
+  "counted": 5,
+  "ground_truth": 5,
+  "tracks_created": 5 (a few more is acceptable),
+  "processing_fps": several hundred
+}
+Independent problem-solving. Set WARMUP = 0 and rerun. Check whether tracks_created changes and explain why. On the first frames, MOG2 has no background model yet and may flag the whole frame as foreground. Restore the value to 15 afterwards.
+Verification
+jq -e '.counted == .ground_truth' out/task5_metrics.json
+true
+
+Task 6: Train and Evaluate a CNN Shape Classifier
+Goal. Train a small CNN on the 64x64 crops with PyTorch on CPU. Evaluate it with accuracy, a confusion matrix and per-class precision and recall, and save the weights for deployment.
+Step 6.1: Define the model (your code)
+Specification. ShapeCNN(n_classes=3):
+• self.features has three blocks of Conv2d(kernel 3, padding 1) -> ReLU -> MaxPool2d(2), with channels 3 -> 16 -> 32 -> 64. The spatial size goes 64 -> 32 -> 16 -> 8.
+• self.classifier is Flatten -> Linear(64*8*8, 128) -> ReLU -> Dropout(0.3) -> Linear(128, n_classes).
+• forward returns raw logits.
+• The model must have exactly 548,387 trainable parameters.
+Starter:
+cat <<'EOF' > model.py
+"""Task 6 - small CNN for 64x64 RGB shape crops."""
+import torch.nn as nn
+class ShapeCNN(nn.Module):
+    def __init__(self, n_classes=3):
+        super().__init__()
+        # TODO 1: self.features = nn.Sequential(...)
+        # TODO 2: self.classifier = nn.Sequential(...)
+        raise NotImplementedError
+def forward(self, x):
+        # TODO 3: return logits
+        raise NotImplementedError
+EOF
+Reference solution:
+cat <<'EOF' > model.py
+"""Task 6 - small CNN for 64x64 RGB shape crops."""
+import torch.nn as nn
+class ShapeCNN(nn.Module):
+    def __init__(self, n_classes=3):
+        super().__init__()
+        self.features = nn.Sequential(
+            nn.Conv2d(3, 16, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
+            nn.Conv2d(16, 32, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
+            nn.Conv2d(32, 64, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
+        )
+        self.classifier = nn.Sequential(
+            nn.Flatten(), nn.Linear(64 * 8 * 8, 128), nn.ReLU(), nn.Dropout(0.3),
+            nn.Linear(128, n_classes),
+        )
+def forward(self, x):
+        return self.classifier(self.features(x))
+EOF
+Step 6.2: Train and evaluate
+cat <<'EOF' > task6_train.py
+#!/usr/bin/env python3
+import json
+import time
+import numpy as np
+import torch
+import torch.nn as nn
+from sklearn.metrics import classification_report, confusion_matrix
+from torch.utils.data import DataLoader
+from torchvision import datasets, transforms
+from model import ShapeCNN
+EPOCHS, BATCH, LR = 6, 64, 1e-3
+def predict_all(model, loader):
+    model.eval()
+    ys, ps = [], []
+    with torch.no_grad():
+        for x, y in loader:
+            ps.append(model(x).argmax(1).numpy())
+            ys.append(y.numpy())
+    return np.concatenate(ys), np.concatenate(ps)
+def main():
+    torch.manual_seed(0)
+    torch.set_num_threads(2)
+    norm = transforms.Normalize([0.5] * 3, [0.5] * 3)
+    train_tf = transforms.Compose([transforms.RandomHorizontalFlip(), transforms.RandomVerticalFlip(),
+                                   transforms.ColorJitter(brightness=0.3, contrast=0.3),
+                                   transforms.ToTensor(), norm])
+    val_tf = transforms.Compose([transforms.ToTensor(), norm])
+    train_ds = datasets.ImageFolder("data/cls/train", transform=train_tf)
+    val_ds = datasets.ImageFolder("data/cls/val", transform=val_tf)
+    assert train_ds.classes == val_ds.classes
+    classes = train_ds.classes
+    print(f"classes: {classes} train={len(train_ds)} val={len(val_ds)}")
+    train_dl = DataLoader(train_ds, batch_size=BATCH, shuffle=True, num_workers=2)
+    val_dl = DataLoader(val_ds, batch_size=128, shuffle=False, num_workers=2)
+model = ShapeCNN(len(classes))
+    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    out = model(torch.zeros(2, 3, 64, 64))
+    assert tuple(out.shape) == (2, len(classes)), f"bad output shape {tuple(out.shape)}"
+    print(f"trainable parameters: {n_params}")
+opt = torch.optim.Adam(model.parameters(), lr=LR)
+    loss_fn = nn.CrossEntropyLoss()
+    history = []
+    for epoch in range(1, EPOCHS + 1):
+        model.train()
+        t0, seen, correct, loss_sum = time.perf_counter(), 0, 0, 0.0
+        for x, y in train_dl:
+            opt.zero_grad()
+            logits = model(x)
+            loss = loss_fn(logits, y)
+            loss.backward()
+            opt.step()
+            loss_sum += loss.item() * len(y)
+            correct += (logits.argmax(1) == y).sum().item()
+            seen += len(y)
+        yv, pv = predict_all(model, val_dl)
+        val_acc = float((yv == pv).mean())
+        history.append({"epoch": epoch, "loss": loss_sum / seen, "train_acc": correct / seen, "val_acc": val_acc})
+        print(f"epoch {epoch}/{EPOCHS} loss={loss_sum / seen:.4f} train_acc={correct / seen:.3f} "
+              f"val_acc={val_acc:.3f} ({time.perf_counter() - t0:.1f}s)")
+yv, pv = predict_all(model, val_dl)
+    cm = confusion_matrix(yv, pv)
+    print("confusion matrix (rows=true, cols=pred):", classes)
+    print(cm)
+    print(classification_report(yv, pv, target_names=classes, digits=3))
+    torch.save(model.state_dict(), "models/shape_cnn.pt")
+    json.dump(classes, open("models/classes.json", "w"))
+    json.dump({"n_params": n_params, "val_acc": round(float((yv == pv).mean()), 4),
+               "confusion_matrix": cm.tolist(), "history": history},
+              open("out/task6_metrics.json", "w"), indent=2)
+if __name__ == "__main__":
+    main()
+EOF
+python task6_train.py
+Expected (timings depend on the CPU, roughly 5 to 20 s per epoch):
+classes: ['circle', 'square', 'triangle'] train=1800 val=450
+trainable parameters: 548387
+epoch 1/6 loss=0.6xxx train_acc=0.7xx val_acc=0.9xx (x.xs)
+...
+epoch 6/6 loss=0.0xxx train_acc=0.98x val_acc=0.99x (x.xs)
+confusion matrix (rows=true, cols=pred): ['circle', 'square', 'triangle']
+[[15x   0   0]
+ [  0 15x   0]
+ [  0   0 15x]]
+Explain in your notes:
+1. Which augmentations were used, and why horizontal and vertical flips are label-preserving here. They would not be for, say, handwritten digits.
+2. Where the confusion matrix shows errors, if any, and which pair of classes is most similar.
+Verification
+ls -l models/shape_cnn.pt models/classes.json
+jq -e '.n_params == 548387 and .val_acc >= 0.95' out/task6_metrics.json
+true
+
+Task 7: Pretrained Object Detection and Non-Maximum Suppression
+Goal. Run a COCO-pretrained Faster R-CNN (MobileNetV3 backbone) on sample photos bundled with scikit-image. The model's internal NMS is disabled, so you can implement greedy NMS yourself. You will prove it matches torchvision.ops.batched_nms, then apply a score threshold.
+Step 7.1: Implement NMS (your code)
+Specification.
+• iou_one_to_many(box, boxes) takes boxes in [x1, y1, x2, y2] format and returns an (N,) array of IoUs.
+• nms_numpy(boxes, scores, iou_threshold):
+1. Sort indices by descending score.
+2. Repeatedly keep the top index.
+3. Discard the remaining boxes whose IoU with it is greater than iou_threshold.
+4. Return the list of kept indices as Python ints, in descending score order.
+Starter:
+cat <<'EOF' > nms.py
+"""Task 7 - greedy non-maximum suppression in NumPy."""
+import numpy as np
+def iou_one_to_many(box, boxes):
+    # TODO 1
+    raise NotImplementedError
+def nms_numpy(boxes, scores, iou_threshold):
+    # TODO 2
+    raise NotImplementedError
+EOF
+Reference solution:
+cat <<'EOF' > nms.py
+"""Task 7 - greedy non-maximum suppression in NumPy."""
+import numpy as np
+def iou_one_to_many(box, boxes):
+    x1 = np.maximum(box[0], boxes[:, 0])
+    y1 = np.maximum(box[1], boxes[:, 1])
+    x2 = np.minimum(box[2], boxes[:, 2])
+    y2 = np.minimum(box[3], boxes[:, 3])
+    inter = np.clip(x2 - x1, 0, None) * np.clip(y2 - y1, 0, None)
+    area_a = (box[2] - box[0]) * (box[3] - box[1])
+    area_b = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    return inter / np.maximum(area_a + area_b - inter, 1e-9)
+def nms_numpy(boxes, scores, iou_threshold):
+    order = np.argsort(-scores, kind="stable")
+    keep = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        ious = iou_one_to_many(boxes[i], boxes[order[1:]])
+        order = order[1:][ious <= iou_threshold]
+    return keep
+EOF
+Step 7.2: Run the pretrained detector
+The first run downloads about 75 MB of weights to ~/.cache/torch/hub/checkpoints/.
+cat <<'EOF' > task7_pretrained.py
+#!/usr/bin/env python3
+import json
+import time
+import numpy as np
+import torch
+from skimage import data
+from torchvision.models.detection import (FasterRCNN_MobileNet_V3_Large_FPN_Weights,
+                                          fasterrcnn_mobilenet_v3_large_fpn)
+from torchvision.ops import batched_nms
+from nms import nms_numpy
+# NMS self-test
+b = np.array([[0, 0, 10, 10], [1, 1, 11, 11], [20, 20, 30, 30]], np.float32)
+s = np.array([0.9, 0.8, 0.7], np.float32)
+assert nms_numpy(b, s, 0.5) == [0, 2], f"nms self-test failed: {nms_numpy(b, s, 0.5)}"
+print("nms self-test passed")
+torch.set_num_threads(2)
+weights = FasterRCNN_MobileNet_V3_Large_FPN_Weights.DEFAULT
+categories = weights.meta["categories"]
+# box_nms_thresh=1.0 disables the built-in NMS so we can apply our own
+model = fasterrcnn_mobilenet_v3_large_fpn(weights=weights, box_score_thresh=0.05, box_nms_thresh=1.0)
+model.eval()
+preprocess = weights.transforms()
+IMAGES = {"astronaut": data.astronaut(), "chelsea": data.chelsea(), "coffee": data.coffee()}
+SCORE_T, IOU_T = 0.5, 0.5
+report, all_match = {"images": {}, "latency_ms": {}}, True
+for name, img in IMAGES.items():
+    x = preprocess(torch.from_numpy(img).permute(2, 0, 1))     # HWC uint8 -> CHW float
+    t0 = time.perf_counter()
+    with torch.no_grad():
+        out = model([x])[0]
+    ms = (time.perf_counter() - t0) * 1000
+    boxes, scores, labels = out["boxes"], out["scores"], out["labels"]
+    keep_tv = batched_nms(boxes, scores, labels, IOU_T).tolist()
+    keep_mine = []
+    for lab in labels.unique():
+        idx = torch.where(labels == lab)[0]
+        k = nms_numpy(boxes[idx].numpy(), scores[idx].numpy(), IOU_T)
+        keep_mine.extend(idx[torch.as_tensor(k, dtype=torch.long)].tolist())
+    match = set(keep_mine) == set(keep_tv)
+    all_match &= match
+    final = [i for i in keep_tv if float(scores[i]) >= SCORE_T]
+    dets = [{"label": categories[int(labels[i])], "score": round(float(scores[i]), 3),
+             "box": [round(float(v), 1) for v in boxes[i]]} for i in final]
+    report["images"][name] = dets
+    report["latency_ms"][name] = round(ms, 1)
+    print(f"{name}: {img.shape} raw={len(scores)} after_nms={len(keep_tv)} "
+          f"final(score>={SCORE_T})={len(final)} nms_match={match} ({ms:.0f} ms)")
+    for d in dets:
+        print(f"    {d['label']:12s} {d['score']:.3f} box={d['box']}")
+report["nms_match"] = bool(all_match)
+json.dump(report, open("out/task7_metrics.json", "w"), indent=2)
+EOF
+python task7_pretrained.py
+Expected (scores and counts vary slightly):
+nms self-test passed
+astronaut: (512, 512, 3) raw=... after_nms=... final(score>=0.5)=... nms_match=True (~xxx ms)
+    person       0.9xx box=[...]
+chelsea: (300, 451, 3) raw=... after_nms=... final(score>=0.5)=... nms_match=True
+    cat          0.9xx box=[...]
+coffee: (400, 600, 3) ...
+    cup          0.xxx box=[...]
+Experiment and explain.
+1. Change IOU_T to 0.9 and observe more duplicate boxes. Change it to 0.2 and observe that nearby objects get merged.
+2. Change SCORE_T to 0.2 and observe more low-confidence false positives.
+3. Write down the precision/recall trade-off controlled by the score threshold.
+4. Explain why this COCO model cannot classify the coloured parcels from Task 3. Hint: its label space has no notion of circle, square or triangle. Explain what fine-tuning or the custom CNN in Task 6 would provide instead.
+Verification
+jq -e '.nms_match == true' out/task7_metrics.json
+jq -e '[.images.astronaut[] | select(.label=="person" and .score>=0.5)] | length >= 1' out/task7_metrics.json
+jq -e '[.images.chelsea[] | select(.label=="cat" and .score>=0.5)] | length >= 1' out/task7_metrics.json
+true
+true
+true
+
+Task 8: Export to ONNX and Deploy a Containerised Inference API
+Goal. Export the Task 6 model to ONNX and prove numerical parity with PyTorch. Benchmark both runtimes, then serve the ONNX model with FastAPI and ONNX Runtime in a Docker container. Exercise the service with curl and an automated client.
+Step 8.1: Export, check parity and benchmark
+cat <<'EOF' > task8_export.py
+#!/usr/bin/env python3
+import glob
+import json
+import time
+import numpy as np
+import onnx
+import onnxruntime as ort
+import torch
+from PIL import Image
+from model import ShapeCNN
+torch.set_num_threads(2)
+classes = json.load(open("models/classes.json"))
+model = ShapeCNN(len(classes))
+model.load_state_dict(torch.load("models/shape_cnn.pt", map_location="cpu"))
+model.eval()
+torch.onnx.export(model, torch.randn(1, 3, 64, 64), "models/shape_cnn.onnx",
+                  input_names=["input"], output_names=["logits"],
+                  dynamic_axes={"input": {0: "batch"}, "logits": {0: "batch"}}, opset_version=17)
+onnx.checker.check_model(onnx.load("models/shape_cnn.onnx"))
+print("ONNX model exported and checked: models/shape_cnn.onnx")
+def load(path):
+    a = np.asarray(Image.open(path).convert("RGB").resize((64, 64), Image.Resampling.BILINEAR),
+                   dtype=np.float32) / 255.0
+    return ((a - 0.5) / 0.5).transpose(2, 0, 1)
+files = sorted(glob.glob("data/cls/val/*/*.png"))[::7]
+batch = np.stack([load(f) for f in files]).astype(np.float32)
+sess = ort.InferenceSession("models/shape_cnn.onnx", providers=["CPUExecutionProvider"])
+with torch.no_grad():
+    ref = model(torch.from_numpy(batch)).numpy()
+onx = sess.run(["logits"], {"input": batch})[0]
+max_diff = float(np.abs(ref - onx).max())
+agree = float((ref.argmax(1) == onx.argmax(1)).mean())
+print(f"parity on {len(files)} images: max|diff|={max_diff:.2e} argmax agreement={agree:.3f}")
+def bench(fn, n=200):
+    for _ in range(10):
+        fn()
+    t0 = time.perf_counter()
+    for _ in range(n):
+        fn()
+    return (time.perf_counter() - t0) / n * 1000
+x1 = batch[:1]
+with torch.no_grad():
+    t_torch = bench(lambda: model(torch.from_numpy(x1)))
+t_ort = bench(lambda: sess.run(None, {"input": x1}))
+print(f"latency batch=1: torch={t_torch:.3f} ms  onnxruntime={t_ort:.3f} ms")
+json.dump({"max_abs_diff": max_diff, "argmax_agreement": agree,
+           "torch_ms": round(t_torch, 3), "ort_ms": round(t_ort, 3)},
+          open("out/task8_metrics.json", "w"), indent=2)
+EOF
+python task8_export.py
+Expected:
+ONNX model exported and checked: models/shape_cnn.onnx
+parity on 65 images: max|diff|=~1e-6 argmax agreement=1.000
+latency batch=1: torch=0.x ms  onnxruntime=0.0x-0.x ms
+ONNX Runtime is usually faster for this small model.
+Step 8.2: Write the service preprocessing (your code)
+Specification. preprocess(img: PIL.Image) -> np.ndarray must reproduce the training transform exactly:
+1. Convert to RGB.
+2. Resize to 64x64 with bilinear resampling.
+3. Convert to float32 and divide by 255.
+4. Compute (x - 0.5) / 0.5.
+5. Transpose HWC to CHW.
+6. Add a batch dimension, giving shape (1, 3, 64, 64) with dtype float32.
+A mismatch here (for example a forgotten normalisation or BGR order) is the most common real-world deployment bug. The model still returns predictions, but they are wrong.
+Starter:
+cat <<'EOF' > app/preprocessing.py
+import numpy as np
+from PIL import Image
+def preprocess(img: Image.Image) -> np.ndarray:
+    # TODO: RGB, 64x64 bilinear, /255, (x-0.5)/0.5, HWC->CHW, batch dim, float32
+    raise NotImplementedError
+EOF
+Reference solution:
+cat <<'EOF' > app/preprocessing.py
+import numpy as np
+from PIL import Image
+def preprocess(img: Image.Image) -> np.ndarray:
+    img = img.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR)
+    a = np.asarray(img, dtype=np.float32) / 255.0
+    a = (a - 0.5) / 0.5
+    return a.transpose(2, 0, 1)[np.newaxis].astype(np.float32)
+EOF
+Step 8.3: Create the API, its requirements and the Dockerfile
+cat <<'EOF' > app/main.py
+import io
+import json
+import time
+import numpy as np
+import onnxruntime as ort
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from PIL import Image, UnidentifiedImageError
+from preprocessing import preprocess
+CLASSES = json.load(open("/srv/model/classes.json"))
+SESSION = ort.InferenceSession("/srv/model/shape_cnn.onnx", providers=["CPUExecutionProvider"])
+INPUT_NAME = SESSION.get_inputs()[0].name
+app = FastAPI(title="ParcelVision shape classifier", version="1.0")
+def softmax(z):
+    e = np.exp(z - z.max())
+    return e / e.sum()
+@app.get("/health")
+def health():
+    return {"status": "ok", "model": "shape_cnn.onnx", "classes": CLASSES}
+@app.post("/predict")
+async def predict(file: UploadFile = File(...)):
+    payload = await file.read()
+    try:
+        img = Image.open(io.BytesIO(payload))
+        img.load()
+    except (UnidentifiedImageError, OSError):
+        raise HTTPException(status_code=400, detail="uploaded file is not a valid image")
+    t0 = time.perf_counter()
+    x = preprocess(img)
+    probs = softmax(SESSION.run(None, {INPUT_NAME: x})[0][0])
+    k = int(probs.argmax())
+    return {"filename": file.filename, "class": CLASSES[k],
+            "confidence": round(float(probs[k]), 4),
+            "probabilities": {c: round(float(p), 4) for c, p in zip(CLASSES, probs)},
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 3)}
+EOF
+cat <<'EOF' > app/requirements.txt
+fastapi==0.110.0
+uvicorn==0.29.0
+python-multipart==0.0.9
+onnxruntime==1.17.3
+numpy==1.26.4
+pillow==10.3.0
+EOF
+cat <<'EOF' > app/Dockerfile
+FROM python:3.10-slim-bookworm
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /srv
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY main.py preprocessing.py ./
+COPY model/ ./model/
+RUN useradd --create-home --uid 10001 appuser
+USER appuser
+EXPOSE 8000
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health').status==200 else 1)"
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+EOF
+mkdir -p app/model
+cp models/shape_cnn.onnx models/classes.json app/model/
+docker build -t shape-api:1.0 app/
+docker run -d --name shape-api -p 8000:8000 shape-api:1.0
+sleep 20
+docker ps --filter name=shape-api --format '{{.Names}} {{.Status}}'
+shape-api Up 2x seconds (healthy)
+Step 8.4: Exercise the API with curl
+curl -s localhost:8000/health | jq
+curl -s -F "file=@data/samples/triangle_0.png" localhost:8000/predict | jq
+echo "not an image" > /tmp/bad.txt
+curl -s -o /dev/null -w "invalid image -> HTTP %{http_code}\n" -F "file=@/tmp/bad.txt" localhost:8000/predict
+curl -s -o /dev/null -w "wrong field name -> HTTP %{http_code}\n" -F "image=@data/samples/circle_0.png" localhost:8000/predict
+curl -s localhost:8000/openapi.json | jq -r '.paths | keys[]'
+{
+  "status": "ok",
+  "model": "shape_cnn.onnx",
+  "classes": ["circle", "square", "triangle"]
+}
+{
+  "filename": "triangle_0.png",
+  "class": "triangle",
+  "confidence": 0.99xx,
+  "probabilities": { "circle": 0.00xx, "square": 0.00xx, "triangle": 0.99xx },
+  "latency_ms": 0.x
+}
+invalid image -> HTTP 400
+wrong field name -> HTTP 422
+/health
+/predict
+Step 8.5: Run an end-to-end accuracy and latency test through the API
+cat <<'EOF' > task8_api_eval.py
+#!/usr/bin/env python3
+import glob
+import json
+import os
+import time
+import requests
+URL = "http://localhost:8000/predict"
+files = sorted(glob.glob("data/cls/val/*/*.png"))
+correct, lat = 0, []
+for f in files:
+    with open(f, "rb") as fh:
+        t0 = time.perf_counter()
+        r = requests.post(URL, files={"file": (os.path.basename(f), fh, "image/png")}, timeout=10)
+        lat.append((time.perf_counter() - t0) * 1000)
+    r.raise_for_status()
+    correct += int(r.json()["class"] == f.split(os.sep)[-2])
+lat.sort()
+m = {"requests": len(files), "api_accuracy": round(correct / len(files), 4),
+     "p50_ms": round(lat[len(lat) // 2], 2), "p95_ms": round(lat[int(len(lat) * 0.95)], 2)}
+json.dump(m, open("out/task8_api_metrics.json", "w"), indent=2)
+print(json.dumps(m, indent=2))
+EOF
+python task8_api_eval.py
+{
+  "requests": 450,
+  "api_accuracy": <same as Task 6 val_acc>,
+  "p50_ms": a few ms,
+  "p95_ms": ...
+}
+If api_accuracy is clearly lower than the Task 6 val_acc, your preprocessing.py does not match training. Fix it, then rebuild and rerun:
+docker rm -f shape-api
+docker build -t shape-api:1.0 app/
+docker run -d --name shape-api -p 8000:8000 shape-api:1.0
+Verification
+jq -e '.max_abs_diff < 1e-4 and .argmax_agreement == 1' out/task8_metrics.json
+docker inspect --format '{{.State.Health.Status}}' shape-api
+python - <<'EOF'
+import json
+api = json.load(open("out/task8_api_metrics.json"))["api_accuracy"]
+off = json.load(open("out/task6_metrics.json"))["val_acc"]
+print("api", api, "offline", off, "OK" if api >= off - 0.01 else "MISMATCH")
+EOF
+true
+healthy
+api 0.99x offline 0.99x OK
+
+Troubleshooting
+Symptom	Likely cause	Fix
+ModuleNotFoundError: No module named 'cv2' (or torch)	Virtual environment not active	cd ~/cv-lab && source .venv/bin/activate
+ImportError: libGL.so.1: cannot open shared object file	The GUI build opencv-python was installed	pip uninstall -y opencv-python opencv-contrib-python && pip install opencv-python-headless==4.9.0.80
+Strange AttributeError on import of torch or numpy	A local file shadows a module (inspect.py, cv2.py, onnx.py, ...)	Rename the file, then rm -rf __pycache__
+NotImplementedError	A TODO is not completed	Implement the function or use the reference solution
+segment() must return uint8 ...	Mask is bool or float, or has 3 channels	Use cv2.threshold output directly; do not convert to bool
+Task 3 colour accuracy low for red	Hue averaged, ignoring wrap-around	Vote with h < 10 or h >= 165, never take the mean of hue
+Task 3 shape accuracy low	Thresholds do not separate the fill ratios	Print fill per contour. Squares are about 0.9 to 1.0, circles about 0.73 to 0.8, triangles about 0.5 to 0.6
+Task 3 low recall on noisy set	Segmentation run without denoising, or MIN_AREA too high	Confirm segment() calls denoise(); keep MIN_AREA=150
+RuntimeError: only N good matches	Ratio test too strict, colour image given to ORB, or template not in scene	Use grayscale; try ratio=0.8; check out/task4_scene.png with ascii_view.py
+Homography corner error large	Too few inliers or ransac_px too large	Print stats; use ransac_px 3 to 5; increase nfeatures
+VideoWriter could not be opened or 0-byte .avi	Codec and extension mismatch	Use MJPG with .avi as in the lab
+Task 5 count is 0	Tracker never matches (max_distance too small), or crossing test wrong	Confirm the self-test passes; condition is prev_x < line_x <= new_x
+Task 5 count above ground truth	A track breaks and restarts on the other side of the line, then crosses again	Increase max_missed; check the morphology kernel
+Training process Killed	Out of memory	Set num_workers=0 and BATCH=32 in task6_train.py
+Weights download hangs or fails (Task 7)	No outbound HTTPS to download.pytorch.org	Test curl -I https://download.pytorch.org; set the https_proxy variable if your network requires it
+permission denied ... /var/run/docker.sock	User is not in the docker group in this session	sudo usermod -aG docker $USER, log out and back in, then check with id -nG
+Bind for 0.0.0.0:8000 failed: port is already allocated	Old container or another process on port 8000	docker rm -f shape-api or map another port: -p 8080:8000
+HTTP 422 from /predict	Multipart field is not named file	Use -F "file=@path.png"
+Container unhealthy or exits	Python error at startup (missing model file, syntax error)	docker logs shape-api; check app/model/ contains both files, then rebuild
+API accuracy much lower than offline	Training/serving preprocessing skew	Match the ToTensor + Normalize(0.5, 0.5) transform exactly, in RGB order
+Challenge Extension
+Hybrid detector service: classical localisation plus CNN classification.
+Add a POST /detect endpoint to the container that accepts a full 640x480 belt scene. The endpoint must:
+1. Localise parcels with the Task 2 and Task 3 pipeline (segmentation, contours, MIN_AREA filter) and assign colours with the hue-voting rule.
+2. Crop each detection with a 6 px margin, pad it to a square, resize it to 64x64 and classify the shape with the ONNX CNN instead of classify_shape.
+3. Return a JSON list of {bbox, colour, shape, shape_confidence}.
+Requirements:
+• Add opencv-python-headless==4.9.0.80 to app/requirements.txt. If the import fails inside python:3.10-slim-bookworm, diagnose it with docker logs and install the missing system library with apt-get.
+• Write challenge_eval.py. It posts all 40 noisy scenes, matches the responses to annotations.json with IoU 0.5, and reports precision, recall and shape accuracy.
+• Compare the hybrid shape accuracy with the rule-based result from Task 3, and explain any differences. Note that the CNN was trained on centred crops on a plain background.
+• Optional: quantise the model with onnxruntime.quantization.quantize_dynamic. Report the model size, latency and accuracy change.
+Acceptance criteria:
+• Precision and recall are both at least 0.9 through the API.
+• docker inspect reports healthy.
+• The image still runs as the non-root user.
+Validation Checklist
+Run this from ~/cv-lab with the virtual environment active and the shape-api container running.
+cat <<'EOF' > validate.py
+#!/usr/bin/env python3
+import glob
+import json
+import subprocess
+import requests
+results = []
+def check(name, fn):
+    try:
+        ok = bool(fn())
+    except Exception as exc:                       # noqa: BLE001
+        ok, name = False, f"{name} ({type(exc).__name__}: {exc})"
+    results.append(ok)
+    print(("PASS  " if ok else "FAIL  ") + name)
+def j(path):
+    return json.load(open(path))
+def t1():
+    s = j("out/task1_stats.json")
+    files_ok = (len(glob.glob("data/cls/train/*/*.png")) == 1800 and
+                len(glob.glob("data/cls/val/*/*.png")) == 450 and
+                len(glob.glob("data/scenes/clean/*.png")) == 40)
+    return files_ok and s["scenes"] == 40 and sum(s["by_shape"].values()) == s["objects"] == sum(s["by_colour"].values())
+def t2():
+    m = j("out/task2_metrics.json")
+    return m["mean_iou"] >= 0.85 and m["psnr_median"] > m["psnr_gauss"] and m["psnr_median"] > m["psnr_noisy"]
+def t3(set_name, thr):
+    m = j(f"out/task3_{set_name}_metrics.json")
+    return all(m[k] >= thr for k in ("precision", "recall", "shape_acc", "colour_acc"))
+def t4():
+    m = j("out/task4_metrics.json")
+    return m["stats"]["inliers"] >= 20 and m["mean_corner_error_px"] < 3 and m["rotated_mean_corner_error_px"] < 3
+def t5():
+    m = j("out/task5_metrics.json")
+    return m["counted"] == m["ground_truth"]
+def t6():
+    m = j("out/task6_metrics.json")
+    return m["n_params"] == 548387 and m["val_acc"] >= 0.95
+def t7():
+    m = j("out/task7_metrics.json")
+    person = any(d["label"] == "person" and d["score"] >= 0.5 for d in m["images"]["astronaut"])
+    cat = any(d["label"] == "cat" and d["score"] >= 0.5 for d in m["images"]["chelsea"])
+    return m["nms_match"] and person and cat
+def t8_export():
+    m = j("out/task8_metrics.json")
+    return m["max_abs_diff"] < 1e-4 and m["argmax_agreement"] == 1.0
+def t8_service():
+    health = requests.get("http://localhost:8000/health", timeout=5).json()["status"] == "ok"
+    state = subprocess.run(["docker", "inspect", "--format", "{{.State.Health.Status}}", "shape-api"],
+                           capture_output=True, text=True).stdout.strip()
+    with open("data/samples/square_0.png", "rb") as fh:
+        pred = requests.post("http://localhost:8000/predict", files={"file": fh}, timeout=5).json()
+    return health and state == "healthy" and pred["class"] == "square"
+def t8_api_acc():
+    return j("out/task8_api_metrics.json")["api_accuracy"] >= j("out/task6_metrics.json")["val_acc"] - 0.01
+check("Task 1: dataset generated and audit consistent", t1)
+check("Task 2: denoising ordering and segmentation IoU", t2)
+check("Task 3: clean-set detection metrics >= 0.95", lambda: t3("clean", 0.95))
+check("Task 3: noisy-set detection metrics >= 0.90", lambda: t3("noisy", 0.90))
+check("Task 4: homography accuracy and rotation invariance", t4)
+check("Task 5: line-crossing count equals ground truth", t5)
+check("Task 6: CNN architecture and validation accuracy", t6)
+check("Task 7: pretrained detections and NMS parity", t7)
+check("Task 8: ONNX parity", t8_export)
+check("Task 8: container healthy and /predict correct", t8_service)
+check("Task 8: API accuracy matches offline accuracy", t8_api_acc)
+print(f"\n{sum(results)}/{len(results)} checks passed")
+EOF
+python validate.py
+PASS  Task 1: dataset generated and audit consistent
+PASS  Task 2: denoising ordering and segmentation IoU
+PASS  Task 3: clean-set detection metrics >= 0.95
+PASS  Task 3: noisy-set detection metrics >= 0.90
+PASS  Task 4: homography accuracy and rotation invariance
+PASS  Task 5: line-crossing count equals ground truth
+PASS  Task 6: CNN architecture and validation accuracy
+PASS  Task 7: pretrained detections and NMS parity
+PASS  Task 8: ONNX parity
+PASS  Task 8: container healthy and /predict correct
+PASS  Task 8: API accuracy matches offline accuracy
+11/11 checks passed
+Cleanup
+docker rm -f shape-api
+docker rmi shape-api:1.0 python:3.10-slim-bookworm hello-world
+deactivate 2>/dev/null || true
+rm -rf ~/cv-lab
+rm -rf ~/.cache/torch ~/.cache/pip
+Optional, if Docker is no longer needed on this server:
+sudo apt-get purge -y docker.io && sudo apt-get autoremove -y
+Summary and Key Takeaways
+• Representation matters. OpenCV images are uint8 NumPy arrays in BGR order, indexed [row, col]. Choosing the right colour space was the single biggest win in this lab. HSV saturation separated parcels cleanly, while grayscale made blue parcels nearly invisible. Hue is circular, so red must be handled at both ends of the 0 to 179 range.
+• Match the filter to the noise and measure the result. The median filter beat Gaussian blur on salt-and-pepper noise, and PSNR quantified the difference instead of relying on visual impressions.
+• Classical segmentation is a pipeline. Denoising, a discriminative channel, Otsu's automatic threshold and morphological opening and closing together give masks you can measure with IoU.
+• Geometry gives cheap, explainable classifiers. Rotation-invariant contour features, such as area divided by minimum-area-rectangle area, classify shapes reliably. Detection quality is reported with IoU matching, precision and recall, never with accuracy alone.
+• Local features handle viewpoint changes. ORB keypoints, the ratio test and RANSAC recovered a perspective homography to within about a pixel, even after a 90 degree rotation. The inverse warp rectified the label for downstream processing.
+• Motion analysis combines simple parts. Background subtraction, morphology, centroid tracking and a line-crossing rule produce counts. A warm-up period and association thresholds are the parameters to tune.
+• Learned models need disciplined evaluation. A small CNN trained on CPU in under two minutes reached high accuracy. Augmentation must preserve labels, and the confusion matrix shows where errors come from.
+• Pretrained detectors are powerful but bounded by their label space. NMS and the score threshold are explicit post-processing knobs that trade precision against recall.
+• Deployment is part of computer vision engineering. ONNX export needs a parity check. Serving needs exactly the training preprocessing, otherwise training/serving skew silently degrades accuracy. A containerised API with health checks, input validation and an automated accuracy test turns a model into a service.
+
+ 
