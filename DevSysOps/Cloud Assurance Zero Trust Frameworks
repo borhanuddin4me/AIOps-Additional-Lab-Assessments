@@ -1,0 +1,1214 @@
+Building and Assuring a Zero Trust Microservice Environment on Kubernetes: Workload Identity, mTLS, Micro-segmentation, OIDC Access and Policy-as-Code Evidence
+Overview
+Scenario. You are the platform security engineer at ZT-Shop, a small e-commerce company. ZT-Shop is moving its order-processing microservices onto Kubernetes. The compliance team has asked for a Zero Trust architecture aligned with NIST SP 800-207. In practice that means:
+• No implicit trust is granted based on network location.
+• Every workload has a cryptographic identity.
+• Every request is authenticated and authorised.
+• Access is least-privilege and session-based.
+• Posture is continuously measured and evidenced.
+You will build the environment on a single Ubuntu server using a local kind cluster. Then you will produce an assurance evidence pack that an auditor could review.
+What you will build.
+Layer	Zero Trust control	Tool
+Platform	Local multi-node Kubernetes with a policy-capable CNI	kind + Calico
+Admission	Policy-as-code guardrails (no privileged pods, pinned images, dedicated identities)	Kyverno
+Network	Default-deny micro-segmentation	Kubernetes NetworkPolicy (Calico)
+Transport and identity	Automatic mTLS with SPIFFE-style workload identities	Linkerd
+Service authorisation	Identity-based allow-lists, independent of IP and labels	Linkerd Server / AuthorizationPolicy
+Secrets	Workload-identity-bound, short-lived secret access	HashiCorp Vault (dev mode, Kubernetes auth)
+User access	OIDC token-based, group-scoped access to an admin API	Keycloak + oauth2-proxy
+Assurance	Benchmarks, misconfiguration and vulnerability scanning, live control probes, report	kube-bench, kubescape, Trivy, Lynis, Bash, Python
+Architecture (logical).
+                 +----------------------- kind cluster "zt" ------------------------+
+ untrusted ns    |  zt-shop ns (Kyverno-guarded, default-deny, Linkerd-meshed)      |
+ +----------+    |  +----------+  mTLS  +------------+         +--------------+     |
+ | attacker |-X->|  | frontend |------->| orders-api |         | payments-api |     |
+ +----------+    |  +----------+        +------------+         +--------------+     |
+                 |  +-------+                 +--------------+  mTLS  ^            |
+                 |  | rogue |-- 403 --------->| orders-worker|---------+            |
+                 |  +-------+  (wrong SA)     +--------------+                      |
+                 |                                   | SA token login               |
+                 |                            vault ns: Vault (k8s auth)            |
+                 +------------------------------------------------------------------+
+ Docker network "zt-idp":  Keycloak (OIDC IdP) <-- oauth2-proxy --> admin-api
+Estimated time: 2.5 to 3 hours. Most of that time is install and wait time in the setup and in Tasks 1, 4 and 8.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Explain and apply the NIST SP 800-207 tenets to a Kubernetes workload environment.
+2. Enforce admission-time guardrails as policy-as-code with Kyverno, and write a custom policy.
+3. Implement default-deny micro-segmentation with NetworkPolicy. You will also diagnose the classic DNS and control-plane egress failures.
+4. Deploy a service mesh that issues workload identities, and verify mTLS from proxy telemetry.
+5. Enforce identity-based service authorisation that defeats label spoofing. This shows why network controls alone are not Zero Trust.
+6. Bind secret access to workload identity with short-lived Vault tokens and least-privilege policies.
+7. Protect a user-facing API with OIDC bearer tokens and group-based authorisation using Keycloak and oauth2-proxy.
+8. Produce reproducible assurance evidence:
+• CIS benchmark results (kube-bench)
+• NSA/CISA hardening score (kubescape)
+• image CVEs (Trivy)
+• host hardening index (Lynis)
+• live control probes compiled into a report
+Prerequisites
+• Comfortable with the Linux shell, systemctl, editing files and reading logs.
+• Basic Kubernetes knowledge: Pods, Deployments, Services, Namespaces, kubectl apply/get/describe/logs/exec.
+• Basic understanding of TLS, JWTs and OAuth2/OIDC concepts.
+• The lab server described in the environment (Ubuntu 22.04, 2 vCPU, 4-8 GB RAM, sudo, internet).
+	Memory note: 8 GB RAM is comfortable. On 4 GB, follow the "low memory" hints in Task 1 and Task 7. Those tasks have the heaviest footprint.
+Lab Environment Setup
+Step S1. Install base packages and Docker Engine
+sudo apt-get update
+sudo apt-get install -y docker.io jq curl git python3 lynis ca-certificates openssl
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+Log out of SSH and log back in so the docker group membership applies. Then run:
+docker run --rm hello-world | grep "Hello from Docker"
+Hello from Docker!
+Step S2. Raise inotify limits
+kind runs Kubernetes nodes as containers. Each node runs many file watchers, so the defaults are too low.
+cat <<'EOF' | sudo tee /etc/sysctl.d/99-kind.conf
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+EOF
+sudo sysctl --system | grep inotify
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+Step S3. Install pinned CLI tools
+mkdir -p ~/zt-lab/bin ~/zt-lab/evidence && cd ~/zt-lab
+# kind v0.23.0
+curl -sSLo bin/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+# kubectl v1.29.4
+curl -sSLo bin/kubectl https://dl.k8s.io/release/v1.29.4/bin/linux/amd64/kubectl
+# Helm v3.14.4
+curl -sSL https://get.helm.sh/helm-v3.14.4-linux-amd64.tar.gz | tar -xz -C /tmp
+cp /tmp/linux-amd64/helm bin/helm
+# Linkerd CLI stable-2.14.10
+curl -sSLo bin/linkerd https://github.com/linkerd/linkerd2/releases/download/stable-2.14.10/linkerd2-cli-stable-2.14.10-linux-amd64
+# Trivy v0.69.3
+curl -sSL https://github.com/aquasecurity/trivy/releases/download/v0.69.3/trivy_0.69.3_Linux-64bit.tar.gz | tar -xz -C /tmp trivy
+cp /tmp/trivy bin/trivy
+sudo install -m 0755 bin/kind bin/kubectl bin/helm bin/linkerd bin/trivy /usr/local/bin/
+Install kubescape (the installer places it in ~/.kubescape/bin):
+curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+echo 'export PATH=$PATH:$HOME/.kubescape/bin' >> ~/.bashrc
+export PATH=$PATH:$HOME/.kubescape/bin
+Step S4. Make Keycloak resolvable by a stable hostname
+Tokens carry the issuer URL. The host and the containers must therefore use the same name, keycloak.
+echo "127.0.0.1 keycloak" | sudo tee -a /etc/hosts
+getent hosts keycloak
+127.0.0.1       keycloak
+Verification (setup)
+kind version; kubectl version --client | head -1; helm version --short
+linkerd version --client --short; trivy --version | head -1
+kubescape version 2>/dev/null | head -1; lynis show version
+kind v0.23.0 go1.21.10 linux/amd64
+Client Version: v1.29.4
+v3.14.4+gabd2c5b
+stable-2.14.10
+Version: 0.69.3
+Your current version is: v3.x.x
+3.0.7
+(The kubescape version will be whatever is current. Record it in your evidence notes.)
+
+Task 1. Build a Policy-Capable Kubernetes Cluster
+Zero Trust micro-segmentation needs a CNI that actually enforces NetworkPolicy. kind's default CNI (kindnet) does not, so you will disable it and install Calico.
+Step 1.1. Create the kind configuration
+cd ~/zt-lab
+cat <<'EOF' > kind-zt.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: zt
+networking:
+  disableDefaultCNI: true        # we bring our own policy-enforcing CNI
+  podSubnet: 192.168.0.0/16      # Calico manifest default pool
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.29.4
+  - role: worker
+    image: kindest/node:v1.29.4
+EOF
+kind create cluster --config kind-zt.yaml
+Creating cluster "zt" ...
+ ✓ Ensuring node image (kindest/node:v1.29.4)
+ ✓ Preparing nodes
+ ✓ Writing configuration
+ ✓ Starting control-plane
+ ✓ Joining worker nodes
+Set kubectl context to "kind-zt"
+	Low memory (4 GB): delete the - role: worker block (two lines) before creating the cluster. Everything else still works.
+Step 1.2. Observe nodes before the CNI is installed
+kubectl get nodes
+NAME               STATUS     ROLES           AGE   VERSION
+zt-control-plane   NotReady   control-plane   60s   v1.29.4
+zt-worker          NotReady   <none>          40s   v1.29.4
+The nodes are NotReady because no CNI is installed. This is expected.
+Step 1.3. Install Calico v3.27.3
+kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.27.3/manifests/calico.yaml
+kubectl -n kube-system set env daemonset/calico-node FELIX_IGNORELOOSERPF=true
+kubectl -n kube-system rollout status daemonset/calico-node --timeout=300s
+kubectl wait --for=condition=Ready nodes --all --timeout=300s
+daemon set "calico-node" successfully rolled out
+node/zt-control-plane condition met
+node/zt-worker condition met
+Step 1.4. Record the platform baseline as evidence
+kubectl version -o json | jq -r '.serverVersion.gitVersion' > evidence/k8s-version.txt
+kubectl get nodes -o wide > evidence/nodes.txt
+cat evidence/k8s-version.txt
+v1.29.4
+Verification
+kubectl get nodes
+kubectl -n kube-system get pods -l k8s-app=calico-node
+kubectl -n kube-system get pods -l k8s-app=kube-dns
+Expected results:
+• All nodes are Ready.
+• The calico-node-* pods are 1/1 Running.
+• The two coredns pods are Running.
+
+Task 2. Policy-as-Code Admission Guardrails and Workload Deployment
+NIST SP 800-207 Tenet 5 requires the enterprise to monitor and measure the integrity and security posture of all assets. The cheapest place to enforce posture is admission, before anything runs. You will install Kyverno, apply guardrails, write one policy yourself, and then deploy the ZT-Shop workloads so that they comply.
+Step 2.1. Install Kyverno 1.11 (chart 3.1.4)
+helm repo add kyverno https://kyverno.github.io/kyverno/
+helm repo update
+helm install kyverno kyverno/kyverno -n kyverno --create-namespace --version 3.1.4 --wait --timeout 10m
+kubectl -n kyverno get deploy
+NAME                            READY   UP-TO-DATE   AVAILABLE
+kyverno-admission-controller    1/1     1            1
+kyverno-background-controller   1/1     1            1
+kyverno-cleanup-controller      1/1     1            1
+kyverno-reports-controller      1/1     1            1
+Step 2.2. Apply the provided guardrail policies
+All policies are scoped to the zt-shop namespace so they cannot break cluster add-ons.
+mkdir -p ~/zt-lab/policies && cd ~/zt-lab/policies
+cat <<'EOF' > kyverno-baseline.yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: zt-disallow-privileged
+  annotations:
+    policies.kyverno.io/description: "No privileged containers in zt-shop (NIST 800-207 tenet 5)."
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: no-privileged
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["zt-shop"]
+      validate:
+        message: "Privileged containers are not allowed in zero trust namespace zt-shop."
+        pattern:
+          spec:
+            =(initContainers):
+              - =(securityContext):
+                  =(privileged): "false"
+            containers:
+              - =(securityContext):
+                  =(privileged): "false"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: zt-no-privilege-escalation
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: require-ape-false
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["zt-shop"]
+      validate:
+        message: "Every container must set securityContext.allowPrivilegeEscalation=false."
+        pattern:
+          spec:
+            containers:
+              - securityContext:
+                  allowPrivilegeEscalation: "false"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: zt-pinned-images
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: require-tag
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["zt-shop"]
+      validate:
+        message: "Images must use an explicit tag."
+        pattern:
+          spec:
+            containers:
+              - image: "*:*"
+    - name: disallow-latest
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["zt-shop"]
+      validate:
+        message: "The ':latest' tag is mutable and is forbidden."
+        pattern:
+          spec:
+            containers:
+              - image: "!*:latest"
+EOF
+kubectl apply -f kyverno-baseline.yaml
+Step 2.3. Write your own policy: every workload gets a dedicated identity
+In Zero Trust, identity is the new perimeter. Pods that run as the namespace default ServiceAccount all share one identity, so you cannot tell them apart.
+Specification for zt-dedicated-serviceaccount:
+• Kind ClusterPolicy, validationFailureAction: Enforce, background: true.
+• It matches Pods in namespace zt-shop only.
+• Rule require-named-sa: spec.serviceAccountName must exist and must not be default.
+• Rule require-app-label: metadata.labels.app must be a non-empty string.
+Starter:
+cat <<'EOF' > kyverno-identity.yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: zt-dedicated-serviceaccount
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: require-named-sa
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["zt-shop"]
+      validate:
+        message: "Pods must run with a dedicated ServiceAccount, not 'default'."
+        pattern:
+          spec:
+            # TODO: require serviceAccountName to be present and not equal to "default"
+    - name: require-app-label
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["zt-shop"]
+      validate:
+        message: "Pods must carry a non-empty 'app' label."
+        pattern:
+          metadata:
+            # TODO: require labels.app to be any non-empty value
+EOF
+Hints:
+• In Kyverno patterns, "!value" means "not equal".
+• "?*" means "at least one character".
+• A field written without an =( ) anchor is mandatory.
+Reference solution, if you are stuck (replace the two TODO lines):
+            serviceAccountName: "!default"
+            labels:
+              app: "?*"
+Apply the policy and check that every policy is ready:
+kubectl apply -f kyverno-identity.yaml
+kubectl get clusterpolicy
+NAME                          ADMISSION   BACKGROUND   VALIDATE ACTION   READY
+zt-dedicated-serviceaccount   true        true         Enforce           True
+zt-disallow-privileged        true        true         Enforce           True
+zt-no-privilege-escalation    true        true         Enforce           True
+zt-pinned-images              true        true         Enforce           True
+Step 2.4. Prove the guardrails reject non-compliant workloads
+kubectl create namespace zt-shop
+kubectl -n zt-shop run bad --image=nginx:latest
+Error from server: admission webhook "validate.kyverno.svc-fail" denied the request:
+resource Pod/zt-shop/bad was blocked due to the following policies
+zt-dedicated-serviceaccount:
+  require-app-label: 'validation error: Pods must carry a non-empty ''app'' label. ...'
+  require-named-sa: 'validation error: Pods must run with a dedicated ServiceAccount, not ''default''. ...'
+zt-no-privilege-escalation:
+  require-ape-false: 'validation error: Every container must set securityContext.allowPrivilegeEscalation=false. ...'
+zt-pinned-images:
+  disallow-latest: 'validation error: The '':latest'' tag is mutable and is forbidden. ...'
+Step 2.5. Deploy the compliant ZT-Shop workloads
+mkdir -p ~/zt-lab/app && cd ~/zt-lab/app
+cat <<'EOF' > zt-shop.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: frontend, namespace: zt-shop}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: orders, namespace: zt-shop}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: payments, namespace: zt-shop}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: frontend, namespace: zt-shop}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: frontend}}
+  template:
+    metadata: {labels: {app: frontend}}
+    spec:
+      serviceAccountName: frontend
+      securityContext: {runAsNonRoot: true, runAsUser: 100, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: frontend
+          image: curlimages/curl:8.7.1
+          command: ["sleep", "infinity"]
+          resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 64Mi}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: orders, namespace: zt-shop}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: orders, tier: api}}
+  template:
+    metadata: {labels: {app: orders, tier: api}}
+    spec:
+      serviceAccountName: orders
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: orders
+          image: hashicorp/http-echo:1.0.0
+          args: ["-listen=:8080", "-text=orders-api: 3 open orders"]
+          ports: [{containerPort: 8080, name: http}]
+          resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 64Mi}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: orders-worker, namespace: zt-shop}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: orders, tier: worker}}
+  template:
+    metadata: {labels: {app: orders, tier: worker}}
+    spec:
+      serviceAccountName: orders
+      securityContext: {runAsNonRoot: true, runAsUser: 100, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: worker
+          image: curlimages/curl:8.7.1
+          command: ["sleep", "infinity"]
+          resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 64Mi}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: payments, namespace: zt-shop}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: payments, tier: api}}
+  template:
+    metadata: {labels: {app: payments, tier: api}}
+    spec:
+      serviceAccountName: payments
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: payments
+          image: hashicorp/http-echo:1.0.0
+          args: ["-listen=:8080", "-text=payments-api: card processing OK"]
+          ports: [{containerPort: 8080, name: http}]
+          resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 64Mi}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: orders, namespace: zt-shop}
+spec:
+  selector: {app: orders, tier: api}
+  ports: [{name: http, port: 80, targetPort: 8080}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: payments, namespace: zt-shop}
+spec:
+  selector: {app: payments, tier: api}
+  ports: [{name: http, port: 80, targetPort: 8080}]
+EOF
+kubectl apply -f zt-shop.yaml
+kubectl -n zt-shop rollout status deploy --timeout=180s
+Step 2.6. Create an untrusted namespace and show the problem: a flat network
+kubectl create namespace untrusted
+kubectl -n untrusted run attacker --image=curlimages/curl:8.7.1 --command -- sleep infinity
+kubectl -n untrusted wait --for=condition=Ready pod/attacker --timeout=120s
+kubectl -n untrusted exec attacker -- curl -s --max-time 4 http://payments.zt-shop.svc
+payments-api: card processing OK
+Any pod in any namespace can reach the payments API. This is the "implicit trust by network location" that Zero Trust eliminates.
+Verification
+kubectl -n zt-shop get pods -L app,tier
+kubectl get policyreport -n zt-shop -o json | jq '[.items[].summary.fail] | add'
+Expected results:
+• Four pods are 1/1 Running: frontend, orders, orders-worker and payments.
+• The policy report fail count is 0. If the command prints null, reports have not been generated yet. Wait about 60 seconds and run it again.
+
+Task 3. Default-Deny Micro-segmentation with NetworkPolicy
+You will move from "allow all" to "deny all, allow explicitly". This applies NIST 800-207 Tenet 3 (per-session access) and the CISA Zero Trust Maturity Model "Networks" pillar.
+Target flows:
+• frontend -> orders (tier api), on port 8080.
+• orders (tier worker) -> payments, on port 8080.
+• DNS for everyone in the namespace.
+• Nothing else.
+	NetworkPolicy is evaluated after kube-proxy DNAT. You therefore allow the container port 8080, not the Service port 80.
+Step 3.1. Apply default-deny for ingress and egress
+mkdir -p ~/zt-lab/netpol && cd ~/zt-lab/netpol
+cat <<'EOF' > 00-default-deny.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny-all, namespace: zt-shop}
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+EOF
+kubectl apply -f 00-default-deny.yaml
+Step 3.2. Troubleshoot: why does even the allowed path now fail?
+Add an allow rule for frontend -> orders only:
+cat <<'EOF' > 20-frontend-to-orders.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: orders-api-ingress-from-frontend, namespace: zt-shop}
+spec:
+  podSelector: {matchLabels: {app: orders, tier: api}}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app: frontend}}
+      ports: [{protocol: TCP, port: 8080}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: frontend-egress-to-orders, namespace: zt-shop}
+spec:
+  podSelector: {matchLabels: {app: frontend}}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector: {matchLabels: {app: orders, tier: api}}
+      ports: [{protocol: TCP, port: 8080}]
+EOF
+kubectl apply -f 20-frontend-to-orders.yaml
+kubectl -n zt-shop exec deploy/frontend -c frontend -- curl -sS --max-time 6 http://orders.zt-shop.svc
+curl: (28) Resolution timed out after 6000 milliseconds
+command terminated with exit code 28
+Diagnosis: the error says Resolution. The service name never resolved because egress to CoreDNS (UDP/TCP 53 in kube-system) is denied. You can confirm this by bypassing DNS and calling the Service IP directly:
+ORDERS_IP=$(kubectl -n zt-shop get svc orders -o jsonpath='{.spec.clusterIP}')
+kubectl -n zt-shop exec deploy/frontend -c frontend -- curl -s --max-time 4 http://$ORDERS_IP
+orders-api: 3 open orders
+Step 3.3. Allow DNS egress for the namespace
+cat <<'EOF' > 10-allow-dns.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-dns-egress, namespace: zt-shop}
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+EOF
+kubectl apply -f 10-allow-dns.yaml
+kubectl -n zt-shop exec deploy/frontend -c frontend -- curl -s --max-time 4 http://orders.zt-shop.svc
+orders-api: 3 open orders
+Step 3.4. Write the worker -> payments policy yourself
+Specification for file 30-worker-to-payments.yaml (two NetworkPolicy objects):
+1. payments-ingress-from-orders-worker: selects app=payments,tier=api. It allows ingress only from pods labelled app=orders,tier=worker, on TCP 8080.
+2. orders-worker-egress-to-payments: selects app=orders,tier=worker. It allows egress only to app=payments,tier=api, on TCP 8080.
+Starter:
+cat <<'EOF' > 30-worker-to-payments.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: payments-ingress-from-orders-worker, namespace: zt-shop}
+spec:
+  podSelector: {matchLabels: {app: payments, tier: api}}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        # TODO: podSelector for app=orders,tier=worker
+      ports: [{protocol: TCP, port: 8080}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: orders-worker-egress-to-payments, namespace: zt-shop}
+spec:
+  # TODO: select the worker pods
+  policyTypes: ["Egress"]
+  egress:
+    # TODO: allow TCP 8080 to app=payments,tier=api
+EOF
+Reference solution, if you are stuck:
+    - from:
+        - podSelector: {matchLabels: {app: orders, tier: worker}}
+  podSelector: {matchLabels: {app: orders, tier: worker}}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector: {matchLabels: {app: payments, tier: api}}
+      ports: [{protocol: TCP, port: 8080}]
+Apply it:
+kubectl apply -f 30-worker-to-payments.yaml
+Verification
+Run this test matrix:
+t() { printf '%-32s ' "$1"; shift; "$@" 2>/dev/null || true; echo; }
+t "frontend -> orders (allow)"   kubectl -n zt-shop exec deploy/frontend      -c frontend -- curl -s -o /dev/null -w '%{http_code}' --max-time 4 http://orders.zt-shop.svc
+t "frontend -> payments (deny)"  kubectl -n zt-shop exec deploy/frontend      -c frontend -- curl -s -o /dev/null -w '%{http_code}' --max-time 4 http://payments.zt-shop.svc
+t "worker -> payments (allow)"   kubectl -n zt-shop exec deploy/orders-worker -c worker   -- curl -s -o /dev/null -w '%{http_code}' --max-time 4 http://payments.zt-shop.svc
+t "attacker -> payments (deny)"  kubectl -n untrusted exec attacker           -c attacker -- curl -s -o /dev/null -w '%{http_code}' --max-time 4 http://payments.zt-shop.svc
+frontend -> orders (allow)       200
+frontend -> payments (deny)      000
+worker -> payments (allow)       200
+attacker -> payments (deny)      000
+000 means the connection timed out because the packet was dropped by Calico.
+
+Task 4. Workload Identity and mTLS with Linkerd
+NetworkPolicy works on IPs and labels. It does not encrypt traffic or prove who is calling. Linkerd gives every meshed pod an X.509 identity derived from its ServiceAccount, in the form <sa>.<ns>.serviceaccount.identity.linkerd.cluster.local. It also upgrades pod-to-pod traffic to mutual TLS automatically. This applies NIST 800-207 Tenet 2: all communication is secured regardless of network location.
+Step 4.1. Install the Linkerd control plane
+linkerd check --pre
+linkerd install --crds | kubectl apply -f -
+linkerd install | kubectl apply -f -
+linkerd check
+...
+linkerd-identity
+----------------
+√ certificate config is valid
+√ trust anchors are using supported crypto algorithm
+...
+Status check results are √
+
+linkerd install generated a trust anchor (root CA) and an issuer certificate for you. In production you would supply your own, for example from cert-manager or Vault PKI.
+Step 4.2. Enable injection for the namespace and restart the workloads
+kubectl annotate namespace zt-shop linkerd.io/inject=enabled --overwrite
+kubectl -n zt-shop rollout restart deploy
+sleep 45
+kubectl -n zt-shop get pods
+NAME                             READY   STATUS    RESTARTS   AGE
+frontend-6d9c...                 1/2     Running   0          45s
+frontend-7b54...                 1/1     Running   0          20m
+orders-...                       1/2     Running   0          45s
+...
+The new pods are stuck at 1/2. This is a deliberate troubleshooting point.
+Step 4.3. Troubleshoot the stuck proxies
+NEWPOD=$(kubectl -n zt-shop get pods -l app=frontend --sort-by=.metadata.creationTimestamp -o name | tail -1)
+kubectl -n zt-shop logs "$NEWPOD" -c linkerd-proxy | tail -5
+... WARN ... linkerd_reconnect: Failed to connect error=connect timed out after 1s
+... identity ... linkerd-identity-headless.linkerd.svc.cluster.local:8080 ...
+Diagnosis: the proxy must reach the Linkerd identity service to obtain its certificate (a CSR signed by the identity issuer). It must also reach the destination and policy controllers. Your default-deny egress blocks all three. Kyverno also admitted the injected pod, because the injected linkerd-proxy sets allowPrivilegeEscalation: false. The admission layer and the network layer are independent controls.
+Step 4.4. Allow egress to the mesh control plane
+cd ~/zt-lab/netpol
+cat <<'EOF' > 15-allow-linkerd-control-plane.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-linkerd-control-plane-egress, namespace: zt-shop}
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: linkerd}}
+EOF
+kubectl apply -f 15-allow-linkerd-control-plane.yaml
+kubectl -n zt-shop rollout status deploy --timeout=240s
+kubectl -n zt-shop get pods
+NAME                             READY   STATUS    RESTARTS   AGE
+frontend-6d9c...                 2/2     Running   0          3m
+orders-...                       2/2     Running   0          3m
+orders-worker-...                2/2     Running   0          3m
+payments-...                     2/2     Running   0          3m
+Step 4.5. Generate traffic and verify mTLS and identities
+for i in $(seq 1 10); do
+  kubectl -n zt-shop exec deploy/frontend -c frontend -- curl -s -o /dev/null http://orders.zt-shop.svc
+done
+linkerd diagnostics proxy-metrics -n zt-shop deploy/orders \
+  | grep '^request_total' | grep 'direction="inbound"' | grep client_id | head -3
+request_total{direction="inbound",authority="orders.zt-shop.svc.cluster.local",target_addr="192.168.x.x:8080",target_ip="...",target_port="8080",tls="true",client_id="frontend.zt-shop.serviceaccount.identity.linkerd.cluster.local",srv_group="",srv_kind="default",srv_name="all-unauthenticated",...} 10
+Note three labels in this output:
+• tls="true": the connection was mutually authenticated TLS.
+• client_id=frontend.zt-shop...: the cryptographic workload identity of the caller. It comes from the frontend ServiceAccount, not from an IP address. The format is equivalent to a SPIFFE ID.
+• srv_name="all-unauthenticated": the server currently accepts any caller. You will fix this in Task 5.
+Save the evidence:
+linkerd diagnostics proxy-metrics -n zt-shop deploy/orders | grep '^request_total' > ~/zt-lab/evidence/mtls-orders-metrics.txt
+Verification
+linkerd check --proxy -n zt-shop | tail -3
+grep -c 'tls="true"' ~/zt-lab/evidence/mtls-orders-metrics.txt
+Expected results:
+• linkerd check --proxy ends with Status check results are √.
+• The grep count is 1 or more.
+
+Task 5. Identity-Based Authorisation: Defeating Label Spoofing
+An attacker who can create a pod in zt-shop can copy the label app=frontend and pass every NetworkPolicy. Zero Trust requires authorisation based on authenticated identity. This is NIST 800-207 Tenet 4: access is determined by dynamic policy, including client identity.
+Step 5.1. Demonstrate the weakness
+cd ~/zt-lab/app
+cat <<'EOF' > rogue.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: rogue, namespace: zt-shop}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rogue
+  namespace: zt-shop
+  labels: {app: frontend}          # spoofed label
+spec:
+  serviceAccountName: rogue          # Kyverno forces a dedicated SA, which gives it a distinct identity
+  securityContext: {runAsNonRoot: true, runAsUser: 100}
+  containers:
+    - name: rogue
+      image: curlimages/curl:8.7.1
+      command: ["sleep", "infinity"]
+      securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+EOF
+kubectl apply -f rogue.yaml
+kubectl -n zt-shop wait --for=condition=Ready pod/rogue --timeout=180s
+kubectl -n zt-shop exec rogue -c rogue -- curl -s http://orders.zt-shop.svc
+orders-api: 3 open orders
+The rogue pod passed micro-segmentation because it carries the label the policy trusts.
+Step 5.2. Lock the orders API to the frontend identity
+Defining a Linkerd Server for a port makes that port deny by default. Only the attached AuthorizationPolicy objects then grant access.
+mkdir -p ~/zt-lab/mesh && cd ~/zt-lab/mesh
+cat <<'EOF' > orders-authz.yaml
+apiVersion: policy.linkerd.io/v1beta1
+kind: Server
+metadata: {name: orders-http, namespace: zt-shop}
+spec:
+  podSelector: {matchLabels: {app: orders, tier: api}}
+  port: 8080
+  proxyProtocol: HTTP/1
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: MeshTLSAuthentication
+metadata: {name: frontend-identity, namespace: zt-shop}
+spec:
+  identities:
+    - "frontend.zt-shop.serviceaccount.identity.linkerd.cluster.local"
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: AuthorizationPolicy
+metadata: {name: orders-allow-frontend, namespace: zt-shop}
+spec:
+  targetRef: {group: policy.linkerd.io, kind: Server, name: orders-http}
+  requiredAuthenticationRefs:
+    - {group: policy.linkerd.io, kind: MeshTLSAuthentication, name: frontend-identity}
+EOF
+kubectl apply -f orders-authz.yaml
+sleep 5
+echo -n "rogue    -> orders: "; kubectl -n zt-shop exec rogue -c rogue -- curl -s -o /dev/null -w '%{http_code}\n' http://orders.zt-shop.svc
+echo -n "frontend -> orders: "; kubectl -n zt-shop exec deploy/frontend -c frontend -- curl -s -o /dev/null -w '%{http_code}\n' http://orders.zt-shop.svc
+rogue    -> orders: 403
+frontend -> orders: 200
+The rogue pod presented a valid mTLS certificate. Its identity was rogue.zt-shop.serviceaccount..., which is not on the allow-list, so the request was refused at L7. This is defence in depth: network controls, identity controls and admission controls each cover a gap in the others.
+Step 5.3. Write the payments authorisation yourself
+Specification for file payments-authz.yaml:
+• Server named payments-http: selects app=payments,tier=api, port 8080, proxyProtocol: HTTP/1.
+• MeshTLSAuthentication named orders-identity: allows only orders.zt-shop.serviceaccount.identity.linkerd.cluster.local.
+• AuthorizationPolicy named payments-allow-orders: targets payments-http and requires orders-identity.
+Starter:
+cat <<'EOF' > payments-authz.yaml
+apiVersion: policy.linkerd.io/v1beta1
+kind: Server
+metadata: {name: payments-http, namespace: zt-shop}
+spec:
+  # TODO: podSelector, port, proxyProtocol
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: MeshTLSAuthentication
+metadata: {name: orders-identity, namespace: zt-shop}
+spec:
+  identities:
+    # TODO: the orders ServiceAccount identity
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: AuthorizationPolicy
+metadata: {name: payments-allow-orders, namespace: zt-shop}
+spec:
+  # TODO: targetRef and requiredAuthenticationRefs
+EOF
+Use orders-authz.yaml as your model. Then apply the file:
+kubectl apply -f payments-authz.yaml
+Verification
+kubectl -n zt-shop get server,authorizationpolicy,meshtlsauthentication
+echo -n "worker -> payments: "; kubectl -n zt-shop exec deploy/orders-worker -c worker -- curl -s -o /dev/null -w '%{http_code}\n' http://payments.zt-shop.svc
+linkerd diagnostics proxy-metrics -n zt-shop deploy/orders | grep '^inbound_http_authz_deny_total' | head -2
+Expected results:
+• There are two server objects, two authorizationpolicy objects and two meshtlsauthentication objects.
+• worker -> payments: 200.
+• At least one inbound_http_authz_deny_total{...} line with a value of 1 or more appears. These are the rogue denials, recorded as evidence.
+
+Task 6. Workload-Identity-Bound Secrets with Vault
+A static API key in a ConfigMap is implicit trust: anyone who can read it can use it. With Vault's Kubernetes auth method, the workload's ServiceAccount token is exchanged for a short-lived Vault token. That Vault token is scoped by a least-privilege policy.
+Step 6.1. Install Vault (dev mode) in the cluster
+helm repo add hashicorp https://helm.releases.hashicorp.com
+helm repo update
+helm install vault hashicorp/vault -n vault --create-namespace --version 0.28.0 \
+  --set server.dev.enabled=true --set server.dev.devRootToken=root \
+  --set injector.enabled=false --wait --timeout 5m
+kubectl -n vault get pods
+NAME      READY   STATUS    RESTARTS   AGE
+vault-0   1/1     Running   0          40s
+	Dev mode keeps everything in memory, starts unsealed and uses a known root token. Use it for labs only.
+Step 6.2. Store a secret, write a least-privilege policy and configure Kubernetes auth
+VX="kubectl -n vault exec -i vault-0 -- env VAULT_TOKEN=root"
+$VX vault kv put secret/zt-shop/payments api_key=pk_demo_7f3a9c
+$VX vault kv put secret/zt-shop/admin root_password=do-not-leak
+$VX vault policy write payments-read - <<'EOF'
+path "secret/data/zt-shop/payments" {
+  capabilities = ["read"]
+}
+EOF
+$VX vault auth enable kubernetes
+kubectl -n vault exec vault-0 -- sh -c \
+  'VAULT_TOKEN=root vault write auth/kubernetes/config kubernetes_host="https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT"'
+$VX vault write auth/kubernetes/role/orders \
+  bound_service_account_names=orders \
+  bound_service_account_namespaces=zt-shop \
+  policies=payments-read ttl=15m max_ttl=30m
+Success! Uploaded policy: payments-read
+Success! Enabled kubernetes auth method at: kubernetes/
+Success! Data written to: auth/kubernetes/config
+Success! Data written to: auth/kubernetes/role/orders
+Step 6.3. Troubleshoot the login path
+Try to log in from the orders worker:
+kubectl -n zt-shop exec deploy/orders-worker -c worker -- curl -sS --max-time 5 http://vault.vault.svc:8200/v1/sys/health
+curl: (28) Connection timed out after 5001 milliseconds
+Diagnosis: default-deny egress again. Grant the worker, and only the worker, egress to Vault:
+cat <<'EOF' > ~/zt-lab/netpol/40-worker-to-vault.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: orders-worker-egress-to-vault, namespace: zt-shop}
+spec:
+  podSelector: {matchLabels: {app: orders, tier: worker}}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault}}
+      ports: [{protocol: TCP, port: 8200}]
+EOF
+kubectl apply -f ~/zt-lab/netpol/40-worker-to-vault.yaml
+kubectl -n zt-shop exec deploy/orders-worker -c worker -- curl -s --max-time 5 http://vault.vault.svc:8200/v1/sys/health | jq -r .sealed
+false
+Step 6.4. Log in with the pod's own identity and read the secret
+LOGIN=$(kubectl -n zt-shop exec deploy/orders-worker -c worker -- sh -c \
+  'JWT=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token);
+   curl -s -X POST -d "{\"role\":\"orders\",\"jwt\":\"$JWT\"}" http://vault.vault.svc:8200/v1/auth/kubernetes/login')
+echo "$LOGIN" | jq '.auth | {policies, lease_duration, sa: .metadata.service_account_name}'
+VTOKEN=$(echo "$LOGIN" | jq -r .auth.client_token)
+kubectl -n zt-shop exec deploy/orders-worker -c worker -- \
+  curl -s -H "X-Vault-Token: $VTOKEN" http://vault.vault.svc:8200/v1/secret/data/zt-shop/payments | jq -r .data.data.api_key
+{
+  "policies": ["default", "payments-read"],
+  "lease_duration": 900,
+  "sa": "orders"
+}
+pk_demo_7f3a9c
+Step 6.5. Prove least privilege and identity binding
+# Same token, a path outside the policy:
+kubectl -n zt-shop exec deploy/orders-worker -c worker -- \
+  curl -s -H "X-Vault-Token: $VTOKEN" http://vault.vault.svc:8200/v1/secret/data/zt-shop/admin | jq -c .
+# Same token, attempt to write:
+kubectl -n zt-shop exec deploy/orders-worker -c worker -- \
+  curl -s -X POST -H "X-Vault-Token: $VTOKEN" -d '{"data":{"api_key":"evil"}}' \
+  http://vault.vault.svc:8200/v1/secret/data/zt-shop/payments | jq -c .
+# A different workload identity (frontend SA token) presented for the orders role:
+FJWT=$(kubectl -n zt-shop create token frontend --duration=10m)
+kubectl -n zt-shop exec deploy/orders-worker -c worker -- \
+  curl -s -X POST -d "{\"role\":\"orders\",\"jwt\":\"$FJWT\"}" http://vault.vault.svc:8200/v1/auth/kubernetes/login | jq -c .
+{"errors":["1 error occurred:\n\t* permission denied\n\n"]}
+{"errors":["1 error occurred:\n\t* permission denied\n\n"]}
+{"errors":["service account name not authorized"]}
+Verification
+kubectl -n zt-shop exec deploy/orders-worker -c worker -- \
+  curl -s -H "X-Vault-Token: $VTOKEN" http://vault.vault.svc:8200/v1/auth/token/lookup-self | jq '.data | {ttl, policies}'
+Expected results:
+• ttl is a value of 900 or less, and it is decreasing. The token is short-lived.
+• policies contains payments-read.
+
+Task 7. OIDC-Based User Access with Keycloak and oauth2-proxy
+Human users of ZT-Shop's internal admin API must authenticate with the corporate IdP and belong to the right group. Every request carries a signed, short-lived token. You will run Keycloak as the IdP and put oauth2-proxy in front of the API as the Policy Enforcement Point (PEP).
+Step 7.1. Start Keycloak 24
+docker network create zt-idp
+docker run -d --name keycloak --network zt-idp -p 8080:8080 \
+  -e KEYCLOAK_ADMIN=admin -e KEYCLOAK_ADMIN_PASSWORD=admin \
+  quay.io/keycloak/keycloak:24.0.4 start-dev
+until curl -sf http://keycloak:8080/realms/master/.well-known/openid-configuration >/dev/null; do sleep 5; echo waiting; done
+curl -s http://keycloak:8080/realms/master/.well-known/openid-configuration | jq -r .issuer
+waiting
+...
+http://keycloak:8080/realms/master
+	Low memory: if Keycloak exits (docker ps -a shows Exited (137)), restart it with -e JAVA_OPTS_APPEND="-Xms256m -Xmx512m".
+Step 7.2. Configure the realm, client, mappers, group and users (headless, with kcadm)
+KC="docker exec keycloak /opt/keycloak/bin/kcadm.sh"
+$KC config credentials --server http://localhost:8080 --realm master --user admin --password admin
+$KC create realms -s realm=zt -s enabled=true -s accessTokenLifespan=300
+$KC create clients -r zt -s clientId=shop-admin-api -s enabled=true -s publicClient=false \
+  -s secret=shop-admin-secret -s directAccessGrantsEnabled=true -s standardFlowEnabled=true \
+  -s 'redirectUris=["http://localhost:4180/oauth2/callback"]'
+CID=$($KC get clients -r zt -q clientId=shop-admin-api --fields id --format csv --noquotes)
+# Put the client in the token audience (oauth2-proxy verifies aud == client-id)
+$KC create clients/$CID/protocol-mappers/models -r zt -s name=aud-shop-admin-api \
+  -s protocol=openid-connect -s protocolMapper=oidc-audience-mapper \
+  -s 'config."included.client.audience"=shop-admin-api' -s 'config."access.token.claim"=true' \
+  -s 'config."id.token.claim"=false'
+# Emit group membership as a "groups" claim
+$KC create clients/$CID/protocol-mappers/models -r zt -s name=groups \
+  -s protocol=openid-connect -s protocolMapper=oidc-group-membership-mapper \
+  -s 'config."claim.name"=groups' -s 'config."full.path"=false' \
+  -s 'config."access.token.claim"=true' -s 'config."id.token.claim"=true' -s 'config."userinfo.token.claim"=true'
+$KC create groups -r zt -s name=shop-admins
+for u in alice bob; do
+  $KC create users -r zt -s username=$u -s enabled=true -s email=$u@example.org \
+    -s emailVerified=true -s firstName=${u^} -s lastName=Demo
+done
+$KC set-password -r zt --username alice --new-password 'Alice#2024'
+$KC set-password -r zt --username bob   --new-password 'Bob#2024'
+GID=$($KC get groups -r zt -q search=shop-admins --fields id --format csv --noquotes)
+ALICE_ID=$($KC get users -r zt -q username=alice --fields id --format csv --noquotes)
+$KC update users/$ALICE_ID/groups/$GID -r zt -s realm=zt -s userId=$ALICE_ID -s groupId=$GID -n
+$KC get users/$ALICE_ID/groups -r zt --fields name
+[ {
+  "name" : "shop-admins"
+} ]
+Step 7.3. Obtain and inspect a token
+token() {
+  curl -s -d grant_type=password -d client_id=shop-admin-api -d client_secret=shop-admin-secret \
+    -d username="$1" -d password="$2" -d scope=openid \
+    http://keycloak:8080/realms/zt/protocol/openid-connect/token | jq -r .access_token
+}
+ALICE_TOKEN=$(token alice 'Alice#2024')
+python3 - "$ALICE_TOKEN" <<'EOF'
+import sys, json, base64
+p = sys.argv[1].split('.')[1]; p += '=' * (-len(p) % 4)
+c = json.loads(base64.urlsafe_b64decode(p))
+print(json.dumps({k: c.get(k) for k in ("iss","aud","preferred_username","groups","exp")}, indent=1))
+print("lifetime_seconds:", c["exp"] - c["iat"])
+EOF
+{
+ "iss": "http://keycloak:8080/realms/zt",
+ "aud": ["shop-admin-api", "account"],
+ "preferred_username": "alice",
+ "groups": ["shop-admins"],
+ "exp": 1712345678
+}
+lifetime_seconds: 300
+Depending on the default client scopes, aud may be a single string. It must include shop-admin-api.
+Step 7.4. Deploy the protected API behind oauth2-proxy
+docker run -d --name admin-api --network zt-idp hashicorp/http-echo:1.0.0 \
+  -listen=:5678 -text="zt-shop admin API: refunds console"
+COOKIE_SECRET=$(openssl rand -hex 16)
+docker run -d --name oauth2-proxy --network zt-idp -p 4180:4180 \
+  quay.io/oauth2-proxy/oauth2-proxy:v7.6.0 \
+  --provider=oidc \
+  --oidc-issuer-url=http://keycloak:8080/realms/zt \
+  --client-id=shop-admin-api --client-secret=shop-admin-secret \
+  --cookie-secret="$COOKIE_SECRET" --cookie-secure=false \
+  --email-domain='*' \
+  --upstream=http://admin-api:5678/ \
+  --http-address=0.0.0.0:4180 \
+  --redirect-url=http://localhost:4180/oauth2/callback \
+  --skip-jwt-bearer-tokens=true \
+  --oidc-groups-claim=groups \
+  --allowed-group=shop-admins
+sleep 5; docker logs oauth2-proxy 2>&1 | tail -3
+... OAuthProxy configured for OpenID Connect Client ID: shop-admin-api
+... Cookie settings: name:_oauth2_proxy secure(https):false ...
+... HTTP: listening on 0.0.0.0:4180
+Step 7.5. Test every access decision
+BOB_TOKEN=$(token bob 'Bob#2024')
+TAMPERED="${ALICE_TOKEN%?}x"
+code() { curl -s -o /dev/null -w '%{http_code}' -H 'Accept: application/json' "$@" http://localhost:4180/; }
+echo "no token        : $(code)"
+echo "alice (admin)   : $(code -H "Authorization: Bearer $ALICE_TOKEN")"
+echo "bob (no group)  : $(code -H "Authorization: Bearer $BOB_TOKEN")"
+echo "tampered token  : $(code -H "Authorization: Bearer $TAMPERED")"
+curl -s -H "Authorization: Bearer $ALICE_TOKEN" http://localhost:4180/
+no token        : 401
+alice (admin)   : 200
+bob (no group)  : 403
+tampered token  : 403
+zt-shop admin API: refunds console
+Each line maps to a Zero Trust principle:
+• no token: unauthenticated requests are refused.
+• bob: Bob is authenticated but not authorised (least privilege, group-based).
+• tampered token: the signature verification failed.
+• alice: the only request granted.
+Tokens expire after 300 seconds, so access is session-based.
+Verification
+docker ps --format '{{.Names}} {{.Status}}' | grep -E 'keycloak|oauth2-proxy|admin-api'
+echo "alice: $(code -H "Authorization: Bearer $(token alice 'Alice#2024')")  bob: $(code -H "Authorization: Bearer $(token bob 'Bob#2024')")"
+Expected results:
+• All three containers show Up.
+• The second command prints alice: 200 bob: 403.
+
+Task 8. Assurance: Benchmarks, Scans, Live Control Probes and an Evidence Report
+Zero Trust is not a one-time configuration. NIST 800-207 Tenet 7 says collect as much information as possible about the current state of assets and use it to improve security posture. You will now produce an evidence pack.
+Step 8.1. CIS Kubernetes Benchmark with kube-bench
+cd ~/zt-lab/evidence
+kubectl apply -f https://raw.githubusercontent.com/aquasecurity/kube-bench/v0.7.3/job.yaml
+kubectl wait --for=condition=complete job/kube-bench --timeout=300s
+kubectl logs job/kube-bench > kube-bench.txt
+grep -A5 '== Summary total ==' kube-bench.txt
+== Summary total ==
+NN checks PASS
+NN checks FAIL
+NN checks WARN
+0 checks INFO
+Your exact counts will differ. kind is a development distribution, so some FAILs, such as kubelet settings or etcd file permissions, are expected. Document them as accepted risks.
+Step 8.2. NSA/CISA hardening scan with kubescape
+kubescape scan framework nsa --include-namespaces zt-shop --format json --output kubescape-nsa.json
+jq '.summaryDetails.complianceScore // .summaryDetails.score' kubescape-nsa.json
+75.x
+Your score will differ. To list the failed controls:
+jq -r '.summaryDetails.controls | to_entries[] | select(.value.status=="failed" or .value.statusInfo.status=="failed") | "\(.key) \(.value.name)"' kubescape-nsa.json | head
+Step 8.3. Image vulnerability scan with Trivy
+for img in hashicorp/http-echo:1.0.0 curlimages/curl:8.7.1; do
+  f="trivy-$(echo $img | tr '/:' '__').json"
+  trivy image --quiet --severity HIGH,CRITICAL --format json -o "$f" "$img"
+  echo "$img: $(jq '[.Results[]?.Vulnerabilities[]?] | length' "$f") HIGH/CRITICAL"
+done
+hashicorp/http-echo:1.0.0: N HIGH/CRITICAL
+curlimages/curl:8.7.1: N HIGH/CRITICAL
+Step 8.4. Host hardening with Lynis
+The cluster runs on this host, and the host is part of the trust boundary.
+sudo lynis audit system --quick --no-colors > lynis.txt 2>&1
+sudo grep '^hardening_index=' /var/log/lynis-report.dat | tee lynis-index.txt
+hardening_index=6x
+Step 8.5. Live control probes
+Scanners check configuration. Probes prove that the controls actually behave as intended.
+cat <<'EOF' > ~/zt-lab/zt-probes.sh
+#!/usr/bin/env bash
+# Live Zero Trust control probes -> evidence/probes.json
+set -u
+EV=~/zt-lab/evidence; TMP=$(mktemp)
+http() { local ns=$1 target=$2 c=$3 url=$4
+  kubectl -n "$ns" exec "$target" -c "$c" -- curl -s -o /dev/null -w '%{http_code}' --max-time 4 "$url" 2>/dev/null || true; }
+probe() { local pass=false; [[ "$4" == "$3" ]] && pass=true
+  jq -nc --arg id "$1" --arg t "$2" --arg e "$3" --arg a "$4" --argjson p $pass \
+    '{id:$id,control:$t,expected:$e,actual:$a,pass:$p}' >> "$TMP"
+  printf '%-4s %-52s exp=%-8s got=%-8s %s\n' "$1" "$2" "$3" "$4" "$($pass && echo PASS || echo FAIL)"; }
+token() { curl -s -d grant_type=password -d client_id=shop-admin-api -d client_secret=shop-admin-secret \
+  -d username="$1" -d password="$2" http://keycloak:8080/realms/zt/protocol/openid-connect/token | jq -r .access_token; }
+o2p() { curl -s -o /dev/null -w '%{http_code}' -H 'Accept: application/json' "$@" http://localhost:4180/; }
+probe P01 "Allowed flow frontend->orders"           200 "$(http zt-shop deploy/frontend frontend http://orders.zt-shop.svc)"
+probe P02 "Segmentation frontend->payments blocked"  000 "$(http zt-shop deploy/frontend frontend http://payments.zt-shop.svc)"
+probe P03 "Segmentation untrusted ns blocked"        000 "$(http untrusted attacker attacker http://orders.zt-shop.svc)"
+probe P04 "Allowed flow orders-worker->payments"     200 "$(http zt-shop deploy/orders-worker worker http://payments.zt-shop.svc)"
+probe P05 "Identity authz rejects spoofed label"     403 "$(http zt-shop rogue rogue http://orders.zt-shop.svc)"
+M=$(linkerd diagnostics proxy-metrics -n zt-shop deploy/orders 2>/dev/null | grep '^request_total' | grep 'tls="true"' \
+    | grep -c 'client_id="frontend.zt-shop.serviceaccount.identity.linkerd.cluster.local"')
+probe P06 "mTLS with workload identity observed"     yes "$([[ $M -gt 0 ]] && echo yes || echo no)"
+K=$(kubectl -n zt-shop run kv-probe --image=nginx:latest --dry-run=server 2>&1 | grep -q 'blocked' && echo blocked || echo admitted)
+probe P07 "Admission blocks non-compliant pod"       blocked "$K"
+V=$(kubectl -n zt-shop exec deploy/orders-worker -c worker -- sh -c 'JWT=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token);
+  curl -s -X POST -d "{\"role\":\"orders\",\"jwt\":\"$JWT\"}" http://vault.vault.svc:8200/v1/auth/kubernetes/login' 2>/dev/null \
+  | jq -r 'if .auth.client_token then "token" else "denied" end' 2>/dev/null)
+probe P08 "Vault login with orders identity"         token "${V:-error}"
+FJWT=$(kubectl -n zt-shop create token frontend --duration=10m)
+V2=$(kubectl -n zt-shop exec deploy/orders-worker -c worker -- curl -s -X POST -d "{\"role\":\"orders\",\"jwt\":\"$FJWT\"}" \
+  http://vault.vault.svc:8200/v1/auth/kubernetes/login 2>/dev/null | grep -q 'not authorized' && echo denied || echo token)
+probe P09 "Vault rejects foreign identity"           denied "$V2"
+probe P10 "OIDC: no token rejected"                  401 "$(o2p)"
+probe P11 "OIDC: admin group member allowed"         200 "$(o2p -H "Authorization: Bearer $(token alice 'Alice#2024')")"
+probe P12 "OIDC: non-member denied"                  403 "$(o2p -H "Authorization: Bearer $(token bob 'Bob#2024')")"
+jq -s . "$TMP" > "$EV/probes.json"; rm -f "$TMP"
+echo "Probes passed: $(jq '[.[]|select(.pass)]|length' "$EV/probes.json")/$(jq length "$EV/probes.json")"
+EOF
+chmod +x ~/zt-lab/zt-probes.sh
+~/zt-lab/zt-probes.sh
+P01  Allowed flow frontend->orders                         exp=200      got=200      PASS
+P02  Segmentation frontend->payments blocked               exp=000      got=000      PASS
+...
+P12  OIDC: non-member denied                               exp=403      got=403      PASS
+Probes passed: 12/12
+Step 8.6. Complete the evidence report generator
+Specification for zt_report.py (Python standard library only):
+• Load evidence/probes.json, every evidence/trivy-*.json, evidence/kube-bench.txt, evidence/kubescape-nsa.json and evidence/lynis-index.txt.
+• TODO 1: trivy_counts(path) returns {"CRITICAL": n, "HIGH": m} by counting Results[].Vulnerabilities[].Severity. Note that Results or Vulnerabilities may be missing or null.
+• TODO 2: kube_bench_summary(path) parses the lines after == Summary total == into {"PASS": int, "FAIL": int, "WARN": int, "INFO": int}.
+• TODO 3: the overall verdict is ASSURED only if every probe passed and no image has CRITICAL vulnerabilities. Otherwise it is NOT ASSURED. The exit code is 0 for ASSURED and 1 otherwise.
+• Write evidence/zt-assurance-report.md and print it.
+Starter:
+cat <<'EOF' > ~/zt-lab/zt_report.py
+#!/usr/bin/env python3
+"""Compile Zero Trust assurance evidence into a markdown report."""
+import json, re, sys, datetime, pathlib
+EV = pathlib.Path.home() / "zt-lab" / "evidence"
+def trivy_counts(path):
+    data = json.loads(path.read_text())
+    counts = {"CRITICAL": 0, "HIGH": 0}
+    # TODO 1: iterate data.get("Results") or [] and each result's
+    #         .get("Vulnerabilities") or [], incrementing counts[Severity]
+    return counts
+def kube_bench_summary(path):
+    text = path.read_text()
+    summary = {"PASS": 0, "FAIL": 0, "WARN": 0, "INFO": 0}
+    # TODO 2: find the block after "== Summary total ==" and parse lines like
+    #         "42 checks PASS" with a regex such as r"(\d+) checks (PASS|FAIL|WARN|INFO)"
+    return summary
+def kubescape_score(path):
+    s = json.loads(path.read_text()).get("summaryDetails", {})
+    return round(float(s.get("complianceScore", s.get("score", 0.0))), 1)
+def lynis_index(path):
+    m = re.search(r"hardening_index=(\d+)", path.read_text())
+    return int(m.group(1)) if m else None
+def main():
+    probes = json.loads((EV / "probes.json").read_text())
+    images = {p.name[len("trivy-"):-len(".json")]: trivy_counts(p) for p in sorted(EV.glob("trivy-*.json"))}
+    kb = kube_bench_summary(EV / "kube-bench.txt")
+    ks = kubescape_score(EV / "kubescape-nsa.json")
+    ly = lynis_index(EV / "lynis-index.txt")
+all_probes_pass = all(p["pass"] for p in probes)
+    # TODO 3: compute no_critical (True if every image has CRITICAL == 0)
+    #         and verdict = "ASSURED" / "NOT ASSURED"
+    no_critical = None
+    verdict = None
+lines = [f"# ZT-Shop Zero Trust Assurance Report",
+             f"Generated: {datetime.datetime.now().isoformat(timespec='seconds')}",
+             f"", f"## Verdict: {verdict}", f"",
+             f"## Live control probes ({sum(p['pass'] for p in probes)}/{len(probes)} passed)",
+             "| ID | Control | Expected | Actual | Result |", "|---|---|---|---|---|"]
+    lines += [f"| {p['id']} | {p['control']} | {p['expected']} | {p['actual']} | {'PASS' if p['pass'] else 'FAIL'} |" for p in probes]
+    lines += ["", "## Posture scans",
+              f"- CIS benchmark (kube-bench): PASS={kb['PASS']} FAIL={kb['FAIL']} WARN={kb['WARN']}",
+              f"- NSA/CISA hardening (kubescape, zt-shop): {ks}%",
+              f"- Host hardening index (Lynis): {ly}", "", "## Image vulnerabilities (HIGH/CRITICAL)"]
+    lines += [f"- {img}: CRITICAL={c['CRITICAL']} HIGH={c['HIGH']}" for img, c in images.items()]
+    report = "\n".join(lines) + "\n"
+    (EV / "zt-assurance-report.md").write_text(report)
+    print(report)
+    return 0 if verdict == "ASSURED" else 1
+if __name__ == "__main__":
+    sys.exit(main())
+EOF
+python3 ~/zt-lab/zt_report.py; echo "exit=$?"
+Expected result once all TODOs are complete (numbers will vary):
+# ZT-Shop Zero Trust Assurance Report
+Generated: 2024-..T..:..:..
+## Verdict: ASSURED
+## Live control probes (12/12 passed)
+| ID | Control | Expected | Actual | Result |
+|---|---|---|---|---|
+| P01 | Allowed flow frontend->orders | 200 | 200 | PASS |
+...
+## Posture scans
+- CIS benchmark (kube-bench): PASS=NN FAIL=NN WARN=NN
+- NSA/CISA hardening (kubescape, zt-shop): 7x.x%
+- Host hardening index (Lynis): 6x
+## Image vulnerabilities (HIGH/CRITICAL)
+- curlimages_curl_8.7.1: CRITICAL=0 HIGH=N
+- hashicorp_http-echo_1.0.0: CRITICAL=0 HIGH=N
+exit=0
+If an image has CRITICAL findings, the verdict is NOT ASSURED and the exit code is 1. That is correct behaviour. The report should then drive remediation, for example rebuilding or replacing the image.
+Verification
+ls -1 ~/zt-lab/evidence
+grep -E '^## Verdict' ~/zt-lab/evidence/zt-assurance-report.md
+jq '[.[]|select(.pass|not)]|length' ~/zt-lab/evidence/probes.json
+Expected results:
+• The evidence directory lists kube-bench.txt, kubescape-nsa.json, lynis-index.txt, mtls-orders-metrics.txt, probes.json, the trivy-*.json files and zt-assurance-report.md.
+• The report contains a ## Verdict line.
+• The count of failed probes is 0.
+
+Troubleshooting
+Symptom	Likely cause	Fix
+kind create cluster fails with "too many open files" or nodes crash-loop	inotify limits too low	Repeat Setup Step S2, then run kind delete cluster --name zt and recreate the cluster
+Nodes stay NotReady after Calico install	Pod CIDR mismatch, or Calico still pulling images	Check podSubnet: 192.168.0.0/16 in kind-zt.yaml; run kubectl -n kube-system get pods -l k8s-app=calico-node and wait
+curl: (28) Resolution timed out from a zt-shop pod	DNS egress denied by default-deny	Apply 10-allow-dns.yaml (Task 3.3)
+Meshed pods stuck at 1/2 Ready; proxy logs show identity connect timeouts	Egress to the linkerd namespace denied	Apply 15-allow-linkerd-control-plane.yaml (Task 4.4)
+Pods not injected (1/1 after restart)	Namespace annotation missing, or the proxy-injector was not ready	kubectl get ns zt-shop -o yaml | grep inject; run linkerd check; restart the deployments again
+kubectl apply of a Deployment succeeds but no pods appear	Kyverno blocked the ReplicaSet's Pods	kubectl -n zt-shop get events --sort-by=.lastTimestamp | tail; kubectl -n zt-shop describe rs
+frontend -> orders returns 403 after Task 5	Typo in the identity string, or the wrong namespace in MeshTLSAuthentication	The string must be exactly frontend.zt-shop.serviceaccount.identity.linkerd.cluster.local; kubectl -n zt-shop get meshtlsauthentication -o yaml
+worker -> payments returns 403	payments-authz.yaml references the wrong identity or Server name	Compare it with orders-authz.yaml; targetRef.name must equal the Server name
+Vault login returns permission denied / invalid role	Role name or SA binding mismatch	kubectl -n vault exec vault-0 -- env VAULT_TOKEN=root vault read auth/kubernetes/role/orders
+Vault login error mentioning tokenreviews / 401	Vault cannot call the TokenReview API	Ensure the chart's auth-delegator binding exists: kubectl get clusterrolebinding | grep vault; re-run the auth/kubernetes/config command
+jq: error ... null when extracting the Keycloak token	Wrong password, user profile incomplete, or realm not created	Run the token curl without jq and read error_description
+oauth2-proxy returns 403 for Alice	aud or groups claim missing	Decode the token (Task 7.3); check both mappers; check docker logs oauth2-proxy
+oauth2-proxy returns 302 instead of 401 for no token	Accept: application/json header missing	Add -H 'Accept: application/json' (API clients receive 401, browsers are redirected)
+oauth2-proxy logs "issuer did not match"	Token obtained via localhost instead of keycloak	Always use http://keycloak:8080 (from the /etc/hosts entry) for token requests
+Keycloak container Exited (137)	Out of memory	Restart with JAVA_OPTS_APPEND="-Xms256m -Xmx512m"; stop other workloads
+kube-bench job never completes	Image pull is slow, or the pod is blocked	kubectl describe job kube-bench; kubectl logs -l job-name=kube-bench
+Challenge Extension
+Port a guardrail to OPA Gatekeeper and run both engines side by side. Policy-as-code assurance often requires showing that a control is engine-independent and testable.
+1. Install Gatekeeper with Helm: repo https://open-policy-agent.github.io/gatekeeper/charts, chart gatekeeper/gatekeeper, version 3.15.1, namespace gatekeeper-system.
+2. Write a ConstraintTemplate named k8sztdedicatedsa in Rego. It must report a violation when input.review.object.spec.serviceAccountName is missing or equals "default".
+3. Create a K8sZtDedicatedSa constraint that matches Pods in namespace zt-shop only, with enforcementAction: dryrun first.
+4. Prove it works:
+• kubectl get k8sztdedicatedsa -o yaml shows totalViolations: 0 for the existing workloads.
+• Delete zt-dedicated-serviceaccount from Kyverno.
+• Switch the constraint to deny.
+• Show that kubectl -n zt-shop run t --image=nginx:1.25.4 is rejected by Gatekeeper's webhook.
+5. Add a probe P13 to zt-probes.sh and confirm the report still reaches ASSURED.
+For a further stretch, deploy SPIRE (chart spiffe/spire from https://spiffe.github.io/helm-charts-hardened/). Register the orders workload and compare its SVID (spiffe://...) with the Linkerd identity you observed in Task 4.
+Validation Checklist
+Run this script at the end. It checks the artefacts of every task and re-runs the live probes.
+cat <<'EOF' > ~/zt-lab/validate.sh
+#!/usr/bin/env bash
+pass=0; fail=0
+chk() { if eval "$2" >/dev/null 2>&1; then echo "[PASS] $1"; pass=$((pass+1)); else echo "[FAIL] $1"; fail=$((fail+1)); fi; }
+chk "T1 nodes Ready"                       "! kubectl get nodes --no-headers | grep -v ' Ready '"
+chk "T1 Calico running"                    "kubectl -n kube-system rollout status ds/calico-node --timeout=10s"
+chk "T2 four Kyverno policies Ready"       "[ \$(kubectl get clusterpolicy --no-headers | awk '\$5==\"True\"' | wc -l) -ge 4 ]"
+chk "T2 custom SA policy present"          "kubectl get clusterpolicy zt-dedicated-serviceaccount"
+chk "T3 default-deny present"              "kubectl -n zt-shop get netpol default-deny-all"
+chk "T3 worker->payments policies present" "kubectl -n zt-shop get netpol payments-ingress-from-orders-worker orders-worker-egress-to-payments"
+chk "T4 Linkerd healthy"                   "linkerd check --wait 10s"
+chk "T4 all zt-shop pods meshed (2/2)"     "! kubectl -n zt-shop get pods --no-headers | awk '{print \$2}' | grep -v '2/2'"
+chk "T5 two Linkerd Servers"               "[ \$(kubectl -n zt-shop get server --no-headers | wc -l) -eq 2 ]"
+chk "T6 Vault role orders exists"          "kubectl -n vault exec vault-0 -- env VAULT_TOKEN=root vault read auth/kubernetes/role/orders"
+chk "T7 Keycloak realm zt reachable"       "curl -sf http://keycloak:8080/realms/zt/.well-known/openid-configuration"
+chk "T7 oauth2-proxy running"              "docker ps --format '{{.Names}}' | grep -qx oauth2-proxy"
+~/zt-lab/zt-probes.sh >/tmp/probes.out 2>&1
+chk "T3-T7 all live probes pass"           "[ \$(jq '[.[]|select(.pass|not)]|length' ~/zt-lab/evidence/probes.json) -eq 0 ]"
+chk "T8 evidence files present"            "ls ~/zt-lab/evidence/{kube-bench.txt,kubescape-nsa.json,lynis-index.txt,probes.json}"
+chk "T8 report generated with verdict"     "python3 ~/zt-lab/zt_report.py >/dev/null; grep -q '^## Verdict: ' ~/zt-lab/evidence/zt-assurance-report.md"
+echo "------------------------------"; echo "PASSED: $pass  FAILED: $fail"
+[ $fail -eq 0 ]
+EOF
+chmod +x ~/zt-lab/validate.sh
+~/zt-lab/validate.sh
+[PASS] T1 nodes Ready
+[PASS] T1 Calico running
+...
+[PASS] T8 report generated with verdict
+------------------------------
+PASSED: 15  FAILED: 0
+If T8 report generated with verdict fails, your zt_report.py TODOs are incomplete. Note that the check passes even if the verdict itself is NOT ASSURED because of CRITICAL CVEs, since that is a legitimate result.
+Cleanup
+Before deleting anything, copy the evidence pack if you need it for your portfolio:
+tar -czf ~/zt-evidence-$(date +%Y%m%d).tar.gz -C ~/zt-lab evidence
+Remove the cluster, the containers, the network and the hosts entry:
+kind delete cluster --name zt
+docker rm -f oauth2-proxy admin-api keycloak
+docker network rm zt-idp
+sudo sed -i '/^127\.0\.0\.1 keycloak$/d' /etc/hosts
+docker image prune -af
+Optionally remove the tools and the sysctl tuning:
+sudo rm -f /usr/local/bin/{kind,kubectl,helm,linkerd,trivy}
+rm -rf ~/.kubescape ~/zt-lab
+sudo rm -f /etc/sysctl.d/99-kind.conf && sudo sysctl --system >/dev/null
+Summary and Key Takeaways
+• No implicit trust: the flat network in Task 2 showed that "inside the cluster" is not a security boundary. Default-deny NetworkPolicy removed location-based trust. It also immediately exposed hidden dependencies (DNS, mesh control plane, Vault), which a real migration must inventory.
+• Identity is the perimeter: Kyverno forced every workload onto a dedicated ServiceAccount. Linkerd turned that ServiceAccount into a cryptographic, SPIFFE-style identity and encrypted every hop with mTLS.
+• Authenticate and authorise every request: the rogue pod passed the label-based network controls but was refused (403) by identity-based authorisation. Layered controls covered each other's blind spots.
+• Least privilege, short-lived credentials: Vault exchanged a workload identity for a 15-minute token that can read exactly one secret. Foreign identities and out-of-scope paths were rejected.
+• Users get the same treatment as workloads: Keycloak and oauth2-proxy enforced signed, expiring, audience-bound OIDC tokens with group-based authorisation. The proxy rejected missing, tampered and under-privileged tokens.
+• Assurance means evidence, not assertions: kube-bench (CIS), kubescape (NSA/CISA), Trivy (CVEs) and Lynis (host) measured posture. Live probes proved behaviour. The generated report gives auditors a repeatable, machine-checkable verdict mapped to the NIST SP 800-207 tenets.
+
+ 
