@@ -1,0 +1,995 @@
+
+Advanced ML for AIOps: Gradient Boosting, Autoencoder Anomaly Detection and Explainability on Operational Metrics
+Overview
+Scenario. You are an AIOps engineer at a manufacturing company. A large industrial machine streams an internal temperature sensor reading every 5 minutes. The machine has failed several times, and each failure was expensive. The operations team gives you three things:
+• The historical metric stream with operator-labelled anomaly windows. This is the public Numenta Anomaly Benchmark (NAB) series machine_temperature_system_failure.
+• A sample of supercomputer system logs with alert labels. This is the LogHub BGL_2k dataset.
+• A request: "Build us a detector we can trust, explain why it fires, track every experiment, and expose it as an HTTP scoring service."
+What you will build. Working only from an SSH terminal, you will:
+1. Load and explore the NAB series, convert the anomaly windows into labels, and decompose the signal with STL (statsmodels).
+2. Engineer time-series features and train XGBoost and LightGBM classifiers under a strict chronological split with class-imbalance handling.
+3. Tune LightGBM with Optuna, track all runs in an MLflow server running in Docker, and register the best model.
+4. Explain the model globally and locally with SHAP.
+5. Build an unsupervised PyTorch autoencoder detector and compare it with Isolation Forest using both point metrics and event metrics.
+6. Train a log-line anomaly classifier on LogHub BGL and investigate feature leakage.
+7. Serve the registered model with mlflow models serve and query it, and the MLflow tracking API, using curl.
+Estimated time: 2.5 to 3 hours. Model training is CPU-only, and no single step takes more than about 3 minutes on 2 vCPUs.
+Learning Objectives
+By the end of this lab you will be able to:
+• Convert labelled anomaly windows into a supervised target, and justify a leakage-free, time-ordered train/validation/test split.
+• Engineer lag, rolling-window and deviation features for operational metrics.
+• Train, compare and tune gradient-boosted tree models (XGBoost, LightGBM) on imbalanced data, using PR-AUC as the primary metric.
+• Run Bayesian hyperparameter optimisation with Optuna on a forward-chaining validation scheme.
+• Track experiments, artefacts and model versions in MLflow, register a model, assign an alias, and serve it over REST.
+• Produce global and local SHAP explanations and interpret them for an operations audience.
+• Build and threshold a reconstruction-based autoencoder anomaly detector in PyTorch, and compare it with Isolation Forest.
+• Recognise target leakage in log-based features and quantify its effect.
+Prerequisites
+• Comfortable with the Linux shell, Python and pandas basics.
+• Familiar with supervised learning concepts: train/test split, overfitting, ROC-AUC, precision and recall.
+• A basic understanding of decision trees and neural networks.
+• An Ubuntu 22.04 server with sudo, internet access, at least 4 GB RAM and at least 6 GB of free disk space.
+Lab Environment Setup
+Step 1: Install system packages
+sudo apt-get update
+sudo apt-get install -y python3.10-venv python3-pip git curl jq docker.io libgomp1
+sudo systemctl enable --now docker
+python3 --version
+sudo docker --version
+Expected output (versions may differ slightly):
+Python 3.10.12
+Docker version 24.0.7, build 24.0.7-0ubuntu2~22.04.1
+This lab runs Docker through sudo docker. That way you do not need to change group membership or re-log in.
+Step 2: Create the project layout and the Python virtual environment
+mkdir -p ~/aiops-lab/{src,data,artifacts,mlflow}
+cd ~/aiops-lab
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip==24.2 wheel
+Install PyTorch (CPU build) first, from the PyTorch CPU index. Then install everything else from PyPI with pinned versions:
+pip install torch==2.4.1 --index-url https://download.pytorch.org/whl/cpu
+pip install numpy==1.26.4 pandas==2.2.2 scikit-learn==1.5.1 xgboost==2.1.1 \
+    lightgbm==4.5.0 statsmodels==0.14.2 shap==0.46.0 optuna==3.6.1 \
+    matplotlib==3.9.2 mlflow==2.16.2 joblib==1.4.2
+Verify the imports:
+python - <<'EOF'
+import torch, xgboost, lightgbm, sklearn, shap, optuna, mlflow, statsmodels, pandas, numpy
+for m in (torch, xgboost, lightgbm, sklearn, shap, optuna, mlflow, statsmodels, pandas, numpy):
+    print(f"{m.__name__:12s} {m.__version__}")
+print("CUDA available:", torch.cuda.is_available())
+EOF
+Expected output:
+torch        2.4.1+cpu
+xgboost      2.1.1
+lightgbm     4.5.0
+sklearn      1.5.1
+shap         0.46.0
+optuna       3.6.1
+mlflow       2.16.2
+statsmodels  0.14.2
+pandas       2.2.2
+numpy        1.26.4
+CUDA available: False
+Step 3: Create an environment file
+cat <<'EOF' > ~/aiops-lab/env.sh
+# Source this in every new shell:  source ~/aiops-lab/env.sh
+export LAB_HOME="$HOME/aiops-lab"
+export MLFLOW_TRACKING_URI="http://localhost:5000"
+export MPLBACKEND=Agg
+export PYTHONPATH="$LAB_HOME/src"
+export OMP_NUM_THREADS=2
+source "$LAB_HOME/.venv/bin/activate"
+cd "$LAB_HOME"
+EOF
+source ~/aiops-lab/env.sh
+Step 4: Start the MLflow tracking server in Docker
+The client and server versions are matched (2.16.2). The backend store is SQLite, which the Model Registry requires. Artefacts are proxied by the server.
+sudo docker pull ghcr.io/mlflow/mlflow:v2.16.2
+sudo docker run -d --name mlflow --restart unless-stopped \
+  -p 5000:5000 -v "$LAB_HOME/mlflow:/mlflow" \
+  ghcr.io/mlflow/mlflow:v2.16.2 \
+  mlflow server --host 0.0.0.0 --port 5000 \
+    --backend-store-uri sqlite:////mlflow/mlflow.db \
+    --artifacts-destination /mlflow/artifacts
+sleep 10
+curl -s http://localhost:5000/health; echo
+Expected output:
+OK
+Step 5: Download the datasets
+The NAB repository is large because it contains benchmark results. Use a sparse, blob-filtered clone so you fetch only the data and labels you need:
+cd "$LAB_HOME/data"
+git clone --depth 1 --filter=blob:none --sparse https://github.com/numenta/NAB.git
+cd NAB
+git sparse-checkout set data/realKnownCause labels
+ls data/realKnownCause
+cd "$LAB_HOME/data"
+mkdir -p loghub
+curl -sSL -o loghub/BGL_2k.log_structured.csv \
+  https://raw.githubusercontent.com/logpai/loghub/master/BGL/BGL_2k.log_structured.csv
+wc -l NAB/data/realKnownCause/machine_temperature_system_failure.csv loghub/BGL_2k.log_structured.csv
+cd "$LAB_HOME"
+Expected output:
+ambient_temperature_system_failure.csv  ec2_request_latency_system_failure.csv  nyc_taxi.csv
+cpu_utilization_asg_misconfiguration.csv machine_temperature_system_failure.csv rogue_agent_key_hold.csv
+rogue_agent_key_updown.csv
+  22696 NAB/data/realKnownCause/machine_temperature_system_failure.csv
+   2001 loghub/BGL_2k.log_structured.csv
+Step 6: Put the project under git
+cd "$LAB_HOME"
+cat <<'EOF' > .gitignore
+.venv/
+data/
+mlflow/
+artifacts/*.joblib
+artifacts/*.pt
+__pycache__/
+*.log
+EOF
+git init -q
+git config user.email "student@lab.local"
+git config user.name "AIOps Student"
+git add .gitignore env.sh && git commit -qm "Lab skeleton" && git log --oneline
+Expected output (your hash will differ):
+3f1c2ab Lab skeleton
+
+Task 1: Load Operational Metrics, Build Labels and Decompose the Signal
+NAB does not label individual points. Instead it provides anomaly windows, which are time ranges centred on each known incident. You will turn these windows into a per-point binary label. You will then use STL decomposition and an ADF test to understand the signal before modelling it.
+Step 1.1: Create a shared module
+All later tasks import this module. It defines the data paths, the label construction and the time-based split boundaries.
+cat <<'EOF' > src/common.py
+"""Shared helpers for the AIOps advanced ML lab."""
+import json
+import os
+import pathlib
+import pandas as pd
+BASE = pathlib.Path(os.environ.get("LAB_HOME", pathlib.Path.home() / "aiops-lab"))
+NAB = BASE / "data" / "NAB"
+SERIES = "realKnownCause/machine_temperature_system_failure.csv"
+ART = BASE / "artifacts"
+ART.mkdir(exist_ok=True)
+EXPERIMENT = "aiops-machine-temp"
+MODEL_NAME = "machine-temp-anomaly"
+# Chronological split boundaries (no shuffling, ever, for time series)
+INNER_END = pd.Timestamp("2014-01-20")   # inner-train | inner-validation (for tuning)
+TRAIN_END = pd.Timestamp("2014-02-01")   # train | test
+def load_series():
+    """Return (df, windows). df has columns value,label indexed by timestamp."""
+    df = pd.read_csv(NAB / "data" / SERIES, parse_dates=["timestamp"])
+    df = df.set_index("timestamp").sort_index()
+    with open(NAB / "labels" / "combined_windows.json") as fh:
+        windows = json.load(fh)[SERIES]
+    df["label"] = 0
+    for start, end in windows:
+        df.loc[pd.Timestamp(start):pd.Timestamp(end), "label"] = 1
+    return df, windows
+def split_masks(index):
+    """Boolean masks for inner-train, inner-valid, train (all) and test."""
+    return {
+        "inner_train": index < INNER_END,
+        "inner_valid": (index >= INNER_END) & (index < TRAIN_END),
+        "train": index < TRAIN_END,
+        "test": index >= TRAIN_END,
+    }
+EOF
+Step 1.2: Write the EDA script
+cat <<'EOF' > src/eda.py
+import json
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from statsmodels.tsa.seasonal import STL
+from statsmodels.tsa.stattools import adfuller
+from common import ART, load_series, split_masks
+df, windows = load_series()
+print(f"Rows: {len(df)}  Range: {df.index.min()} -> {df.index.max()}")
+print(f"Median sampling interval: {df.index.to_series().diff().median()}")
+print("Anomaly windows:")
+for s, e in windows:
+    print(f"  {s[:16]} -> {e[:16]}")
+print(f"Labelled points: {df.label.sum()} ({df.label.mean():.1%})")
+m = split_masks(df.index)
+for k, mask in m.items():
+    sub = df[mask]
+    print(f"{k:12s} rows={len(sub):6d}  positives={int(sub.label.sum()):5d}  rate={sub.label.mean():.3f}")
+print("\nValue summary:\n", df.value.describe().round(2).to_string())
+# STL with daily seasonality: 288 samples x 5 min = 24 h
+stl = STL(df.value, period=288, robust=True).fit()
+resid = stl.resid
+print(f"\nSTL residual std: {resid.std():.2f}")
+print(f"Mean |residual| inside windows : {resid[df.label == 1].abs().mean():.2f}")
+print(f"Mean |residual| outside windows: {resid[df.label == 0].abs().mean():.2f}")
+adf_stat, pval, *_ = adfuller(df.value.values[::6], autolag="AIC")  # 30-min subsample for speed
+print(f"ADF statistic={adf_stat:.3f}  p-value={pval:.4f}")
+fig, ax = plt.subplots(4, 1, figsize=(14, 10), sharex=True)
+for a, series, title in zip(ax, [df.value, stl.trend, stl.seasonal, resid],
+                            ["value", "trend", "seasonal (daily)", "residual"]):
+    a.plot(series.index, series.values, lw=0.6)
+    a.set_title(title)
+    for s, e in windows:
+        a.axvspan(s, e, color="red", alpha=0.15)
+ax[0].axvline(m and __import__("common").TRAIN_END, color="k", ls="--")
+plt.tight_layout()
+plt.savefig(ART / "eda_stl.png", dpi=90)
+json.dump({"rows": len(df), "positives": int(df.label.sum()),
+           "resid_in": float(resid[df.label == 1].abs().mean()),
+           "resid_out": float(resid[df.label == 0].abs().mean())},
+          open(ART / "eda_summary.json", "w"), indent=2)
+print("Saved artifacts/eda_stl.png and artifacts/eda_summary.json")
+EOF
+python src/eda.py
+Expected output (key lines; exact decimals may vary):
+Rows: 22695  Range: 2013-12-02 21:15:00 -> 2014-02-19 15:25:00
+Median sampling interval: 0 days 00:05:00
+Anomaly windows:
+  2013-12-10 06:25 -> 2013-12-12 05:35
+  2013-12-15 17:50 -> 2013-12-17 17:00
+  2014-01-27 14:20 -> 2014-01-29 13:30
+  2014-02-07 14:55 -> 2014-02-09 14:05
+Labelled points: 2268 (10.0%)
+inner_train  rows= ...   positives= 1134  ...
+inner_valid  rows= ...   positives=  567  ...
+train        rows= ...   positives= 1701  ...
+test         rows= ...   positives=  567  ...
+...
+STL residual std: ...
+Mean |residual| inside windows : (clearly larger than outside)
+Mean |residual| outside windows: ...
+ADF statistic=...  p-value=...
+Saved artifacts/eda_stl.png and artifacts/eda_summary.json
+Why this split? Each partition contains whole incidents. Inner-train has two incidents, inner-validation has one and test has one. A random split would leak neighbouring, highly autocorrelated points from the same incident into both train and test, which would inflate every metric.
+Step 1.3: Inspect the plot without a GUI
+You cannot open the PNG in a browser, but you can confirm that it is a valid image:
+file artifacts/eda_stl.png
+artifacts/eda_stl.png: PNG image data, 1260 x 900, 8-bit/color RGBA, non-interlaced
+If you want to view it, copy it to your workstation with scp. This is optional.
+Verification
+python - <<'EOF'
+import json
+s = json.load(open("artifacts/eda_summary.json"))
+assert s["rows"] == 22695, s
+assert 2200 <= s["positives"] <= 2300, s
+assert s["resid_in"] > s["resid_out"], "residuals should be larger inside anomaly windows"
+print("Task 1 OK:", s)
+EOF
+git add src && git commit -qm "Task 1: EDA and labels" && echo committed
+
+Task 2: Feature Engineering and Gradient Boosting Baselines (XGBoost vs LightGBM)
+Tree ensembles need explicit temporal context, because a single temperature reading says little on its own. In this task you will write the feature function yourself, then train two boosted-tree baselines and log them to MLflow.
+Step 2.1: Write the feature function (student code)
+Specification. make_features(df) receives the DataFrame from load_series() and returns (X, y):
+Feature(s)	Definition
+value	raw reading
+lag_1, lag_3, lag_6, lag_12	value shifted by k samples
+diff_1, diff_12	value minus value k samples earlier
+roll_mean_W, roll_std_W for W in 12, 36, 288	trailing rolling mean and std (1 h, 3 h, 24 h)
+zscore_288	(value - roll_mean_288) / (roll_std_288 + 1e-6)
+dev_from_mean_36	value - roll_mean_36
+hour, dayofweek	taken from the timestamp index
+Rules:
+• Use only trailing windows. No center=True, and no negative shifts, because those would use future data.
+• Drop rows containing NaN.
+• Cast X to float64. This keeps the MLflow schema simple in Task 7.
+• y is the label column aligned to X.index.
+Expected result: 17 columns and 22,408 rows. The first 287 rows are lost to the 288-sample window.
+Starter:
+cat <<'EOF' > src/features.py
+import pandas as pd
+def make_features(df: pd.DataFrame):
+    v = df["value"]
+    f = pd.DataFrame(index=df.index)
+    f["value"] = v
+    # TODO 1: lag features lag_1, lag_3, lag_6, lag_12 (use v.shift)
+    # TODO 2: diff_1 and diff_12 (use v.diff)
+    # TODO 3: roll_mean_W / roll_std_W for W in (12, 36, 288) - trailing windows only
+    # TODO 4: zscore_288 and dev_from_mean_36
+    # TODO 5: hour and dayofweek from df.index
+    # TODO 6: drop NaN rows, cast to float64, align y = df["label"]
+    raise NotImplementedError("complete the TODOs in features.py")
+EOF
+Edit the file with nano src/features.py or vim src/features.py, then test it:
+python -c "
+from common import load_series; from features import make_features
+X, y = make_features(load_series()[0])
+print(X.shape, y.shape, int(y.sum())); print(list(X.columns))
+assert X.isna().sum().sum() == 0 and (X.dtypes == 'float64').all()
+"
+Expected output:
+(22408, 17) (22408,) 2268
+['value', 'lag_1', 'lag_3', 'lag_6', 'lag_12', 'diff_1', 'diff_12', 'roll_mean_12', 'roll_std_12', 'roll_mean_36', 'roll_std_36', 'roll_mean_288', 'roll_std_288', 'zscore_288', 'dev_from_mean_36', 'hour', 'dayofweek']
+The column order can differ from this, but the set of names and the shape must match.
+Reference solution (use it only after you have tried)
+cat <<'EOF' > src/features.py
+import pandas as pd
+def make_features(df: pd.DataFrame):
+    v = df["value"]
+    f = pd.DataFrame(index=df.index)
+    f["value"] = v
+    for lag in (1, 3, 6, 12):
+        f[f"lag_{lag}"] = v.shift(lag)
+    f["diff_1"] = v.diff(1)
+    f["diff_12"] = v.diff(12)
+    for w in (12, 36, 288):
+        f[f"roll_mean_{w}"] = v.rolling(w).mean()
+        f[f"roll_std_{w}"] = v.rolling(w).std()
+    f["zscore_288"] = (v - f["roll_mean_288"]) / (f["roll_std_288"] + 1e-6)
+    f["dev_from_mean_36"] = v - f["roll_mean_36"]
+    f["hour"] = df.index.hour
+    f["dayofweek"] = df.index.dayofweek
+    f = f.dropna().astype("float64")
+    y = df.loc[f.index, "label"].astype(int)
+    return f, y
+EOF
+Step 2.2: Train the baselines and log them to MLflow
+cat <<'EOF' > src/train_baseline.py
+import json
+import time
+import lightgbm as lgb
+import mlflow
+import numpy as np
+from sklearn.metrics import average_precision_score, f1_score, roc_auc_score
+from xgboost import XGBClassifier
+from common import ART, EXPERIMENT, load_series, split_masks
+from features import make_features
+X, y = make_features(load_series()[0])
+m = split_masks(X.index)
+Xtr, ytr, Xte, yte = X[m["train"]], y[m["train"]], X[m["test"]], y[m["test"]]
+spw = float((ytr == 0).sum() / (ytr == 1).sum())
+print(f"train={len(Xtr)} test={len(Xte)} test positive rate={yte.mean():.3f} scale_pos_weight={spw:.2f}")
+models = {
+    "xgboost": XGBClassifier(n_estimators=300, max_depth=5, learning_rate=0.05,
+                             subsample=0.8, colsample_bytree=0.8, tree_method="hist",
+                             scale_pos_weight=spw, eval_metric="aucpr", n_jobs=2,
+                             random_state=42),
+    "lightgbm": lgb.LGBMClassifier(n_estimators=300, num_leaves=31, learning_rate=0.05,
+                                   subsample=0.8, subsample_freq=1, colsample_bytree=0.8,
+                                   scale_pos_weight=spw, n_jobs=2, random_state=42,
+                                   verbose=-1),
+}
+mlflow.set_experiment(EXPERIMENT)
+results = {}
+for name, model in models.items():
+    with mlflow.start_run(run_name=f"baseline-{name}"):
+        t0 = time.time()
+        model.fit(Xtr, ytr)
+        fit_s = time.time() - t0
+        p = model.predict_proba(Xte)[:, 1]
+        res = {"roc_auc": roc_auc_score(yte, p),
+               "pr_auc": average_precision_score(yte, p),
+               "f1_at_0.5": f1_score(yte, (p >= 0.5).astype(int)),
+               "fit_seconds": fit_s}
+        mlflow.log_params({"model": name, **{k: v for k, v in model.get_params().items()
+                                             if k in ("n_estimators", "max_depth", "num_leaves",
+                                                      "learning_rate", "scale_pos_weight")}})
+        mlflow.log_metrics({k.replace("@", "_"): float(v) for k, v in res.items()})
+        results[name] = res
+        print(f"{name:9s} ROC-AUC={res['roc_auc']:.3f} PR-AUC={res['pr_auc']:.3f} "
+              f"F1@0.5={res['f1_at_0.5']:.3f} fit={fit_s:.1f}s")
+results["test_positive_rate"] = float(yte.mean())
+json.dump(results, open(ART / "metrics_baseline.json", "w"), indent=2)
+print("Saved artifacts/metrics_baseline.json")
+EOF
+python src/train_baseline.py
+Expected output (your numbers will differ; check the pattern, not the exact values):
+train=16897 test=5511 test positive rate=0.103 scale_pos_weight=8.93
+xgboost   ROC-AUC=0.8xx PR-AUC=0.4xx F1@0.5=0.3xx fit=2.1s
+lightgbm  ROC-AUC=0.8xx PR-AUC=0.4xx F1@0.5=0.3xx fit=1.0s
+Saved artifacts/metrics_baseline.json
+Interpretation. About 10% of the test points are positive, so a random classifier scores a PR-AUC of roughly 0.10. Anything clearly above that has learned signal. With imbalance like this, ROC-AUC looks optimistic. PR-AUC is the honest number to report to operations, because it reflects how many alerts are false. Also note how fragile F1 at 0.5 is: the default threshold is rarely the right operating point.
+Step 2.3: Query the runs through the MLflow REST API
+EXP_ID=$(curl -s "http://localhost:5000/api/2.0/mlflow/experiments/get-by-name?experiment_name=aiops-machine-temp" | jq -r .experiment.experiment_id)
+echo "experiment_id=$EXP_ID"
+curl -s -X POST http://localhost:5000/api/2.0/mlflow/runs/search \
+  -H 'Content-Type: application/json' \
+  -d "{\"experiment_ids\":[\"$EXP_ID\"],\"order_by\":[\"metrics.pr_auc DESC\"]}" \
+  | jq -r '.runs[] | [.info.run_name, (.data.metrics[] | select(.key=="pr_auc") | .value)] | @tsv'
+Expected output:
+experiment_id=1
+baseline-lightgbm	0.4...
+baseline-xgboost	0.4...
+Verification
+python - <<'EOF'
+import json
+r = json.load(open("artifacts/metrics_baseline.json"))
+base = r["test_positive_rate"]
+for m in ("xgboost", "lightgbm"):
+    assert r[m]["pr_auc"] > base, f"{m} PR-AUC not above random baseline {base:.3f}"
+    assert r[m]["roc_auc"] > 0.6, f"{m} ROC-AUC too low"
+print("Task 2 OK")
+EOF
+git add src && git commit -qm "Task 2: features and GBM baselines" && echo committed
+
+Task 3: Hyperparameter Optimisation with Optuna, Tracked and Registered in MLflow
+You will tune LightGBM on the inner split only: train before 2014-01-20 and validate on 2014-01-20 to 2014-02-01. The test month stays untouched until the final evaluation. Each Optuna trial is logged as a nested MLflow run. The final model is retrained on the full training period, logged with a signature, registered and given the alias champion.
+Why not TimeSeriesSplit? In this series, most TimeSeriesSplit folds would contain no incidents, which makes PR-AUC undefined. When labels are rare, choose validation windows so that each one contains at least one complete incident.
+Step 3.1: Write the tuning script
+cat <<'EOF' > src/tune.py
+import json
+import joblib
+import lightgbm as lgb
+import mlflow
+import optuna
+from mlflow.models import infer_signature
+from mlflow.tracking import MlflowClient
+from sklearn.metrics import average_precision_score, roc_auc_score
+from common import ART, EXPERIMENT, MODEL_NAME, load_series, split_masks
+from features import make_features
+N_TRIALS = 30
+X, y = make_features(load_series()[0])
+m = split_masks(X.index)
+Xi, yi = X[m["inner_train"]], y[m["inner_train"]]
+Xv, yv = X[m["inner_valid"]], y[m["inner_valid"]]
+Xtr, ytr, Xte, yte = X[m["train"]], y[m["train"]], X[m["test"]], y[m["test"]]
+def build(params, ytrain):
+    spw = float((ytrain == 0).sum() / (ytrain == 1).sum())
+    return lgb.LGBMClassifier(**params, subsample_freq=1, scale_pos_weight=spw,
+                              n_jobs=2, random_state=42, verbose=-1)
+def objective(trial):
+    params = {
+        "n_estimators": trial.suggest_int("n_estimators", 100, 600, step=50),
+        "learning_rate": trial.suggest_float("learning_rate", 1e-3, 0.2, log=True),
+        "num_leaves": trial.suggest_int("num_leaves", 8, 64),
+        "min_child_samples": trial.suggest_int("min_child_samples", 10, 200),
+        "subsample": trial.suggest_float("subsample", 0.5, 1.0),
+        "colsample_bytree": trial.suggest_float("colsample_bytree", 0.5, 1.0),
+        "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 10.0, log=True),
+    }
+    with mlflow.start_run(run_name=f"trial-{trial.number:02d}", nested=True):
+        model = build(params, yi).fit(Xi, yi)
+        ap = average_precision_score(yv, model.predict_proba(Xv)[:, 1])
+        mlflow.log_params(params)
+        mlflow.log_metric("val_pr_auc", ap)
+    return ap
+mlflow.set_experiment(EXPERIMENT)
+optuna.logging.set_verbosity(optuna.logging.WARNING)
+with mlflow.start_run(run_name="optuna-lightgbm") as parent:
+    study = optuna.create_study(direction="maximize",
+                                sampler=optuna.samplers.TPESampler(seed=42),
+                                study_name="lgbm-machine-temp")
+    study.optimize(objective, n_trials=N_TRIALS, show_progress_bar=False)
+    print(f"Best validation PR-AUC: {study.best_value:.3f} (trial {study.best_trial.number})")
+    print("Best params:", json.dumps(study.best_params, indent=1))
+# Refit on ALL training data with the best params, then evaluate once on test
+    final = build(study.best_params, ytr).fit(Xtr, ytr)
+    p = final.predict_proba(Xte)[:, 1]
+    test = {"test_roc_auc": roc_auc_score(yte, p), "test_pr_auc": average_precision_score(yte, p)}
+    print(f"Test ROC-AUC={test['test_roc_auc']:.3f}  Test PR-AUC={test['test_pr_auc']:.3f}")
+mlflow.log_params({f"best_{k}": v for k, v in study.best_params.items()})
+    mlflow.log_metrics({"best_val_pr_auc": study.best_value, **test})
+    imp = study.trials_dataframe()[["number", "value"]].sort_values("value", ascending=False)
+    imp.to_csv(ART / "optuna_trials.csv", index=False)
+    mlflow.log_artifact(str(ART / "optuna_trials.csv"))
+signature = infer_signature(Xte, final.predict(Xte))
+    info = mlflow.lightgbm.log_model(final, artifact_path="model", signature=signature,
+                                     input_example=Xte.head(3),
+                                     registered_model_name=MODEL_NAME)
+client = MlflowClient()
+version = max(int(v.version) for v in client.search_model_versions(f"name='{MODEL_NAME}'"))
+client.set_registered_model_alias(MODEL_NAME, "champion", str(version))
+print(f"Registered {MODEL_NAME} version {version} with alias 'champion'")
+joblib.dump(final, ART / "lgbm_tuned.joblib")
+json.dump({**test, "best_val_pr_auc": study.best_value, "best_params": study.best_params,
+           "model_version": version, "n_trials": N_TRIALS},
+          open(ART / "metrics_tuned.json", "w"), indent=2)
+EOF
+python src/tune.py
+Expected output (values vary; this takes about 1 to 3 minutes):
+Best validation PR-AUC: 0.6xx (trial 1x)
+Best params: {
+ "n_estimators": ...,
+ "learning_rate": ...,
+ ...
+}
+Test ROC-AUC=0.8xx  Test PR-AUC=0.4xx
+Successfully registered model 'machine-temp-anomaly'.
+Created version '1' of model 'machine-temp-anomaly'.
+Registered machine-temp-anomaly version 1 with alias 'champion'
+Discussion point. The validation PR-AUC is usually higher than the test PR-AUC. Optimising over 30 trials on a single validation incident overfits the selection to that incident. Report the test score, and treat the gap as a measure of how much you can trust the tuning. A tuned model can even score below the baseline on test. That is a real and common outcome, and it is the reason the test month is kept unseen.
+Step 3.2: Inspect the registry with curl
+curl -s "http://localhost:5000/api/2.0/mlflow/registered-models/get?name=machine-temp-anomaly" \
+  | jq '{name: .registered_model.name, aliases: .registered_model.aliases, latest: [.registered_model.latest_versions[].version]}'
+Expected output:
+{
+  "name": "machine-temp-anomaly",
+  "aliases": [
+    {
+      "alias": "champion",
+      "version": "1"
+    }
+  ],
+  "latest": [
+    "1"
+  ]
+}
+Count the nested trial runs:
+EXP_ID=$(curl -s "http://localhost:5000/api/2.0/mlflow/experiments/get-by-name?experiment_name=aiops-machine-temp" | jq -r .experiment.experiment_id)
+curl -s -X POST http://localhost:5000/api/2.0/mlflow/runs/search -H 'Content-Type: application/json' \
+  -d "{\"experiment_ids\":[\"$EXP_ID\"],\"filter\":\"attributes.run_name LIKE 'trial-%'\",\"max_results\":200}" \
+  | jq '.runs | length'
+30
+Verification
+python - <<'EOF'
+import json, os
+t = json.load(open("artifacts/metrics_tuned.json"))
+assert os.path.exists("artifacts/lgbm_tuned.joblib")
+assert t["n_trials"] == 30 and t["test_pr_auc"] > 0.15, t
+print(f"Task 3 OK: test PR-AUC={t['test_pr_auc']:.3f}, version={t['model_version']}")
+EOF
+git add src && git commit -qm "Task 3: Optuna tuning + MLflow registry" && echo committed
+
+Task 4: Explainability with SHAP
+Operators will not act on an alarm they cannot understand. In this task you will compute TreeSHAP values for the tuned LightGBM model, rank the global feature importance, and explain the single highest-scoring test alarm.
+Step 4.1: Write the explanation script
+cat <<'EOF' > src/explain.py
+import json
+import joblib
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import mlflow
+import numpy as np
+import pandas as pd
+import shap
+from common import ART, EXPERIMENT, load_series, split_masks
+from features import make_features
+model = joblib.load(ART / "lgbm_tuned.joblib")
+X, y = make_features(load_series()[0])
+Xte = X[split_masks(X.index)["test"]]
+yte = y.loc[Xte.index]
+explainer = shap.TreeExplainer(model)
+sv = explainer.shap_values(Xte)
+# SHAP may return a list [class0, class1] or a 3-D array depending on version
+if isinstance(sv, list):
+    sv = sv[1]
+elif sv.ndim == 3:
+    sv = sv[:, :, 1]
+print("SHAP matrix shape:", sv.shape)
+# Additivity check: base value + sum(shap) == raw margin (log-odds)
+base = explainer.expected_value
+base = base[1] if np.ndim(base) else base
+margin = model.predict_proba(Xte, raw_score=True) if False else model.predict(Xte, raw_score=True)
+err = np.abs(base + sv.sum(1) - margin).max()
+print(f"Max additivity error: {err:.2e}")
+imp = pd.Series(np.abs(sv).mean(0), index=Xte.columns).sort_values(ascending=False)
+print("\nGlobal importance (mean |SHAP|, log-odds):")
+print(imp.round(4).to_string())
+imp.to_csv(ART / "shap_importance.csv", header=["mean_abs_shap"])
+shap.summary_plot(sv, Xte, show=False, max_display=12)
+plt.tight_layout(); plt.savefig(ART / "shap_summary.png", dpi=90); plt.close()
+top = imp.index[0]
+shap.dependence_plot(top, sv, Xte, show=False)
+plt.tight_layout(); plt.savefig(ART / "shap_dependence_top.png", dpi=90); plt.close()
+# Local explanation for the most confident alarm
+proba = model.predict_proba(Xte)[:, 1]
+i = int(np.argmax(proba))
+row = pd.DataFrame({"value": Xte.iloc[i], "shap": sv[i]}).sort_values("shap", key=np.abs, ascending=False)
+print(f"\nTop alarm at {Xte.index[i]}  p={proba[i]:.3f}  true label={int(yte.iloc[i])}")
+print(row.head(5).round(3).to_string())
+with mlflow.start_run(run_name="shap-explanations"):
+    mlflow.set_experiment(EXPERIMENT)
+    for f in ("shap_importance.csv", "shap_summary.png", "shap_dependence_top.png"):
+        mlflow.log_artifact(str(ART / f))
+json.dump({"top_feature": top, "additivity_error": float(err),
+           "top_alarm_time": str(Xte.index[i])}, open(ART / "shap_summary.json", "w"), indent=2)
+EOF
+sed -i 's/^with mlflow.start_run(run_name="shap-explanations"):\n    mlflow.set_experiment(EXPERIMENT)//' src/explain.py
+python - <<'EOF'
+# Make sure the experiment is set BEFORE the run starts (fix ordering in the script)
+import re, pathlib
+p = pathlib.Path("src/explain.py"); s = p.read_text()
+s = s.replace('with mlflow.start_run(run_name="shap-explanations"):\n    mlflow.set_experiment(EXPERIMENT)\n',
+              'mlflow.set_experiment(EXPERIMENT)\nwith mlflow.start_run(run_name="shap-explanations"):\n')
+s = s.replace("margin = model.predict_proba(Xte, raw_score=True) if False else model.predict(Xte, raw_score=True)",
+              "margin = model.predict(Xte, raw_score=True)")
+p.write_text(s); print("explain.py patched")
+EOF
+python src/explain.py
+The Python patch step demonstrates a realistic fix. mlflow.set_experiment must run before start_run. If it runs after, the run silently lands in the Default experiment. You can confirm the fix with grep -n set_experiment src/explain.py.
+Expected output (feature ranking will vary):
+explain.py patched
+SHAP matrix shape: (5511, 17)
+Max additivity error: 1.2e-06
+Global importance (mean |SHAP|, log-odds):
+roll_mean_288       1.2...
+roll_std_288        0.8...
+zscore_288          0.5...
+...
+hour                0.0...
+Top alarm at 2014-02-08 ...  p=0.9..  true label=1
+                  value   shap
+roll_mean_288   ...      ...
+...
+Step 4.2: Interpret the explanation (written answers)
+Create artifacts/shap_answers.md and answer these questions in 3 to 5 sentences in total:
+8. Which feature family dominates: long-window (288) or short-window (12 or 36)? What does that say about how this machine fails, gradual drift or a sudden spike?
+9. Does hour or dayofweek contribute materially? If one of them did, what operational risk would that create?
+10. The additivity error is close to zero. Why does that property make SHAP suitable for audit or justification of alerts?
+cat <<'EOF' > artifacts/shap_answers.md
+1. TODO
+2. TODO
+3. TODO
+EOF
+nano artifacts/shap_answers.md
+Verification
+python - <<'EOF'
+import json, pandas as pd
+s = json.load(open("artifacts/shap_summary.json"))
+imp = pd.read_csv("artifacts/shap_importance.csv", index_col=0)
+assert s["additivity_error"] < 1e-3, s
+assert len(imp) == 17 and imp.iloc[0, 0] > 0
+assert "TODO" not in open("artifacts/shap_answers.md").read(), "answer the SHAP questions"
+print("Task 4 OK: top feature =", s["top_feature"])
+EOF
+git add src artifacts/shap_answers.md && git commit -qm "Task 4: SHAP" && echo committed
+
+Task 5: Unsupervised Detection with a PyTorch Autoencoder vs Isolation Forest
+In production, most metrics have no labels. A reconstruction autoencoder learns what "normal" 3-hour shapes look like, and it flags windows it cannot reconstruct well. You will train it only on normal training windows, set a threshold from the training error distribution, and evaluate it on the test month. You will measure point-level ROC-AUC and also event-level results, meaning whether the incident was detected and how many false alarm episodes occurred.
+Step 5.1: Write the autoencoder script
+cat <<'EOF' > src/autoencoder.py
+import json
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import mlflow
+import numpy as np
+import torch
+from numpy.lib.stride_tricks import sliding_window_view
+from sklearn.ensemble import IsolationForest
+from sklearn.metrics import average_precision_score, roc_auc_score
+from torch import nn
+from common import ART, EXPERIMENT, TRAIN_END, load_series, split_masks
+from features import make_features
+torch.manual_seed(42); np.random.seed(42); torch.set_num_threads(2)
+WIN, EPOCHS, QUANTILE = 36, 25, 0.995
+df, _ = load_series()
+v, lab, idx = df.value.values, df.label.values, df.index
+train_pts = (idx < TRAIN_END) & (lab == 0)
+mu, sd = v[train_pts].mean(), v[train_pts].std()
+z = (v - mu) / sd
+W = sliding_window_view(z, WIN).astype(np.float32)          # (N-WIN+1, WIN)
+W_lab = sliding_window_view(lab, WIN).max(1)                 # window touches an incident
+end_t = idx[WIN - 1:]
+end_lab = lab[WIN - 1:]
+tr_mask = (end_t < TRAIN_END) & (W_lab == 0)
+te_mask = end_t >= TRAIN_END
+print(f"windows total={len(W)} train(normal)={tr_mask.sum()} test={te_mask.sum()}")
+class AE(nn.Module):
+    def __init__(self, n=WIN):
+        super().__init__()
+        self.enc = nn.Sequential(nn.Linear(n, 16), nn.ReLU(), nn.Linear(16, 4))
+        self.dec = nn.Sequential(nn.Linear(4, 16), nn.ReLU(), nn.Linear(16, n))
+def forward(self, x):
+        return self.dec(self.enc(x))
+Xtr = torch.from_numpy(W[tr_mask])
+perm = torch.randperm(len(Xtr))
+n_val = len(Xtr) // 10
+Xval, Xfit = Xtr[perm[:n_val]], Xtr[perm[n_val:]]
+model, loss_fn = AE(), nn.MSELoss()
+opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+for epoch in range(1, EPOCHS + 1):
+    model.train()
+    for b in torch.split(Xfit[torch.randperm(len(Xfit))], 256):
+        opt.zero_grad(); loss = loss_fn(model(b), b); loss.backward(); opt.step()
+    if epoch % 5 == 0 or epoch == 1:
+        model.eval()
+        with torch.no_grad():
+            print(f"epoch {epoch:2d} train_mse={loss_fn(model(Xfit), Xfit):.4f} val_mse={loss_fn(model(Xval), Xval):.4f}")
+model.eval()
+with torch.no_grad():
+    err = ((model(torch.from_numpy(W)) - torch.from_numpy(W)) ** 2).mean(1).numpy()
+thr = float(np.quantile(err[tr_mask], QUANTILE))
+def event_metrics(alarm, labels, times):
+    """Incident detected? + number of false-alarm episodes (runs of consecutive alarms outside incidents)."""
+    detected = bool((alarm & (labels == 1)).any())
+    fa = alarm & (labels == 0)
+    episodes = int(((fa[1:]) & (~fa[:-1])).sum() + fa[0])
+    days = (times[-1] - times[0]).total_seconds() / 86400
+    first = times[np.argmax(alarm & (labels == 1))] if detected else None
+    return detected, episodes, episodes / days, first
+yt, et, tt = end_lab[te_mask], err[te_mask], end_t[te_mask]
+ae_alarm = et > thr
+ae = {"roc_auc": roc_auc_score(yt, et), "pr_auc": average_precision_score(yt, et), "threshold": thr}
+ae["detected"], ae["fa_episodes"], ae["fa_per_day"], first = event_metrics(ae_alarm, yt, tt)
+ae["first_detection"] = str(first)
+print(f"\nAutoencoder  ROC-AUC={ae['roc_auc']:.3f} PR-AUC={ae['pr_auc']:.3f} thr={thr:.4f} "
+      f"detected={ae['detected']} first={first} FA episodes={ae['fa_episodes']} ({ae['fa_per_day']:.2f}/day)")
+# Isolation Forest baseline on the engineered features (also unsupervised)
+X, y = make_features(df)
+m = split_masks(X.index)
+iso = IsolationForest(n_estimators=300, contamination="auto", random_state=42, n_jobs=2)
+iso.fit(X[m["train"] & (y == 0).values])
+s_tr = -iso.score_samples(X[m["train"] & (y == 0).values])
+s_te = -iso.score_samples(X[m["test"]])
+iso_thr = float(np.quantile(s_tr, QUANTILE))
+y_te = y[m["test"]].values
+isf = {"roc_auc": roc_auc_score(y_te, s_te), "pr_auc": average_precision_score(y_te, s_te), "threshold": iso_thr}
+isf["detected"], isf["fa_episodes"], isf["fa_per_day"], first_i = event_metrics(s_te > iso_thr, y_te, X.index[m["test"]])
+isf["first_detection"] = str(first_i)
+print(f"IsolationFor ROC-AUC={isf['roc_auc']:.3f} PR-AUC={isf['pr_auc']:.3f} "
+      f"detected={isf['detected']} first={first_i} FA episodes={isf['fa_episodes']} ({isf['fa_per_day']:.2f}/day)")
+fig, ax = plt.subplots(2, 1, figsize=(14, 6), sharex=True)
+ax[0].plot(tt, v[WIN - 1:][te_mask], lw=0.6); ax[0].set_title("test: machine temperature")
+ax[1].plot(tt, et, lw=0.6); ax[1].axhline(thr, color="r", ls="--"); ax[1].set_yscale("log")
+ax[1].set_title("autoencoder reconstruction error (log) with threshold")
+for a in ax:
+    a.fill_between(tt, 0, 1, where=yt == 1, color="red", alpha=0.15, transform=a.get_xaxis_transform())
+plt.tight_layout(); plt.savefig(ART / "ae_test_error.png", dpi=90)
+torch.save(model.state_dict(), ART / "autoencoder.pt")
+mlflow.set_experiment(EXPERIMENT)
+with mlflow.start_run(run_name="autoencoder-vs-iforest"):
+    mlflow.log_params({"window": WIN, "epochs": EPOCHS, "quantile": QUANTILE, "latent_dim": 4})
+    mlflow.log_metrics({f"ae_{k}": float(v) for k, v in ae.items() if k != "first_detection"})
+    mlflow.log_metrics({f"if_{k}": float(v) for k, v in isf.items() if k != "first_detection"})
+    mlflow.log_artifact(str(ART / "ae_test_error.png"))
+    mlflow.log_artifact(str(ART / "autoencoder.pt"))
+json.dump({"autoencoder": ae, "isolation_forest": isf}, open(ART / "metrics_unsupervised.json", "w"), indent=2, default=str)
+print("Saved artifacts/metrics_unsupervised.json")
+EOF
+python src/autoencoder.py
+Expected output (about 1 to 2 minutes; values vary):
+windows total=22660 train(normal)=... test=...
+epoch  1 train_mse=0.0... val_mse=0.0...
+epoch  5 train_mse=0.00.. val_mse=0.00..
+...
+epoch 25 train_mse=0.00.. val_mse=0.00..
+Autoencoder  ROC-AUC=0.7xx PR-AUC=0.xxx thr=0.0xxx detected=True first=2014-02-0x ... FA episodes=.. (x.xx/day)
+IsolationFor ROC-AUC=0.xxx PR-AUC=0.xxx detected=True first=... FA episodes=.. (x.xx/day)
+Saved artifacts/metrics_unsupervised.json
+Step 5.2: Tune the operating point (independent work)
+The 99.5th-percentile threshold is a design choice. Re-run the script with QUANTILE set to 0.98 and then 0.999, and record the false-alarm episodes per day for each. A quick way to change the value:
+sed -i 's/QUANTILE = 0.995/QUANTILE = 0.98/' src/autoencoder.py
+python src/autoencoder.py | grep -E "Autoencoder|IsolationFor"
+sed -i 's/QUANTILE = 0.98/QUANTILE = 0.999/' src/autoencoder.py
+python src/autoencoder.py | grep -E "Autoencoder|IsolationFor"
+sed -i 's/QUANTILE = 0.999/QUANTILE = 0.995/' src/autoencoder.py
+python src/autoencoder.py > /dev/null && echo "restored 0.995"
+You should see that a lower quantile detects earlier but raises more false-alarm episodes per day. Note that ROC-AUC does not change, because it is threshold-independent. This is why AIOps teams report event metrics as well as AUC.
+Verification
+python - <<'EOF'
+import json
+r = json.load(open("artifacts/metrics_unsupervised.json"))
+ae, isf = r["autoencoder"], r["isolation_forest"]
+assert ae["threshold"] > 0 and 0.5 < ae["roc_auc"] <= 1.0, ae
+assert "fa_per_day" in isf
+print(f"Task 5 OK: AE ROC-AUC={ae['roc_auc']:.3f} detected={ae['detected']}, IF ROC-AUC={isf['roc_auc']:.3f}")
+EOF
+git add src && git commit -qm "Task 5: autoencoder vs isolation forest" && echo committed
+
+Task 6: Log Anomaly Classification on LogHub BGL and Detecting Leakage
+Metrics tell you that something is wrong. Logs often tell you what is wrong. BGL log lines carry an alert label: - means normal, and any other value is an alert category. You will build a LightGBM classifier from the parsed log fields and then deliberately check whether it is cheating.
+Step 6.1: Explore the data
+python - <<'EOF'
+import pandas as pd
+df = pd.read_csv("data/loghub/BGL_2k.log_structured.csv")
+print(df.columns.tolist())
+df["is_alert"] = (df.Label != "-").astype(int)
+print("alerts:", df.is_alert.sum(), "of", len(df))
+print(pd.crosstab(df.Level, df.is_alert))
+EOF
+Expected output (counts approximate):
+['LineId', 'Label', 'Timestamp', 'Date', 'Node', 'Time', 'NodeRepeat', 'Type', 'Component', 'Level', 'Content', 'EventId', 'EventTemplate']
+alerts: 1xx of 2000
+is_alert     0    1
+Level
+ERROR      ...  ...
+FATAL      ...  ...
+INFO      ...    0
+...
+Look at the crosstab. If Level == FATAL almost always means alert, then any model that uses Level will look perfect. The real question is whether it can find alerts from the message content alone.
+Step 6.2: Complete the log classifier (student code)
+Specification for build_features(df, use_metadata):
+• Text features: CountVectorizer(token_pattern=r"[A-Za-z]{3,}", lowercase=True, min_df=2, binary=True) applied to Content.
+• If use_metadata is True, also append one-hot encodings of Level and Component (pd.get_dummies), converted to a sparse matrix.
+• Return (X_sparse_float32, feature_names).
+The script evaluates two variants with 5-fold stratified cross-validation (CV) and prints the top features by gain.
+cat <<'EOF' > src/logs_clf.py
+import json
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+from scipy import sparse
+from sklearn.feature_extraction.text import CountVectorizer
+from sklearn.metrics import average_precision_score, f1_score
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from common import ART, BASE
+df = pd.read_csv(BASE / "data/loghub/BGL_2k.log_structured.csv")
+y = (df.Label != "-").astype(int).values
+def build_features(df, use_metadata):
+    # TODO 1: CountVectorizer on df.Content with the specified parameters -> X_text, names_text
+    # TODO 2: if use_metadata: one-hot Level and Component, convert with sparse.csr_matrix(... .values.astype(np.float32))
+    #         and hstack with X_text; extend the names list
+    # TODO 3: return X.astype(np.float32).tocsr(), names
+    raise NotImplementedError
+results = {}
+for variant, use_meta in (("content+metadata", True), ("content_only", False)):
+    X, names = build_features(df, use_meta)
+    clf = lgb.LGBMClassifier(n_estimators=200, num_leaves=15, learning_rate=0.05,
+                             min_child_samples=5, n_jobs=2, random_state=42, verbose=-1)
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    p = cross_val_predict(clf, X, y, cv=cv, method="predict_proba")[:, 1]
+    res = {"pr_auc": average_precision_score(y, p), "f1": f1_score(y, (p >= 0.5).astype(int)),
+           "n_features": X.shape[1]}
+    clf.fit(X, y)
+    gain = pd.Series(clf.booster_.feature_importance("gain"), index=names).sort_values(ascending=False)
+    res["top_features"] = gain.head(5).index.tolist()
+    results[variant] = res
+    print(f"{variant:17s} features={X.shape[1]:4d} PR-AUC={res['pr_auc']:.3f} F1={res['f1']:.3f}")
+    print("   top by gain:", res["top_features"])
+json.dump(results, open(ART / "metrics_logs.json", "w"), indent=2)
+EOF
+nano src/logs_clf.py
+python src/logs_clf.py
+Reference solution for build_features
+python - <<'EOF'
+import pathlib
+p = pathlib.Path("src/logs_clf.py"); s = p.read_text()
+start = s.index("def build_features"); end = s.index("results = {}")
+s = s[:start] + '''def build_features(df, use_metadata):
+    vec = CountVectorizer(token_pattern=r"[A-Za-z]{3,}", lowercase=True, min_df=2, binary=True)
+    X = vec.fit_transform(df.Content.astype(str))
+    names = [f"tok_{t}" for t in vec.get_feature_names_out()]
+    if use_metadata:
+        meta = pd.get_dummies(df[["Level", "Component"]].astype(str))
+        X = sparse.hstack([X, sparse.csr_matrix(meta.values.astype(np.float32))])
+        names += meta.columns.tolist()
+    return X.astype(np.float32).tocsr(), names
+''' + s[end:]
+p.write_text(s); print("patched")
+EOF
+python src/logs_clf.py
+Expected output (numbers vary; the pattern matters):
+content+metadata  features= 3xx PR-AUC=0.99x F1=0.9xx
+   top by gain: ['Level_FATAL', 'tok_...', ...]
+content_only      features= 3xx PR-AUC=0.9xx F1=0.9xx
+   top by gain: ['tok_...', ...]
+Step 6.3: Reflect on the result
+Shuffled K-fold is acceptable here only because the 2k-line sample is small. In production you would split by time, as in Tasks 2 to 5. Level is set by the same component that raises the alert, so it is close to a restatement of the label. If removing metadata costs very little PR-AUC, the content tokens carry genuine signal. Add a line to artifacts/shap_answers.md that answers this question: would you deploy the metadata model, and why?
+Verification
+python - <<'EOF'
+import json
+r = json.load(open("artifacts/metrics_logs.json"))
+assert set(r) == {"content+metadata", "content_only"}
+assert r["content_only"]["pr_auc"] > 0.5 and r["content+metadata"]["n_features"] > r["content_only"]["n_features"]
+print("Task 6 OK:", {k: round(v["pr_auc"], 3) for k, v in r.items()})
+EOF
+git add src artifacts/shap_answers.md && git commit -qm "Task 6: log anomaly classifier" && echo committed
+
+Task 7: Serve the Champion Model over REST and Score Live Metrics
+You will serve the registered model by alias, without a version number, using MLflow's built-in scoring server. You will then send it feature rows produced by the same make_features function. Reusing that function prevents training-serving skew.
+Step 7.1: Start the scoring server
+--env-manager local reuses the current venv rather than building a conda or virtualenv environment.
+source ~/aiops-lab/env.sh
+nohup mlflow models serve -m "models:/machine-temp-anomaly@champion" \
+  -h 127.0.0.1 -p 5001 --env-manager local > serve.log 2>&1 &
+echo $! > serve.pid
+for i in $(seq 1 30); do curl -sf http://127.0.0.1:5001/ping >/dev/null && break; sleep 2; done
+curl -s -o /dev/null -w "ping HTTP %{http_code}\n" http://127.0.0.1:5001/ping
+Expected output:
+ping HTTP 200
+Step 7.2: Build a request payload from real feature rows
+python - <<'EOF'
+import json
+from common import load_series, split_masks
+from features import make_features
+X, y = make_features(load_series()[0])
+te = split_masks(X.index)["test"]
+Xte, yte = X[te], y[te]
+rows = Xte[yte == 0].head(3).index.tolist() + Xte[yte == 1].iloc[[200, 300]].index.tolist()
+sample = Xte.loc[rows]
+payload = {"dataframe_split": {"columns": sample.columns.tolist(), "data": sample.values.tolist()}}
+json.dump(payload, open("payload.json", "w"))
+json.dump({"timestamps": [str(t) for t in rows], "labels": yte.loc[rows].tolist()}, open("payload_meta.json", "w"))
+print("labels of the 5 rows:", yte.loc[rows].tolist())
+EOF
+curl -s -X POST http://127.0.0.1:5001/invocations \
+  -H 'Content-Type: application/json' -d @payload.json | tee prediction.json; echo
+Expected output (predictions depend on your model):
+labels of the 5 rows: [0, 0, 0, 1, 1]
+{"predictions": [0, 0, 0, 1, 1]}
+Step 7.3: Troubleshoot a schema error on purpose
+Send a payload that is missing a column:
+jq '.dataframe_split.columns |= .[1:] | .dataframe_split.data |= map(.[1:])' payload.json > bad.json
+curl -s -X POST http://127.0.0.1:5001/invocations -H 'Content-Type: application/json' -d @bad.json | jq -r '.error_code, (.message|.[0:120])'
+Expected output:
+BAD_REQUEST
+Failed to enforce schema of data '...' with schema '...'. Error: Model is missing inputs ['value']...
+The signature that you logged in Task 3 is what lets the server reject the request cleanly. Without it, the model would receive misaligned columns and silently return garbage scores.
+Step 7.4: Promote with an alias, not a redeploy (concept check)
+Run this command to see which version the alias resolves to:
+curl -s "http://localhost:5000/api/2.0/mlflow/registered-models/alias?name=machine-temp-anomaly&alias=champion" | jq '.model_version | {version, run_id, status}'
+{
+  "version": "1",
+  "run_id": "…",
+  "status": "READY"
+}
+
+If you re-run tune.py, it registers version 2 and moves champion to that version. Restarting the server then picks up the new model without any change to the serve command.
+Verification
+python - <<'EOF'
+import json
+p = json.load(open("prediction.json"))["predictions"]
+assert len(p) == 5 and set(p) <= {0, 1}, p
+print("Task 7 OK: predictions", p, "labels", json.load(open("payload_meta.json"))["labels"])
+EOF
+git add src && git commit -qm "Task 7: serving" 2>/dev/null; echo done
+
+Troubleshooting
+Symptom	Likely cause	Fix
+curl localhost:5000/health returns nothing	MLflow container not running or still starting	sudo docker ps -a, then sudo docker logs mlflow; wait 10 s; sudo docker start mlflow
+MlflowException: ... Connection refused in a script	MLFLOW_TRACKING_URI not set in the new shell	source ~/aiops-lab/env.sh
+Runs appear in experiment Default	set_experiment called after start_run	Call mlflow.set_experiment() before opening the run (see the Task 4 patch)
+OSError: libgomp.so.1: cannot open shared object file	LightGBM's OpenMP runtime is missing	sudo apt-get install -y libgomp1
+pip downloads a 2 GB torch with CUDA	Installed torch from PyPI instead of the CPU index	pip uninstall -y torch, then reinstall with --index-url https://download.pytorch.org/whl/cpu
+KeyError: 'realKnownCause/...'	Sparse checkout incomplete	cd data/NAB && git sparse-checkout set data/realKnownCause labels && ls labels
+NotImplementedError	Starter TODOs not completed	Finish features.py or logs_clf.py, or apply the reference solution
+UndefinedMetricWarning or PR-AUC is nan	Evaluation slice contains no positives	Use the provided split_masks; do not use TimeSeriesSplit on this series
+Model serve fails with Address already in use	An old server is still on port 5001	kill $(cat serve.pid) or pkill -f "models serve"
+Serve log shows RESOURCE_DOES_NOT_EXIST ... alias champion	tune.py did not finish	Re-run python src/tune.py and check the registry with curl
+Killed during training	Out of memory on a 4 GB VM	Close other processes; in explain.py use Xte.sample(2000, random_state=0)
+SHAP raises numba or llvmlite import errors	Mixed package versions	pip install --force-reinstall shap==0.46.0 numpy==1.26.4
+Challenge Extension
+Forecast-residual detector and NAB-style scoring. Many production AIOps tools detect anomalies as large forecast errors rather than with classifiers. Implement src/challenge.py so that it:
+11. Resamples the series to 30-minute means. Fits statsmodels.tsa.holtwinters.ExponentialSmoothing (additive trend off, additive seasonality with seasonal_periods=48) on the training period only, then produces rolling one-step-ahead forecasts across the test period. Re-fitting daily is acceptable.
+12. Scores each test point as the absolute forecast residual divided by the rolling 24 h residual standard deviation.
+13. Implements a simplified NAB scorer: for each anomaly window, award +1 if the first alarm falls inside the window and -0.11 for every false-alarm episode outside windows. Compare the result for your forecast detector, the autoencoder (Task 5) and the tuned LightGBM at a threshold that you choose on the inner validation set.
+14. Logs all three scores to MLflow in a run named challenge-nab-score. Run it on a second NAB series, for example realKnownCause/ec2_request_latency_system_failure.csv. Discuss which approach transfers without retraining labels.
+Success criterion: a single MLflow run containing three nab_* metrics for each series, plus a short written comparison in artifacts/challenge.md.
+Validation Checklist
+Run this script at the end. Every line should print PASS.
+cat <<'EOF' > check_lab.sh
+#!/usr/bin/env bash
+source ~/aiops-lab/env.sh >/dev/null 2>&1
+pass(){ echo "PASS  $1"; }; fail(){ echo "FAIL  $1"; FAILED=1; }
+FAILED=0
+[ "$(curl -s localhost:5000/health)" = "OK" ] && pass "MLflow server healthy" || fail "MLflow server"
+python -c "import json;s=json.load(open('artifacts/eda_summary.json'));assert s['rows']==22695" 2>/dev/null && pass "Task1 EDA" || fail "Task1 EDA"
+python -c "
+import json;r=json.load(open('artifacts/metrics_baseline.json'))
+assert all(r[m]['pr_auc']>r['test_positive_rate'] for m in ('xgboost','lightgbm'))" 2>/dev/null && pass "Task2 baselines" || fail "Task2 baselines"
+python -c "import json;t=json.load(open('artifacts/metrics_tuned.json'));assert t['n_trials']==30" 2>/dev/null && pass "Task3 tuning" || fail "Task3 tuning"
+curl -s "localhost:5000/api/2.0/mlflow/registered-models/alias?name=machine-temp-anomaly&alias=champion" | jq -e '.model_version.status=="READY"' >/dev/null && pass "Task3 registry alias" || fail "Task3 registry alias"
+python -c "import json;assert json.load(open('artifacts/shap_summary.json'))['additivity_error']<1e-3" 2>/dev/null && ! grep -q TODO artifacts/shap_answers.md && pass "Task4 SHAP" || fail "Task4 SHAP"
+python -c "import json;r=json.load(open('artifacts/metrics_unsupervised.json'));assert r['autoencoder']['roc_auc']>0.5" 2>/dev/null && pass "Task5 autoencoder" || fail "Task5 autoencoder"
+python -c "import json;r=json.load(open('artifacts/metrics_logs.json'));assert r['content_only']['pr_auc']>0.5" 2>/dev/null && pass "Task6 logs" || fail "Task6 logs"
+curl -s -X POST localhost:5001/invocations -H 'Content-Type: application/json' -d @payload.json | jq -e '.predictions|length==5' >/dev/null && pass "Task7 serving" || fail "Task7 serving"
+EXP=$(curl -s "localhost:5000/api/2.0/mlflow/experiments/get-by-name?experiment_name=aiops-machine-temp" | jq -r .experiment.experiment_id)
+N=$(curl -s -X POST localhost:5000/api/2.0/mlflow/runs/search -H 'Content-Type: application/json' -d "{\"experiment_ids\":[\"$EXP\"],\"max_results\":500}" | jq '.runs|length')
+[ "${N:-0}" -ge 35 ] && pass "MLflow has $N runs" || fail "MLflow run count ($N)"
+[ "$(git log --oneline | wc -l)" -ge 6 ] && pass "git history" || fail "git history"
+[ $FAILED -eq 0 ] && echo "ALL CHECKS PASSED" || echo "SOME CHECKS FAILED"
+EOF
+chmod +x check_lab.sh && ./check_lab.sh
+Expected output:
+PASS  MLflow server healthy
+PASS  Task1 EDA
+PASS  Task2 baselines
+PASS  Task3 tuning
+PASS  Task3 registry alias
+PASS  Task4 SHAP
+PASS  Task5 autoencoder
+PASS  Task6 logs
+PASS  Task7 serving
+PASS  MLflow has 3x runs
+PASS  git history
+ALL CHECKS PASSED
+Cleanup
+cd ~/aiops-lab
+kill "$(cat serve.pid)" 2>/dev/null; pkill -f "mlflow models serve" 2>/dev/null
+sudo docker rm -f mlflow
+sudo docker image rm ghcr.io/mlflow/mlflow:v2.16.2   # optional
+deactivate 2>/dev/null
+# Optional: remove everything (data, venv, MLflow store)
+# sudo rm -rf ~/aiops-lab
+The MLflow store in ~/aiops-lab/mlflow was written by the root user inside the container. That is why deleting it needs sudo.
+Summary and Key Takeaways
+• Labels and splits decide everything. NAB windows became point labels, and a chronological split with whole incidents in each partition prevented the autocorrelation leakage that random splits cause.
+• Gradient boosting needs temporal features. Lag, difference, rolling and z-score features turned a univariate stream into a tabular problem. XGBoost and LightGBM performed similarly, and LightGBM trained faster.
+• PR-AUC and event metrics matter more than ROC-AUC on imbalanced operational data. Threshold choice controls the trade-off between detection latency and false-alarm episodes per day.
+• Optuna with forward-chaining validation finds good hyperparameters. The gap between validation and test performance shows selection overfitting when incidents are scarce.
+• MLflow gave you reproducible tracking (params, metrics, artefacts and nested trials), a model registry with aliases, signature-enforced REST serving, and a scriptable API that works entirely through curl.
+• SHAP decomposes each alert into additive feature contributions. This supports operator trust and audit, and it exposes spurious drivers such as time-of-day effects.
+• Autoencoders and Isolation Forest detect anomalies without labels, by learning normal behaviour. They are the practical default when labelled incidents are unavailable.
+• Log features can leak the label. Always check what dominates feature importance, and confirm that the model still works without metadata that restates the target.
+
+ 
+
+
