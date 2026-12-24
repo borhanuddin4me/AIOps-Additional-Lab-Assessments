@@ -1,0 +1,1257 @@
+Build, Track, Containerise and Deploy a Scikit-learn Model as a REST API with MLflow, FastAPI, Docker and k3d
+Overview
+Scenario. You are the ML engineer at NorthBridge Lending, a small consumer-loan company. The risk team wants a model that estimates the probability that a loan applicant will default. The model must be served to the loan-origination system as a REST API. Management has set these requirements:
+1. The training data must be versioned so that any model can be traced back to the exact data it was trained on.
+2. Every experiment must be tracked, and the production model must be selected from a model registry, not copied by hand.
+3. A portable ONNX artifact must be produced for a future edge or partner integration.
+4. The API must validate its input, expose health and Prometheus metrics, and be covered by automated tests.
+5. The service must run as a container, first under docker compose with Prometheus scraping it, then on Kubernetes with probes, resource limits, rolling updates and rollback.
+6. Production input data must be checked for drift so the team knows when to retrain.
+What you will build.
+ data generator --> DVC-versioned CSV --> train.py --(params, metrics, models)--> MLflow tracking server
+                                                                                      |
+                                                     registry alias "champion" <------+
+                                                              |
+                     export_model.py (joblib + metadata) <----+----> onnx_export.py (ONNX + parity test)
+                              |
+                     FastAPI app (pydantic, /health, /predict, /metrics) + pytest
+                              |
+                     Docker image --> docker compose (api + Prometheus)
+                              |
+                     k3d cluster: Deployment, Service, Ingress, ConfigMap, rollout/rollback
+                              |
+                     Evidently drift report on production batches --> retrain decision
+Estimated time: 2.5 to 3 hours (about 20 minutes of that is package and image downloads).
+Learning Objectives
+By the end of this lab you will be able to:
+• Version datasets with DVC and link a data version to an experiment run.
+• Run a local MLflow tracking server with a SQL backend and proxied artifact store, log parameters, metrics and models, and query runs through the MLflow REST API.
+• Compare scikit-learn and XGBoost candidates and promote the best one using MLflow registry aliases.
+• Serialise models with joblib, convert a scikit-learn pipeline to ONNX and verify numerical parity with onnxruntime.
+• Build a FastAPI inference service with pydantic validation, health checks and Prometheus metrics, and test it with pytest.
+• Containerise the service securely (non-root, health check, pinned dependencies) and run it with docker compose alongside Prometheus.
+• Deploy to a local Kubernetes cluster (k3d) with probes, resource limits and configuration, then perform a rolling update and recover from a failed rollout.
+• Detect data drift with Evidently and turn the result into a retraining decision.
+Prerequisites
+• Comfortable with the Linux shell, editing files and basic git.
+• Basic Python and familiarity with pandas and scikit-learn (fit, predict, train/test split, ROC AUC).
+• Basic idea of what a container and a Kubernetes Pod are.
+• The lab server described in the environment: Ubuntu 22.04, sudo, internet access, about 4-8 GB RAM and 30 GB disk.
+Lab Environment Setup
+Step 1: Install system packages
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg git jq make python3-venv python3-pip
+python3 --version
+Python 3.10.12
+The exact patch version may differ. It must be 3.10.x, because the container image later uses Python 3.10 to stay compatible with the pickled model.
+Step 2: Install Docker Engine and the compose plugin
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Group membership only takes effect in a new login session. Type exit, reconnect over SSH, and then check:
+docker run --rm hello-world | grep "Hello from Docker"
+docker compose version
+Hello from Docker!
+Docker Compose version v2.x.x
+Step 3: Install kubectl and k3d (pinned)
+curl -fsSLO https://dl.k8s.io/release/v1.30.4/bin/linux/amd64/kubectl
+sudo install -m 0755 kubectl /usr/local/bin/kubectl && rm kubectl
+curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.7.4 bash
+kubectl version --client
+k3d version
+Client Version: v1.30.4
+Kustomize Version: v5.0.4-0.20230601165947-6ce0bf390ce3
+k3d version v5.7.4
+k3s version v1.30.x-k3s1 (default)
+Step 4: Create the project, virtual environment and pinned dependencies
+mkdir -p ~/loan-mlops && cd ~/loan-mlops
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip==24.2 wheel
+cat <<'EOF' > requirements.txt
+numpy==1.26.4
+pandas==2.2.2
+scikit-learn==1.5.1
+xgboost-cpu==2.1.1
+joblib==1.4.2
+mlflow==2.16.2
+dvc==3.55.2
+skl2onnx==1.17.0
+onnx==1.16.2
+onnxruntime==1.19.2
+fastapi==0.115.0
+uvicorn==0.30.6
+pydantic==2.9.2
+prometheus-client==0.21.0
+pytest==8.3.3
+httpx==0.27.2
+evidently==0.4.38
+EOF
+pip install -r requirements.txt
+xgboost-cpu is the official CPU-only build of XGBoost. It avoids downloading roughly 200 MB of CUDA libraries that the default xgboost wheel pulls in. The installation takes 3-6 minutes.
+python -c "import sklearn, xgboost, mlflow, onnxruntime, fastapi, evidently; print(sklearn.__version__, xgboost.__version__, mlflow.__version__, onnxruntime.__version__, fastapi.__version__, evidently.__version__)"
+dvc --version
+1.5.1 2.1.1 2.16.2 1.19.2 0.115.0 0.4.38
+3.55.2
+Every new SSH session: run cd ~/loan-mlops && source .venv/bin/activate before you continue.
+
+Task 1: Generate, Version and Store the Training Data with Git and DVC
+In this task you create the dataset and put it under version control. Git tracks a small .dvc pointer file, and DVC stores the actual data.
+Step 1.1: Initialise git and DVC
+cd ~/loan-mlops
+git init -b main
+git config user.name  "Student"
+git config user.email "student@example.com"
+cat <<'EOF' > .gitignore
+.venv/
+__pycache__/
+*.pyc
+mlflow.db
+mlartifacts/
+mlflow-server.log
+reports/
+app/model/*.joblib
+app/model/*.json
+artifacts/
+EOF
+dvc init
+mkdir -p "$HOME/dvc-storage"
+dvc remote add -d localremote "$HOME/dvc-storage"
+git add .gitignore requirements.txt .dvc .dvcignore
+git commit -m "Initialise project with DVC and local remote"
+Initialized DVC repository.
+...
+Setting 'localremote' as a default remote.
+[main (root-commit) xxxxxxx] Initialise project with DVC and local remote
+Step 1.2: Create the data generator
+The generator produces synthetic loan applications. The default label depends on the debt-to-income ratio, credit score, employment length, open accounts, home ownership and a non-linear "very young applicant" effect. The --drift flag simulates a changed applicant population, which you will use in Task 7.
+mkdir -p src data/raw
+cat <<'EOF' > src/generate_data.py
+"""Generate a synthetic loan-default dataset (optionally drifted)."""
+import argparse
+from pathlib import Path
+import numpy as np
+import pandas as pd
+def generate(n: int, seed: int, drift: bool) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    if drift:
+        # New marketing campaign: younger, lower-income, thinner credit files
+        age = rng.integers(19, 45, n)
+        income = rng.lognormal(mean=10.8, sigma=0.4, size=n) * 0.75
+        credit_score = np.clip(rng.normal(630, 60, n), 300, 850).astype(int)
+        employment_years = np.clip(rng.exponential(3, n), 0, 40).round(1)
+    else:
+        age = rng.integers(21, 70, n)
+        income = rng.lognormal(mean=10.8, sigma=0.4, size=n)
+        credit_score = np.clip(rng.normal(680, 60, n), 300, 850).astype(int)
+        employment_years = np.clip(rng.exponential(6, n), 0, 40).round(1)
+income = income.round(2)
+    loan_amount = (rng.uniform(0.05, 0.6, n) * income).round(2)
+    num_open_accounts = rng.poisson(4, n)
+    home_ownership = rng.choice(["RENT", "OWN", "MORTGAGE"], n, p=[0.4, 0.2, 0.4])
+logit = (
+        -2.0
+        + 3.0 * (loan_amount / income)
+        - 0.012 * (credit_score - 680)
+        - 0.05 * employment_years
+        + 0.08 * num_open_accounts
+        + 0.4 * (home_ownership == "RENT")
+        + 0.8 * (age < 25)
+        + rng.normal(0, 0.3, n)
+    )
+    prob = 1 / (1 + np.exp(-logit))
+    default = rng.binomial(1, prob)
+return pd.DataFrame({
+        "age": age,
+        "income": income,
+        "loan_amount": loan_amount,
+        "credit_score": credit_score,
+        "employment_years": employment_years,
+        "num_open_accounts": num_open_accounts,
+        "home_ownership": home_ownership,
+        "default": default,
+    })
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--n", type=int, default=5000)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--drift", action="store_true")
+    p.add_argument("--no-label", action="store_true", help="drop the target (production batch)")
+    p.add_argument("--out", required=True)
+    a = p.parse_args()
+    df = generate(a.n, a.seed, a.drift)
+    if a.no_label:
+        df = df.drop(columns=["default"])
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(a.out, index=False)
+    print(f"wrote {len(df)} rows to {a.out}")
+    if "default" in df:
+        print(f"default rate: {df['default'].mean():.3f}")
+EOF
+python src/generate_data.py --out data/raw/loans.csv
+head -3 data/raw/loans.csv
+wrote 5000 rows to data/raw/loans.csv
+default rate: 0.2xx
+age,income,loan_amount,credit_score,employment_years,num_open_accounts,home_ownership,default
+...
+The default rate should be roughly 0.20-0.35.
+Step 1.3: Track the data with DVC and push it to the remote
+dvc add data/raw/loans.csv
+git add data/raw/loans.csv.dvc data/raw/.gitignore src/generate_data.py
+git commit -m "Add loan dataset v1 (DVC tracked)"
+dvc push
+cat data/raw/loans.csv.dvc
+1 file pushed
+outs:
+- md5: 3f1c...e9a2
+  size: 3xxxxx
+  hash: md5
+  path: loans.csv
+Note that git stores only the md5 pointer. The CSV itself sits in .dvc/cache and in ~/dvc-storage.
+Step 1.4: Prove you can restore the data
+rm data/raw/loans.csv
+dvc pull
+ls -l data/raw/loans.csv
+A       data/raw/loans.csv
+1 file added
+Verification
+git log --oneline | head -3
+dvc status -c
+git check-ignore -q data/raw/loans.csv && echo "CSV ignored by git: OK"
+xxxxxxx Add loan dataset v1 (DVC tracked)
+xxxxxxx Initialise project with DVC and local remote
+Cache and remote 'localremote' are in sync.
+CSV ignored by git: OK
+
+Task 2: Track Experiments with an MLflow Tracking Server
+Step 2.1: Start the tracking server
+The server uses SQLite for run metadata and the registry. It also proxies artifact uploads to ./mlartifacts, so clients upload models over HTTP instead of writing directly to disk.
+cd ~/loan-mlops
+nohup mlflow server \
+  --backend-store-uri "sqlite:///$PWD/mlflow.db" \
+  --artifacts-destination "$PWD/mlartifacts" \
+  --host 127.0.0.1 --port 5000 > mlflow-server.log 2>&1 &
+echo $! > .mlflow.pid
+sleep 8
+curl -s http://127.0.0.1:5000/health; echo
+OK
+The first start runs database migrations, which takes a few seconds. If curl prints nothing, wait 5 seconds and try again.
+Step 2.2: Write the training script
+The script trains three candidates on identical preprocessing and logs everything to MLflow. It also tags each run with the DVC md5 of the data, which gives you data lineage. MLflow automatically records the git commit because the script runs inside a git repository.
+cat <<'EOF' > src/train.py
+"""Train candidate models and log them to MLflow."""
+import mlflow
+import mlflow.sklearn
+import pandas as pd
+import yaml
+from mlflow.models import infer_signature
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from xgboost import XGBClassifier
+TRACKING_URI = "http://127.0.0.1:5000"
+EXPERIMENT = "loan-default"
+DATA = "data/raw/loans.csv"
+NUMERIC = ["age", "income", "loan_amount", "credit_score", "employment_years", "num_open_accounts"]
+CATEGORICAL = ["home_ownership"]
+TARGET = "default"
+def data_md5(dvc_file: str = DATA + ".dvc") -> str:
+    with open(dvc_file) as fh:
+        return yaml.safe_load(fh)["outs"][0]["md5"]
+def build_pipeline(clf) -> Pipeline:
+    pre = ColumnTransformer([
+        ("num", StandardScaler(), NUMERIC),
+        ("cat", OneHotEncoder(handle_unknown="ignore"), CATEGORICAL),
+    ])
+    return Pipeline([("pre", pre), ("clf", clf)])
+CANDIDATES = {
+    "logreg": (LogisticRegression(max_iter=1000, C=1.0), {"C": 1.0, "max_iter": 1000}),
+    "random_forest": (
+        RandomForestClassifier(n_estimators=200, max_depth=8, random_state=42, n_jobs=-1),
+        {"n_estimators": 200, "max_depth": 8},
+    ),
+    "xgboost": (
+        XGBClassifier(n_estimators=300, max_depth=4, learning_rate=0.05, subsample=0.9,
+                      colsample_bytree=0.9, eval_metric="logloss", random_state=42, n_jobs=2),
+        {"n_estimators": 300, "max_depth": 4, "learning_rate": 0.05},
+    ),
+}
+def main():
+    mlflow.set_tracking_uri(TRACKING_URI)
+    mlflow.set_experiment(EXPERIMENT)
+df = pd.read_csv(DATA)
+    X, y = df[NUMERIC + CATEGORICAL], df[TARGET]
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, stratify=y, random_state=42)
+    md5 = data_md5()
+for name, (clf, params) in CANDIDATES.items():
+        with mlflow.start_run(run_name=name) as run:
+            pipe = build_pipeline(clf).fit(X_train, y_train)
+            proba = pipe.predict_proba(X_test)[:, 1]
+            pred = (proba >= 0.5).astype(int)
+            metrics = {
+                "roc_auc": roc_auc_score(y_test, proba),
+                "accuracy": accuracy_score(y_test, pred),
+                "precision": precision_score(y_test, pred, zero_division=0),
+                "recall": recall_score(y_test, pred),
+                "f1": f1_score(y_test, pred),
+            }
+            mlflow.log_params(params)
+            mlflow.log_metrics(metrics)
+            mlflow.set_tags({"model_family": name, "data_md5": md5, "train_rows": len(X_train)})
+            signature = infer_signature(X_test, pipe.predict_proba(X_test))
+            mlflow.sklearn.log_model(pipe, artifact_path="model",
+                                     signature=signature, input_example=X_test.head(3))
+            print(f"{name:14s} run={run.info.run_id[:8]} "
+                  + " ".join(f"{k}={v:.4f}" for k, v in metrics.items()))
+if __name__ == "__main__":
+    main()
+EOF
+python src/train.py 2>&1 | grep -E "^(logreg|random_forest|xgboost)"
+logreg         run=1a2b3c4d roc_auc=0.8xxx accuracy=0.7xxx precision=0.6xxx recall=0.4xxx f1=0.5xxx
+random_forest  run=5e6f7a8b roc_auc=0.8xxx accuracy=0.7xxx ...
+xgboost        run=9c0d1e2f roc_auc=0.8xxx accuracy=0.7xxx ...
+The exact values depend on library builds. ROC AUC values roughly between 0.75 and 0.90 are normal. You may also see MLflow warnings about integer columns in the schema. These are informational and can be ignored.
+Step 2.3: Query experiments through the MLflow REST API
+You have no browser, so you use the same REST API that the MLflow UI calls.
+EXP_ID=$(curl -s "http://127.0.0.1:5000/api/2.0/mlflow/experiments/get-by-name?experiment_name=loan-default" | jq -r .experiment.experiment_id)
+echo "experiment id: $EXP_ID"
+curl -s -X POST http://127.0.0.1:5000/api/2.0/mlflow/runs/search \
+  -H 'Content-Type: application/json' \
+  -d "{\"experiment_ids\":[\"$EXP_ID\"],\"order_by\":[\"metrics.roc_auc DESC\"],\"max_results\":5}" \
+| jq -r '.runs[] | [.info.run_name, (.data.metrics[] | select(.key=="roc_auc") | .value), (.data.tags[] | select(.key=="data_md5") | .value)] | @tsv'
+experiment id: 1
+xgboost         0.8xxx    3f1c...e9a2
+logreg          0.8xxx    3f1c...e9a2
+random_forest   0.8xxx    3f1c...e9a2
+The order of the three models depends on your results. Every run carries the same data_md5 as data/raw/loans.csv.dvc.
+Step 2.4: Commit the code
+git add src/train.py && git commit -m "Add MLflow training script"
+Verification
+curl -s -X POST http://127.0.0.1:5000/api/2.0/mlflow/runs/search \
+  -H 'Content-Type: application/json' -d "{\"experiment_ids\":[\"$EXP_ID\"]}" | jq '.runs | length'
+ls mlartifacts/*/*/artifacts/model/MLmodel | wc -l
+3
+3
+If you ran the training script more than once, both numbers are multiples of 3. That is fine.
+
+Task 3: Promote the Champion in the Model Registry and Export joblib and ONNX Artifacts
+Step 3.1: Register the best run and assign the champion alias
+MLflow 2.x uses aliases such as champion and challenger instead of the deprecated "stages". Deployment code refers to models:/<name>@champion, so promotion is a metadata change and no file needs copying.
+cat <<'EOF' > src/register.py
+"""Register the best run (by ROC AUC) and point the 'champion' alias at it."""
+import mlflow
+from mlflow import MlflowClient
+mlflow.set_tracking_uri("http://127.0.0.1:5000")
+NAME = "loan-default-classifier"
+best = mlflow.search_runs(experiment_names=["loan-default"],
+                          order_by=["metrics.roc_auc DESC"], max_results=1).iloc[0]
+print(f"best run: {best['tags.mlflow.runName']} roc_auc={best['metrics.roc_auc']:.4f}")
+mv = mlflow.register_model(f"runs:/{best.run_id}/model", NAME)
+client = MlflowClient()
+client.set_registered_model_alias(NAME, "champion", mv.version)
+client.update_model_version(NAME, mv.version,
+                            description=f"Auto-promoted: roc_auc={best['metrics.roc_auc']:.4f}")
+client.set_model_version_tag(NAME, mv.version, "validation_status", "approved")
+print(f"registered {NAME} version {mv.version} as @champion")
+EOF
+python src/register.py
+best run: xgboost roc_auc=0.8xxx
+Successfully registered model 'loan-default-classifier'.
+Created version '1' of model 'loan-default-classifier'.
+registered loan-default-classifier version 1 as @champion
+Check the alias over REST:
+curl -s "http://127.0.0.1:5000/api/2.0/mlflow/registered-models/alias?name=loan-default-classifier&alias=champion" \
+  | jq '.model_version | {name, version, aliases, tags}'
+{
+  "name": "loan-default-classifier",
+  "version": "1",
+  "aliases": ["champion"],
+  "tags": [{"key": "validation_status", "value": "approved"}]
+}
+Step 3.2: Export the champion for serving (joblib and metadata)
+The serving container does not need MLflow. You load the model from the registry once, then write a joblib file plus a metadata file that records which registry version it came from.
+mkdir -p app/model
+cat <<'EOF' > src/export_model.py
+"""Export models:/loan-default-classifier@champion to app/model for serving."""
+import json
+import joblib
+import mlflow
+import mlflow.sklearn
+from mlflow import MlflowClient
+mlflow.set_tracking_uri("http://127.0.0.1:5000")
+NAME, ALIAS = "loan-default-classifier", "champion"
+mv = MlflowClient().get_model_version_by_alias(NAME, ALIAS)
+model = mlflow.sklearn.load_model(f"models:/{NAME}@{ALIAS}")
+joblib.dump(model, "app/model/model.joblib")
+run = mlflow.get_run(mv.run_id)
+meta = {
+    "model_name": NAME,
+    "model_version": str(mv.version),
+    "alias": ALIAS,
+    "run_id": mv.run_id,
+    "model_family": run.data.tags.get("model_family"),
+    "data_md5": run.data.tags.get("data_md5"),
+    "roc_auc": round(run.data.metrics["roc_auc"], 4),
+}
+with open("app/model/metadata.json", "w") as fh:
+    json.dump(meta, fh, indent=2)
+print(json.dumps(meta, indent=2))
+EOF
+python src/export_model.py
+ls -lh app/model/
+{
+  "model_name": "loan-default-classifier",
+  "model_version": "1",
+  "alias": "champion",
+  "run_id": "9c0d1e2f...",
+  "model_family": "xgboost",
+  "data_md5": "3f1c...e9a2",
+  "roc_auc": 0.8xxx
+}
+-rw-rw-r-- 1 student student  300 ... metadata.json
+-rw-rw-r-- 1 student student  xxxK ... model.joblib
+Step 3.3: Convert the logistic regression pipeline to ONNX and verify parity
+ONNX gives you a framework-neutral artifact that onnxruntime can execute without scikit-learn. You convert the whole pipeline, including scaling and one-hot encoding. Each input column becomes a named ONNX input.
+mkdir -p artifacts
+cat <<'EOF' > src/onnx_export.py
+"""Convert the logreg pipeline to ONNX, check parity and latency, log to MLflow."""
+import time
+import mlflow
+import mlflow.sklearn
+import numpy as np
+import onnxruntime as ort
+import pandas as pd
+from skl2onnx import convert_sklearn
+from skl2onnx.common.data_types import FloatTensorType, StringTensorType
+from sklearn.linear_model import LogisticRegression
+mlflow.set_tracking_uri("http://127.0.0.1:5000")
+NUMERIC = ["age", "income", "loan_amount", "credit_score", "employment_years", "num_open_accounts"]
+CATEGORICAL = ["home_ownership"]
+run = mlflow.search_runs(experiment_names=["loan-default"],
+                         filter_string="tags.model_family = 'logreg'",
+                         order_by=["start_time DESC"], max_results=1).iloc[0]
+pipe = mlflow.sklearn.load_model(f"runs:/{run.run_id}/model")
+initial_types = [(c, FloatTensorType([None, 1])) for c in NUMERIC] + \
+                [(c, StringTensorType([None, 1])) for c in CATEGORICAL]
+onx = convert_sklearn(pipe, initial_types=initial_types,
+                      options={LogisticRegression: {"zipmap": False}}, target_opset=17)
+path = "artifacts/loan_logreg.onnx"
+with open(path, "wb") as fh:
+    fh.write(onx.SerializeToString())
+df = pd.read_csv("data/raw/loans.csv").sample(1000, random_state=0)
+X = df[NUMERIC + CATEGORICAL]
+feed = {c: X[[c]].to_numpy().astype(np.float32) for c in NUMERIC}
+feed.update({c: X[[c]].to_numpy().astype(str).astype(object) for c in CATEGORICAL})
+sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+print("onnx outputs:", [o.name for o in sess.get_outputs()])
+onnx_proba = sess.run(["probabilities"], feed)[0][:, 1]
+skl_proba = pipe.predict_proba(X)[:, 1]
+max_diff = float(np.max(np.abs(onnx_proba - skl_proba)))
+print(f"max |sklearn - onnx| = {max_diff:.2e}")
+assert max_diff < 1e-4, "parity check failed"
+t0 = time.perf_counter(); [pipe.predict_proba(X) for _ in range(20)]; t_skl = time.perf_counter() - t0
+t0 = time.perf_counter(); [sess.run(["probabilities"], feed) for _ in range(20)]; t_onnx = time.perf_counter() - t0
+print(f"20 x 1000 rows: sklearn={t_skl*1000:.0f} ms  onnxruntime={t_onnx*1000:.0f} ms")
+with mlflow.start_run(run_id=run.run_id):
+    mlflow.log_artifact(path, artifact_path="onnx")
+    mlflow.log_metric("onnx_max_abs_diff", max_diff)
+print("PARITY OK - logged to run", run.run_id[:8])
+EOF
+python src/onnx_export.py
+onnx outputs: ['label', 'probabilities']
+max |sklearn - onnx| = 3.xxe-07
+20 x 1000 rows: sklearn=1xx ms  onnxruntime=1x ms
+PARITY OK - logged to run 1a2b3c4d
+The difference must be well below 1e-4. It is not exactly zero because ONNX computes in float32 while scikit-learn uses float64. onnxruntime is usually several times faster on this workload.
+Think about it: why did we convert the logistic regression and not the XGBoost model? (Answer: skl2onnx handles scikit-learn estimators natively. XGBoost inside a pipeline needs an extra converter registration through onnxmltools. Converter coverage is a real constraint when you choose a portable format.)
+git add src/register.py src/export_model.py src/onnx_export.py
+git commit -m "Registry promotion, joblib export and ONNX conversion"
+Verification
+python - <<'EOF'
+import json, joblib, pandas as pd
+m = joblib.load("app/model/model.joblib")
+meta = json.load(open("app/model/metadata.json"))
+X = pd.read_csv("data/raw/loans.csv").drop(columns="default").head(2)
+print("version:", meta["model_version"], "family:", meta["model_family"])
+print("proba:", m.predict_proba(X)[:, 1].round(3))
+EOF
+ls -lh artifacts/loan_logreg.onnx
+version: 1 family: xgboost
+proba: [0.xxx 0.xxx]
+-rw-rw-r-- 1 student student 1.xK ... artifacts/loan_logreg.onnx
+
+Task 4: Build and Test the FastAPI Inference Service
+Specification
+Build app/main.py so that it meets every point below.
+Requirement	Detail
+Startup	Load model.joblib and metadata.json from MODEL_DIR (default app/model) once, using a lifespan handler
+GET /health	200 with {"status":"ok","model_version":"<v>","app_version":"<APP_VERSION env, default dev>"}; 503 if the model is not loaded
+POST /predict	Body {"applications":[{...}, ...]}, 1 to 100 items
+Validation	age 18-100, income > 0, loan_amount > 0, credit_score 300-850, employment_years 0-60, num_open_accounts 0-50, home_ownership one of RENT, OWN, MORTGAGE. Invalid input must return 422
+Response	`{"model_version": "...", "threshold": 0.5, "predictions":[{"default_probability": 0.1234, "decision":"approve"
+GET /metrics	Prometheus text format, including counter `loan_predictions_total{outcome="default"
+Step 4.1: Starter file (complete the TODOs)
+mkdir -p app tests
+touch app/__init__.py
+cat <<'EOF' > app/main.py
+import json
+import os
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal
+import joblib
+import pandas as pd
+from fastapi import FastAPI, HTTPException, Response
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from pydantic import BaseModel, Field
+MODEL_DIR = Path(os.getenv("MODEL_DIR", str(Path(__file__).parent / "model")))
+APP_VERSION = os.getenv("APP_VERSION", "dev")
+THRESHOLD = float(os.getenv("DECISION_THRESHOLD", "0.5"))
+FEATURES = ["age", "income", "loan_amount", "credit_score",
+            "employment_years", "num_open_accounts", "home_ownership"]
+# TODO 1: create a Counter "loan_predictions" with label "outcome"
+#         and a Histogram "loan_prediction_latency_seconds"
+state: dict = {}
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # TODO 2: load model.joblib and metadata.json from MODEL_DIR into `state`
+    yield
+    state.clear()
+app = FastAPI(title="Loan Default API", version=APP_VERSION, lifespan=lifespan)
+class LoanApplication(BaseModel):
+    # TODO 3: declare the 7 fields with the validation ranges from the spec
+    pass
+class PredictionRequest(BaseModel):
+    applications: list[LoanApplication] = Field(..., min_length=1, max_length=100)
+class Prediction(BaseModel):
+    default_probability: float
+    decision: Literal["approve", "reject"]
+class PredictionResponse(BaseModel):
+    model_version: str
+    threshold: float
+    predictions: list[Prediction]
+@app.get("/health")
+def health():
+    # TODO 4: return 503 if no model, else the health JSON
+    ...
+@app.post("/predict", response_model=PredictionResponse)
+def predict(req: PredictionRequest):
+    # TODO 5: build a DataFrame (columns=FEATURES), call predict_proba,
+    #         observe latency, increment the counter per prediction, build the response
+    ...
+@app.get("/metrics")
+def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+EOF
+Try to complete the TODOs yourself first (15-20 minutes). Then compare your work with the reference solution below. If you want to use the reference directly, run its heredoc, which overwrites the starter.
+Step 4.2: Reference solution
+cat <<'EOF' > app/main.py
+import json
+import os
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal
+import joblib
+import pandas as pd
+from fastapi import FastAPI, HTTPException, Response
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from pydantic import BaseModel, Field
+MODEL_DIR = Path(os.getenv("MODEL_DIR", str(Path(__file__).parent / "model")))
+APP_VERSION = os.getenv("APP_VERSION", "dev")
+THRESHOLD = float(os.getenv("DECISION_THRESHOLD", "0.5"))
+FEATURES = ["age", "income", "loan_amount", "credit_score",
+            "employment_years", "num_open_accounts", "home_ownership"]
+PREDICTIONS = Counter("loan_predictions", "Predictions served", ["outcome"])
+LATENCY = Histogram("loan_prediction_latency_seconds", "Model inference latency (s)")
+state: dict = {}
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    state["model"] = joblib.load(MODEL_DIR / "model.joblib")
+    state["meta"] = json.loads((MODEL_DIR / "metadata.json").read_text())
+    yield
+    state.clear()
+app = FastAPI(title="Loan Default API", version=APP_VERSION, lifespan=lifespan)
+class LoanApplication(BaseModel):
+    age: int = Field(..., ge=18, le=100)
+    income: float = Field(..., gt=0)
+    loan_amount: float = Field(..., gt=0)
+    credit_score: int = Field(..., ge=300, le=850)
+    employment_years: float = Field(..., ge=0, le=60)
+    num_open_accounts: int = Field(..., ge=0, le=50)
+    home_ownership: Literal["RENT", "OWN", "MORTGAGE"]
+class PredictionRequest(BaseModel):
+    applications: list[LoanApplication] = Field(..., min_length=1, max_length=100)
+class Prediction(BaseModel):
+    default_probability: float
+    decision: Literal["approve", "reject"]
+class PredictionResponse(BaseModel):
+    model_version: str
+    threshold: float
+    predictions: list[Prediction]
+@app.get("/health")
+def health():
+    if "model" not in state:
+        raise HTTPException(status_code=503, detail="model not loaded")
+    return {"status": "ok",
+            "model_version": state["meta"]["model_version"],
+            "app_version": APP_VERSION}
+@app.post("/predict", response_model=PredictionResponse)
+def predict(req: PredictionRequest):
+    model = state.get("model")
+    if model is None:
+        raise HTTPException(status_code=503, detail="model not loaded")
+    df = pd.DataFrame([a.model_dump() for a in req.applications], columns=FEATURES)
+    start = time.perf_counter()
+    proba = model.predict_proba(df)[:, 1]
+    LATENCY.observe(time.perf_counter() - start)
+preds = []
+    for p in proba:
+        is_default = float(p) >= THRESHOLD
+        PREDICTIONS.labels(outcome="default" if is_default else "repay").inc()
+        preds.append(Prediction(default_probability=round(float(p), 4),
+                                decision="reject" if is_default else "approve"))
+    return PredictionResponse(model_version=state["meta"]["model_version"],
+                              threshold=THRESHOLD, predictions=preds)
+@app.get("/metrics")
+def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+EOF
+Step 4.3: Write the tests
+cat <<'EOF' > tests/test_api.py
+import pytest
+from fastapi.testclient import TestClient
+from app.main import app
+GOOD = {"age": 34, "income": 52000, "loan_amount": 12000, "credit_score": 690,
+        "employment_years": 5, "num_open_accounts": 3, "home_ownership": "RENT"}
+@pytest.fixture(scope="module")
+def client():
+    with TestClient(app) as c:   # 'with' runs the lifespan (model loading)
+        yield c
+def test_health(client):
+    r = client.get("/health")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ok"
+def test_predict_single(client):
+    r = client.post("/predict", json={"applications": [GOOD]})
+    assert r.status_code == 200
+    p = r.json()["predictions"][0]
+    assert 0.0 <= p["default_probability"] <= 1.0
+    assert p["decision"] in {"approve", "reject"}
+def test_predict_batch(client):
+    r = client.post("/predict", json={"applications": [GOOD] * 5})
+    assert len(r.json()["predictions"]) == 5
+@pytest.mark.parametrize("field,value", [("credit_score", 900), ("age", 12),
+                                         ("home_ownership", "CASTLE"), ("income", -1)])
+def test_invalid_input_rejected(client, field, value):
+    bad = {**GOOD, field: value}
+    assert client.post("/predict", json={"applications": [bad]}).status_code == 422
+def test_empty_batch_rejected(client):
+    assert client.post("/predict", json={"applications": []}).status_code == 422
+def test_metrics_exposed(client):
+    client.post("/predict", json={"applications": [GOOD]})
+    body = client.get("/metrics").text
+    assert "loan_predictions_total" in body
+    assert "loan_prediction_latency_seconds_bucket" in body
+EOF
+python -m pytest -q
+.........                                                                [100%]
+9 passed in 2.xxs
+(test_invalid_input_rejected runs 4 times because of parametrize.)
+Step 4.4: Run it with uvicorn and exercise it with curl
+cat <<'EOF' > sample.json
+{"applications": [
+  {"age": 45, "income": 85000, "loan_amount": 8000, "credit_score": 760,
+   "employment_years": 12, "num_open_accounts": 2, "home_ownership": "MORTGAGE"},
+  {"age": 22, "income": 21000, "loan_amount": 12000, "credit_score": 540,
+   "employment_years": 0.5, "num_open_accounts": 9, "home_ownership": "RENT"}
+]}
+EOF
+uvicorn app.main:app --host 127.0.0.1 --port 8000 > /tmp/uvicorn.log 2>&1 &
+sleep 4
+curl -s localhost:8000/health | jq
+curl -s -X POST localhost:8000/predict -H 'Content-Type: application/json' -d @sample.json | jq
+curl -s -X POST localhost:8000/predict -H 'Content-Type: application/json' \
+  -d '{"applications":[{"age":30,"income":40000,"loan_amount":5000,"credit_score":999,"employment_years":2,"num_open_accounts":1,"home_ownership":"OWN"}]}' | jq '.detail[0] | {loc, msg}'
+{
+  "status": "ok",
+  "model_version": "1",
+  "app_version": "dev"
+}
+{
+  "model_version": "1",
+  "threshold": 0.5,
+  "predictions": [
+    { "default_probability": 0.0xxx, "decision": "approve" },
+    { "default_probability": 0.9xxx, "decision": "reject" }
+  ]
+}
+{
+  "loc": ["body", "applications", 0, "credit_score"],
+  "msg": "Input should be less than or equal to 850"
+}
+The low-risk applicant should be approved and the high-risk applicant rejected. Exact probabilities vary.
+Stop the dev server and commit:
+kill %1 2>/dev/null || pkill -f "uvicorn app.main:app"
+git add app/__init__.py app/main.py tests sample.json
+git commit -m "FastAPI inference service with tests"
+Verification
+python -m pytest -q | tail -1
+curl -s localhost:8000/health || echo "dev server stopped: OK"
+9 passed in 2.xxs
+dev server stopped: OK
+
+Task 5: Containerise the Service and Run It with Prometheus under docker compose
+Step 5.1: Serving requirements, Dockerfile and .dockerignore
+The serving image installs only what inference needs. The library versions must match the training environment, because unpickling with a different scikit-learn or XGBoost version can fail or behave differently.
+cat <<'EOF' > requirements-serve.txt
+numpy==1.26.4
+pandas==2.2.2
+scikit-learn==1.5.1
+xgboost-cpu==2.1.1
+joblib==1.4.2
+fastapi==0.115.0
+uvicorn==0.30.6
+pydantic==2.9.2
+prometheus-client==0.21.0
+EOF
+cat <<'EOF' > .dockerignore
+.venv
+.git
+.dvc
+data
+mlartifacts
+mlflow.db
+mlflow-server.log
+artifacts
+reports
+tests
+__pycache__
+*.pyc
+EOF
+cat <<'EOF' > Dockerfile
+FROM python:3.10-slim
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+WORKDIR /app
+# Dependency layer first: it is cached until requirements change
+COPY requirements-serve.txt .
+RUN pip install -r requirements-serve.txt
+RUN useradd --create-home --uid 10001 appuser
+COPY app/ ./app/
+ARG APP_VERSION=1.0.0
+ENV APP_VERSION=${APP_VERSION}
+USER 10001
+EXPOSE 8000
+HEALTHCHECK --interval=15s --timeout=3s --start-period=15s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)" || exit 1
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+EOF
+docker build -t loan-api:1.0.0 .
+docker images loan-api
+ => exporting to image
+ => => naming to docker.io/library/loan-api:1.0.0
+REPOSITORY   TAG     IMAGE ID       CREATED          SIZE
+loan-api     1.0.0   xxxxxxxxxxxx   10 seconds ago   6xxMB
+A size of roughly 500-800 MB is expected, because pandas, scipy and xgboost are large.
+Quick smoke test:
+docker run -d --name loan-smoke -p 8000:8000 loan-api:1.0.0
+sleep 6
+curl -s localhost:8000/health | jq -c
+docker exec loan-smoke id
+docker rm -f loan-smoke
+{"status":"ok","model_version":"1","app_version":"1.0.0"}
+uid=10001(appuser) gid=10001(appuser) groups=10001(appuser)
+loan-smoke
+Step 5.2: Compose stack with Prometheus
+mkdir -p monitoring
+cat <<'EOF' > monitoring/prometheus.yml
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: loan-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:8000"]
+EOF
+cat <<'EOF' > compose.yaml
+services:
+  api:
+    image: loan-api:1.0.0
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DECISION_THRESHOLD: "0.5"
+    restart: unless-stopped
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - api
+EOF
+docker compose up -d
+sleep 20
+docker compose ps
+NAME                    IMAGE                     ...  STATUS                    PORTS
+loan-mlops-api-1        loan-api:1.0.0            ...  Up 20 seconds (healthy)   0.0.0.0:8000->8000/tcp
+loan-mlops-prometheus-1 prom/prometheus:v2.54.1   ...  Up 20 seconds             0.0.0.0:9090->9090/tcp
+If the status still shows (health: starting), wait another 15 seconds.
+Step 5.3: Generate traffic and query Prometheus through its HTTP API
+for i in $(seq 1 25); do
+  curl -s -o /dev/null -X POST localhost:8000/predict -H 'Content-Type: application/json' -d @sample.json
+done
+sleep 10
+curl -s localhost:9090/api/v1/targets | jq -r '.data.activeTargets[] | "\(.labels.job) \(.health)"'
+curl -s 'localhost:9090/api/v1/query?query=sum%20by%20(outcome)%20(loan_predictions_total)' \
+  | jq -r '.data.result[] | "\(.metric.outcome) \(.value[1])"'
+curl -s 'localhost:9090/api/v1/query?query=histogram_quantile(0.95,rate(loan_prediction_latency_seconds_bucket[1m]))' \
+  | jq -r '.data.result[0].value[1]'
+loan-api up
+default 25
+repay 25
+0.0xx
+The two applicants in sample.json are classified one each way, so 25 requests produce 25 predictions per outcome. The last number is the p95 inference latency in seconds.
+Step 5.4: Stop the compose stack (to free RAM for Kubernetes)
+docker compose down
+git add requirements-serve.txt Dockerfile .dockerignore compose.yaml monitoring
+git commit -m "Container image and compose stack with Prometheus"
+Verification
+docker image inspect loan-api:1.0.0 --format '{{.Config.User}} {{json .Config.Healthcheck.Test}}'
+docker compose ps -q | wc -l
+10001 ["CMD-SHELL","python -c \"import urllib.request; ...\" || exit 1"]
+0
+
+Task 6: Deploy to Kubernetes with k3d, Then Roll Out, Break and Roll Back
+Step 6.1: Create the cluster and load the image
+k3d runs k3s inside Docker. Port 8080 on the server is mapped to the cluster's built-in Traefik ingress controller.
+k3d cluster create mlops -p "8080:80@loadbalancer" --wait
+kubectl get nodes
+k3d image import loan-api:1.0.0 -c mlops
+INFO[00xx] Cluster 'mlops' created successfully!
+NAME                 STATUS   ROLES                  AGE   VERSION
+k3d-mlops-server-0   Ready    control-plane,master   30s   v1.30.x+k3s1
+...
+INFO[00xx] Successfully imported 1 image(s) into 1 cluster(s)
+Because the cluster cannot pull loan-api from any registry, k3d image import copies the image into the node's containerd store.
+Step 6.2: Write the manifests
+mkdir -p k8s
+cat <<'EOF' > k8s/loan-api.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ml-serving
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loan-api-config
+  namespace: ml-serving
+data:
+  DECISION_THRESHOLD: "0.5"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loan-api
+  namespace: ml-serving
+  labels: {app: loan-api}
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels: {app: loan-api}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  template:
+    metadata:
+      labels: {app: loan-api}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: api
+          image: loan-api:1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - configMapRef: {name: loan-api-config}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          readinessProbe:
+            httpGet: {path: /health, port: 8000}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health, port: 8000}
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: loan-api
+  namespace: ml-serving
+spec:
+  selector: {app: loan-api}
+  ports:
+    - port: 80
+      targetPort: 8000
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: loan-api
+  namespace: ml-serving
+spec:
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: loan-api
+                port: {number: 80}
+EOF
+kubectl apply -f k8s/loan-api.yaml
+kubectl annotate deployment/loan-api -n ml-serving kubernetes.io/change-cause="initial release 1.0.0" --overwrite
+kubectl rollout status deployment/loan-api -n ml-serving --timeout=120s
+kubectl get pods -n ml-serving -o wide
+namespace/ml-serving created
+configmap/loan-api-config created
+deployment.apps/loan-api created
+service/loan-api created
+ingress.networking.k8s.io/loan-api created
+deployment "loan-api" successfully rolled out
+NAME                        READY   STATUS    RESTARTS   AGE
+loan-api-xxxxxxxxxx-aaaaa   1/1     Running   0          30s
+loan-api-xxxxxxxxxx-bbbbb   1/1     Running   0          30s
+Step 6.3: Call the API through the ingress
+Traefik is installed by a Helm job shortly after the cluster starts. Wait for it before you send requests:
+until kubectl -n kube-system get deploy traefik >/dev/null 2>&1; do sleep 5; done
+kubectl -n kube-system rollout status deploy/traefik --timeout=120s
+sleep 5
+curl -s localhost:8080/health | jq -c
+curl -s -X POST localhost:8080/predict -H 'Content-Type: application/json' -d @sample.json | jq -c '.predictions[].decision'
+deployment "traefik" successfully rolled out
+{"status":"ok","model_version":"1","app_version":"1.0.0"}
+"approve"
+"reject"
+Step 6.4: Change configuration without rebuilding the image
+The risk team wants a stricter policy: reject applicants when the probability is at least 0.3. Environment variables are read at container start, so you must restart the Pods after changing the ConfigMap.
+kubectl -n ml-serving patch configmap loan-api-config -p '{"data":{"DECISION_THRESHOLD":"0.3"}}'
+kubectl -n ml-serving rollout restart deployment/loan-api
+kubectl -n ml-serving rollout status deployment/loan-api --timeout=120s
+curl -s -X POST localhost:8080/predict -H 'Content-Type: application/json' -d @sample.json | jq '.threshold'
+deployment.apps/loan-api restarted
+deployment "loan-api" successfully rolled out
+0.3
+Step 6.5: Rolling update to version 1.1.0
+docker build --build-arg APP_VERSION=1.1.0 -t loan-api:1.1.0 .
+k3d image import loan-api:1.1.0 -c mlops
+kubectl -n ml-serving set image deployment/loan-api api=loan-api:1.1.0
+kubectl -n ml-serving annotate deployment/loan-api kubernetes.io/change-cause="upgrade to 1.1.0" --overwrite
+kubectl -n ml-serving rollout status deployment/loan-api --timeout=120s
+curl -s localhost:8080/health | jq -r .app_version
+deployment "loan-api" successfully rolled out
+1.1.0
+The build is fast because only the ARG and later layers change. The dependency layer comes from the cache.
+Step 6.6: Troubleshooting drill: a bad release
+A colleague deploys a tag that was never built:
+kubectl -n ml-serving set image deployment/loan-api api=loan-api:9.9.9
+kubectl -n ml-serving annotate deployment/loan-api kubernetes.io/change-cause="bad release 9.9.9" --overwrite
+kubectl -n ml-serving rollout status deployment/loan-api --timeout=45s
+kubectl -n ml-serving get pods
+Waiting for deployment "loan-api" rollout to finish: 1 out of 2 new replicas have been updated...
+error: timed out waiting for the condition
+NAME                        READY   STATUS             RESTARTS   AGE
+loan-api-aaaaaaaaaa-xxxxx   1/1     Running            0          3m
+loan-api-aaaaaaaaaa-yyyyy   1/1     Running            0          3m
+loan-api-bbbbbbbbbb-zzzzz   0/1     ImagePullBackOff   0          45s
+Diagnose the failure. Then check that users are still being served, because maxUnavailable: 0 keeps the old Pods running:
+POD=$(kubectl -n ml-serving get pods --field-selector=status.phase=Pending -o jsonpath='{.items[0].metadata.name}')
+kubectl -n ml-serving describe pod "$POD" | grep -E "Failed|Back-off" | head -3
+curl -s localhost:8080/health | jq -c
+  Warning  Failed     ...  Failed to pull image "loan-api:9.9.9": ... docker.io/library/loan-api:9.9.9: not found
+  Warning  Failed     ...  Error: ErrImagePull
+  Normal   BackOff    ...  Back-off pulling image "loan-api:9.9.9"
+{"status":"ok","model_version":"1","app_version":"1.1.0"}
+Roll back to the last good revision:
+kubectl -n ml-serving rollout history deployment/loan-api
+kubectl -n ml-serving rollout undo deployment/loan-api
+kubectl -n ml-serving rollout status deployment/loan-api --timeout=120s
+kubectl -n ml-serving get deploy loan-api -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+REVISION  CHANGE-CAUSE
+1         initial release 1.0.0
+2         initial release 1.0.0
+3         upgrade to 1.1.0
+4         bad release 9.9.9
+deployment.apps/loan-api rolled back
+deployment "loan-api" successfully rolled out
+loan-api:1.1.0
+(Revision 2 is the ConfigMap restart, which inherited the earlier annotation.)
+Step 6.7: Scale out
+kubectl -n ml-serving scale deployment/loan-api --replicas=3
+kubectl -n ml-serving rollout status deployment/loan-api --timeout=120s
+kubectl -n ml-serving get deploy loan-api
+git add k8s && git commit -m "Kubernetes manifests"
+NAME       READY   UP-TO-DATE   AVAILABLE   AGE
+loan-api   3/3     3            3           6m
+Verification
+kubectl -n ml-serving get deploy loan-api -o jsonpath='{.status.readyReplicas}/{.spec.replicas} {.spec.template.spec.containers[0].image}{"\n"}'
+curl -s -o /dev/null -w "%{http_code}\n" localhost:8080/health
+curl -s localhost:8080/metrics | grep -c '^loan_predictions_total'
+3/3 loan-api:1.1.0
+200
+2
+The last command prints 1 or 2, depending on which outcomes the Pod that answered has already served.
+
+Task 7: Detect Data Drift on Production Batches with Evidently
+Three weeks after go-live, marketing launches a campaign aimed at young first-time borrowers. You receive two unlabelled production batches: a control week and a campaign week.
+Step 7.1: Generate and version the production batches
+python src/generate_data.py --n 2000 --seed 7  --no-label --out data/production/batch_week01.csv
+python src/generate_data.py --n 2000 --seed 8  --no-label --drift --out data/production/batch_week04.csv
+dvc add data/production
+git add data/production.dvc data/.gitignore
+git commit -m "Add production inference batches"
+dvc push
+wrote 2000 rows to data/production/batch_week01.csv
+wrote 2000 rows to data/production/batch_week04.csv
+...
+2 files pushed
+Step 7.2: Drift-check script
+The script compares each batch with the training data, saves an HTML report (archived for auditors, not viewed here) and a JSON summary, and also compares the model's mean predicted default probability. It exits with code 1 when dataset drift is detected, so a CI job or a cron job can act on it.
+cat <<'EOF' > src/drift_check.py
+"""Compare a production batch with the training reference using Evidently."""
+import json
+import sys
+from pathlib import Path
+import joblib
+import pandas as pd
+from evidently.metric_preset import DataDriftPreset
+from evidently.report import Report
+FEATURES = ["age", "income", "loan_amount", "credit_score",
+            "employment_years", "num_open_accounts", "home_ownership"]
+def main(batch_path: str) -> int:
+    ref = pd.read_csv("data/raw/loans.csv")[FEATURES]
+    cur = pd.read_csv(batch_path)[FEATURES]
+report = Report(metrics=[DataDriftPreset(drift_share=0.5)])
+    report.run(reference_data=ref, current_data=cur)
+out = Path("reports"); out.mkdir(exist_ok=True)
+    stem = Path(batch_path).stem
+    report.save_html(str(out / f"drift_{stem}.html"))
+    result = report.as_dict()
+summary = next(m["result"] for m in result["metrics"] if m["metric"] == "DatasetDriftMetric")
+    table = next(m["result"] for m in result["metrics"] if m["metric"] == "DataDriftTable")
+    drifted = sorted(c for c, v in table["drift_by_columns"].items() if v["drift_detected"])
+model = joblib.load("app/model/model.joblib")
+    ref_pd = float(model.predict_proba(ref)[:, 1].mean())
+    cur_pd = float(model.predict_proba(cur)[:, 1].mean())
+record = {
+        "batch": stem,
+        "dataset_drift": summary["dataset_drift"],
+        "drifted_columns": drifted,
+        "share_drifted": round(summary["share_of_drifted_columns"], 3),
+        "mean_pred_default_ref": round(ref_pd, 3),
+        "mean_pred_default_cur": round(cur_pd, 3),
+    }
+    (out / f"drift_{stem}.json").write_text(json.dumps(record, indent=2))
+    print(json.dumps(record, indent=2))
+if summary["dataset_drift"]:
+        print("ACTION: RETRAIN RECOMMENDED - collect labels for the new population")
+        return 1
+    print("ACTION: no retraining needed")
+    return 0
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1]))
+EOF
+python src/drift_check.py data/production/batch_week01.csv; echo "exit code: $?"
+{
+  "batch": "batch_week01",
+  "dataset_drift": false,
+  "drifted_columns": [],
+  "share_drifted": 0.0,
+  "mean_pred_default_ref": 0.2xx,
+  "mean_pred_default_cur": 0.2xx
+}
+ACTION: no retraining needed
+exit code: 0
+Occasionally a single column is flagged in the control batch purely by chance (a false positive at the 5% significance level). dataset_drift stays false because fewer than half of the columns drift.
+python src/drift_check.py data/production/batch_week04.csv; echo "exit code: $?"
+ls -lh reports/
+{
+  "batch": "batch_week04",
+  "dataset_drift": true,
+  "drifted_columns": ["age", "credit_score", "employment_years", "income", "loan_amount"],
+  "share_drifted": 0.714,
+  "mean_pred_default_ref": 0.2xx,
+  "mean_pred_default_cur": 0.5xx
+}
+ACTION: RETRAIN RECOMMENDED - collect labels for the new population
+exit code: 1
+reports/drift_batch_week01.html  reports/drift_batch_week01.json
+reports/drift_batch_week04.html  reports/drift_batch_week04.json
+Step 7.3: Your analysis (independent work)
+Answer these questions in reports/ANALYSIS.md, writing 2-4 sentences each:
+1. Why is loan_amount flagged even though the generator never changed its formula? (Hint: look at how it is computed.)
+2. The mean predicted default probability roughly doubled. Is that evidence that the model is wrong? What extra data would you need to measure real performance decay (concept drift versus data drift)?
+3. With the 0.3 threshold you set in Kubernetes, what share of week-4 applicants would be rejected? Calculate it with a short Python one-liner using app/model/model.joblib.
+cat <<'EOF' > reports/ANALYSIS.md
+# Drift analysis week 4
+1. TODO
+2. TODO
+3. TODO (include the number you computed)
+EOF
+git add src/drift_check.py && git commit -m "Evidently drift check"
+Verification
+jq -r '"\(.batch) drift=\(.dataset_drift)"' reports/drift_batch_week01.json reports/drift_batch_week04.json
+batch_week01 drift=false
+batch_week04 drift=true
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your session predates the usermod -aG docker change	exit and reconnect over SSH, then run id and check that docker is listed
+curl: (7) Failed to connect to 127.0.0.1 port 5000	MLflow server not running (for example after a reconnect or reboot)	cd ~/loan-mlops && source .venv/bin/activate and repeat Step 2.1; check tail mlflow-server.log
+MlflowException: Registered Model with name=loan-default-classifier not found	register.py not run, or run against a fresh mlflow.db	Run python src/register.py
+RESOURCE_DOES_NOT_EXIST: ... alias champion	Model registered but alias not set	Rerun register.py, or MlflowClient().set_registered_model_alias(...)
+Training is very slow or pip install pulls nvidia-nccl-cu12	Plain xgboost installed instead of xgboost-cpu	pip uninstall -y xgboost && pip install xgboost-cpu==2.1.1
+InconsistentVersionWarning or AttributeError when the container loads the model	scikit-learn/XGBoost version in the image differs from training	Keep requirements-serve.txt pinned to the same versions as requirements.txt and rebuild
+pytest: KeyError: 'model' or 503 in tests	TestClient used without with, so the lifespan never ran	Use the fixture with TestClient(app) as c:
+ModuleNotFoundError: No module named 'app' in pytest	pytest run from another folder or via the bare pytest binary	Run python -m pytest from ~/loan-mlops
+Bind for 0.0.0.0:8000 failed: port is already allocated	Dev uvicorn or the smoke container still running	pkill -f "uvicorn app.main"; docker rm -f loan-smoke; docker compose down
+Compose api stuck in (unhealthy)	Model files missing from the image (app/model empty at build time)	Run python src/export_model.py, then docker compose build --no-cache api
+Prometheus target down	Wrong target name; must be the compose service name api:8000	Fix monitoring/prometheus.yml, then docker compose restart prometheus
+Pods in ErrImagePull or ImagePullBackOff for loan-api:x	Image not imported into k3d, or wrong tag	k3d image import loan-api:<tag> -c mlops; kubectl rollout undo if needed
+curl localhost:8080 returns 404 page not found	Traefik not ready yet or Ingress not synced	Wait for kubectl -n kube-system rollout status deploy/traefik; fallback: kubectl -n ml-serving port-forward svc/loan-api 8081:80 & and use port 8081
+Pods OOMKilled or stuck Pending	Not enough RAM (compose stack still running) or limits too low	docker compose down; kubectl describe pod; raise memory limit to 768Mi
+ConfigMap change has no effect	Env vars are read only at container start	kubectl rollout restart deployment/loan-api -n ml-serving
+Evidently StopIteration in drift_check.py	Different Evidently version with other metric names	Use the pinned evidently==0.4.38; print [m["metric"] for m in result["metrics"]] to inspect
+dvc push says ERROR: failed to push data to the cloud	Remote path missing	mkdir -p ~/dvc-storage; dvc remote list
+Challenge Extension
+Challenger model: a PyTorch MLP tracked in MLflow, promoted only if it beats the champion.
+Specification:
+1. Install the CPU build of PyTorch in the venv (about 200 MB):
+pip install torch==2.4.1 --index-url https://download.pytorch.org/whl/cpu
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+
+2.4.1+cpu False
+2. Write src/train_torch.py that reuses the same split (random_state=42, stratified) and the same ColumnTransformer from train.py. Fit the preprocessor on the training data only. Then train an MLP (input -> 32 -> 16 -> 1, ReLU, BCEWithLogitsLoss, Adam lr=1e-3, 30 epochs, batch 128, torch.manual_seed(42)).
+3. Log the run to the loan-default experiment with model_family=torch_mlp, the same data_md5 tag, the per-epoch training loss (mlflow.log_metric("train_loss", v, step=epoch)) and the final roc_auc on the test set. Log the model with mlflow.pytorch.log_model.
+4. Register it as a new version of loan-default-classifier with alias challenger. Move champion only if its ROC AUC exceeds the current champion's by at least 0.005. Print the decision either way.
+Starter:
+cat <<'EOF' > src/train_torch.py
+import mlflow, mlflow.pytorch, numpy as np, pandas as pd, torch
+from torch import nn
+from mlflow import MlflowClient
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import train_test_split
+from train import NUMERIC, CATEGORICAL, TARGET, DATA, build_pipeline, data_md5
+mlflow.set_tracking_uri("http://127.0.0.1:5000")
+mlflow.set_experiment("loan-default")
+torch.manual_seed(42)
+df = pd.read_csv(DATA)
+X, y = df[NUMERIC + CATEGORICAL], df[TARGET]
+X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, stratify=y, random_state=42)
+pre = build_pipeline(None).named_steps["pre"]
+# TODO: fit `pre` on X_tr, transform both sets, convert to float32 tensors
+# TODO: define the MLP with nn.Sequential
+# TODO: training loop with DataLoader, logging train_loss per epoch inside mlflow.start_run
+# TODO: compute test roc_auc with torch.sigmoid on the logits, log metric + tags + model
+# TODO: register, set alias 'challenger', compare with champion's roc_auc, maybe move 'champion'
+EOF
+Run it with cd src && python train_torch.py && cd .. (the script imports from train.py in the same folder).
+Expected result: a ROC AUC within about 0.01 of the logistic regression, because the data is mostly linear by construction. In most cases the script prints that the champion is kept. Verify with:
+curl -s "http://127.0.0.1:5000/api/2.0/mlflow/registered-models/alias?name=loan-default-classifier&alias=challenger" | jq -r .model_version.version
+Discuss: if the MLP were promoted, what would have to change in export_model.py, requirements-serve.txt and the Dockerfile?
+Validation Checklist
+Run this script from ~/loan-mlops with the venv active, the MLflow server running and the k3d cluster up.
+cat <<'EOF' > validate.sh
+#!/usr/bin/env bash
+cd ~/loan-mlops || exit 1
+PASS=0; FAIL=0
+check() { if eval "$2" >/dev/null 2>&1; then echo "[PASS] $1"; PASS=$((PASS+1)); else echo "[FAIL] $1"; FAIL=$((FAIL+1)); fi; }
+echo "== Task 1: data versioning"
+check "loans.csv.dvc tracked in git"      "git ls-files --error-unmatch data/raw/loans.csv.dvc"
+check "DVC cache and remote in sync"      "dvc status -c | grep -q 'in sync'"
+echo "== Task 2: experiment tracking"
+check "MLflow server healthy"             "curl -sf http://127.0.0.1:5000/health"
+check ">=3 runs in loan-default"          "[ \$(curl -s -X POST http://127.0.0.1:5000/api/2.0/mlflow/runs/search -H 'Content-Type: application/json' -d \"{\\\"experiment_ids\\\":[\\\"\$(curl -s 'http://127.0.0.1:5000/api/2.0/mlflow/experiments/get-by-name?experiment_name=loan-default' | jq -r .experiment.experiment_id)\\\"]}\" | jq '.runs|length') -ge 3 ]"
+echo "== Task 3: registry and artifacts"
+check "champion alias exists"             "curl -sf 'http://127.0.0.1:5000/api/2.0/mlflow/registered-models/alias?name=loan-default-classifier&alias=champion' | jq -e .model_version.version"
+check "joblib model + metadata exported"  "test -s app/model/model.joblib && jq -e .model_version app/model/metadata.json"
+check "ONNX model present"                "test -s artifacts/loan_logreg.onnx"
+echo "== Task 4: API and tests"
+check "pytest suite passes"               "python -m pytest -q"
+echo "== Task 5: container"
+check "image loan-api:1.0.0 exists"       "docker image inspect loan-api:1.0.0"
+check "image runs as non-root"            "[ \"\$(docker image inspect loan-api:1.0.0 --format '{{.Config.User}}')\" = 10001 ]"
+check "compose file valid"                "docker compose config -q"
+echo "== Task 6: Kubernetes"
+check "deployment fully ready"            "[ \"\$(kubectl -n ml-serving get deploy loan-api -o jsonpath='{.status.readyReplicas}')\" = \"\$(kubectl -n ml-serving get deploy loan-api -o jsonpath='{.spec.replicas}')\" ]"
+check "running image is 1.1.0"            "kubectl -n ml-serving get deploy loan-api -o jsonpath='{.spec.template.spec.containers[0].image}' | grep -q 'loan-api:1.1.0'"
+check "ingress /health returns 1.1.0"     "curl -sf localhost:8080/health | jq -e '.app_version==\"1.1.0\"'"
+check "ingress /predict works"            "curl -sf -X POST localhost:8080/predict -H 'Content-Type: application/json' -d @sample.json | jq -e '.predictions|length==2'"
+echo "== Task 7: drift"
+check "week01 no drift"                   "jq -e '.dataset_drift==false' reports/drift_batch_week01.json"
+check "week04 drift detected"             "jq -e '.dataset_drift==true' reports/drift_batch_week04.json"
+check "HTML reports saved"                "ls reports/drift_batch_week04.html"
+echo; echo "Passed: $PASS  Failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x validate.sh
+./validate.sh
+== Task 1: data versioning
+[PASS] loans.csv.dvc tracked in git
+[PASS] DVC cache and remote in sync
+== Task 2: experiment tracking
+[PASS] MLflow server healthy
+[PASS] >=3 runs in loan-default
+...
+== Task 7: drift
+[PASS] week01 no drift
+[PASS] week04 drift detected
+[PASS] HTML reports saved
+Passed: 18  Failed: 0
+Cleanup
+cd ~/loan-mlops
+k3d cluster delete mlops
+docker compose down --remove-orphans 2>/dev/null
+docker rmi loan-api:1.0.0 loan-api:1.1.0 prom/prometheus:v2.54.1 2>/dev/null
+kill "$(cat .mlflow.pid)" 2>/dev/null; rm -f .mlflow.pid
+deactivate 2>/dev/null
+docker system df
+INFO[0000] Deleting cluster 'mlops'
+INFO[000x] Successfully deleted cluster mlops!
+To remove everything, including data and tracking history: rm -rf ~/loan-mlops ~/dvc-storage. Keep them if you plan to do the Challenge Extension or want the project for your portfolio.
+Summary and Key Takeaways
+• Reproducibility starts with data. DVC keeps large files out of git while git versions a tiny pointer. Tagging each MLflow run with the DVC md5 and the git commit makes every model traceable to its exact code and data.
+• Track everything, decide with data. A tracking server with a SQL backend and proxied artifacts gives a single source of truth. The REST API makes it fully usable from a terminal and from automation.
+• Promote through the registry, not by copying files. Aliases such as champion and challenger decouple deployment code from version numbers. Promotion and rollback of the model become metadata operations.
+• Choose the artifact format deliberately. joblib is simple but ties you to exact library versions. ONNX is portable and fast, but converter coverage limits which models you can export. Always verify numerical parity after converting.
+• An inference API is a product. It needs strict input validation (pydantic returns 422 automatically), a health endpoint for orchestrators, metrics for observability, and automated tests.
+• Containers must be lean, pinned and non-root. Matching dependency versions between training and serving prevents subtle unpickling failures. Health checks let compose and Kubernetes know when the service is really ready.
+• Kubernetes gives you safe change management. Readiness and liveness probes, resource limits, ConfigMaps, maxUnavailable: 0 rolling updates, rollout history and rollout undo let you ship, and recover from, bad releases without downtime.
+• Deployment is not the end. Drift monitoring with Evidently shows when production data no longer resembles training data. Turning that into an exit code or alert closes the MLOps loop back to Task 1: new data, new DVC version, retrain, re-register.
+
+ 
