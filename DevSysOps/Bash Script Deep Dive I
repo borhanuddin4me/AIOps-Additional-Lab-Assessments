@@ -1,0 +1,1439 @@
+Building a Robust Server Maintenance Script in Bash: Arguments, Functions, Error Handling and Automation
+Overview
+Scenario. You are a DevSysOps engineer at a small hosting company. Each application server currently has a fragile cleanup.sh. It has no options and no error handling. Last month it silently filled /tmp with half-written backups. Your team lead wants a replacement with these properties:
+• Safe by default. It uses strict mode, checks every input, and supports a dry-run mode.
+• Configurable. It reads a plain KEY=VALUE file and never executes code from that file.
+• Operable. It logs to stderr, to a log file and to the systemd journal. It returns meaningful exit codes and refuses to run twice at the same time.
+• Tested. It has an automated bats test suite and is free of shellcheck warnings.
+• Automated. It runs from cron with absolute paths, a timeout and an idempotent installer.
+What you will build. You will build maint.sh, a modular maintenance tool with three actions:
+Action	What it does
+rotate	Summarises application logs with awk, compresses large logs with find and gzip, and deletes old archives
+backup	Creates a tar.gz of the configured directories, verifies it with sha256sum and keeps only the newest N archives
+health	Checks systemd services, an HTTP endpoint (with curl), disk usage (with df and awk) and the journal error count
+all	Runs rotate, then backup, then health
+The project uses this layout:
+~/maint-lab/
+├── bin/maint.sh           entry point: strict mode, getopts, traps, dispatch
+├── bin/install-cron.sh    idempotent cron installer
+├── lib/common.sh          logging, die, run_cmd, require_cmd, exit codes
+├── lib/config.sh          safe config parser + validation
+├── lib/rotate.sh          log summary, rotation, retention
+├── lib/backup.sh          tar backup, checksum, retention
+├── lib/lock.sh            flock-based single-instance lock
+├── lib/health.sh          service / HTTP / disk / journal checks
+├── etc/maint.conf         configuration
+├── tests/maint.bats       automated tests
+├── setup/gen-data.sh      sample data generator
+├── srv/                   simulated application (logs, data, web root)
+└── var/{backups,log,run}  runtime output
+
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Write bash scripts in strict mode (set -Eeuo pipefail). You will understand its limits: function calls inside if or ||, process substitution, and arithmetic that evaluates to zero.
+2. Build a reusable function library with leveled logging to stderr, a file and syslog (logger), and with consistent exit codes.
+3. Parse command-line options and positional arguments with getopts, including missing-argument and unknown-option handling.
+4. Load configuration safely with read, regular expressions and printf -v instead of source, then validate every value.
+5. Process files robustly with find -print0, while read -d '', gzip, tar, sha256sum and awk.
+6. Use trap on ERR, EXIT, INT and TERM for diagnostics and guaranteed cleanup, and use flock to prevent concurrent runs.
+7. Check host health with systemctl, curl, df and journalctl, and report the result through exit codes.
+8. Lint the code with shellcheck and test it with bats-core.
+9. Schedule the script with cron and troubleshoot the job using journalctl.
+Prerequisites
+• You are comfortable with Linux file permissions, pipes, redirection, and editing files with vim or nano.
+• You have basic bash knowledge: variables, if, for, case and functions.
+• You have an SSH session to the Ubuntu 22.04 lab server, as a non-root user with passwordless sudo.
+Lab Environment Setup
+Step 1: Install the required packages
+sudo apt-get update
+sudo apt-get install -y shellcheck cron curl git gzip tar util-linux coreutils findutils gawk python3 vim nano
+sudo systemctl enable --now cron
+shellcheck --version | head -n 2
+systemctl is-active cron ssh
+Expected output:
+ShellCheck - shell script analysis tool
+version: 0.8.0
+active
+active
+	Ubuntu's default awk is mawk. All awk programs in this lab are POSIX-compatible and work with either mawk or gawk.
+Step 2: Install bats-core (pinned to v1.10.0)
+rm -rf /tmp/bats-core
+git clone --depth 1 --branch v1.10.0 https://github.com/bats-core/bats-core.git /tmp/bats-core
+sudo /tmp/bats-core/install.sh /usr/local
+bats --version
+Expected output:
+Installed Bats to /usr/local/bin/bats
+Bats 1.10.0
+Step 3: Allow your user to read the system journal
+The health check counts error-level journal entries. Members of the adm group can read the full system journal.
+sudo usermod -aG adm "$USER"
+echo 'export LAB="$HOME/maint-lab"' >> ~/.bashrc
+Now log out and reconnect your SSH session so the new group membership takes effect. Then run:
+id -nG | tr ' ' '\n' | grep -x adm
+echo "$LAB"
+Expected output:
+adm
+/home/<your-user>/maint-lab
+Step 4: Create the project layout and generate sample data
+mkdir -p "$LAB"/{bin,lib,etc,tests,setup,srv,var/backups,var/log,var/run}
+cat <<'EOF' > "$LAB/setup/gen-data.sh"
+#!/usr/bin/env bash
+# gen-data.sh - (re)create sample application data for the maint.sh lab
+set -euo pipefail
+LAB="${LAB:-$HOME/maint-lab}"
+LOGS="$LAB/srv/app/logs"
+DATA="$LAB/srv/app/data"
+WWW="$LAB/srv/www"
+mkdir -p "$LOGS" "$DATA/uploads" "$WWW"
+rm -f "$LOGS"/*
+# gen_log FILE LINES SEED - write a fake application log
+gen_log() {
+  local file="$1" lines="$2" seed="$3"
+  awk -v n="$lines" -v seed="$seed" 'BEGIN {
+    srand(seed)
+    split("INFO INFO INFO INFO INFO WARN ERROR", lvl, " ")
+    for (i = 1; i <= n; i++) {
+      printf "2024-05-01T%02d:%02d:%02d %s request id=%07d took=%dms\n",
+        int(i / 3600) % 24, int(i / 60) % 60, i % 60,
+        lvl[int(rand() * 7) + 1], i, int(rand() * 900) + 5
+    }
+  }' > "$file"
+}
+gen_log "$LOGS/app.log"    60000 1
+gen_log "$LOGS/worker.log" 40000 2
+gen_log "$LOGS/access.log"   200 3
+# Previously rotated archives: one old (should be pruned), one recent (should stay)
+printf 'old rotated log\n' | gzip > "$LOGS/app.log.20240101-000000.gz"
+touch -d '30 days ago' "$LOGS/app.log.20240101-000000.gz"
+printf 'recent rotated log\n' | gzip > "$LOGS/worker.log.20240428-000000.gz"
+touch -d '3 days ago' "$LOGS/worker.log.20240428-000000.gz"
+# Application data to back up
+printf 'db_host: 127.0.0.1\ndb_port: 5432\n' > "$DATA/config.yml"
+for i in 1 2 3; do head -c 200000 /dev/urandom > "$DATA/uploads/file$i.dat"; done
+printf 'scratch data\n' > "$DATA/cache.tmp"
+# Web root for the HTTP health check
+printf 'OK\n' > "$WWW/health.txt"
+printf '<html><body>maint lab</body></html>\n' > "$WWW/index.html"
+echo "sample data created under $LAB/srv"
+EOF
+chmod +x "$LAB/setup/gen-data.sh"
+"$LAB/setup/gen-data.sh"
+ls -lh "$LAB/srv/app/logs"
+Expected output (dates and sizes will vary slightly):
+sample data created under /home/<your-user>/maint-lab/srv
+total 5.4M
+-rw-rw-r-- 1 student student  11K ... access.log
+-rw-rw-r-- 1 student student 3.2M ... app.log
+-rw-rw-r-- 1 student student   36 ... app.log.20240101-000000.gz
+-rw-rw-r-- 1 student student 2.1M ... worker.log
+-rw-rw-r-- 1 student student   39 ... worker.log.20240428-000000.gz
+You can re-run gen-data.sh at any time to reset the simulated application.
+
+Task 1: Strict Mode, a Logging Library and the ERR Trap
+You will start with a shared library that every later module uses. You will also see what strict mode catches and what shellcheck catches.
+Step 1.1: See what strict mode changes
+Run each pair of commands and compare the results:
+bash -c 'false | true; echo "exit=$?"'
+bash -o pipefail -c 'false | true; echo "exit=$?"'
+bash -c 'echo "value=[$UNDEFINED_VAR]"'
+bash -u -c 'echo "value=[$UNDEFINED_VAR]"'
+bash -e -c 'count=0; (( count++ )); echo "reached"'
+Expected output:
+exit=0
+exit=1
+value=[]
+bash: line 1: UNDEFINED_VAR: unbound variable
+The last command prints nothing. (( count++ )) evaluates to 0, which bash treats as failure, so set -e kills the script. Remember this pitfall: in strict scripts, write count=$((count + 1)) instead.
+Step 1.2: Lint a deliberately bad script
+mkdir -p ~/scratch && cd ~/scratch
+cat <<'EOF' > bad.sh
+#!/bin/bash
+dir=$1
+for f in $(ls $dir/*.log); do
+  echo Processing $f
+  cat $f | wc -l
+done
+cd $dir
+rm -rf $dir/tmp/*
+EOF
+shellcheck bad.sh
+Expected output (key lines):
+In bad.sh line 3:
+for f in $(ls $dir/*.log); do
+         ^-- SC2045 (error): Iterating over ls output is fragile. Use globs.
+              ^--^ SC2086 (info): Double quote to prevent globbing and word splitting.
+...
+In bad.sh line 7:
+cd $dir
+^-----^ SC2164 (warning): Use 'cd ... || exit' or 'cd ... || return' in case cd fails.
+...
+In bad.sh line 8:
+rm -rf $dir/tmp/*
+       ^-------^ SC2115 (warning): Use "${var:?}" to ensure this never expands to /* .
+Fix it yourself first, then compare your version with this one:
+cat <<'EOF' > good.sh
+#!/bin/bash
+dir="${1:?usage: good.sh DIR}"
+for f in "$dir"/*.log; do
+  [[ -e "$f" ]] || continue
+  echo "Processing $f"
+  wc -l < "$f"
+done
+cd "$dir" || exit 1
+rm -rf -- "${dir:?}"/tmp/*
+EOF
+shellcheck good.sh && echo "good.sh is clean"
+Expected output:
+good.sh is clean
+Step 1.3: Create the shared library lib/common.sh
+cat <<'EOF' > "$LAB/lib/common.sh"
+# shellcheck shell=bash
+# common.sh - logging, error handling and helper functions for maint.sh
+# Guard against being sourced twice (readonly variables would fail).
+[[ -n "${_COMMON_LOADED:-}" ]] && return 0
+_COMMON_LOADED=1
+# Exit codes used across the tool.
+# shellcheck disable=SC2034
+readonly E_OK=0 E_GENERAL=1 E_USAGE=2 E_CONFIG=3 E_LOCK=4 E_DEP=5 E_CHECK=10
+# Runtime switches (may be pre-set in the environment).
+: "${LOG_TAG:=maint-sh}"
+: "${VERBOSE:=0}"
+: "${DRY_RUN:=0}"
+: "${LOG_FILE:=}"
+: "${USE_SYSLOG:=1}"
+# _log LEVEL MESSAGE... - write one log line to stderr, LOG_FILE and syslog
+_log() {
+  local level="$1"; shift
+  local msg="$*" ts prio
+  case "$level" in
+    DEBUG) [[ "$VERBOSE" -eq 1 ]] || return 0; prio=debug ;;
+    INFO)  prio=info ;;
+    WARN)  prio=warning ;;
+    ERROR) prio=err ;;
+    *)     prio=notice ;;
+  esac
+  ts="$(date '+%Y-%m-%d %H:%M:%S')"
+  printf '%s [%-5s] %s\n' "$ts" "$level" "$msg" >&2
+  if [[ -n "$LOG_FILE" ]]; then
+    printf '%s [%-5s] %s\n' "$ts" "$level" "$msg" >> "$LOG_FILE"
+  fi
+  if [[ "$USE_SYSLOG" -eq 1 ]] && command -v logger >/dev/null 2>&1; then
+    logger -t "$LOG_TAG" -p "user.${prio}" -- "[$level] $msg" || true
+  fi
+}
+log_debug() { _log DEBUG "$*"; }
+log_info()  { _log INFO "$*"; }
+log_warn()  { _log WARN "$*"; }
+log_error() { _log ERROR "$*"; }
+# die MESSAGE [EXIT_CODE] - log an error and terminate
+die() {
+  local msg="$1" code="${2:-$E_GENERAL}"
+  log_error "$msg"
+  exit "$code"
+}
+# run_cmd CMD ARGS... - execute a state-changing command, or only log it in dry-run mode
+run_cmd() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log_info "DRY-RUN: $*"
+    return 0
+  fi
+  log_debug "exec: $*"
+  "$@"
+}
+# require_cmd CMD... - exit with E_DEP if any command is missing
+require_cmd() {
+  local c missing=0
+  for c in "$@"; do
+    if ! command -v "$c" >/dev/null 2>&1; then
+      log_error "required command not found: $c"
+      missing=1
+    fi
+  done
+  [[ "$missing" -eq 0 ]] || exit "$E_DEP"
+}
+EOF
+Design notes:
+• Logs go to stderr. Stdout stays free for data that another program might pipe or parse.
+• : "${VAR:=default}" sets a default only if the variable is unset or empty. It also does not trigger shellcheck's "unused variable" warning.
+• run_cmd is the single place that implements dry-run. Every command that changes state must go through it.
+• The wrapper is not called run. That name would clash with bats' own run helper in Task 7.
+Step 1.4: Create a skeleton entry point with an ERR trap
+cat <<'EOF' > "$LAB/bin/maint.sh"
+#!/usr/bin/env bash
+# maint.sh - skeleton (will be replaced in Task 2)
+set -Eeuo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/common.sh
+source "${SCRIPT_DIR}/../lib/common.sh"
+on_error() {
+  local code="$1" line="$2" cmd="$3"
+  log_error "line ${line}: '${cmd}' exited with status ${code}"
+}
+trap 'on_error "$?" "$LINENO" "$BASH_COMMAND"' ERR
+log_info "skeleton started"
+log_debug "this line only appears with VERBOSE=1"
+log_warn "this is a warning"
+ls /nonexistent/path
+log_info "you will never see this line"
+EOF
+chmod +x "$LAB/bin/maint.sh"
+cd "$LAB/bin"
+./maint.sh; echo "exit=$?"
+Expected output:
+2024-05-01 10:00:00 [INFO ] skeleton started
+2024-05-01 10:00:00 [WARN ] this is a warning
+ls: cannot access '/nonexistent/path': No such file or directory
+2024-05-01 10:00:00 [ERROR] line 19: 'ls /nonexistent/path' exited with status 2
+exit=2
+Now run it again with debug output enabled:
+VERBOSE=1 ./maint.sh 2>&1 | grep DEBUG
+Expected output:
+2024-05-01 10:00:01 [DEBUG] this line only appears with VERBOSE=1
+The -E in set -Eeuo pipefail matters. It makes functions, command substitutions and subshells inherit the ERR trap. Without it, failures inside functions would not be reported by on_error.
+Verification
+cd "$LAB/bin" && shellcheck -x maint.sh && echo "maint.sh clean"
+cd "$LAB/lib" && shellcheck common.sh && echo "common.sh clean"
+sudo journalctl -t maint-sh -n 4 --no-pager
+Expected output:
+maint.sh clean
+common.sh clean
+May 01 10:00:01 lab maint-sh[2211]: [INFO] skeleton started
+May 01 10:00:01 lab maint-sh[2212]: [WARN] this is a warning
+May 01 10:00:01 lab maint-sh[2215]: [ERROR] line 19: 'ls /nonexistent/path' exited with status 2
+...
+
+Task 2: Command-Line Interface with getopts, Dispatch and Exit Codes
+Replace the skeleton with the real entry point. This version already contains the hooks that later tasks plug into:
+• It sources the optional modules config, rotate, backup, health and lock if they exist.
+• It keeps a CLEANUP_PATHS array and an EXIT trap.
+• It dispatches each action to a function named do_<action>.
+Step 2.1: Write bin/maint.sh
+cat <<'EOF' > "$LAB/bin/maint.sh"
+#!/usr/bin/env bash
+#
+# maint.sh - robust server maintenance tool
+#   rotate : summarise, compress and prune application logs
+#   backup : create verified, rotated tar.gz backups
+#   health : check services, HTTP endpoint, disk usage and journal
+#
+set -Eeuo pipefail
+umask 027
+readonly VERSION="1.0.0"
+SCRIPT_NAME="$(basename "$0")"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LAB_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+LIB_DIR="${LAB_ROOT}/lib"
+DEFAULT_CONFIG="${LAB_ROOT}/etc/maint.conf"
+# shellcheck source=../lib/common.sh
+source "${LIB_DIR}/common.sh"
+# Optional feature modules. Each defines do_<action> and/or helper functions.
+for _mod in config rotate backup health lock; do
+  if [[ -f "${LIB_DIR}/${_mod}.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${LIB_DIR}/${_mod}.sh"
+  fi
+done
+unset _mod
+CLEANUP_PATHS=()
+CONFIG_FILE="$DEFAULT_CONFIG"
+ACTION=""
+# ---------------------------------------------------------------- traps
+on_error() {
+  local code="$1" line="$2" cmd="$3"
+  log_error "line ${line}: '${cmd}' exited with status ${code}"
+}
+cleanup() {
+  local rc=$? p
+  for p in "${CLEANUP_PATHS[@]}"; do
+    if [[ -n "$p" && -e "$p" ]]; then
+      rm -rf -- "$p"
+      log_debug "cleanup: removed ${p}"
+    fi
+  done
+  log_debug "exiting with status ${rc}"
+  exit "$rc"
+}
+trap 'on_error "$?" "$LINENO" "$BASH_COMMAND"' ERR
+trap cleanup EXIT
+trap 'log_warn "interrupted by signal"; exit 130' INT TERM
+# ---------------------------------------------------------------- CLI
+usage() {
+  cat <<USAGE
+Usage: ${SCRIPT_NAME} [-c CONFIG] [-n] [-v] [-h] [-V] ACTION
+Actions:
+  rotate   summarise, compress and prune application logs
+  backup   create a verified tar.gz backup of the configured sources
+  health   check services, HTTP endpoint, disk usage and journal
+  all      rotate, backup, then health
+Options:
+  -c FILE  configuration file (default: ${DEFAULT_CONFIG})
+  -n       dry run: report what would change, change nothing
+  -v       verbose (debug) output
+  -V       print version and exit
+  -h       show this help and exit
+Exit codes: 0 ok, 1 error, 2 usage, 3 config, 4 locked, 5 dependency, 10 health check failed
+USAGE
+}
+parse_args() {
+  local opt
+  OPTIND=1
+  while getopts ":c:nvhV" opt; do
+    case "$opt" in
+      c)  CONFIG_FILE="$OPTARG" ;;
+      n)  DRY_RUN=1 ;;
+      v)  VERBOSE=1 ;;
+      V)  printf '%s %s\n' "$SCRIPT_NAME" "$VERSION"; exit "$E_OK" ;;
+      h)  usage; exit "$E_OK" ;;
+      :)  log_error "option -${OPTARG} requires an argument"; usage >&2; exit "$E_USAGE" ;;
+      \?) log_error "unknown option: -${OPTARG}"; usage >&2; exit "$E_USAGE" ;;
+    esac
+  done
+  shift $((OPTIND - 1))
+if [[ $# -ne 1 ]]; then
+    log_error "exactly one ACTION is required (got $#)"
+    usage >&2
+    exit "$E_USAGE"
+  fi
+  ACTION="$1"
+}
+run_action() {
+  local action="$1" fn
+  case "$action" in
+    rotate|backup|health) fn="do_${action}" ;;
+    all)
+      run_action rotate
+      run_action backup
+      run_action health
+      return 0
+      ;;
+    *)
+      log_error "unknown action: ${action}"
+      usage >&2
+      exit "$E_USAGE"
+      ;;
+  esac
+  if ! declare -F "$fn" >/dev/null; then
+    die "action '${action}' is not implemented yet" "$E_GENERAL"
+  fi
+  log_info "starting action: ${action}"
+  "$fn"
+  log_info "finished action: ${action}"
+}
+main() {
+  parse_args "$@"
+  if declare -F load_config >/dev/null; then
+    load_config "$CONFIG_FILE"
+  fi
+  if declare -F acquire_lock >/dev/null; then
+    acquire_lock
+  fi
+  log_info "${SCRIPT_NAME} ${VERSION} action=${ACTION} dry_run=${DRY_RUN} config=${CONFIG_FILE}"
+  run_action "$ACTION"
+  if (( ${HEALTH_FAILURES:-0} > 0 )); then
+    die "${HEALTH_FAILURES} health check(s) failed" "$E_CHECK"
+  fi
+  log_info "all done"
+}
+main "$@"
+EOF
+cd "$LAB/bin" && shellcheck -x maint.sh && echo "clean"
+Expected output:
+clean
+Why does the health action report failures through a HEALTH_FAILURES counter instead of returning a non-zero status? Because of a classic bash trap. If you write do_health || rc=$?, bash disables set -e for the entire body of do_health, so real errors inside it would be ignored. Keeping set -e intact and signalling the result through a variable avoids this.
+Step 2.2: Exercise the interface
+./maint.sh -V
+./maint.sh -h | head -n 3
+./maint.sh;               echo "exit=$?"
+./maint.sh -x rotate;     echo "exit=$?"
+./maint.sh -c;            echo "exit=$?"
+./maint.sh reboot;        echo "exit=$?"
+./maint.sh rotate;        echo "exit=$?"
+Expected output (usage text abbreviated as ...):
+maint.sh 1.0.0
+Usage: maint.sh [-c CONFIG] [-n] [-v] [-h] [-V] ACTION
+... [ERROR] exactly one ACTION is required (got 0)
+...
+exit=2
+... [ERROR] unknown option: -x
+...
+exit=2
+... [ERROR] option -c requires an argument
+...
+exit=2
+... [ERROR] unknown action: reboot
+...
+exit=2
+... [INFO ] maint.sh 1.0.0 action=rotate dry_run=0 config=/home/<you>/maint-lab/etc/maint.conf
+... [ERROR] action 'rotate' is not implemented yet
+exit=1
+The leading : in ":c:nvhV" enables silent error reporting. getopts then stops printing its own messages and instead sets opt to : (missing argument) or ? (unknown option), so your script controls the wording.
+Verification
+cd "$LAB/bin"
+for args in "-h" "" "-x rotate" "-c" "reboot"; do
+  # shellcheck disable=SC2086
+  ./maint.sh $args >/dev/null 2>&1; printf '%-10s -> %s\n' "[$args]" "$?"
+done
+Expected output:
+[-h]       -> 0
+[]         -> 2
+[-x rotate] -> 2
+[-c]       -> 2
+[reboot]   -> 2
+
+Task 3: Safe Configuration Loading and Validation
+A tempting shortcut is source maint.conf. Do not take it: source executes any shell code in the file. You will parse the file line by line instead, accept only whitelisted keys, and validate every value.
+Step 3.1: Create the configuration file
+This heredoc is intentionally unquoted (<<EOF), so that ${LAB} expands to your real path while the file is written.
+cat <<EOF > "$LAB/etc/maint.conf"
+# maint.conf - configuration for maint.sh
+# Format: KEY=VALUE, one per line. Values are data only; no shell code is executed.
+# --- log rotation ---
+APP_LOG_DIR=${LAB}/srv/app/logs
+ROTATE_MIN_KB=1024
+RETENTION_DAYS=14
+# --- backup ---
+BACKUP_SOURCES="${LAB}/srv/app/data ${LAB}/etc"
+BACKUP_DIR=${LAB}/var/backups
+BACKUP_KEEP=3
+# --- health ---
+SERVICES="cron ssh"
+HEALTH_URL=http://127.0.0.1:8080/health.txt
+DISK_WARN_PCT=90
+# --- runtime ---
+LOCK_FILE=${LAB}/var/run/maint.lock
+LOG_FILE=${LAB}/var/log/maint.log
+EOF
+cat "$LAB/etc/maint.conf" | grep -v '^#' | grep .
+Expected output (key lines):
+APP_LOG_DIR=/home/<you>/maint-lab/srv/app/logs
+ROTATE_MIN_KB=1024
+...
+LOG_FILE=/home/<you>/maint-lab/var/log/maint.log
+Step 3.2: Create lib/config.sh (starter with TODOs)
+The parser is provided in full. You must complete validate_config.
+cat <<'EOF' > "$LAB/lib/config.sh"
+# shellcheck shell=bash
+# config.sh - safe configuration loading and validation
+CONFIG_KEYS=(APP_LOG_DIR ROTATE_MIN_KB RETENTION_DAYS BACKUP_SOURCES BACKUP_DIR
+             BACKUP_KEEP SERVICES HEALTH_URL DISK_WARN_PCT LOCK_FILE LOG_FILE)
+_is_config_key() {
+  local k
+  for k in "${CONFIG_KEYS[@]}"; do
+    [[ "$k" == "$1" ]] && return 0
+  done
+  return 1
+}
+# Defaults apply only to keys that are UNSET (note: '=' not ':='),
+# so an explicit empty value in the file (e.g. SERVICES=) is respected.
+apply_defaults() {
+  : "${APP_LOG_DIR=/var/log/app}"
+  : "${ROTATE_MIN_KB=1024}"
+  : "${RETENTION_DAYS=14}"
+  : "${BACKUP_SOURCES=/etc}"
+  : "${BACKUP_DIR=/var/backups/maint}"
+  : "${BACKUP_KEEP=5}"
+  : "${SERVICES=cron ssh}"
+  : "${HEALTH_URL=}"
+  : "${DISK_WARN_PCT=85}"
+  : "${LOCK_FILE=/tmp/maint-sh.lock}"
+}
+# load_config FILE - parse KEY=VALUE lines without executing them
+load_config() {
+  local file="$1" line key value lineno=0
+  [[ -f "$file" ]] || die "config file not found: ${file}" "$E_CONFIG"
+  [[ -r "$file" ]] || die "config file not readable: ${file}" "$E_CONFIG"
+while IFS= read -r line || [[ -n "$line" ]]; do
+    lineno=$((lineno + 1))
+    line="${line%%#*}"                              # strip comments
+    line="${line#"${line%%[![:space:]]*}"}"         # trim leading whitespace
+    line="${line%"${line##*[![:space:]]}"}"         # trim trailing whitespace
+    [[ -z "$line" ]] && continue
+if [[ ! "$line" =~ ^([A-Z_][A-Z0-9_]*)=(.*)$ ]]; then
+      die "${file}:${lineno}: invalid syntax: ${line}" "$E_CONFIG"
+    fi
+    key="${BASH_REMATCH[1]}"
+    value="${BASH_REMATCH[2]}"
+    if [[ "$value" =~ ^\"(.*)\"$ || "$value" =~ ^\'(.*)\'$ ]]; then
+      value="${BASH_REMATCH[1]}"                    # strip one pair of quotes
+    fi
+    _is_config_key "$key" || die "${file}:${lineno}: unknown key: ${key}" "$E_CONFIG"
+    printf -v "$key" '%s' "$value"                  # assign without eval
+    log_debug "config: ${key}=${value}"
+  done < "$file"
+apply_defaults
+  validate_config
+}
+# _require_int NAME MIN MAX - NAME must hold a base-10 integer within [MIN, MAX]
+_require_int() {
+  local name="$1" min="$2" max="$3" val="${!1}"
+  if [[ ! "$val" =~ ^[0-9]+$ ]] || (( 10#$val < min || 10#$val > max )); then
+    die "config: ${name} must be an integer between ${min} and ${max} (got '${val}')" "$E_CONFIG"
+  fi
+}
+validate_config() {
+  # TODO 1: ROTATE_MIN_KB must be an integer 1..1048576   (use _require_int)
+  # TODO 2: RETENTION_DAYS must be an integer 1..3650
+  # TODO 3: BACKUP_KEEP must be an integer 1..100
+  # TODO 4: DISK_WARN_PCT must be an integer 1..99
+  # TODO 5: APP_LOG_DIR must be an existing directory
+  # TODO 6: BACKUP_DIR must be an absolute path (starts with /)
+  # TODO 7: HEALTH_URL must be empty OR start with http:// or https://
+  # TODO 8: every word of BACKUP_SOURCES must exist
+  #         (split it with: read -ra srcs <<< "$BACKUP_SOURCES")
+  # TODO 9: if LOG_FILE is non-empty, its directory must exist and be writable
+  # All failures: die "config: <clear message>" "$E_CONFIG"
+  return 0
+}
+EOF
+Specification for validate_config:
+• Implement TODO 1 to TODO 9.
+• Every violation exits with code 3. The message starts with config: and names the offending key.
+• Use 10#$val (already done in _require_int). Without it, a value such as 08 is read as an invalid octal number and causes an arithmetic error.
+• Do not use an unquoted for x in $BACKUP_SOURCES, because shellcheck flags it (SC2086). Split the value with read -ra instead.
+Step 3.3: Reference implementation (compare after attempting)
+If you get stuck, or want to compare, this command replaces your function with the reference version:
+python3 - "$LAB/lib/config.sh" <<'PY'
+import re, sys
+path = sys.argv[1]
+src = open(path).read()
+ref = r'''validate_config() {
+  _require_int ROTATE_MIN_KB 1 1048576
+  _require_int RETENTION_DAYS 1 3650
+  _require_int BACKUP_KEEP 1 100
+  _require_int DISK_WARN_PCT 1 99
+  [[ -d "$APP_LOG_DIR" ]] || die "config: APP_LOG_DIR is not a directory: ${APP_LOG_DIR}" "$E_CONFIG"
+  [[ "$BACKUP_DIR" == /* ]] || die "config: BACKUP_DIR must be an absolute path: ${BACKUP_DIR}" "$E_CONFIG"
+  if [[ -n "$HEALTH_URL" && ! "$HEALTH_URL" =~ ^https?:// ]]; then
+    die "config: HEALTH_URL must start with http:// or https:// (got '${HEALTH_URL}')" "$E_CONFIG"
+  fi
+  local src srcs=()
+  read -ra srcs <<< "$BACKUP_SOURCES"
+  for src in "${srcs[@]}"; do
+    [[ -e "$src" ]] || die "config: BACKUP_SOURCES entry does not exist: ${src}" "$E_CONFIG"
+  done
+  if [[ -n "$LOG_FILE" ]]; then
+    [[ -d "$(dirname "$LOG_FILE")" && -w "$(dirname "$LOG_FILE")" ]] \
+      || die "config: LOG_FILE directory is missing or not writable: $(dirname "$LOG_FILE")" "$E_CONFIG"
+  fi
+}
+'''
+src = re.sub(r'validate_config\(\) \{.*?\n\}\n', lambda m: ref, src, flags=re.S)
+open(path, 'w').write(src)
+PY
+Step 3.4: Test good and bad configurations
+cd "$LAB/bin"
+./maint.sh -v rotate 2>&1 | grep -E 'config: (ROTATE_MIN_KB|SERVICES)|action='
+bad=$(mktemp)
+cp "$LAB/etc/maint.conf" "$bad"; echo 'RETENTION_DAYS=abc' >> "$bad"
+./maint.sh -c "$bad" rotate; echo "exit=$?"
+cp "$LAB/etc/maint.conf" "$bad"; echo 'BOGUS_KEY=1' >> "$bad"
+./maint.sh -c "$bad" rotate; echo "exit=$?"
+cp "$LAB/etc/maint.conf" "$bad"; echo 'ROTATE_MIN_KB=$(touch /tmp/pwned)' >> "$bad"
+./maint.sh -c "$bad" rotate; echo "exit=$?"; ls /tmp/pwned 2>&1
+./maint.sh -c /nope.conf rotate; echo "exit=$?"
+rm -f "$bad"
+Expected output:
+... [DEBUG] config: ROTATE_MIN_KB=1024
+... [DEBUG] config: SERVICES=cron ssh
+... [INFO ] maint.sh 1.0.0 action=rotate dry_run=0 config=/home/<you>/maint-lab/etc/maint.conf
+... [ERROR] config: RETENTION_DAYS must be an integer between 1 and 3650 (got 'abc')
+exit=3
+... [ERROR] /tmp/tmp.XXXX:24: unknown key: BOGUS_KEY
+exit=3
+... [ERROR] config: ROTATE_MIN_KB must be an integer between 1 and 1048576 (got '$(touch /tmp/pwned)')
+exit=3
+ls: cannot access '/tmp/pwned': No such file or directory
+... [ERROR] config file not found: /nope.conf
+exit=3
+The injection attempt was treated as plain text and rejected, so nothing was executed. Note that a later duplicate key overrides an earlier one. This is why appending a line to the copied file works.
+Verification
+cd "$LAB/lib" && shellcheck config.sh && echo "config.sh clean"
+grep -c 'TODO' "$LAB/lib/config.sh"
+"$LAB/bin/maint.sh" -n rotate >/dev/null 2>&1; echo "valid config exit=$?"
+Expected output: the file is clean, the TODO count is 0 (if you used the reference) and the valid config exits with code 1. Code 1 here is correct: the config was accepted, but the rotate action does not exist yet.
+config.sh clean
+0
+valid config exit=1
+
+Task 4: Log Analysis and Rotation with find, awk and gzip
+Step 4.1: Create lib/rotate.sh
+cat <<'EOF' > "$LAB/lib/rotate.sh"
+# shellcheck shell=bash
+# rotate.sh - summarise, compress and prune application logs
+# summarize_logs - print per-file line, error, warning and slowest-request stats
+summarize_logs() {
+  local f stats
+  for f in "$APP_LOG_DIR"/*.log; do
+    [[ -f "$f" ]] || continue
+    stats="$(awk '
+      $2 == "ERROR" { e++ }
+      $2 == "WARN"  { w++ }
+      match($0, /took=[0-9]+/) {
+        t = substr($0, RSTART + 5, RLENGTH - 5) + 0
+        if (t > m) m = t
+      }
+      END { printf "lines=%d errors=%d warnings=%d max_ms=%d", NR, e, w, m }
+    ' "$f")"
+    log_info "summary $(basename "$f"): ${stats}"
+  done
+}
+# do_rotate - copy-truncate large *.log files into timestamped .gz, prune old .gz
+do_rotate() {
+  local stamp f size_kb rotated=0 pruned=0
+  require_cmd find gzip truncate stat awk
+  stamp="$(date '+%Y%m%d-%H%M%S')"
+summarize_logs
+log_info "rotating *.log in ${APP_LOG_DIR} larger than ${ROTATE_MIN_KB} KiB"
+  while IFS= read -r -d '' f; do
+    size_kb=$(( $(stat -c %s "$f") / 1024 ))
+    log_info "rotate: ${f} (${size_kb} KiB)"
+    run_cmd cp -p -- "$f" "${f}.${stamp}"
+    run_cmd gzip -9 -- "${f}.${stamp}"
+    run_cmd truncate -s 0 -- "$f"
+    rotated=$((rotated + 1))
+  done < <(find "$APP_LOG_DIR" -maxdepth 1 -type f -name '*.log' \
+             -size +"${ROTATE_MIN_KB}"k -print0)
+log_info "pruning archives older than ${RETENTION_DAYS} days"
+  while IFS= read -r -d '' f; do
+    log_info "prune: ${f}"
+    run_cmd rm -f -- "$f"
+    pruned=$((pruned + 1))
+  done < <(find "$APP_LOG_DIR" -maxdepth 1 -type f -name '*.log.*.gz' \
+             -mtime +"$RETENTION_DAYS" -print0)
+log_info "rotate summary: rotated=${rotated} pruned=${pruned} dry_run=${DRY_RUN}"
+}
+EOF
+cd "$LAB/lib" && shellcheck rotate.sh && echo "rotate.sh clean"
+Techniques used in this module:
+• find ... -print0 with while IFS= read -r -d '' is safe for any file name, including names with spaces and newlines.
+• < <(find ...) (process substitution) keeps the loop in the current shell, so the counters survive after the loop. A pipe (find | while) would run the loop in a subshell, and the counters would be lost.
+• Copy-truncate keeps the original file handle valid for the running application. The trade-off is that a few lines written between cp and truncate can be lost.
+• Exit status of find is not checked. Errors inside <( ) do not trigger set -e. That is acceptable here, but it is worth remembering.
+Step 4.2: Dry run first, then the real run
+cd "$LAB/bin"
+./maint.sh -n rotate
+ls -1 "$LAB/srv/app/logs"
+Expected output (statistics vary slightly; the find order may differ):
+... [INFO ] maint.sh 1.0.0 action=rotate dry_run=1 config=...
+... [INFO ] starting action: rotate
+... [INFO ] summary access.log: lines=200 errors=27 warnings=31 max_ms=899
+... [INFO ] summary app.log: lines=60000 errors=8604 warnings=8540 max_ms=904
+... [INFO ] summary worker.log: lines=40000 errors=5698 warnings=5733 max_ms=904
+... [INFO ] rotating *.log in /home/<you>/maint-lab/srv/app/logs larger than 1024 KiB
+... [INFO ] rotate: /home/<you>/maint-lab/srv/app/logs/app.log (3254 KiB)
+... [INFO ] DRY-RUN: cp -p -- .../app.log .../app.log.20240501-101500
+... [INFO ] DRY-RUN: gzip -9 -- .../app.log.20240501-101500
+... [INFO ] DRY-RUN: truncate -s 0 -- .../app.log
+... [INFO ] rotate: /home/<you>/maint-lab/srv/app/logs/worker.log (2166 KiB)
+...
+... [INFO ] prune: /home/<you>/maint-lab/srv/app/logs/app.log.20240101-000000.gz
+... [INFO ] DRY-RUN: rm -f -- .../app.log.20240101-000000.gz
+... [INFO ] rotate summary: rotated=2 pruned=1 dry_run=1
+... [INFO ] finished action: rotate
+... [INFO ] all done
+access.log
+app.log
+app.log.20240101-000000.gz
+worker.log
+worker.log.20240428-000000.gz
+The dry run changed nothing. Now run it for real:
+./maint.sh rotate 2>&1 | tail -n 3
+ls -lh "$LAB/srv/app/logs"
+Expected output:
+... [INFO ] rotate summary: rotated=2 pruned=1 dry_run=0
+... [INFO ] finished action: rotate
+... [INFO ] all done
+-rw-rw-r-- 1 student student  11K ... access.log
+-rw-rw-r-- 1 student student    0 ... app.log
+-rw-rw-r-- 1 student student 870K ... app.log.20240501-101530.gz
+-rw-rw-r-- 1 student student    0 ... worker.log
+-rw-r----- 1 student student 580K ... worker.log.20240501-101530.gz
+-rw-rw-r-- 1 student student   39 ... worker.log.20240428-000000.gz
+Step 4.3: Independent exercise
+Use grep, sed and awk on the compressed archive, without decompressing it to disk, to produce the five slowest request IDs:
+zcat "$LAB"/srv/app/logs/app.log.2*.gz \
+  | grep -E ' (WARN|ERROR) ' \
+  | sed -E 's/.* id=([0-9]+) took=([0-9]+)ms$/\2 \1/' \
+  | sort -rn | head -n 5
+Expected output: five lines in the form <ms> <id>, sorted from the highest value down. For example:
+904 0012345
+904 0040011
+...
+Verification
+ls "$LAB"/srv/app/logs/app.log.2*.gz >/dev/null && echo "archive present"
+[ ! -s "$LAB/srv/app/logs/app.log" ] && echo "app.log truncated"
+[ ! -e "$LAB/srv/app/logs/app.log.20240101-000000.gz" ] && echo "old archive pruned"
+[ -e "$LAB/srv/app/logs/worker.log.20240428-000000.gz" ] && echo "recent archive kept"
+gzip -t "$LAB"/srv/app/logs/*.gz && echo "archives valid"
+Expected output:
+archive present
+app.log truncated
+old archive pruned
+recent archive kept
+archives valid
+
+Task 5: Verified Backups, Guaranteed Cleanup and Locking
+Step 5.1: Create lib/backup.sh
+cat <<'EOF' > "$LAB/lib/backup.sh"
+# shellcheck shell=bash
+# backup.sh - verified tar.gz backups with retention
+do_backup() {
+  local stamp name tmpdir old srcs=() rel=()
+  require_cmd tar gzip sha256sum mktemp hostname
+read -ra srcs <<< "$BACKUP_SOURCES"
+  rel=("${srcs[@]#/}")                       # paths relative to / for tar -C /
+  stamp="$(date '+%Y%m%d-%H%M%S')"
+  name="backup-$(hostname -s)-${stamp}.tar.gz"
+if [[ "$DRY_RUN" -eq 1 ]]; then
+    log_info "DRY-RUN: would archive ${srcs[*]} to ${BACKUP_DIR}/${name}"
+    return 0
+  fi
+mkdir -p -- "$BACKUP_DIR"
+  tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/maint-backup.XXXXXX")"
+  CLEANUP_PATHS+=("$tmpdir")                  # removed by the EXIT trap, success or failure
+log_info "archiving: ${srcs[*]}"
+  tar -C / -czf "${tmpdir}/${name}" --exclude='*.tmp' -- "${rel[@]}"
+  tar -tzf "${tmpdir}/${name}" > /dev/null    # integrity check of the gzip/tar stream
+  (cd "$tmpdir" && sha256sum "$name" > "${name}.sha256")
+# Publish only a complete, verified archive.
+  mv -- "${tmpdir}/${name}" "${tmpdir}/${name}.sha256" "$BACKUP_DIR/"
+  (cd "$BACKUP_DIR" && sha256sum -c --quiet "${name}.sha256")
+  log_info "backup ok: ${BACKUP_DIR}/${name} ($(du -h "${BACKUP_DIR}/${name}" | cut -f1))"
+# Retention: keep the newest BACKUP_KEEP archives.
+  while IFS= read -r old; do
+    log_info "prune backup: ${old}"
+    rm -f -- "${BACKUP_DIR}/${old}" "${BACKUP_DIR}/${old}.sha256"
+  done < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'backup-*.tar.gz' -printf '%T@ %f\n' \
+             | sort -rn | awk -v keep="$BACKUP_KEEP" 'NR > keep { print $2 }')
+}
+EOF
+Step 5.2: Create lib/lock.sh
+cat <<'EOF' > "$LAB/lib/lock.sh"
+# shellcheck shell=bash
+# lock.sh - single-instance lock using flock(1) on file descriptor 9
+acquire_lock() {
+  require_cmd flock
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    die "another instance is running (lock: ${LOCK_FILE})" "$E_LOCK"
+  fi
+  log_debug "lock acquired: ${LOCK_FILE}"
+}
+EOF
+cd "$LAB/lib" && shellcheck backup.sh lock.sh && echo "backup.sh lock.sh clean"
+The lock is held for as long as file descriptor 9 is open. The kernel releases it automatically when the process exits, even after kill -9. A leftover lock file is therefore harmless. Only a running process holds the lock.
+Step 5.3: Run backups and check retention
+cd "$LAB/bin"
+./maint.sh -n backup 2>&1 | grep DRY-RUN
+for i in 1 2 3 4; do ./maint.sh backup 2>&1 | grep -E 'backup ok|prune backup'; sleep 1; done
+ls -1 "$LAB/var/backups"
+Expected output:
+... [INFO ] DRY-RUN: would archive /home/<you>/maint-lab/srv/app/data /home/<you>/maint-lab/etc to /home/<you>/maint-lab/var/backups/backup-lab-20240501-102001.tar.gz
+... [INFO ] backup ok: .../backup-lab-20240501-102001.tar.gz (596K)
+... [INFO ] backup ok: .../backup-lab-20240501-102003.tar.gz (596K)
+... [INFO ] backup ok: .../backup-lab-20240501-102004.tar.gz (596K)
+... [INFO ] backup ok: .../backup-lab-20240501-102005.tar.gz (596K)
+... [INFO ] prune backup: backup-lab-20240501-102001.tar.gz
+backup-lab-20240501-102003.tar.gz
+backup-lab-20240501-102003.tar.gz.sha256
+backup-lab-20240501-102004.tar.gz
+backup-lab-20240501-102004.tar.gz.sha256
+backup-lab-20240501-102005.tar.gz
+backup-lab-20240501-102005.tar.gz.sha256
+Check what went into the latest archive:
+latest=$(ls -1t "$LAB"/var/backups/backup-*.tar.gz | head -n1)
+tar -tzf "$latest" | head -n 8
+tar -tzf "$latest" | grep -c '\.tmp$' || true
+Expected output (cache.tmp is excluded, so the count is 0):
+home/<you>/maint-lab/srv/app/data/
+home/<you>/maint-lab/srv/app/data/config.yml
+home/<you>/maint-lab/srv/app/data/uploads/
+...
+0
+Step 5.4: Troubleshoot a failing backup and prove the cleanup works
+Create a directory that you cannot read, then run the backup:
+sudo install -d -m 700 -o root -g root "$LAB/srv/app/data/private"
+./maint.sh backup; echo "exit=$?"
+find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'maint-backup.*' | wc -l
+Expected output:
+... [INFO ] archiving: ...
+tar: home/<you>/maint-lab/srv/app/data/private: Cannot open: Permission denied
+tar: Exiting with failure status due to previous errors
+... [ERROR] line 25: 'tar -C / -czf "${tmpdir}/${name}" --exclude='*.tmp' -- "${rel[@]}"' exited with status 2
+exit=2
+0
+The ERR trap pinpointed the failing command. The EXIT trap removed the temporary directory, so no partial archive was published and nothing was left in /tmp. Diagnose and fix the problem yourself; one fix is shown below.
+sudo rmdir "$LAB/srv/app/data/private"
+./maint.sh backup >/dev/null 2>&1; echo "exit=$?"
+Expected output:
+exit=0
+Step 5.5: Prove the lock works
+flock -n "$LAB/var/run/maint.lock" -c 'sleep 15' &
+sleep 1
+./maint.sh rotate; echo "exit=$?"
+wait
+./maint.sh -n rotate >/dev/null 2>&1; echo "after release exit=$?"
+Expected output:
+... [ERROR] another instance is running (lock: /home/<you>/maint-lab/var/run/maint.lock)
+exit=4
+after release exit=0
+Verification
+cd "$LAB/var/backups"
+ls backup-*.tar.gz | wc -l
+for f in backup-*.tar.gz; do sha256sum -c --quiet "$f.sha256" && echo "$f OK"; done
+grep -c 'backup ok' "$LAB/var/log/maint.log"
+Expected output: 3, then three ... OK lines, then a count of 5 or more.
+
+Task 6: Health Checks with systemctl, curl, df and journalctl
+Step 6.1: Start a local web service to monitor
+nohup python3 -m http.server 8080 --bind 127.0.0.1 --directory "$LAB/srv/www" \
+  > "$LAB/var/log/http.log" 2>&1 &
+echo $! > "$LAB/var/run/http.pid"
+sleep 1
+curl -sS -i http://127.0.0.1:8080/health.txt | head -n 1
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/missing
+Expected output:
+HTTP/1.0 200 OK
+404
+Step 6.2: Create lib/health.sh (starter with one TODO)
+cat <<'EOF' > "$LAB/lib/health.sh"
+# shellcheck shell=bash
+# health.sh - service, HTTP, disk and journal checks
+HEALTH_FAILURES=0
+_health_ok()   { log_info  "HEALTH OK:   $*"; }
+_health_fail() { log_error "HEALTH FAIL: $*"; HEALTH_FAILURES=$((HEALTH_FAILURES + 1)); }
+check_services() {
+  local svc state services=()
+  read -ra services <<< "$SERVICES"
+  for svc in "${services[@]}"; do
+    state="$(systemctl is-active "$svc" 2>/dev/null || true)"
+    if [[ "$state" == "active" ]]; then
+      _health_ok "service ${svc} is active"
+    else
+      _health_fail "service ${svc} is ${state:-unknown}"
+    fi
+  done
+}
+check_http() {
+  local code
+  if [[ -z "$HEALTH_URL" ]]; then
+    log_info "HEALTH_URL not set, skipping HTTP check"
+    return 0
+  fi
+  code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 \
+            --retry 2 --retry-delay 1 "$HEALTH_URL" 2>/dev/null || true)"
+  if [[ "$code" =~ ^2[0-9][0-9]$ ]]; then
+    _health_ok "HTTP ${HEALTH_URL} returned ${code}"
+  else
+    _health_fail "HTTP ${HEALTH_URL} returned ${code:-000}"
+  fi
+}
+check_disk() {
+  # TODO: report every real filesystem.
+  #  - List filesystems with POSIX output, excluding pseudo filesystems:
+  #      df -P -x tmpfs -x devtmpfs -x squashfs -x overlay
+  #  - Use awk to skip the header and print "<mountpoint> <percent-without-%>"
+  #  - Read the result in a while-read loop fed by process substitution
+  #  - If percent >= DISK_WARN_PCT:
+  #      _health_fail "filesystem <mount> is <pct>% full (threshold <DISK_WARN_PCT>%)"
+  #    else:
+  #      _health_ok "filesystem <mount> is <pct>% full"
+  return 0
+}
+check_journal() {
+  local count
+  if ! id -nG | tr ' ' '\n' | grep -qx -e adm -e systemd-journal; then
+    log_warn "not in adm/systemd-journal group, skipping journal check"
+    return 0
+  fi
+  count="$(journalctl -p err --since '1 hour ago' -q --no-pager -o cat 2>/dev/null | wc -l || true)"
+  if (( count > 0 )); then
+    log_warn "journal: ${count} error-priority entries in the last hour"
+  else
+    log_info "journal: no error-priority entries in the last hour"
+  fi
+}
+do_health() {
+  HEALTH_FAILURES=0
+  require_cmd systemctl curl df awk
+  check_services
+  check_http
+  check_disk
+  check_journal
+  if (( HEALTH_FAILURES > 0 )); then
+    log_warn "health: ${HEALTH_FAILURES} check(s) failed"
+  else
+    log_info "health: all checks passed"
+  fi
+}
+EOF
+Specification for check_disk:
+• Follow the comments in the stub. The function must not exit or return non-zero on its own; it only calls _health_ok or _health_fail.
+• Use 10# arithmetic or a plain (( pct >= DISK_WARN_PCT )) comparison. df never prints leading zeros.
+Reference implementation (compare after attempting, or apply if stuck):
+python3 - "$LAB/lib/health.sh" <<'PY'
+import re, sys
+path = sys.argv[1]
+src = open(path).read()
+ref = r'''check_disk() {
+  local mount pct
+  while read -r mount pct; do
+    if (( pct >= DISK_WARN_PCT )); then
+      _health_fail "filesystem ${mount} is ${pct}% full (threshold ${DISK_WARN_PCT}%)"
+    else
+      _health_ok "filesystem ${mount} is ${pct}% full"
+    fi
+  done < <(df -P -x tmpfs -x devtmpfs -x squashfs -x overlay \
+             | awk 'NR > 1 { gsub(/%/, "", $5); print $6, $5 }')
+}
+'''
+src = re.sub(r'check_disk\(\) \{.*?\n\}\n', lambda m: ref, src, flags=re.S)
+open(path, 'w').write(src)
+PY
+cd "$LAB/lib" && shellcheck health.sh && echo "health.sh clean"
+Step 6.3: Run the health checks: healthy, then broken
+cd "$LAB/bin"
+./maint.sh health; echo "exit=$?"
+Expected output (filesystems vary):
+... [INFO ] starting action: health
+... [INFO ] HEALTH OK:   service cron is active
+... [INFO ] HEALTH OK:   service ssh is active
+... [INFO ] HEALTH OK:   HTTP http://127.0.0.1:8080/health.txt returned 200
+... [INFO ] HEALTH OK:   filesystem / is 23% full
+... [INFO ] HEALTH OK:   filesystem /boot is 14% full
+... [WARN ] journal: 6 error-priority entries in the last hour
+... [INFO ] health: all checks passed
+... [INFO ] finished action: health
+... [INFO ] all done
+exit=0
+The journal error count includes the [ERROR] lines your own script logged earlier, because logger -p user.err writes at error priority.
+Now break things deliberately:
+kill "$(cat "$LAB/var/run/http.pid")"
+sed 's/^DISK_WARN_PCT=.*/DISK_WARN_PCT=1/; s/^SERVICES=.*/SERVICES="cron ssh nginx"/' \
+  "$LAB/etc/maint.conf" > /tmp/maint-broken.conf
+./maint.sh -c /tmp/maint-broken.conf health 2>&1 | grep -E 'FAIL|failed'; echo "exit=${PIPESTATUS[0]}"
+Expected output:
+... [ERROR] HEALTH FAIL: service nginx is inactive
+... [ERROR] HEALTH FAIL: HTTP http://127.0.0.1:8080/health.txt returned 000
+... [ERROR] HEALTH FAIL: filesystem / is 23% full (threshold 1%)
+...
+... [WARN ] health: 4 check(s) failed
+... [ERROR] 4 health check(s) failed
+exit=10
+Restart the web server and remove the broken config:
+nohup python3 -m http.server 8080 --bind 127.0.0.1 --directory "$LAB/srv/www" \
+  > "$LAB/var/log/http.log" 2>&1 &
+echo $! > "$LAB/var/run/http.pid"
+rm -f /tmp/maint-broken.conf
+sleep 1
+Verification
+"$LAB/bin/maint.sh" health >/dev/null 2>&1; echo "health exit=$?"
+"$LAB/bin/maint.sh" all >/dev/null 2>&1; echo "all exit=$?"
+grep -c 'HEALTH OK' "$LAB/var/log/maint.log"
+Expected output:
+health exit=0
+all exit=0
+<a number greater than 4>
+
+Task 7: Automated Testing with bats-core
+Step 7.1: Write the test suite
+Each test gets its own sandbox in $BATS_TEST_TMPDIR and its own config, so the tests never touch your real data.
+cat <<'EOF' > "$LAB/tests/maint.bats"
+#!/usr/bin/env bats
+# maint.bats - behaviour tests for maint.sh
+setup() {
+  LAB_ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
+  SCRIPT="$LAB_ROOT/bin/maint.sh"
+  export USE_SYSLOG=0
+  T="$BATS_TEST_TMPDIR"
+  mkdir -p "$T/logs" "$T/data" "$T/backups"
+  echo "hello" > "$T/data/file.txt"
+  CONF="$T/maint.conf"
+  cat > "$CONF" <<CONF
+APP_LOG_DIR=$T/logs
+ROTATE_MIN_KB=1
+RETENTION_DAYS=7
+BACKUP_SOURCES="$T/data"
+BACKUP_DIR=$T/backups
+BACKUP_KEEP=2
+SERVICES=
+HEALTH_URL=
+DISK_WARN_PCT=99
+LOCK_FILE=$T/maint.lock
+CONF
+}
+make_log() { head -c "$2" /dev/zero | tr '\0' 'x' > "$T/logs/$1"; }
+@test "-h prints usage and exits 0" {
+  run "$SCRIPT" -h
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Usage:"* ]]
+}
+@test "missing action exits 2" {
+  run "$SCRIPT" -c "$CONF"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"exactly one ACTION"* ]]
+}
+@test "unknown option exits 2" {
+  run "$SCRIPT" -x rotate
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"unknown option: -x"* ]]
+}
+@test "-c without argument exits 2" {
+  run "$SCRIPT" -c
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"requires an argument"* ]]
+}
+@test "unknown action exits 2" {
+  run "$SCRIPT" -c "$CONF" reboot
+  [ "$status" -eq 2 ]
+}
+@test "unknown config key exits 3" {
+  echo "BOGUS_KEY=1" >> "$CONF"
+  run "$SCRIPT" -c "$CONF" rotate
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"unknown key: BOGUS_KEY"* ]]
+}
+@test "non-numeric RETENTION_DAYS exits 3" {
+  echo "RETENTION_DAYS=abc" >> "$CONF"
+  run "$SCRIPT" -c "$CONF" rotate
+  [ "$status" -eq 3 ]
+}
+@test "config values are never executed" {
+  echo 'ROTATE_MIN_KB=$(touch '"$T"'/pwned)' >> "$CONF"
+  run "$SCRIPT" -c "$CONF" rotate
+  [ "$status" -eq 3 ]
+  [ ! -e "$T/pwned" ]
+}
+@test "dry-run rotate changes nothing" {
+  make_log app.log 4096
+  run "$SCRIPT" -n -c "$CONF" rotate
+  [ "$status" -eq 0 ]
+  [ "$(stat -c %s "$T/logs/app.log")" -eq 4096 ]
+  [ "$(find "$T/logs" -name '*.gz' | wc -l)" -eq 0 ]
+}
+@test "rotate compresses and truncates large logs only" {
+  make_log app.log 4096
+  make_log small.log 100
+  run "$SCRIPT" -c "$CONF" rotate
+  [ "$status" -eq 0 ]
+  [ "$(find "$T/logs" -name 'app.log.*.gz' | wc -l)" -eq 1 ]
+  [ ! -s "$T/logs/app.log" ]
+  [ "$(stat -c %s "$T/logs/small.log")" -eq 100 ]
+}
+@test "rotate prunes archives older than RETENTION_DAYS" {
+  echo old | gzip > "$T/logs/x.log.20200101-000000.gz"
+  touch -d '30 days ago' "$T/logs/x.log.20200101-000000.gz"
+  echo new | gzip > "$T/logs/x.log.20240101-000000.gz"
+  touch -d '2 days ago' "$T/logs/x.log.20240101-000000.gz"
+  run "$SCRIPT" -c "$CONF" rotate
+  [ "$status" -eq 0 ]
+  [ ! -e "$T/logs/x.log.20200101-000000.gz" ]
+  [ -e "$T/logs/x.log.20240101-000000.gz" ]
+}
+@test "backup creates a verified archive without *.tmp files" {
+  echo junk > "$T/data/junk.tmp"
+  run "$SCRIPT" -c "$CONF" backup
+  [ "$status" -eq 0 ]
+  archive="$(find "$T/backups" -name 'backup-*.tar.gz')"
+  [ -n "$archive" ]
+  (cd "$T/backups" && sha256sum -c --quiet "$(basename "$archive").sha256")
+  count="$(tar -tzf "$archive" | grep -c '\.tmp$' || true)"
+  [ "$count" -eq 0 ]
+}
+@test "backup keeps only BACKUP_KEEP archives" {
+  for i in 1 2 3; do
+    run "$SCRIPT" -c "$CONF" backup
+    [ "$status" -eq 0 ]
+    sleep 1
+  done
+  [ "$(find "$T/backups" -name 'backup-*.tar.gz' | wc -l)" -eq 2 ]
+  [ "$(find "$T/backups" -name 'backup-*.sha256' | wc -l)" -eq 2 ]
+}
+@test "second instance is refused with exit 4" {
+  flock -n "$T/maint.lock" sleep 2 3>&- &
+  sleep 0.5
+  run "$SCRIPT" -c "$CONF" rotate
+  wait
+  [ "$status" -eq 4 ]
+}
+@test "failing health check exits 10" {
+  echo "HEALTH_URL=http://127.0.0.1:9/" >> "$CONF"
+  run "$SCRIPT" -c "$CONF" health
+  [ "$status" -eq 10 ]
+  [[ "$output" == *"returned 000"* ]]
+}
+@test "_require_int handles leading zeros and rejects text" {
+  source "$LAB_ROOT/lib/common.sh"
+  source "$LAB_ROOT/lib/config.sh"
+  FOO=08
+  run _require_int FOO 1 10
+  [ "$status" -eq 0 ]
+  FOO=abc
+  run _require_int FOO 1 10
+  [ "$status" -eq 3 ]
+}
+EOF
+Bats specifics in this suite:
+• run captures the exit status in $status and the combined stdout and stderr in $output.
+• 3>&- on background jobs. Bats waits for file descriptor 3 to close before it finishes a test. Without 3>&-, a background job would keep fd 3 open and make the suite hang.
+• Avoid ! command in tests. Under bats' set -e, a negated command never fails the test. Compare counts with [ ... ] instead.
+Step 7.2: Run the suite
+bats --tap "$LAB/tests"
+Expected output:
+1..16
+ok 1 -h prints usage and exits 0
+ok 2 missing action exits 2
+ok 3 unknown option exits 2
+ok 4 -c without argument exits 2
+ok 5 unknown action exits 2
+ok 6 unknown config key exits 3
+ok 7 non-numeric RETENTION_DAYS exits 3
+ok 8 config values are never executed
+ok 9 dry-run rotate changes nothing
+ok 10 rotate compresses and truncates large logs only
+ok 11 rotate prunes archives older than RETENTION_DAYS
+ok 12 backup creates a verified archive without *.tmp files
+ok 13 backup keeps only BACKUP_KEEP archives
+ok 14 second instance is refused with exit 4
+ok 15 failing health check exits 10
+ok 16 _require_int handles leading zeros and rejects text
+Step 7.3: Prove the tests catch regressions
+Introduce a bug: remove the 10# base prefix from _require_int.
+cp "$LAB/lib/config.sh" /tmp/config.sh.bak
+sed -i 's/10#\$val/$val/g' "$LAB/lib/config.sh"
+bats --tap "$LAB/tests" 2>&1 | grep -E '^not ok' 
+cp /tmp/config.sh.bak "$LAB/lib/config.sh"
+Expected output:
+not ok 16 _require_int handles leading zeros and rejects text
+Without 10#, bash reads 08 as an invalid octal number, so the arithmetic fails and the test catches it.
+Verification
+bats --tap "$LAB/tests" | tail -n +2 | grep -c '^ok'
+bats --tap "$LAB/tests" | grep -c '^not ok' || true
+Expected output:
+16
+0
+
+Task 8: Scheduling with cron and Operating the Job
+Step 8.1: Create an idempotent cron installer
+The installer manages only its own block between two marker comments, so any other cron entries the user has are left untouched.
+cat <<'EOF' > "$LAB/bin/install-cron.sh"
+#!/usr/bin/env bash
+# install-cron.sh - install/replace/remove the maint.sh cron block idempotently
+# Usage: install-cron.sh ["CRON SCHEDULE"] | --remove
+set -euo pipefail
+LAB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BEGIN="# BEGIN maint-lab"
+END="# END maint-lab"
+MODE="${1:-30 2 * * *}"
+current="$(crontab -l 2>/dev/null || true)"
+cleaned="$(printf '%s\n' "$current" | sed "/^${BEGIN}\$/,/^${END}\$/d")"
+{
+  if [[ -n "$cleaned" ]]; then printf '%s\n' "$cleaned"; fi
+  if [[ "$MODE" != "--remove" ]]; then
+    cat <<CRON
+${BEGIN}
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+MAILTO=""
+${MODE} timeout 1800 ${LAB_ROOT}/bin/maint.sh -c ${LAB_ROOT}/etc/maint.conf all >> ${LAB_ROOT}/var/log/cron.log 2>&1
+${END}
+CRON
+  fi
+} | crontab -
+if [[ "$MODE" == "--remove" ]]; then
+  echo "maint-lab cron block removed"
+else
+  echo "maint-lab cron block installed with schedule: ${MODE}"
+fi
+EOF
+chmod +x "$LAB/bin/install-cron.sh"
+shellcheck "$LAB/bin/install-cron.sh" && echo "install-cron.sh clean"
+Cron rules applied by the installer:
+• Cron provides a minimal environment. Its PATH is minimal and HOME is set, but $LAB and aliases do not exist. The installer therefore writes absolute paths and sets PATH explicitly.
+• SHELL, PATH and MAILTO lines apply to every entry below them in the crontab, including entries outside the block.
+• timeout 1800 stops a hung run after 30 minutes. flock then guarantees that overlapping runs cannot happen.
+• % in a crontab line means newline. None is used here. If you ever need date +%F in a cron line, escape it as \%.
+Step 8.2: Install with a one-minute schedule for testing
+"$LAB/bin/install-cron.sh" '* * * * *'
+crontab -l
+Expected output:
+maint-lab cron block installed with schedule: * * * * *
+# BEGIN maint-lab
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+MAILTO=""
+* * * * * timeout 1800 /home/<you>/maint-lab/bin/maint.sh -c /home/<you>/maint-lab/etc/maint.conf all >> /home/<you>/maint-lab/var/log/cron.log 2>&1
+# END maint-lab
+Run the installer a second time and check that it does not duplicate the block:
+"$LAB/bin/install-cron.sh" '* * * * *' >/dev/null
+crontab -l | grep -c 'BEGIN maint-lab'
+Expected output:
+1
+Step 8.3: Watch it run and troubleshoot through the journal
+Wait for at least one full minute boundary:
+sleep 75
+sudo journalctl -u cron --since '3 min ago' --no-pager | grep maint.sh | tail -n 2
+tail -n 4 "$LAB/var/log/cron.log"
+sudo journalctl -t maint-sh --since '3 min ago' --no-pager -o short-iso | grep -E 'action=all|all done'
+Expected output:
+May 01 10:42:01 lab CRON[3011]: (student) CMD (timeout 1800 /home/student/maint-lab/bin/maint.sh -c ... all >> ... 2>&1)
+...
+... [INFO ] health: all checks passed
+... [INFO ] finished action: health
+... [INFO ] all done
+2024-05-01T10:42:01+0000 lab maint-sh[3014]: [INFO] maint.sh 1.0.0 action=all dry_run=0 config=...
+2024-05-01T10:42:03+0000 lab maint-sh[3190]: [INFO] all done
+You now have three independent views of the job: cron's own record of launching it, the per-job output in cron.log, and the structured application log in the journal (filtered by tag).
+Step 8.4: Operational exercise: diagnose a failing cron job
+Simulate an outage, let cron hit it, and find the cause by reading only the logs:
+kill "$(cat "$LAB/var/run/http.pid")"
+sleep 65
+sudo journalctl -t maint-sh -p err --since '2 min ago' --no-pager -o cat
+grep -c '\[ERROR\]' "$LAB/var/log/maint.log"
+Expected output:
+[ERROR] HEALTH FAIL: HTTP http://127.0.0.1:8080/health.txt returned 000
+[ERROR] 1 health check(s) failed
+<a growing count>
+Restore the service, then switch to the production schedule (02:30 every day):
+nohup python3 -m http.server 8080 --bind 127.0.0.1 --directory "$LAB/srv/www" \
+  > "$LAB/var/log/http.log" 2>&1 &
+echo $! > "$LAB/var/run/http.pid"
+"$LAB/bin/install-cron.sh" '30 2 * * *'
+crontab -l | grep maint.sh | cut -c1-40
+Expected output:
+maint-lab cron block installed with schedule: 30 2 * * *
+30 2 * * * timeout 1800 /home/<you>/ma
+Step 8.5: Write a one-line run report
+Use grep and awk on maint.log to count completed runs and errors per day:
+awk '/ all done$/ {ok[$1]++} /\[ERROR\]/ {err[$1]++}
+     END {for (d in ok) printf "%s runs_ok=%d errors=%d\n", d, ok[d], err[d]+0}' \
+  "$LAB/var/log/maint.log" | sort
+Expected output:
+2024-05-01 runs_ok=27 errors=9
+Verification
+crontab -l | grep -c '# BEGIN maint-lab'
+crontab -l | grep -q '^30 2 \* \* \* timeout 1800 /' && echo "production schedule set"
+test -s "$LAB/var/log/cron.log" && echo "cron has run the job"
+sudo journalctl -t maint-sh -n 1 -q --no-pager | grep -q . && echo "journal entries present"
+Expected output:
+1
+production schedule set
+cron has run the job
+journal entries present
+
+Troubleshooting
+Symptom	Likely cause	Fix
+bash: ./maint.sh: Permission denied	The execute bit is missing	chmod +x "$LAB/bin/maint.sh"
+$'\r': command not found or syntax error near unexpected token $'do\r'	The file was pasted with Windows line endings	sed -i 's/\r$//' FILE
+Script stops silently after a counter update	(( n++ )) returned 1 because n was 0, and set -e exited	Use n=$((n + 1))
+VAR: unbound variable	set -u and the variable is unset	Give it a default (${VAR:-}) or set it in apply_defaults
+Errors inside a function are ignored	The function was called from if f, f || x or f && x, which disables set -e inside it	Call the function as a plain command and signal results through variables (as HEALTH_FAILURES does)
+shellcheck reports SC1091 "Not following"	It cannot find the sourced file	Run shellcheck -x maint.sh from inside $LAB/bin
+08: value too great for base	Arithmetic on a string with a leading zero is treated as octal	Use 10#$val
+readonly variable when sourcing common.sh again	The constants were declared twice	Keep the _COMMON_LOADED guard at the top of common.sh
+Exit code 3, unknown key	A typo in maint.conf, or a key missing from CONFIG_KEYS	Fix the key, or add it to the whitelist in config.sh
+Exit code 4 on every run	Another maint.sh (or a test flock) is still running	Find it with pgrep -af maint.sh. Deleting the lock file does not help, because flock locks are held by processes, not files
+Health check says returned 000	The web server is down or the port is wrong	curl -v "$HEALTH_URL", then restart the server as in Step 6.1
+journal check is skipped	The user is not in adm, or the session predates usermod	Run id -nG, then log out and back in
+tar: ... file changed as we read it (exit 1)	A file was modified during the backup	Back up quiescent data, or snapshot it first. Do not silence the error blindly
+bats hangs at the end of a test	A background job keeps fd 3 open	Start background jobs with 3>&-
+A cron job never appears	The cron daemon is stopped or the crontab has a syntax error	Run systemctl status cron and sudo journalctl -u cron -n 20. Check crontab -l
+A cron job runs but fails, while it works interactively	Cron's minimal environment: relative paths, missing PATH entries, unescaped %	Use absolute paths and set PATH in the crontab. Read var/log/cron.log
+Challenge Extension
+Replace cron with a hardened systemd timer. This task is optional.
+Create /etc/systemd/system/maint-lab.service and /etc/systemd/system/maint-lab.timer with sudo tee, and meet these requirements:
+1. The service is Type=oneshot. It runs as your user (User=) and executes maint.sh -c <absolute path> all.
+2. Add hardening that still lets the script work:
+• NoNewPrivileges=yes
+• ProtectSystem=strict
+• ReadWritePaths= limited to $LAB/var and $LAB/srv/app/logs
+• PrivateTmp=yes
+3. The timer fires daily at 02:30 with Persistent=true and RandomizedDelaySec=10m.
+4. systemctl list-timers maint-lab.timer shows the next run.
+5. sudo systemctl start maint-lab.service succeeds, and journalctl -u maint-lab.service -n 20 shows the run.
+6. Make a health failure visible to systemd. maint.sh exits 10, so the unit must enter the failed state. Prove it by stopping the web server, starting the service, and checking systemctl is-failed maint-lab.service.
+7. Remove the cron block with install-cron.sh --remove so the job is not scheduled twice.
+Hint: use systemd-analyze verify /etc/systemd/system/maint-lab.* to lint the unit files. Also think about whether the backup can still write its temporary directory under ProtectSystem=strict together with PrivateTmp=yes.
+Validation Checklist
+Run this script to check every task in one pass:
+cat <<'EOF' > "$LAB/check-lab.sh"
+#!/usr/bin/env bash
+# check-lab.sh - final validation for the maint.sh lab
+set -uo pipefail
+LAB="${LAB:-$HOME/maint-lab}"
+export LAB
+pass=0; fail=0
+check() {
+  local desc="$1" cmd="$2"
+  if bash -c "$cmd" >/dev/null 2>&1; then
+    printf 'PASS  %s\n' "$desc"; pass=$((pass + 1))
+  else
+    printf 'FAIL  %s\n' "$desc"; fail=$((fail + 1))
+  fi
+}
+check "Setup: shellcheck installed"            'command -v shellcheck'
+check "Setup: bats 1.10.0 installed"           'bats --version | grep -q "Bats 1.10.0"'
+check "T1: common.sh shellcheck-clean"         'cd "$LAB/lib" && shellcheck common.sh'
+check "T2: maint.sh shellcheck-clean (-x)"     'cd "$LAB/bin" && shellcheck -x maint.sh'
+check "T2: -h exits 0"                         '"$LAB/bin/maint.sh" -h'
+check "T2: missing action exits 2"             '"$LAB/bin/maint.sh"; [ $? -eq 2 ]'
+check "T2: unknown option exits 2"             '"$LAB/bin/maint.sh" -x rotate; [ $? -eq 2 ]'
+check "T3: config.sh shellcheck-clean, no TODO" 'cd "$LAB/lib" && shellcheck config.sh && ! grep -q TODO config.sh'
+check "T3: unknown key exits 3"                'f=$(mktemp); cp "$LAB/etc/maint.conf" "$f"; echo BOGUS=1 >> "$f"; "$LAB/bin/maint.sh" -c "$f" -n rotate; rc=$?; rm -f "$f"; [ $rc -eq 3 ]'
+check "T3: non-numeric value exits 3"          'f=$(mktemp); cp "$LAB/etc/maint.conf" "$f"; echo RETENTION_DAYS=abc >> "$f"; "$LAB/bin/maint.sh" -c "$f" -n rotate; rc=$?; rm -f "$f"; [ $rc -eq 3 ]'
+check "T4: rotate.sh shellcheck-clean"         'cd "$LAB/lib" && shellcheck rotate.sh'
+check "T4: rotated archive exists"             'ls "$LAB"/srv/app/logs/app.log.2*.gz'
+check "T4: old archive pruned"                 '[ ! -e "$LAB/srv/app/logs/app.log.20240101-000000.gz" ]'
+check "T5: backup.sh/lock.sh shellcheck-clean" 'cd "$LAB/lib" && shellcheck backup.sh lock.sh'
+check "T5: latest backup checksum verifies"    'cd "$LAB/var/backups" && l=$(ls -1t backup-*.tar.gz | head -n1) && sha256sum -c --quiet "$l.sha256"'
+check "T5: retention respected (<= 3)"         '[ "$(ls "$LAB"/var/backups/backup-*.tar.gz | wc -l)" -le 3 ]'
+check "T5: no leftover temp dirs"              '[ -z "$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name "maint-backup.*")" ]'
+check "T6: health.sh shellcheck-clean, no TODO" 'cd "$LAB/lib" && shellcheck health.sh && ! grep -q TODO health.sh'
+check "T6: health action passes"               '"$LAB/bin/maint.sh" health'
+check "T7: bats suite passes"                  'bats --tap "$LAB/tests"'
+check "T8: install-cron.sh shellcheck-clean"   'shellcheck "$LAB/bin/install-cron.sh"'
+check "T8: exactly one cron block"             '[ "$(crontab -l | grep -c "# BEGIN maint-lab")" -eq 1 ]'
+check "T8: cron has executed the job"          'test -s "$LAB/var/log/cron.log"'
+check "T8: journal has maint-sh entries"       'sudo journalctl -t maint-sh -q --no-pager -n 1 | grep -q .'
+echo "----------------------------------------"
+echo "passed: ${pass}  failed: ${fail}"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x "$LAB/check-lab.sh"
+"$LAB/check-lab.sh"
+Expected output:
+PASS  Setup: shellcheck installed
+PASS  Setup: bats 1.10.0 installed
+PASS  T1: common.sh shellcheck-clean
+...
+PASS  T8: journal has maint-sh entries
+----------------------------------------
+passed: 24  failed: 0
+The "health action passes" check needs the web server from Step 6.1 to be running. If it reports FAIL, run curl -s http://127.0.0.1:8080/health.txt and restart the server if needed.
+Cleanup
+"$LAB/bin/install-cron.sh" --remove
+crontab -l 2>/dev/null | grep -c maint-lab || true
+kill "$(cat "$LAB/var/run/http.pid")" 2>/dev/null || true
+sudo rm -f /etc/systemd/system/maint-lab.service /etc/systemd/system/maint-lab.timer
+sudo systemctl daemon-reload
+rm -rf "$LAB" ~/scratch /tmp/bats-core /tmp/config.sh.bak
+sed -i '/export LAB="\$HOME\/maint-lab"/d' ~/.bashrc
+# Optional: remove bats-core
+sudo rm -rf /usr/local/bin/bats /usr/local/libexec/bats-core /usr/local/lib/bats-core \
+            /usr/local/share/man/man1/bats.1 /usr/local/share/man/man7/bats.7
+Expected output:
+maint-lab cron block removed
+0
+Summary and Key Takeaways
+• Strict mode is necessary but not enough. set -Eeuo pipefail catches failing commands, unset variables and hidden pipeline failures. It is silently disabled inside functions called from if, || and &&, it does not see failures inside <( ), and it is triggered by arithmetic that evaluates to zero.
+• Structure scripts like programs. A small entry point handles parsing, traps and dispatch. Libraries hold the logic. Exit codes are documented and stable (2 usage, 3 config, 4 locked, 10 check failed), so cron, systemd and monitoring can react to them.
+• getopts with a leading : gives you full control over error messages for unknown options and missing arguments.
+• Never source a config file. Parse it with read and a regular expression, accept only whitelisted keys, assign values with printf -v, and validate every value. The injection test showed why.
+• Make every change previewable. A single run_cmd wrapper implements dry-run consistently across all actions.
+• Traps guarantee hygiene. ERR reports where the script failed. EXIT removes temporary files whether the run succeeds or fails. INT/TERM exit cleanly. flock prevents overlapping runs without stale-lock problems.
+• Publish backups atomically. Build the archive in a private temp directory, verify it, checksum it, move it into place, then apply retention.
+• Lint and test continuously. shellcheck catches quoting and logic errors before they reach production. bats gives fast, isolated regression tests, as shown when a removed 10# was caught immediately.
+• Automate for an empty environment. Cron needs absolute paths, an explicit PATH, a timeout and an idempotent installer. Logging to the journal (logger -t) lets you troubleshoot runs afterwards with journalctl -t maint-sh and journalctl -u cron.
+
+ 
