@@ -1,0 +1,1371 @@
+Artificial Intelligence: From Search Agents to a Responsible, Deployed ML Service
+Overview
+Scenario. You have joined the AI team at Northwind Lending, a fictional consumer-finance company. The Head of Data wants a working proof of concept by the end of the day. It must cover the main families of AI technique that the company plans to use:
+1. A goal-based agent that plans routes for a warehouse robot that moves paper archive boxes. This is classical AI search.
+2. A supervised learning model that predicts whether a loan applicant will default.
+3. An NLP classifier that routes customer-support tickets to the right team.
+4. An unsupervised customer-segmentation model for the marketing team.
+5. A responsible-AI review of the loan model, covering fairness and explainability, plus a model card.
+6. A containerised REST API that serves the approved loan model to other systems.
+All data is generated synthetically by the lab with fixed random seeds, so every run is reproducible. Everything runs on a single CPU-only Ubuntu 22.04 server through the terminal.
+What you will build
+~/ai-lab/
+├── data/        synthetic loans, tickets, customers
+├── src/         search agent, training, evaluation, fairness scripts
+├── models/      trained pipelines (joblib) + metadata
+├── reports/     JSON metrics, model card
+├── service/     FastAPI app + Dockerfile
+└── validate.sh  final automated checks
+
+Estimated time: 2.5 to 3 hours.
+Task	Topic	Time
+1	Search agent: BFS vs UCS vs A*	20 min
+2	Data generation and data-quality audit	15 min
+3	Baseline supervised model and evaluation metrics	20 min
+4	Feature engineering, overfitting diagnosis, tuning, cost-based thresholds	30 min
+5	NLP ticket classifier (TF-IDF)	20 min
+6	Unsupervised segmentation (k-means, silhouette, PCA)	15 min
+7	Responsible AI: fairness metrics, permutation importance, model card	25 min
+8	Serve the model as a containerised REST API	25 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Model a problem as a state space and compare uninformed and informed search. You will also explain why an admissible heuristic keeps A* optimal.
+2. Audit a dataset for duplicates, missing values and class imbalance, and explain why imputation belongs inside the training pipeline.
+3. Build reproducible scikit-learn pipelines with ColumnTransformer and compare them against a naive baseline using accuracy, precision, recall, F1 and ROC AUC.
+4. Diagnose overfitting with cross-validated train/validation scores, and tune hyperparameters and model family with GridSearchCV.
+5. Pick a decision threshold from a business cost matrix instead of using the default 0.5.
+6. Build a text classifier with TF-IDF features and interpret its most predictive terms.
+7. Segment customers with k-means and choose k with silhouette analysis.
+8. Measure group fairness (approval rate, disparate impact, TPR gap) and model-agnostic feature importance, then document the results in a model card.
+9. Package a model as a validated, non-root, health-checked Docker service and test it with curl.
+Prerequisites
+• Comfortable with the Linux shell: cd, ls, editing files with nano or vim, pipes.
+• Basic Python: functions, lists, dictionaries.
+• Basic ML vocabulary: features, labels, training and test sets, classification.
+• A terminal session on the lab server as a user with passwordless sudo.
+Lab Environment Setup
+S.1 Install system packages
+sudo apt-get update
+sudo apt-get install -y python3-venv python3-pip curl jq git docker.io
+sudo systemctl enable --now docker
+python3 --version
+sudo docker --version
+Expected output (key lines; patch versions may differ):
+Python 3.10.12
+Docker version 24.0.7, build 24.0.7-0ubuntu2~22.04.1
+Confirm that Docker can pull and run images:
+sudo docker run --rm hello-world | grep "Hello from Docker"
+Hello from Docker!
+This lab uses sudo docker ... throughout, so you do not need to change group membership or log out and back in.
+S.2 Create the project layout and a Python virtual environment
+mkdir -p ~/ai-lab/{data,models,reports,src,service/models}
+cd ~/ai-lab
+python3 -m venv .venv
+echo 'export PYTHONPATH="$HOME/ai-lab/src"' >> .venv/bin/activate
+source .venv/bin/activate
+PYTHONPATH points at src/. This lets the shared modules (common.py, features.py) be imported from anywhere, including the worker processes started by GridSearchCV(n_jobs=2).
+S.3 Install pinned Python libraries
+cat <<'EOF' > ~/ai-lab/requirements.txt
+numpy==1.26.4
+scipy==1.11.4
+pandas==2.1.4
+scikit-learn==1.3.2
+joblib==1.3.2
+fastapi==0.110.0
+uvicorn==0.29.0
+pydantic==2.6.4
+EOF
+pip install --upgrade pip==24.0
+pip install -r ~/ai-lab/requirements.txt
+Verify:
+python -c "import numpy, pandas, sklearn, fastapi; print('numpy', numpy.__version__, '| pandas', pandas.__version__, '| sklearn', sklearn.__version__, '| fastapi', fastapi.__version__)"
+numpy 1.26.4 | pandas 2.1.4 | sklearn 1.3.2 | fastapi 0.110.0
+The model is pickled in your venv and later loaded inside a container. The scikit-learn version must be identical in both places. That is why every library is pinned.
+S.4 Create the shared helper module
+All loan-model tasks share the paths, column lists, preprocessing and cost function defined here.
+cat <<'EOF' > ~/ai-lab/src/common.py
+"""Shared paths, column definitions and helpers for the loan-default tasks."""
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+ROOT = Path(__file__).resolve().parent.parent
+DATA = ROOT / "data"
+MODELS = ROOT / "models"
+REPORTS = ROOT / "reports"
+TARGET = "default"
+RAW_NUMERIC = ["age", "income", "loan_amount", "credit_score",
+               "years_employed", "existing_debt"]
+CATEGORICAL = ["gender", "region"]
+# Business cost matrix: approving a future defaulter (false negative)
+# costs five times more than referring a good customer (false positive).
+COST_FN = 5.0
+COST_FP = 1.0
+def load_loans() -> pd.DataFrame:
+    return pd.read_csv(DATA / "loans_clean.csv")
+def split(df, drop=("applicant_id",)):
+    """Stratified 80/20 split. Same seed => same rows in every task."""
+    X = df.drop(columns=[TARGET, *drop])
+    y = df[TARGET]
+    return train_test_split(X, y, test_size=0.2, stratify=y, random_state=42)
+def make_preprocessor(numeric, categorical):
+    """Imputation + scaling + one-hot encoding, fitted only on training folds."""
+    num = Pipeline([("impute", SimpleImputer(strategy="median")),
+                    ("scale", StandardScaler())])
+    cat = Pipeline([("impute", SimpleImputer(strategy="most_frequent")),
+                    ("onehot", OneHotEncoder(handle_unknown="ignore"))])
+    return ColumnTransformer([("num", num, list(numeric)),
+                              ("cat", cat, list(categorical))])
+def expected_cost(y_true, proba, threshold, cost_fn=COST_FN, cost_fp=COST_FP):
+    y_true = np.asarray(y_true)
+    pred = (np.asarray(proba) >= threshold).astype(int)
+    fn = int(((pred == 0) & (y_true == 1)).sum())
+    fp = int(((pred == 1) & (y_true == 0)).sum())
+    return cost_fn * fn + cost_fp * fp
+def best_threshold(y_true, proba):
+    """Scan thresholds 0.05..0.95 and return the one with the lowest cost."""
+    thresholds = np.round(np.linspace(0.05, 0.95, 91), 2)
+    costs = [expected_cost(y_true, proba, t) for t in thresholds]
+    i = int(np.argmin(costs))
+    return float(thresholds[i]), float(costs[i])
+EOF
+python -c "import common; print('common OK, root =', common.ROOT)"
+common OK, root = /home/<your-user>/ai-lab
+Task 1: Goal-Based Agent with Uninformed and Informed Search
+The warehouse robot lives on a 12 x 20 grid with two double rows of shelving. It starts at the top-left corner (0,0) and must reach the dispatch bay (11,19). This is a classical AI problem with these elements:
+• States are grid cells.
+• Actions are moves up, down, left or right.
+• Step cost is 1.
+• The goal test is cell == GOAL.
+You will compare three algorithms: breadth-first search (BFS), uniform-cost search (UCS, which is A* with h = 0) and A* with a Manhattan heuristic.
+1.1 Create the agent (starter with a TODO)
+cat <<'EOF' > ~/ai-lab/src/search_agent.py
+"""Task 1: warehouse robot route planning with BFS, UCS and A*."""
+import heapq
+import itertools
+import json
+from collections import deque
+from common import REPORTS
+ROWS, COLS = 12, 20
+START, GOAL = (0, 0), (11, 19)
+def build_grid():
+    grid = [["." for _ in range(COLS)] for _ in range(ROWS)]
+    for r in (2, 3, 6, 7):            # two double rows of shelving
+        for c in range(2, 18):        # aisles at columns 0-1 and 18-19
+            grid[r][c] = "#"
+    return grid
+def neighbours(grid, node):
+    r, c = node
+    for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        nr, nc = r + dr, c + dc
+        if 0 <= nr < ROWS and 0 <= nc < COLS and grid[nr][nc] != "#":
+            yield (nr, nc)
+def reconstruct(parent, node):
+    path = []
+    while node is not None:
+        path.append(node)
+        node = parent[node]
+    return path[::-1]
+def bfs(grid, start, goal):
+    frontier = deque([start])
+    parent = {start: None}
+    expanded = 0
+    while frontier:
+        node = frontier.popleft()
+        expanded += 1
+        if node == goal:
+            path = reconstruct(parent, node)
+            return path, len(path) - 1, expanded
+        for nb in neighbours(grid, node):
+            if nb not in parent:
+                parent[nb] = node
+                frontier.append(nb)
+    return None, None, expanded
+def zero_heuristic(a, b):
+    return 0
+def manhattan(a, b):
+    # TODO: return the Manhattan distance |row_a - row_b| + |col_a - col_b|
+    raise NotImplementedError("implement the Manhattan heuristic")
+def astar(grid, start, goal, h):
+    tie = itertools.count()
+    h0 = h(start, goal)
+    # Priority = (f, h, insertion order): prefer low f, then nodes closer to goal
+    frontier = [(h0, h0, next(tie), start)]
+    g = {start: 0}
+    parent = {start: None}
+    closed = set()
+    expanded = 0
+    while frontier:
+        _f, _h, _t, node = heapq.heappop(frontier)
+        if node in closed:
+            continue
+        closed.add(node)
+        expanded += 1
+        if node == goal:
+            return reconstruct(parent, node), g[node], expanded
+        for nb in neighbours(grid, node):
+            ng = g[node] + 1
+            if ng < g.get(nb, float("inf")):
+                g[nb] = ng
+                parent[nb] = node
+                hn = h(nb, goal)
+                heapq.heappush(frontier, (ng + hn, hn, next(tie), nb))
+    return None, None, expanded
+def render(grid, path):
+    canvas = [row[:] for row in grid]
+    for r, c in path:
+        canvas[r][c] = "*"
+    canvas[START[0]][START[1]] = "S"
+    canvas[GOAL[0]][GOAL[1]] = "G"
+    return "\n".join("".join(row) for row in canvas)
+if __name__ == "__main__":
+    grid = build_grid()
+    runs = {
+        "bfs": ("BFS", lambda: bfs(grid, START, GOAL)),
+        "ucs": ("UCS (h=0)", lambda: astar(grid, START, GOAL, zero_heuristic)),
+        "astar": ("A* (Manhattan)", lambda: astar(grid, START, GOAL, manhattan)),
+    }
+    results = {}
+    for key, (label, fn) in runs.items():
+        path, cost, expanded = fn()
+        results[key] = {"cost": cost, "expanded": expanded}
+        print(f"{label:<15} path cost: {cost:>3}  nodes expanded: {expanded:>4}")
+    print()
+    print(render(grid, path))
+    (REPORTS / "search_results.json").write_text(json.dumps(results, indent=2))
+EOF
+1.2 Run it and observe the failure
+cd ~/ai-lab && python src/search_agent.py
+BFS             path cost:  30  nodes expanded:  176
+UCS (h=0)       path cost:  30  nodes expanded:  176
+Traceback (most recent call last):
+  ...
+NotImplementedError: implement the Manhattan heuristic
+1.3 Implement the heuristic
+Specification: manhattan(a, b) receives two (row, col) tuples and returns |a_row - b_row| + |a_col - b_col| as an integer. Open the file with nano src/search_agent.py, then replace the raise line with your implementation.
+Reference solution, if you get stuck:
+sed -i 's/    raise NotImplementedError("implement the Manhattan heuristic")/    return abs(a[0] - b[0]) + abs(a[1] - b[1])/' ~/ai-lab/src/search_agent.py
+1.4 Re-run and compare
+python src/search_agent.py
+BFS             path cost:  30  nodes expanded:  176
+UCS (h=0)       path cost:  30  nodes expanded:  176
+A* (Manhattan)  path cost:  30  nodes expanded:   31
+S...................
+*...................
+*.################..
+*.################..
+*...................
+*...................
+*.################..
+*.################..
+*...................
+*...................
+*...................
+*******************G
+Interpretation:
+• All three algorithms find the optimal cost of 30. The robot cannot move diagonally, so no route can be shorter than the Manhattan distance of 11 + 19 = 30.
+• BFS and UCS expand all 176 free cells because the goal is the cell furthest from the start.
+• Manhattan distance never overestimates the true remaining cost on a 4-connected grid. That makes it admissible (and consistent), so A* stays optimal while expanding only the 31 cells on its path.
+Think: What happens if you multiply the heuristic by 3 (weighted A*)? Try return 3 * (abs(...) + abs(...)) on a copy of the file. Is the result still guaranteed optimal on every grid?
+Verification
+jq . reports/search_results.json
+python -c "
+import json; r=json.load(open('reports/search_results.json'))
+assert r['astar']['cost'] == r['bfs']['cost'] == 30, 'path not optimal'
+assert r['astar']['expanded'] < r['bfs']['expanded'], 'A* should expand fewer nodes'
+print('Task 1 OK')"
+Task 1 OK
+Task 2: Generate and Audit the Datasets
+Real AI projects spend much of their effort on data. You will generate three seeded synthetic datasets, then audit the loan data the way a data scientist would before modelling.
+The loan data contains two deliberate realism features:
+• Missing values and duplicate records, which need cleaning.
+• A historical labelling bias: about 10% of non-defaulting female applicants were recorded as defaults. This mirrors biased historical decisions. You will rediscover it in Task 7.
+2.1 Create the data generator
+cat <<'EOF' > ~/ai-lab/src/generate_data.py
+"""Task 2: generate seeded synthetic datasets for the lab."""
+import numpy as np
+import pandas as pd
+from common import DATA
+rng = np.random.default_rng(42)
+def make_loans(n=5000):
+    age = rng.integers(21, 70, n)
+    income = rng.lognormal(mean=10.6, sigma=0.4, size=n).round(0)
+    loan_amount = (rng.uniform(0.1, 0.8, n) * income).round(0)
+    credit_score = np.clip(rng.normal(650, 70, n), 300, 850).round(0)
+    years_employed = np.clip(rng.exponential(6, n), 0, 45).round(1)
+    existing_debt = (rng.uniform(0, 0.6, n) * income).round(0)
+    gender = rng.choice(["F", "M"], n)
+    region = rng.choice(["north", "south", "east", "west"], n, p=[0.3, 0.3, 0.2, 0.2])
+dti = (existing_debt + loan_amount) / income
+    logit = (-1.0 + 4.0 * (dti - 0.7) - 0.012 * (credit_score - 650)
+             - 0.05 * (years_employed - 6) - 0.01 * (age - 45)
+             + np.where(region == "south", 0.3, 0.0))
+    p = 1 / (1 + np.exp(-logit))
+    default = (rng.uniform(size=n) < p).astype(int)
+# Historical labelling bias: some good female applicants recorded as defaults
+    flip = (gender == "F") & (default == 0) & (rng.uniform(size=n) < 0.10)
+    default[flip] = 1
+df = pd.DataFrame({
+        "applicant_id": [f"A{i:05d}" for i in range(n)],
+        "age": age, "income": income, "loan_amount": loan_amount,
+        "credit_score": credit_score, "years_employed": years_employed,
+        "existing_debt": existing_debt, "gender": gender, "region": region,
+        "default": default,
+    })
+    for col, frac in [("income", 0.04), ("credit_score", 0.03), ("years_employed", 0.02)]:
+        idx = rng.choice(n, int(n * frac), replace=False)
+        df.loc[idx, col] = np.nan
+    dupes = df.sample(40, random_state=7)           # simulated double submissions
+    return pd.concat([df, dupes], ignore_index=True)
+TICKET_PHRASES = {
+    "billing": ["I was charged twice for my subscription", "the invoice amount is wrong",
+                "please refund the extra charge", "my credit card was billed after I cancelled",
+                "why did my monthly fee increase", "I need a copy of my receipt",
+                "the discount code was not applied to my bill"],
+    "technical": ["the app crashes when I open it", "I get error 500 on the dashboard",
+                  "the website is very slow today", "sync is not working on my phone",
+                  "the update broke the login screen", "video playback keeps freezing",
+                  "the API returns a timeout"],
+    "account": ["I forgot my password and cannot reset it", "please change the email on my account",
+                "I want to delete my account", "my account was locked after failed logins",
+                "how do I enable two factor authentication", "I cannot verify my phone number",
+                "please update my username"],
+    "shipping": ["my parcel has not arrived yet", "the tracking number does not work",
+                 "the package was delivered to the wrong address", "the box arrived damaged",
+                 "can I change the delivery date", "the courier never showed up",
+                 "my order is stuck in customs"],
+}
+OPENERS = ["Hi team,", "Hello,", "Good morning,", "Urgent:", "", "Dear support,"]
+FILLERS = ["I have been a customer for years.", "I tried again this morning.",
+           "My order number is {n}.", "", "This is really frustrating."]
+CLOSERS = ["Thanks.", "Please help.", "This is the second time I write.", "Regards.", "",
+           "Can you fix this today?"]
+def make_tickets(n=2000):
+    cats = list(TICKET_PHRASES)
+    rows = []
+    for i in range(n):
+        cat = cats[i % len(cats)]
+        parts = [str(rng.choice(OPENERS)), str(rng.choice(TICKET_PHRASES[cat])) + "."]
+        if rng.uniform() < 0.10:                       # secondary topic mentioned
+            other = str(rng.choice([c for c in cats if c != cat]))
+            parts.append("Also, " + str(rng.choice(TICKET_PHRASES[other])) + ".")
+        parts.append(str(rng.choice(FILLERS)).replace("{n}", str(rng.integers(10000, 99999))))
+        parts.append(str(rng.choice(CLOSERS)))
+        label = cat
+        if rng.uniform() < 0.04:                       # human labelling mistakes
+            label = str(rng.choice([c for c in cats if c != cat]))
+        rows.append({"ticket_id": f"T{i:05d}",
+                     "text": " ".join(p for p in parts if p),
+                     "category": label})
+    return pd.DataFrame(rows)
+def make_customers(per_segment=300):
+    # (visits mean, sd, basket mean, sd, tenure mean, sd)
+    segs = {"bargain_hunters": (6, 1.0, 12, 3, 24, 6),
+            "loyal_families": (8, 1.0, 35, 5, 60, 8),
+            "occasional_big_spenders": (1.5, 0.5, 180, 25, 30, 8),
+            "new_browsers": (2, 0.7, 20, 5, 3, 1.5)}
+    frames = []
+    for name, (v, vs, b, bs, t, ts) in segs.items():
+        visits = np.clip(rng.normal(v, vs, per_segment), 0.2, None)
+        basket = np.clip(rng.normal(b, bs, per_segment), 1, None)
+        tenure = np.clip(rng.normal(t, ts, per_segment), 0, None)
+        spend = visits * basket * rng.normal(1.0, 0.08, per_segment)
+        frames.append(pd.DataFrame({"monthly_spend": spend.round(2),
+                                    "visits_per_month": visits.round(2),
+                                    "avg_basket": basket.round(2),
+                                    "tenure_months": tenure.round(1),
+                                    "true_segment": name}))
+    df = pd.concat(frames, ignore_index=True).sample(frac=1, random_state=1).reset_index(drop=True)
+    df.insert(0, "customer_id", [f"C{i:05d}" for i in range(len(df))])
+    return df
+if __name__ == "__main__":
+    DATA.mkdir(exist_ok=True)
+    for name, frame in [("loans.csv", make_loans()), ("tickets.csv", make_tickets()),
+                        ("customers.csv", make_customers())]:
+        frame.to_csv(DATA / name, index=False)
+        print(f"wrote {name:<14} rows={len(frame)}")
+EOF
+cd ~/ai-lab && python src/generate_data.py
+wrote loans.csv      rows=5040
+wrote tickets.csv    rows=2000
+wrote customers.csv  rows=1200
+2.2 Audit the loan data
+cat <<'EOF' > ~/ai-lab/src/data_audit.py
+"""Task 2: data-quality audit and de-duplication of the loan dataset."""
+import pandas as pd
+from common import DATA, TARGET, RAW_NUMERIC
+df = pd.read_csv(DATA / "loans.csv")
+print("Raw shape:", df.shape)
+print("Duplicate rows:", int(df.duplicated().sum()))
+clean = df.drop_duplicates().reset_index(drop=True)
+print("Shape after de-duplication:", clean.shape)
+missing = clean.isna().sum()
+missing = missing[missing > 0]
+print("\nMissing values (after de-duplication):")
+print(pd.DataFrame({"count": missing, "pct": (missing / len(clean) * 100).round(1)}))
+print(f"\nOverall default rate: {clean[TARGET].mean():.3f}")
+print("\nDefault rate by region:")
+print(clean.groupby("region")[TARGET].mean().round(3))
+print("\nDefault rate by gender:")
+print(clean.groupby("gender")[TARGET].mean().round(3))
+print("\nCorrelation of numeric features with the target:")
+print(clean[RAW_NUMERIC + [TARGET]].corr()[TARGET].drop(TARGET).round(3).sort_values())
+print("\nNumeric summary:")
+print(clean[RAW_NUMERIC].describe().T[["mean", "std", "min", "max"]].round(1))
+clean.to_csv(DATA / "loans_clean.csv", index=False)
+print("\nwrote data/loans_clean.csv")
+EOF
+python src/data_audit.py
+Expected output (key lines). The counts are exact; the rates are approximate:
+Raw shape: (5040, 10)
+Duplicate rows: 40
+Shape after de-duplication: (5000, 10)
+Missing values (after de-duplication):
+                count  pct
+income            200  4.0
+credit_score      150  3.0
+years_employed    100  2.0
+Overall default rate: 0.40x        <- roughly 0.38-0.42
+Default rate by gender:
+F    ~0.43
+M    ~0.37
+...
+wrote data/loans_clean.csv
+Key points to note:
+• The audit only drops duplicates. It does not impute missing values. Imputing here, using medians from the whole dataset, would leak information from the test set into training. Imputation happens inside the pipeline (make_preprocessor) and is fitted only on training folds.
+• The classes are moderately imbalanced at about 40% positive. Accuracy alone will therefore be misleading.
+• Gender is not part of the true risk formula, yet female applicants show a higher recorded default rate. Note this; it matters in Task 7.
+Verification
+python -c "
+import pandas as pd
+d=pd.read_csv('data/loans_clean.csv'); t=pd.read_csv('data/tickets.csv'); c=pd.read_csv('data/customers.csv')
+assert d.shape==(5000,10) and d.duplicated().sum()==0
+assert int(d['income'].isna().sum())==200
+assert len(t)==2000 and len(c)==1200
+print('Task 2 OK')"
+Task 2 OK
+Task 3: Baseline Supervised Model and Evaluation Metrics
+A model only has value relative to a baseline. You will train a majority-class DummyClassifier and a logistic regression inside identical pipelines, then compare them on a held-out test set.
+3.1 Create the training script
+cat <<'EOF' > ~/ai-lab/src/train_baseline.py
+"""Task 3: baseline vs logistic regression on raw features."""
+import json
+import joblib
+from sklearn.base import clone
+from sklearn.dummy import DummyClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (accuracy_score, classification_report, confusion_matrix,
+                             f1_score, precision_score, recall_score, roc_auc_score)
+from sklearn.pipeline import Pipeline
+from common import CATEGORICAL, MODELS, RAW_NUMERIC, REPORTS, load_loans, make_preprocessor, split
+df = load_loans()
+X_train, X_test, y_train, y_test = split(df)
+print(f"train={len(X_train)} test={len(X_test)} positive rate train={y_train.mean():.3f}")
+pre = make_preprocessor(RAW_NUMERIC, CATEGORICAL)
+candidates = {
+    "dummy": DummyClassifier(strategy="most_frequent"),
+    "logreg": LogisticRegression(max_iter=1000),
+}
+results = {}
+for name, est in candidates.items():
+    pipe = Pipeline([("pre", clone(pre)), ("clf", est)])
+    pipe.fit(X_train, y_train)
+    proba = pipe.predict_proba(X_test)[:, 1]
+    pred = pipe.predict(X_test)
+    results[name] = {
+        "accuracy": round(accuracy_score(y_test, pred), 4),
+        "precision": round(precision_score(y_test, pred, zero_division=0), 4),
+        "recall": round(recall_score(y_test, pred), 4),
+        "f1": round(f1_score(y_test, pred, zero_division=0), 4),
+        "roc_auc": round(roc_auc_score(y_test, proba), 4),
+    }
+    print(f"\n=== {name} ===")
+    print("confusion matrix [[TN FP] [FN TP]]:\n", confusion_matrix(y_test, pred))
+    print(results[name])
+    if name == "logreg":
+        print(classification_report(y_test, pred, digits=3))
+        joblib.dump(pipe, MODELS / "baseline_logreg.joblib")
+(REPORTS / "baseline_metrics.json").write_text(json.dumps(results, indent=2))
+print("wrote reports/baseline_metrics.json")
+EOF
+cd ~/ai-lab && python src/train_baseline.py
+Expected output (approximate values):
+train=4000 test=1000 positive rate train=0.40x
+=== dummy ===
+confusion matrix [[TN FP] [FN TP]]:
+ [[~595    0]
+ [~405    0]]
+{'accuracy': ~0.59, 'precision': 0.0, 'recall': 0.0, 'f1': 0.0, 'roc_auc': 0.5}
+=== logreg ===
+...
+{'accuracy': ~0.66-0.72, 'precision': ..., 'recall': ..., 'f1': ..., 'roc_auc': ~0.70-0.77}
+3.2 Interpret the metrics
+Answer these questions in your own notes:
+1. The dummy model scores about 59% accuracy while catching zero defaulters. Why is accuracy a poor headline metric here?
+2. ROC AUC is threshold-independent. Precision, recall and F1 depend on the 0.5 threshold. Which would you report to a risk committee, and why?
+3. The true risk depends on the ratio of debt to income. A linear model on raw income, loan_amount and existing_debt can only approximate a ratio. Write down a hypothesis for how to improve it. You will test it in Task 4.
+Verification
+jq '.logreg.roc_auc, .dummy.roc_auc' reports/baseline_metrics.json
+python -c "
+import json; m=json.load(open('reports/baseline_metrics.json'))
+assert m['logreg']['roc_auc'] > m['dummy']['roc_auc'] + 0.1
+assert m['dummy']['recall'] == 0.0
+print('Task 3 OK')"
+ls -l models/baseline_logreg.joblib
+Task 3 OK
+Task 4: Feature Engineering, Overfitting Diagnosis, Tuning and Cost-Based Thresholds
+You will do four things in this task:
+1. Add domain features.
+2. Show overfitting with cross-validated train and validation scores.
+3. Let GridSearchCV choose both the model family and its hyperparameters.
+4. Replace the arbitrary 0.5 threshold with one that minimises the business cost.
+4.1 Feature module (starter with TODOs)
+This module will also ship inside the Docker image in Task 8, so training and serving use the same code.
+cat <<'EOF' > ~/ai-lab/src/features.py
+"""Feature engineering shared by training and serving."""
+import numpy as np
+import pandas as pd
+ENGINEERED = ["debt_to_income", "loan_to_income"]
+def add_features(X: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy of X with engineered ratio features added.
+Specification:
+      debt_to_income = (loan_amount + existing_debt) / income
+      loan_to_income = loan_amount / income
+      +inf / -inf (e.g. income == 0) must become NaN so SimpleImputer can fill it.
+      Missing income must give NaN ratios.
+      The input DataFrame must NOT be modified in place.
+    """
+    X = X.copy()
+    # TODO 1: create the debt_to_income column
+    # TODO 2: create the loan_to_income column
+    # TODO 3: replace +/-inf in the two new columns with np.nan
+    # TODO 4: delete the raise line below and return X
+    raise NotImplementedError("Task 4: implement add_features()")
+EOF
+Implement the TODOs with nano ~/ai-lab/src/features.py. Then test your function:
+python - <<'PY'
+import numpy as np, pandas as pd
+from features import add_features
+df = pd.DataFrame({"income": [50000, np.nan, 0],
+                   "loan_amount": [10000, 5000, 1000],
+                   "existing_debt": [15000, 0, 0]})
+out = add_features(df)
+print(out[["debt_to_income", "loan_to_income"]])
+assert "debt_to_income" not in df.columns, "input was modified in place"
+assert np.isclose(out.loc[0, "debt_to_income"], 0.5) and np.isclose(out.loc[0, "loan_to_income"], 0.2)
+assert out.loc[[1, 2], ["debt_to_income", "loan_to_income"]].isna().all().all()
+print("add_features OK")
+PY
+Expected:
+   debt_to_income  loan_to_income
+0             0.5             0.2
+1             NaN             NaN
+2             NaN             NaN
+add_features OK
+Reference solution (the body of the function):
+    X = X.copy()
+    X["debt_to_income"] = (X["loan_amount"] + X["existing_debt"]) / X["income"]
+    X["loan_to_income"] = X["loan_amount"] / X["income"]
+    X[ENGINEERED] = X[ENGINEERED].replace([np.inf, -np.inf], np.nan)
+    return X
+4.2 Diagnose overfitting with a decision tree
+cat <<'EOF' > ~/ai-lab/src/overfit.py
+"""Task 4: show the bias/variance trade-off with tree depth."""
+import json
+from sklearn.model_selection import StratifiedKFold, cross_validate
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import FunctionTransformer
+from sklearn.tree import DecisionTreeClassifier
+from common import CATEGORICAL, RAW_NUMERIC, REPORTS, load_loans, make_preprocessor, split
+from features import ENGINEERED, add_features
+X_train, X_test, y_train, y_test = split(load_loans())
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+rows = []
+print(f"{'depth':>6} {'train_auc':>10} {'val_auc':>8} {'gap':>6}")
+for depth in [1, 2, 3, 4, 6, 8, 12, None]:
+    pipe = Pipeline([
+        ("features", FunctionTransformer(add_features)),
+        ("pre", make_preprocessor(RAW_NUMERIC + ENGINEERED, CATEGORICAL)),
+        ("clf", DecisionTreeClassifier(max_depth=depth, random_state=42)),
+    ])
+    res = cross_validate(pipe, X_train, y_train, cv=cv, scoring="roc_auc",
+                         return_train_score=True)
+    tr, va = res["train_score"].mean(), res["test_score"].mean()
+    rows.append({"depth": depth, "train_auc": round(tr, 4), "val_auc": round(va, 4),
+                 "gap": round(tr - va, 4)})
+    print(f"{str(depth):>6} {tr:>10.3f} {va:>8.3f} {tr - va:>6.3f}")
+best = max(rows, key=lambda r: r["val_auc"])
+print(f"\nBest depth by validation AUC: {best['depth']}")
+(REPORTS / "overfit.json").write_text(json.dumps({"rows": rows, "best": best}, indent=2))
+EOF
+cd ~/ai-lab && python src/overfit.py
+Expected pattern (approximate numbers):
+ depth  train_auc  val_auc    gap
+     1      0.6xx    0.6xx  0.00x
+     3      0.7xx    0.7xx  0.0xx
+     ...
+    12      0.9xx    0.6xx  0.3xx
+  None      1.000    0.6xx  0.3xx
+Best depth by validation AUC: 3, 4 or 6 (a shallow tree)
+An unrestricted tree memorises the training folds (train AUC = 1.0) and generalises poorly. That is high variance. A depth-1 tree underfits, which is high bias. The best validation score is in between.
+4.3 Tune model family and hyperparameters, then pick a cost-optimal threshold
+cat <<'EOF' > ~/ai-lab/src/tune.py
+"""Task 4: GridSearchCV over model families + cost-based threshold selection."""
+import json
+import joblib
+from sklearn.base import clone
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import recall_score, roc_auc_score
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_val_predict
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import FunctionTransformer
+from common import (CATEGORICAL, MODELS, RAW_NUMERIC, REPORTS, best_threshold,
+                    expected_cost, load_loans, make_preprocessor, split)
+from features import ENGINEERED, add_features
+X_train, X_test, y_train, y_test = split(load_loans())
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+pipe = Pipeline([
+    ("features", FunctionTransformer(add_features)),
+    ("pre", make_preprocessor(RAW_NUMERIC + ENGINEERED, CATEGORICAL)),
+    ("clf", LogisticRegression(max_iter=1000)),
+])
+param_grid = [
+    {"clf": [LogisticRegression(max_iter=1000)], "clf__C": [0.01, 0.1, 1.0, 10.0]},
+    {"clf": [RandomForestClassifier(n_estimators=200, random_state=42)],
+     "clf__max_depth": [4, 8, 12], "clf__min_samples_leaf": [5, 20]},
+]
+search = GridSearchCV(pipe, param_grid, scoring="roc_auc", cv=cv, n_jobs=2)
+search.fit(X_train, y_train)
+def describe(params):
+    p = dict(params)
+    name = type(p.pop("clf")).__name__
+    return name + " " + ", ".join(f"{k.replace('clf__', '')}={v}" for k, v in p.items())
+ranked = sorted(zip(search.cv_results_["params"], search.cv_results_["mean_test_score"],
+                    search.cv_results_["std_test_score"]), key=lambda t: -t[1])
+print("Top 5 configurations (5-fold CV ROC AUC):")
+for params, mean, std in ranked[:5]:
+    print(f"  {mean:.4f} +/- {std:.4f}  {describe(params)}")
+best = search.best_estimator_
+print("\nSelected:", describe(search.best_params_))
+# Threshold chosen on out-of-fold TRAINING predictions (never on the test set)
+oof = cross_val_predict(clone(best), X_train, y_train, cv=cv,
+                        method="predict_proba", n_jobs=2)[:, 1]
+thr, _ = best_threshold(y_train.to_numpy(), oof)
+proba = best.predict_proba(X_test)[:, 1]
+baseline = json.loads((REPORTS / "baseline_metrics.json").read_text())["logreg"]["roc_auc"]
+report = {
+    "best_model": describe(search.best_params_),
+    "cv_auc": round(float(search.best_score_), 4),
+    "test_auc": round(float(roc_auc_score(y_test, proba)), 4),
+    "baseline_test_auc": baseline,
+    "threshold": thr,
+    "test_cost_at_0_5": expected_cost(y_test, proba, 0.5),
+    "test_cost_at_threshold": expected_cost(y_test, proba, thr),
+    "recall_at_0_5": round(float(recall_score(y_test, (proba >= 0.5).astype(int))), 4),
+    "recall_at_threshold": round(float(recall_score(y_test, (proba >= thr).astype(int))), 4),
+}
+print(json.dumps(report, indent=2))
+joblib.dump(best, MODELS / "loan_model.joblib")
+(REPORTS / "tuning.json").write_text(json.dumps(report, indent=2))
+print("wrote models/loan_model.joblib and reports/tuning.json")
+EOF
+python src/tune.py
+The run takes about 1 to 2 minutes on 2 vCPUs. Expected output (approximate):
+Top 5 configurations (5-fold CV ROC AUC):
+  0.7xxx +/- 0.0xxx  LogisticRegression C=...
+  ...
+Selected: LogisticRegression C=...      (a RandomForest may win instead; either is acceptable)
+{
+  "best_model": "...",
+  "cv_auc": ~0.77-0.81,
+  "test_auc": ~0.77-0.81,
+  "baseline_test_auc": ~0.70-0.77,
+  "threshold": ~0.15-0.30,
+  "test_cost_at_0_5": ...,
+  "test_cost_at_threshold": ...   <- clearly lower than at 0.5
+  "recall_at_0_5": ...,
+  "recall_at_threshold": ...      <- clearly higher
+}
+Discussion points:
+• The debt_to_income feature gives the linear model the ratio it could not build itself. Expect a clear AUC gain over the Task 3 baseline.
+• With a 5:1 cost ratio, decision theory suggests a threshold near 1 / (1 + 5) ≈ 0.17. Compare that with your empirical value.
+• The threshold is chosen on out-of-fold training predictions. Choosing it on the test set would make the test cost an optimistic, leaked estimate.
+Verification
+python -c "
+import json
+o=json.load(open('reports/overfit.json')); t=json.load(open('reports/tuning.json'))
+none=[r for r in o['rows'] if r['depth'] is None][0]
+assert none['train_auc'] > 0.99 and none['gap'] > 0.2, 'full tree should overfit'
+assert o['best']['depth'] is not None
+assert t['test_auc'] > t['baseline_test_auc'], 'tuned model should beat baseline'
+assert t['test_cost_at_threshold'] < t['test_cost_at_0_5'], 'threshold should reduce cost'
+print('Task 4 OK  threshold =', t['threshold'])"
+Task 4 OK  threshold = 0.xx
+Task 5: NLP Ticket Classifier
+The support team receives about 2,000 tickets a month across four queues. You will turn text into TF-IDF vectors, compare Naive Bayes against logistic regression with cross-validation, and inspect what the model learned.
+5.1 Create the classifier
+cat <<'EOF' > ~/ai-lab/src/text_classifier.py
+"""Task 5: TF-IDF ticket routing."""
+import json
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score
+from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
+from sklearn.naive_bayes import MultinomialNB
+from sklearn.pipeline import Pipeline
+from common import DATA, MODELS, REPORTS
+df = pd.read_csv(DATA / "tickets.csv")
+print(df["category"].value_counts().to_string(), "\n")
+print("Example ticket:", df.loc[0, "text"], "->", df.loc[0, "category"], "\n")
+X_train, X_test, y_train, y_test = train_test_split(
+    df["text"], df["category"], test_size=0.2, stratify=df["category"], random_state=42)
+def vectorizer():
+    return TfidfVectorizer(lowercase=True, stop_words="english", ngram_range=(1, 2),
+                           min_df=2, sublinear_tf=True)
+candidates = {"naive_bayes": MultinomialNB(alpha=0.5),
+              "logreg": LogisticRegression(max_iter=2000, C=5.0)}
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+cv_scores = {}
+for name, clf in candidates.items():
+    pipe = Pipeline([("tfidf", vectorizer()), ("clf", clf)])
+    cv_scores[name] = round(float(cross_val_score(pipe, X_train, y_train, cv=cv,
+                                                  scoring="f1_macro").mean()), 4)
+    print(f"CV macro-F1 {name:<12} {cv_scores[name]:.4f}")
+best_name = max(cv_scores, key=cv_scores.get)
+model = Pipeline([("tfidf", vectorizer()), ("clf", candidates[best_name])]).fit(X_train, y_train)
+pred = model.predict(X_test)
+print(f"\nSelected: {best_name}   vocabulary size: {len(model.named_steps['tfidf'].vocabulary_)}")
+print(classification_report(y_test, pred, digits=3))
+labels = list(model.classes_)
+print("Confusion matrix (rows=true, cols=pred):", labels)
+print(confusion_matrix(y_test, pred, labels=labels))
+terms = model.named_steps["tfidf"].get_feature_names_out()
+clf = model.named_steps["clf"]
+weights = clf.coef_ if hasattr(clf, "coef_") else clf.feature_log_prob_
+print("\nMost predictive terms per class:")
+for i, cls in enumerate(clf.classes_):
+    top = np.argsort(weights[i])[::-1][:6]
+    print(f"  {cls:<10} {', '.join(terms[top])}")
+new_tickets = [
+    ("I was billed twice this month and want a refund", "billing"),
+    ("The mobile app keeps crashing after the latest update", "technical"),
+    ("I cannot log in because my password reset email never came", "account"),
+    ("Where is my package? Tracking shows nothing for a week", "shipping"),
+]
+preds = model.predict([t for t, _ in new_tickets])
+print("\nNew tickets:")
+out_new = []
+for (text, exp), p in zip(new_tickets, preds):
+    print(f"  [{p:<9}] (expected {exp:<9}) {text}")
+    out_new.append({"text": text, "predicted": str(p), "expected": exp})
+report = {"cv_macro_f1": cv_scores, "selected": best_name,
+          "test_accuracy": round(float(accuracy_score(y_test, pred)), 4),
+          "test_macro_f1": round(float(f1_score(y_test, pred, average="macro")), 4),
+          "new_tickets": out_new}
+joblib.dump(model, MODELS / "ticket_clf.joblib")
+(REPORTS / "ticket_metrics.json").write_text(json.dumps(report, indent=2))
+print("\nwrote models/ticket_clf.joblib and reports/ticket_metrics.json")
+EOF
+cd ~/ai-lab && python src/text_classifier.py
+Expected output (key lines, approximate scores):
+CV macro-F1 naive_bayes  0.8x-0.9x
+CV macro-F1 logreg       0.8x-0.9x
+Selected: ...   vocabulary size: ~500-900
+              precision    recall  f1-score   support
+     account      0.9xx ...
+...
+    accuracy                          0.8x-0.9x       400
+Most predictive terms per class:
+  account    password, account, ...
+  billing    refund, charged, invoice, ...
+  shipping   parcel, tracking, delivered, ...
+  technical  app, error, crashes, ...
+New tickets:
+  [billing  ] (expected billing  ) I was billed twice this month and want a refund
+  [technical] (expected technical) The mobile app keeps crashing after the latest update
+  [account  ] (expected account  ) I cannot log in because my password reset email never came
+  [shipping ] (expected shipping ) Where is my package? Tracking shows nothing for a week
+5.2 Error analysis (independent work)
+Print a few misclassified test tickets and decide why each one failed:
+python - <<'PY'
+import joblib, pandas as pd
+from sklearn.model_selection import train_test_split
+df = pd.read_csv("data/tickets.csv")
+_, X_test, _, y_test = train_test_split(df["text"], df["category"], test_size=0.2,
+                                        stratify=df["category"], random_state=42)
+m = joblib.load("models/ticket_clf.joblib")
+wrong = X_test[m.predict(X_test) != y_test]
+for idx in wrong.index[:6]:
+    print(f"true={df.loc[idx,'category']:<9} pred={m.predict([df.loc[idx,'text']])[0]:<9} | {df.loc[idx,'text']}")
+PY
+Most errors fall into two groups:
+• Tickets with an "Also, ..." secondary topic. These are genuinely ambiguous, and a bag-of-words model cannot tell which topic is the primary one.
+• Tickets whose label looks wrong to a human. These come from the 4% labelling noise.
+No model can fix the second group. Only better labelling can.
+Verification
+python -c "
+import json; r=json.load(open('reports/ticket_metrics.json'))
+assert r['test_macro_f1'] > 0.80, r['test_macro_f1']
+assert all(t['predicted']==t['expected'] for t in r['new_tickets']), r['new_tickets']
+print('Task 5 OK  macro-F1 =', r['test_macro_f1'])"
+Task 5 OK  macro-F1 = 0.8x-0.9x
+Task 6: Unsupervised Customer Segmentation
+Marketing has no labels; it wants the data to suggest natural groups. You will standardise the features, run k-means for k = 2 to 8, choose k by silhouette score, and profile the clusters. The generator kept a hidden true_segment column. It is never used for clustering, only to check afterwards how well the clusters recovered the real structure.
+6.1 Create the segmentation script
+cat <<'EOF' > ~/ai-lab/src/segment.py
+"""Task 6: k-means customer segmentation with silhouette-based model selection."""
+import json
+import pandas as pd
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.metrics import adjusted_rand_score, silhouette_score
+from sklearn.preprocessing import StandardScaler
+from common import DATA, REPORTS
+df = pd.read_csv(DATA / "customers.csv")
+features = ["monthly_spend", "visits_per_month", "avg_basket", "tenure_months"]
+X = StandardScaler().fit_transform(df[features])     # k-means is distance based
+scores = {}
+print(f"{'k':>2} {'inertia':>10} {'silhouette':>10}")
+for k in range(2, 9):
+    km = KMeans(n_clusters=k, n_init=10, random_state=42).fit(X)
+    scores[k] = {"inertia": round(float(km.inertia_), 1),
+                 "silhouette": round(float(silhouette_score(X, km.labels_)), 4)}
+    print(f"{k:>2} {scores[k]['inertia']:>10.1f} {scores[k]['silhouette']:>10.4f}")
+best_k = max(scores, key=lambda k: scores[k]["silhouette"])
+km = KMeans(n_clusters=best_k, n_init=10, random_state=42).fit(X)
+df["cluster"] = km.labels_
+profile = df.groupby("cluster")[features].mean().round(1)
+profile["size"] = df["cluster"].value_counts().sort_index()
+print(f"\nBest k by silhouette: {best_k}\n\nCluster profiles (original units):")
+print(profile)
+ari = adjusted_rand_score(df["true_segment"], df["cluster"])
+print(f"\nAdjusted Rand Index vs hidden true segments: {ari:.3f}")
+print(pd.crosstab(df["true_segment"], df["cluster"]))
+pca = PCA(n_components=2).fit(X)
+print("\nPCA explained variance ratio (2 components):", pca.explained_variance_ratio_.round(3),
+      "total =", round(float(pca.explained_variance_ratio_.sum()), 3))
+df.to_csv(DATA / "customers_segmented.csv", index=False)
+(REPORTS / "segments.json").write_text(json.dumps({
+    "scores": {str(k): v for k, v in scores.items()}, "best_k": int(best_k),
+    "ari": round(float(ari), 4), "profile": profile.reset_index().to_dict(orient="records"),
+}, indent=2))
+print("wrote reports/segments.json")
+EOF
+cd ~/ai-lab && python src/segment.py
+Expected output (approximate):
+ k    inertia silhouette
+ 2     ...       0.4x
+ 3     ...       0.5x
+ 4     ...       0.6x    <- highest
+ 5     ...       0.5x
+...
+Best k by silhouette: 4
+Cluster profiles (original units):
+         monthly_spend  visits_per_month  avg_basket  tenure_months  size
+cluster
+...      ~72            ~6.0              ~12         ~24            ~300
+...      ~280           ~8.0              ~35         ~60            ~300
+...      ~270           ~1.5              ~180        ~30            ~300
+...      ~40            ~2.0              ~20         ~3             ~300
+Adjusted Rand Index vs hidden true segments: 0.9xx
+Cluster numbers (0 to 3) are arbitrary. Map each one to a business persona from its profile, for example "high-basket occasional spenders". Inertia always decreases as k grows, so the "elbow" is subjective. Silhouette gives a clearer optimum here.
+Independent check: re-run the loop without StandardScaler (use df[features].to_numpy()). Which feature dominates the distances, and what happens to the ARI?
+Verification
+python -c "
+import json; s=json.load(open('reports/segments.json'))
+assert s['best_k']==4, s['best_k']
+assert s['ari'] > 0.8, s['ari']
+print('Task 6 OK  k =', s['best_k'], ' ARI =', s['ari'])"
+Task 6 OK  k = 4  ARI = 0.9xx
+Task 7: Responsible AI: Fairness, Explainability and a Model Card
+Before the loan model can be deployed, the risk committee requires a fairness and transparency review:
+• Approval rate per gender. An applicant is "approved" when the model predicts no default.
+• Disparate impact (DI) = lowest approval rate / highest approval rate. The common "four-fifths" rule of thumb flags DI < 0.8.
+• Equal opportunity gap = difference in true-positive rate (TPR) between groups.
+• Permutation importance, a model-agnostic explanation of which features drive predictions.
+You will compare the Task 4 model, which uses gender, with a variant that excludes it. You will then write a model card.
+7.1 Create the review script (starter with a TODO)
+cat <<'EOF' > ~/ai-lab/src/responsible_ai.py
+"""Task 7: fairness review, permutation importance and model card."""
+import json
+from datetime import datetime, timezone
+import joblib
+import numpy as np
+import sklearn
+from sklearn.base import clone
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from common import (COST_FN, COST_FP, MODELS, RAW_NUMERIC, REPORTS, best_threshold,
+                    expected_cost, load_loans, make_preprocessor, split)
+from features import ENGINEERED
+def group_metrics(y_true, y_pred, groups):
+    """Per-group fairness metrics.
+Inputs are 1-D numpy arrays of equal length. y_pred is 1 = predicted default.
+    Return a dict keyed by str(group) with:
+        "n":             number of rows in the group (int)
+        "approval_rate": fraction of the group with y_pred == 0 (float)
+        "tpr":           among rows with y_true == 1, fraction with y_pred == 1
+        "fpr":           among rows with y_true == 0, fraction with y_pred == 1
+    Use float("nan") for tpr/fpr if the group has no positives/negatives.
+    """
+    # TODO: implement as specified above
+    raise NotImplementedError("Task 7: implement group_metrics()")
+def disparate_impact(metrics):
+    rates = [m["approval_rate"] for m in metrics.values()]
+    return min(rates) / max(rates)
+def evaluate(label, model, X_test, y_test, groups, threshold):
+    proba = model.predict_proba(X_test)[:, 1]
+    pred = (proba >= threshold).astype(int)
+    gm = group_metrics(y_test.to_numpy(), pred, groups.to_numpy())
+    di = disparate_impact(gm)
+    tprs = [m["tpr"] for m in gm.values()]
+    res = {"threshold": threshold, "test_auc": round(float(roc_auc_score(y_test, proba)), 4),
+           "test_cost": expected_cost(y_test, proba, threshold),
+           "groups": gm, "disparate_impact": round(float(di), 4),
+           "tpr_gap": round(float(max(tprs) - min(tprs)), 4)}
+    print(f"\n=== {label} ===  AUC={res['test_auc']}  cost={res['test_cost']}  threshold={threshold}")
+    for g, m in gm.items():
+        print(f"  {g}: n={m['n']:<4} approval={m['approval_rate']:.3f} "
+              f"TPR={m['tpr']:.3f} FPR={m['fpr']:.3f}")
+    print(f"  disparate impact={res['disparate_impact']:.3f}  TPR gap={res['tpr_gap']:.3f}")
+    return res
+if __name__ == "__main__":
+    df = load_loans()
+    X_train, X_test, y_train, y_test = split(df)
+    g_test = X_test["gender"]
+    print("Observed default rate in TEST labels by gender:",
+          y_test.groupby(g_test).mean().round(3).to_dict())
+tuning = json.loads((REPORTS / "tuning.json").read_text())
+    original = joblib.load(MODELS / "loan_model.joblib")
+    res_orig = evaluate("original model (uses gender)", original, X_test, y_test, g_test,
+                        tuning["threshold"])
+# Variant without the sensitive attribute: same estimator, new preprocessor
+    X_train_f, X_test_f = X_train.drop(columns=["gender"]), X_test.drop(columns=["gender"])
+    fair = clone(original).set_params(pre=make_preprocessor(RAW_NUMERIC + ENGINEERED, ["region"]))
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    oof = cross_val_predict(clone(fair), X_train_f, y_train, cv=cv, method="predict_proba")[:, 1]
+    thr, _ = best_threshold(y_train.to_numpy(), oof)
+    fair.fit(X_train_f, y_train)
+    res_fair = evaluate("candidate model (gender excluded)", fair, X_test_f, y_test, g_test, thr)
+pi = permutation_importance(fair, X_test_f, y_test, scoring="roc_auc",
+                                n_repeats=5, random_state=42)
+    importance = sorted(
+        [{"feature": f, "mean": round(float(m), 4), "std": round(float(s), 4)}
+         for f, m, s in zip(X_test_f.columns, pi.importances_mean, pi.importances_std)],
+        key=lambda d: -d["mean"])
+    print("\nPermutation importance (drop in ROC AUC when a feature is shuffled):")
+    for d in importance:
+        print(f"  {d['feature']:<16} {d['mean']:.4f} +/- {d['std']:.4f}")
+meta = {"model_name": "loan-default-risk", "model_version": "1.0.0",
+            "estimator": type(fair.named_steps["clf"]).__name__,
+            "features": list(X_train_f.columns), "threshold": thr,
+            "cost_fn": COST_FN, "cost_fp": COST_FP,
+            "test_auc": res_fair["test_auc"], "disparate_impact": res_fair["disparate_impact"],
+            "sklearn_version": sklearn.__version__,
+            "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    joblib.dump(fair, MODELS / "loan_model_fair.joblib")
+    (MODELS / "model_meta.json").write_text(json.dumps(meta, indent=2))
+    (REPORTS / "fairness.json").write_text(json.dumps(
+        {"original": res_orig, "fair": res_fair, "importance": importance}, indent=2))
+card = f"""# Model Card: {meta['model_name']} v{meta['model_version']}
+## Intended use
+Rank consumer-loan applications by probability of default. Applications with
+probability >= {thr} are REFERRED to a human underwriter; others are approved.
+Not for automated rejection without human review.
+## Model
+- Estimator: {meta['estimator']} inside a scikit-learn Pipeline (median imputation,
+  scaling, one-hot encoding, engineered debt/loan-to-income ratios)
+- Features: {', '.join(meta['features'])}
+- Excluded on purpose: gender (sensitive attribute)
+- Threshold chosen on out-of-fold training predictions with cost FN={COST_FN}, FP={COST_FP}
+## Evaluation (held-out test set, n={len(X_test)})
+| Metric | Original (with gender) | Candidate (no gender) |
+|---|---|---|
+| ROC AUC | {res_orig['test_auc']} | {res_fair['test_auc']} |
+| Business cost | {res_orig['test_cost']} | {res_fair['test_cost']} |
+| Disparate impact (approval) | {res_orig['disparate_impact']} | {res_fair['disparate_impact']} |
+| TPR gap | {res_orig['tpr_gap']} | {res_fair['tpr_gap']} |
+## Most influential features (permutation importance)
+{chr(10).join(f"- {d['feature']}: {d['mean']}" for d in importance[:4])}
+## Known limitations and risks
+- Training labels contain historical bias against female applicants; removing the
+  gender column does not correct biased labels, and proxies may exist in real data.
+- Trained on synthetic data; must be re-validated on production data before use.
+- Monitor input drift and per-group approval rates after deployment.
+"""
+    (REPORTS / "model_card.md").write_text(card)
+    print("\nwrote models/loan_model_fair.joblib, models/model_meta.json,")
+    print("      reports/fairness.json, reports/model_card.md")
+EOF
+7.2 Implement and unit-test group_metrics
+Edit the function with nano ~/ai-lab/src/responsible_ai.py. Then test it on a hand-checkable example:
+cd ~/ai-lab
+python - <<'PY'
+import numpy as np
+from responsible_ai import group_metrics, disparate_impact
+y_true = np.array([1, 0, 1, 0]); y_pred = np.array([1, 0, 0, 1]); g = np.array(["A", "A", "B", "B"])
+m = group_metrics(y_true, y_pred, g)
+print(m)
+assert m["A"] == {"n": 2, "approval_rate": 0.5, "tpr": 1.0, "fpr": 0.0}
+assert m["B"] == {"n": 2, "approval_rate": 0.5, "tpr": 0.0, "fpr": 1.0}
+assert disparate_impact(m) == 1.0
+print("group_metrics OK")
+PY
+{'A': {'n': 2, 'approval_rate': 0.5, 'tpr': 1.0, 'fpr': 0.0}, 'B': {'n': 2, 'approval_rate': 0.5, 'tpr': 0.0, 'fpr': 1.0}}
+group_metrics OK
+Reference solution:
+    out = {}
+    for g in np.unique(groups):
+        mask = groups == g
+        yt, yp = y_true[mask], y_pred[mask]
+        pos, neg = yt == 1, yt == 0
+        out[str(g)] = {
+            "n": int(mask.sum()),
+            "approval_rate": float((yp == 0).mean()),
+            "tpr": float((yp[pos] == 1).mean()) if pos.any() else float("nan"),
+            "fpr": float((yp[neg] == 1).mean()) if neg.any() else float("nan"),
+        }
+    return out
+7.3 Run the review
+python src/responsible_ai.py
+Expected output (approximate; the direction of each comparison is what matters):
+Observed default rate in TEST labels by gender: {'F': ~0.43, 'M': ~0.37}
+=== original model (uses gender) ===  AUC=0.7x  cost=...  threshold=0.xx
+  F: n=~500 approval=0.2x-0.3x ...
+  M: n=~500 approval=0.3x-0.4x ...
+  disparate impact=~0.75-0.90  TPR gap=...
+=== candidate model (gender excluded) ===  AUC=0.7x  cost=...  threshold=0.xx
+  F: n=~500 approval=...
+  M: n=~500 approval=...
+  disparate impact=~0.90-1.00  TPR gap=...
+Permutation importance (drop in ROC AUC when a feature is shuffled):
+  income / loan_amount / existing_debt / credit_score near the top
+  ...
+Discuss in your notes:
+1. The original model learned the historical labelling bias through the gender column. Removing the column raises DI. How much AUC or cost did it trade away? On these labels that trade-off is measured against biased ground truth.
+2. "Fairness through unawareness", which simply drops the sensitive attribute, works here only because the synthetic data has no proxy variables. In real data, postcode, first name or occupation can act as proxies. What extra check would you run?
+3. Permutation importance is computed on the test set and measures dependence, not causation. Why can correlated features (for example loan_amount and income) share or "split" their importance?
+cat reports/model_card.md
+Verification
+python -c "
+import json
+f=json.load(open('reports/fairness.json')); m=json.load(open('models/model_meta.json'))
+assert f['fair']['disparate_impact'] > f['original']['disparate_impact'], 'DI should improve'
+assert 'gender' not in m['features'] and 0 < m['threshold'] < 1
+print('Task 7 OK  DI original=%.3f  DI candidate=%.3f' % (f['original']['disparate_impact'], f['fair']['disparate_impact']))"
+test -s reports/model_card.md && echo "model card present"
+Task 7 OK  DI original=0.8xx  DI candidate=0.9xx
+model card present
+Task 8: Serve the Approved Model as a Containerised REST API
+The approved candidate model will be served by FastAPI inside a Docker container. The container will run as a non-root user, report a health check and validate every request.
+8.1 Troubleshooting drill: why features.py must ship with the model
+joblib and pickle store a reference to features.add_features, not its code. Show this by loading the model without src/ on the path:
+cd /tmp && env -u PYTHONPATH python -c "import joblib; joblib.load('$HOME/ai-lab/models/loan_model_fair.joblib')" 2>&1 | tail -1
+cd ~/ai-lab
+ModuleNotFoundError: No module named 'features'
+The fix is to ship features.py in the image, next to the model.
+8.2 Assemble the service directory
+cd ~/ai-lab
+cp src/features.py service/
+cp models/loan_model_fair.joblib models/model_meta.json service/models/
+cat <<'EOF' > service/requirements.txt
+numpy==1.26.4
+scipy==1.11.4
+pandas==2.1.4
+scikit-learn==1.3.2
+joblib==1.3.2
+fastapi==0.110.0
+uvicorn==0.29.0
+pydantic==2.6.4
+EOF
+8.3 Write the API
+cat <<'EOF' > service/app.py
+"""Loan default risk scoring API."""
+import json
+import os
+from pathlib import Path
+from typing import List, Literal
+import features  # noqa: F401  (needed so the pickled pipeline can be loaded)
+import joblib
+import pandas as pd
+import sklearn
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+MODEL_DIR = Path(os.environ.get("MODEL_DIR", "/app/models"))
+MODEL = joblib.load(MODEL_DIR / "loan_model_fair.joblib")
+META = json.loads((MODEL_DIR / "model_meta.json").read_text())
+THRESHOLD = float(META["threshold"])
+MAX_BATCH = 100
+if META["sklearn_version"] != sklearn.__version__:
+    raise RuntimeError(f"model trained with sklearn {META['sklearn_version']}, "
+                       f"runtime has {sklearn.__version__}")
+class Applicant(BaseModel):
+    age: int = Field(..., ge=18, le=100)
+    income: float = Field(..., gt=0)
+    loan_amount: float = Field(..., gt=0)
+    credit_score: float = Field(..., ge=300, le=850)
+    years_employed: float = Field(..., ge=0, le=60)
+    existing_debt: float = Field(..., ge=0)
+    region: Literal["north", "south", "east", "west"]
+app = FastAPI(title="Loan default risk API", version=META["model_version"])
+def score(applicants: List[Applicant]):
+    X = pd.DataFrame([a.model_dump() for a in applicants])[META["features"]]
+    proba = MODEL.predict_proba(X)[:, 1]
+    return [{"default_probability": round(float(p), 4), "threshold": THRESHOLD,
+             "decision": "refer" if p >= THRESHOLD else "approve",
+             "model_version": META["model_version"]} for p in proba]
+@app.get("/health")
+def health():
+    return {"status": "ok", "model": META["model_name"], "model_version": META["model_version"],
+            "estimator": META["estimator"], "sklearn_version": sklearn.__version__}
+@app.post("/predict")
+def predict(applicant: Applicant):
+    return score([applicant])[0]
+@app.post("/predict/batch")
+def predict_batch(applicants: List[Applicant]):
+    if not applicants or len(applicants) > MAX_BATCH:
+        raise HTTPException(status_code=400, detail=f"batch size must be 1..{MAX_BATCH}")
+    return {"results": score(applicants)}
+EOF
+8.4 Dockerfile: pinned, non-root, health-checked
+cat <<'EOF' > service/Dockerfile
+FROM python:3.10-slim
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    MODEL_DIR=/app/models
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY features.py app.py ./
+COPY models/ ./models/
+RUN useradd --create-home --uid 10001 appuser
+USER appuser
+EXPOSE 8000
+HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
+  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health').status==200 else 1)"
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+EOF
+cat <<'EOF' > service/.dockerignore
+__pycache__/
+*.pyc
+sample_*.json
+EOF
+8.5 Build and run
+cd ~/ai-lab
+sudo docker build -t loan-risk-api:1.0.0 service/
+sudo docker run -d --name loan-api -p 8000:8000 --memory 1g loan-risk-api:1.0.0
+sleep 20
+sudo docker ps --filter name=loan-api --format '{{.Names}}  {{.Status}}'
+...
+Successfully tagged loan-risk-api:1.0.0      (or "naming to docker.io/library/loan-risk-api:1.0.0")
+loan-api  Up 20 seconds (healthy)
+If the status shows (health: starting), wait 10 more seconds and check again.
+8.6 Exercise the API with curl
+Create request files:
+cat <<'EOF' > service/sample_low.json
+{"age": 50, "income": 90000, "loan_amount": 9000, "credit_score": 800,
+ "years_employed": 15, "existing_debt": 0, "region": "north"}
+EOF
+cat <<'EOF' > service/sample_high.json
+{"age": 23, "income": 30000, "loan_amount": 22000, "credit_score": 520,
+ "years_employed": 0.5, "existing_debt": 15000, "region": "south"}
+EOF
+cat <<'EOF' > service/sample_invalid.json
+{"age": 17, "income": -5, "loan_amount": 1000, "credit_score": 900,
+ "years_employed": 2, "existing_debt": 0, "region": "mars"}
+EOF
+jq -s '.' service/sample_low.json service/sample_high.json > service/sample_batch.json
+Health:
+curl -s http://localhost:8000/health | jq .
+{
+  "status": "ok",
+  "model": "loan-default-risk",
+  "model_version": "1.0.0",
+  "estimator": "LogisticRegression",      (or RandomForestClassifier)
+  "sklearn_version": "1.3.2"
+}
+Single predictions:
+for f in low high; do
+  curl -s -X POST http://localhost:8000/predict -H "Content-Type: application/json" \
+       -d @service/sample_$f.json | jq -c .
+done
+{"default_probability":0.0x,"threshold":0.xx,"decision":"approve","model_version":"1.0.0"}
+{"default_probability":0.9x,"threshold":0.xx,"decision":"refer","model_version":"1.0.0"}
+Batch:
+curl -s -X POST http://localhost:8000/predict/batch -H "Content-Type: application/json" \
+     -d @service/sample_batch.json | jq -c '.results[] | .decision'
+"approve"
+"refer"
+Input validation (the request is rejected before it reaches the model):
+curl -s -o /dev/null -w "HTTP %{http_code}\n" -X POST http://localhost:8000/predict \
+     -H "Content-Type: application/json" -d @service/sample_invalid.json
+curl -s -X POST http://localhost:8000/predict -H "Content-Type: application/json" \
+     -d @service/sample_invalid.json | jq -c '.detail[] | {field: .loc[1], msg}'
+HTTP 422
+{"field":"age","msg":"Input should be greater than or equal to 18"}
+{"field":"income","msg":"Input should be greater than 0"}
+{"field":"credit_score","msg":"Input should be less than or equal to 850"}
+{"field":"region","msg":"Input should be 'north', 'south', 'east' or 'west'"}
+FastAPI also publishes a machine-readable API description, which you can query without a browser:
+curl -s http://localhost:8000/openapi.json | jq -r '.paths | keys[]'
+/health
+/predict
+/predict/batch
+8.7 Second troubleshooting drill: port conflict
+sudo docker run -d --name loan-api-2 -p 8000:8000 loan-risk-api:1.0.0 2>&1 | tail -1
+docker: Error response from daemon: driver failed programming external connectivity on endpoint loan-api-2 ...: Bind for 0.0.0.0:8000 failed: port is already allocated.
+Diagnose the conflict, then fix it by mapping a different host port:
+sudo ss -ltnp | grep ':8000'
+sudo docker rm loan-api-2
+sudo docker run -d --name loan-api-2 -p 8001:8000 loan-risk-api:1.0.0
+sleep 8; curl -s http://localhost:8001/health | jq -r .status
+sudo docker rm -f loan-api-2
+ok
+Verification
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8000/health
+sudo docker inspect --format '{{.State.Health.Status}}' loan-api
+sudo docker exec loan-api id -u
+sudo docker logs loan-api 2>&1 | grep -E "POST /predict" | tail -3
+200
+healthy
+10001
+INFO:     172.17.0.1:xxxxx - "POST /predict HTTP/1.1" 200 OK
+INFO:     172.17.0.1:xxxxx - "POST /predict HTTP/1.1" 422 Unprocessable Entity
+...
+Troubleshooting
+Symptom	Likely cause	Fix
+The virtual environment was not created successfully because ensurepip is not available	python3-venv not installed	sudo apt-get install -y python3-venv, delete .venv, recreate it
+ModuleNotFoundError: No module named 'sklearn' or 'common'	venv not activated in a new shell (it also sets PYTHONPATH)	cd ~/ai-lab && source .venv/bin/activate
+NotImplementedError: ...	A TODO (Tasks 1, 4, 7) not yet implemented	Implement the function or apply the reference solution
+ValueError: A given column is not a column of the dataframe	add_features does not create debt_to_income/loan_to_income (typo in column name)	Run the Task 4 unit test; names must match ENGINEERED
+GridSearchCV workers fail with No module named 'features'	PYTHONPATH not exported in this shell	Re-activate the venv, or set n_jobs=1
+ConvergenceWarning from LogisticRegression	Unscaled data or too few iterations	Confirm StandardScaler is in the pipeline; raise max_iter
+Machine becomes slow or tuning is killed	Too many parallel fits for 2 vCPU / low RAM	Use n_jobs=1 in tune.py; close other processes
+best_k is not 4 in Task 6	Features not standardised, or data regenerated with a changed seed	Keep StandardScaler; re-run generate_data.py unchanged
+permission denied while trying to connect to the Docker daemon socket	Running docker without sudo	Use sudo docker ... as shown
+Container exits immediately; sudo docker logs loan-api shows No module named 'features'	features.py not copied into service/ before build	cp src/features.py service/ then rebuild
+Container log shows RuntimeError: model trained with sklearn ...	Version mismatch between training venv and image	Pin identical versions in both requirements files and rebuild
+Bind for 0.0.0.0:8000 failed: port is already allocated	Another container or process uses port 8000	sudo ss -ltnp | grep :8000; remove the old container or map another port
+curl: (7) Failed to connect to localhost port 8000	Container still starting or crashed	sudo docker ps -a, sudo docker logs loan-api; wait for healthy
+HTTP 422 for a request you think is valid	Field missing, wrong type, or value outside constraints	Read .detail[] in the response; compare with the Applicant schema
+Challenge Extension
+Production monitoring for the ticket router and loan model. Without step-by-step guidance:
+1. Add a POST /tickets/route endpoint to the service. It accepts {"text": "..."} (1 to 2,000 characters) and returns the predicted queue plus the class probabilities, using models/ticket_clf.joblib. If the selected model has no predict_proba, wrap it with CalibratedClassifierCV. Requests with a top probability below 0.6 must return "queue": "manual_triage".
+2. Write src/drift_check.py. It computes the Population Stability Index (PSI) for each numeric loan feature, comparing the training split (reference) with a "production" batch. Simulate that batch by taking the test split and multiplying income by 0.8 and existing_debt by 1.3. Use 10 quantile bins derived from the reference data. PSI = sum((p_cur - p_ref) * ln(p_cur / p_ref)), with a small epsilon to avoid log(0).
+3. The script must print a table of features with their PSI values, flag features with PSI > 0.2 as DRIFT, and exit with status 1 if any feature drifts. This makes it usable as an automated retraining gate.
+Acceptance criteria:
+• curl to /tickets/route returns billing for "I was charged twice, please refund me".
+• python src/drift_check.py; echo $? flags income and existing_debt and prints 1.
+• Running it against the unmodified test split prints 0.
+Validation Checklist
+Create and run a script that checks every task end to end:
+cat <<'EOF' > ~/ai-lab/validate.sh
+#!/usr/bin/env bash
+# Final validation for the Artificial Intelligence lab
+cd "$HOME/ai-lab" || exit 1
+source .venv/bin/activate
+PASS=0; FAIL=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    echo "[PASS] $desc"; PASS=$((PASS+1))
+  else
+    echo "[FAIL] $desc"; FAIL=$((FAIL+1))
+  fi
+}
+py() { python -c "$1"; }
+check "Task 1: A* optimal (cost 30) and expands fewer nodes than BFS" py '
+import json; r=json.load(open("reports/search_results.json"))
+assert r["astar"]["cost"]==r["bfs"]["cost"]==30
+assert r["astar"]["expanded"]<r["bfs"]["expanded"]'
+check "Task 2: datasets generated and loans de-duplicated" py '
+import pandas as pd
+d=pd.read_csv("data/loans_clean.csv")
+assert d.shape==(5000,10) and d.duplicated().sum()==0
+assert len(pd.read_csv("data/tickets.csv"))==2000 and len(pd.read_csv("data/customers.csv"))==1200'
+check "Task 3: logistic regression beats dummy baseline" py '
+import json; m=json.load(open("reports/baseline_metrics.json"))
+assert m["logreg"]["roc_auc"] > m["dummy"]["roc_auc"] + 0.1'
+check "Task 4: overfitting shown, tuned model beats baseline, threshold lowers cost" py '
+import json
+o=json.load(open("reports/overfit.json")); t=json.load(open("reports/tuning.json"))
+assert [r for r in o["rows"] if r["depth"] is None][0]["gap"] > 0.2
+assert t["test_auc"] > t["baseline_test_auc"]
+assert t["test_cost_at_threshold"] < t["test_cost_at_0_5"]'
+check "Task 4: feature engineering function correct" py '
+import numpy as np, pandas as pd
+from features import add_features
+o=add_features(pd.DataFrame({"income":[50000,0],"loan_amount":[10000,1],"existing_debt":[15000,0]}))
+assert np.isclose(o.loc[0,"debt_to_income"],0.5) and np.isnan(o.loc[1,"loan_to_income"])'
+check "Task 5: ticket classifier macro-F1 > 0.80 and new tickets routed correctly" py '
+import json; r=json.load(open("reports/ticket_metrics.json"))
+assert r["test_macro_f1"] > 0.80
+assert all(x["predicted"]==x["expected"] for x in r["new_tickets"])'
+check "Task 6: k-means selects k=4 with ARI > 0.8" py '
+import json; s=json.load(open("reports/segments.json"))
+assert s["best_k"]==4 and s["ari"] > 0.8'
+check "Task 7: fairness improved, gender excluded, model card written" py '
+import json, os
+f=json.load(open("reports/fairness.json")); m=json.load(open("models/model_meta.json"))
+assert f["fair"]["disparate_impact"] > f["original"]["disparate_impact"]
+assert "gender" not in m["features"]
+assert os.path.getsize("reports/model_card.md") > 0'
+check "Task 8: /health returns 200" bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8000/health)" = "200" ]'
+check "Task 8: low-risk applicant approved" bash -c 'curl -s -X POST http://localhost:8000/predict -H "Content-Type: application/json" -d @service/sample_low.json | grep -q "\"approve\""'
+check "Task 8: high-risk applicant referred" bash -c 'curl -s -X POST http://localhost:8000/predict -H "Content-Type: application/json" -d @service/sample_high.json | grep -q "\"refer\""'
+check "Task 8: invalid input rejected with 422" bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" -X POST http://localhost:8000/predict -H "Content-Type: application/json" -d @service/sample_invalid.json)" = "422" ]'
+check "Task 8: container runs as non-root and is healthy" bash -c '[ "$(sudo docker exec loan-api id -u)" != "0" ] && [ "$(sudo docker inspect --format "{{.State.Health.Status}}" loan-api)" = "healthy" ]'
+echo "-----------------------------------------"
+echo "Passed: $PASS   Failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/ai-lab/validate.sh
+~/ai-lab/validate.sh
+Expected output:
+[PASS] Task 1: A* optimal (cost 30) and expands fewer nodes than BFS
+[PASS] Task 2: datasets generated and loans de-duplicated
+[PASS] Task 3: logistic regression beats dummy baseline
+[PASS] Task 4: overfitting shown, tuned model beats baseline, threshold lowers cost
+[PASS] Task 4: feature engineering function correct
+[PASS] Task 5: ticket classifier macro-F1 > 0.80 and new tickets routed correctly
+[PASS] Task 6: k-means selects k=4 with ARI > 0.8
+[PASS] Task 7: fairness improved, gender excluded, model card written
+[PASS] Task 8: /health returns 200
+[PASS] Task 8: low-risk applicant approved
+[PASS] Task 8: high-risk applicant referred
+[PASS] Task 8: invalid input rejected with 422
+[PASS] Task 8: container runs as non-root and is healthy
+-----------------------------------------
+Passed: 13   Failed: 0
+Cleanup
+Stop and remove the container and the images:
+sudo docker rm -f loan-api loan-api-2 2>/dev/null
+sudo docker rmi loan-risk-api:1.0.0 python:3.10-slim hello-world 2>/dev/null
+sudo docker image prune -f
+Leave the virtual environment:
+deactivate
+Optional: remove all lab files, but only once you no longer need your reports.
+rm -rf ~/ai-lab
+Optional: remove Docker entirely.
+sudo apt-get purge -y docker.io && sudo apt-get autoremove -y
+Summary and Key Takeaways
+• AI is more than machine learning. The search agent showed that a well-designed heuristic can keep optimality while cutting work from 176 to 31 node expansions. The heuristic must be admissible for that guarantee to hold.
+• Data quality comes first. Duplicates, missing values and biased historical labels were present before any modelling. Imputation and scaling belong inside the pipeline so that no information leaks from test data.
+• Always compare against a baseline. A 59%-accurate model that catches no defaulters is worthless. Choose metrics such as ROC AUC, recall and business cost that match the decision being made.
+• Generalisation is the goal. Cross-validated train/validation gaps reveal overfitting. GridSearchCV can select both the model family and the hyperparameters. Domain features (debt_to_income) often matter more than algorithm choice.
+• Thresholds are business decisions. A cost matrix, applied to out-of-fold predictions, gave a threshold far from 0.5 and a lower expected cost.
+• The same toolkit covers NLP and unsupervised learning. TF-IDF with a linear model routes tickets well, and its weights are interpretable. k-means with silhouette analysis found the hidden customer segments, provided the features were scaled.
+• Responsible AI is measurable. Approval rates, disparate impact, TPR gaps and permutation importance turn ethics into evidence. A model card records intended use, limitations and trade-offs. Dropping a sensitive column is a start, not a cure.
+• Deployment is part of AI engineering. Shipping feature code with the model, pinning library versions, validating inputs, running as non-root and exposing a health check turn a notebook result into a dependable service.
+
+ 
