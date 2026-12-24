@@ -1,0 +1,1286 @@
+Natural Language Processing: Building a Support-Ticket Triage Pipeline
+Overview
+Scenario. You have joined the data team at Northwind Devices, a fictional consumer-electronics company. The support desk receives thousands of free-text tickets. Agents sort each ticket by hand into a queue, copy order numbers into the CRM, and guess how angry the customer is. Management wants an NLP service that does this work automatically.
+You will build that service end to end on a single Ubuntu server, using only the terminal and open-source tools. You will:
+1. Write a reusable text-preprocessing module. It covers tokenization, normalization, stop-word handling, stemming and lemmatization.
+2. Generate a reproducible ticket corpus, then explore it with frequency and n-gram analysis.
+3. Represent text as Bag-of-Words and TF-IDF vectors and build a keyword similarity search.
+4. Train, tune, evaluate and save a ticket classifier with scikit-learn. You will also diagnose data leakage.
+5. Extract business entities (order IDs, error codes, e-mails, device names, money) with spaCy. You will combine a statistical NER model with rules and measure precision and recall.
+6. Use pre-trained transformer models for sentiment analysis and sentence embeddings. You will compare semantic search against TF-IDF.
+7. Package everything as a REST API with FastAPI, containerize it with Docker, and test it with curl.
+Estimated time: 2.5 to 3 hours. This includes about 15 minutes of downloads.
+Tooling (all free and open source): Python 3.10, NLTK 3.9.1, spaCy 3.7.4 with en_core_web_sm 3.7.1, scikit-learn 1.4.2, PyTorch 2.2.2 (CPU build), Hugging Face Transformers 4.40.2, sentence-transformers 2.7.0, FastAPI 0.110.0, Uvicorn 0.29.0, and Docker Engine.
+Learning Objectives
+By the end of this lab you will be able to:
+• Build a text normalization pipeline and explain the trade-offs between stemming and lemmatization and between removing and keeping negations.
+• Perform exploratory corpus analysis: class balance, token statistics, n-grams, vocabulary size, duplicates and conflicting labels.
+• Build Bag-of-Words and TF-IDF document-term matrices, interpret IDF weights and use cosine similarity for retrieval and near-duplicate detection.
+• Train and compare text classifiers (Naive Bayes, Logistic Regression, Linear SVM) with stratified cross-validation and grid search.
+• Interpret precision, recall, F1 and confusion matrices, and recognize data leakage.
+• Combine rule-based and statistical named-entity recognition in spaCy and evaluate it against a gold standard.
+• Apply pre-trained transformer models offline for sentiment analysis and sentence-embedding semantic search, and state their limitations.
+• Serve NLP models behind a validated REST API in a Docker container and test it from the command line.
+Prerequisites
+• Comfortable with the Linux shell: navigating directories, editing files, background processes, curl.
+• Basic Python: functions, lists and dictionaries, running scripts.
+• Familiarity with core NLP vocabulary (token, corpus, vocabulary, classification) and basic ML evaluation (train/test split, accuracy).
+• Lab server: Ubuntu 22.04 LTS, sudo access, internet access, at least 4 GB RAM and about 8 GB of free disk.
+Lab Environment Setup
+Step 1: Install system packages
+sudo apt-get update
+sudo apt-get install -y python3-venv python3-pip python3-dev build-essential git curl jq docker.io
+sudo systemctl enable --now docker
+python3 --version
+sudo docker --version
+Expected output (version numbers may differ slightly):
+Python 3.10.12
+Docker version 24.0.7, build 24.0.7-0ubuntu2~22.04.1
+Step 2: Confirm Docker works
+sudo docker run --rm hello-world | grep "Hello from Docker"
+Hello from Docker!
+	This lab uses sudo docker throughout. That avoids having to log out and back in after adding yourself to the docker group.
+Step 3: Create the project and a virtual environment
+mkdir -p ~/nlp-lab/{data,models}
+cd ~/nlp-lab
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade "pip==24.0" setuptools wheel
+Step 4: Install the CPU-only PyTorch build first
+The default pip install torch pulls CUDA libraries of more than 2.5 GB that are useless without a GPU. Installing the CPU wheel first stops later packages from pulling the CUDA build.
+pip install torch==2.2.2 --index-url https://download.pytorch.org/whl/cpu
+Step 5: Install the pinned NLP stack
+cat <<'EOF' > requirements.txt
+numpy==1.26.4
+scipy==1.11.4
+pandas==2.2.2
+scikit-learn==1.4.2
+joblib==1.4.2
+nltk==3.9.1
+spacy==3.7.4
+transformers==4.40.2
+huggingface_hub==0.23.4
+sentence-transformers==2.7.0
+fastapi==0.110.0
+uvicorn==0.29.0
+pydantic==2.7.1
+en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.7.1/en_core_web_sm-3.7.1-py3-none-any.whl
+EOF
+pip install -r requirements.txt
+	huggingface_hub is pinned deliberately. sentence-transformers 2.7.0 imports a function that was removed from newer hub releases.
+Step 6: Download NLTK data
+python -m nltk.downloader -d ~/nltk_data punkt_tab stopwords wordnet omw-1.4
+The final lines should look like this:
+[nltk_data]   Unzipping corpora/stopwords.zip.
+[nltk_data] Downloading package wordnet to /home/<user>/nltk_data...
+[nltk_data] Downloading package omw-1.4 to /home/<user>/nltk_data...
+Step 7: Verify the environment
+python - <<'EOF'
+import torch, sklearn, spacy, nltk, transformers, sentence_transformers, fastapi, numpy
+print("torch", torch.__version__, "| CUDA available:", torch.cuda.is_available())
+print("sklearn", sklearn.__version__, "| spacy", spacy.__version__, "| nltk", nltk.__version__)
+print("transformers", transformers.__version__, "| sentence-transformers", sentence_transformers.__version__)
+print("fastapi", fastapi.__version__, "| numpy", numpy.__version__)
+nlp = spacy.load("en_core_web_sm")
+print("spaCy pipeline:", nlp.pipe_names)
+EOF
+torch 2.2.2+cpu | CUDA available: False
+sklearn 1.4.2 | spacy 3.7.4 | nltk 3.9.1
+transformers 4.40.2 | sentence-transformers 2.7.0
+fastapi 0.110.0 | numpy 1.26.4
+spaCy pipeline: ['tok2vec', 'tagger', 'parser', 'attribute_ruler', 'lemmatizer', 'ner']
+	Every later task assumes you are in ~/nlp-lab with the venv active. If you open a new SSH session, run: cd ~/nlp-lab && source .venv/bin/activate
+
+Task 1: Build a Reusable Text-Preprocessing Module
+Goal: Implement preprocess(), which every exploratory and retrieval step will reuse. Support tickets contain identifiers ("ORD-482913"), prices ("$49.99"), e-mails and contractions ("can't"). Naive pipelines mangle all of these. Estimated time: 20 minutes.
+Step 1: Compare NLTK and spaCy tokenization
+python - <<'EOF'
+from nltk.tokenize import word_tokenize
+import spacy
+s = "I can't pay $49.99 for ORD-482913."
+print("NLTK :", word_tokenize(s))
+nlp = spacy.load("en_core_web_sm")
+print("spaCy:", [t.text for t in nlp(s)])
+EOF
+NLTK : ['I', 'ca', "n't", 'pay', '$', '49.99', 'for', 'ORD-482913', '.']
+spaCy: ['I', 'ca', "n't", 'pay', '$', '49.99', 'for', 'ORD-482913', '.']
+Notice what happens to the contraction. "can't" becomes ca + n't. A filter that drops non-alphanumeric tokens would silently delete the negation n't, and that changes the meaning.
+Step 2: Compare stemming and lemmatization
+python - <<'EOF'
+from nltk.stem import PorterStemmer, WordNetLemmatizer
+import spacy
+ps, wn = PorterStemmer(), WordNetLemmatizer()
+words = ["crashes", "delivered", "billing", "studies", "running", "charged"]
+print("Porter stem      :", [ps.stem(w) for w in words])
+print("WordNet (noun)   :", [wn.lemmatize(w) for w in words])
+print("WordNet (verb)   :", [wn.lemmatize(w, pos="v") for w in words])
+nlp = spacy.load("en_core_web_sm")
+doc = nlp("The courier delivered two packages while the app crashes.")
+print("spaCy (in context):", [(t.text, t.lemma_) for t in doc if t.is_alpha])
+EOF
+Key lines (spaCy lemmas depend on its POS tagger and may vary slightly):
+Porter stem      : ['crash', 'deliv', 'bill', 'studi', 'run', 'charg']
+WordNet (noun)   : ['crash', 'delivered', 'billing', 'study', 'running', 'charged']
+WordNet (verb)   : ['crash', 'deliver', 'bill', 'study', 'run', 'charge']
+spaCy (in context): [('The', 'the'), ('courier', 'courier'), ('delivered', 'deliver'), ...]
+Points to notice:
+• Stemming is fast and crude. It produces non-words such as "deliv" and "studi".
+• The WordNet lemmatizer needs the right part of speech to do its job.
+• spaCy chooses the part of speech from context.
+Step 3: Write the preprocessing module (your code)
+Create the starter file, then complete the TODOs.
+Specification for preprocess(text, method="lemma"):
+1. Placeholders. Before lower-casing, replace entities with placeholder words, applying the patterns in this order:
+• e-mail addresses become EMAILTOKEN
+• ORD- followed by 6 digits (case-insensitive) becomes ORDERIDTOKEN
+• E- followed by 3 digits (case-insensitive) becomes ERRORCODETOKEN
+• $ amounts such as $49.99 become MONEYTOKEN
+2. Lower-case the result.
+3. Tokenize with nltk.word_tokenize.
+4. Map contraction fragments: n't becomes not, ca becomes can, wo becomes will.
+5. Filter. Keep only alphanumeric tokens that are not English stop words. Remove not, no and nor from the stop-word list so that negations survive.
+6. Normalize according to method:
+• "lemma": WordNet lemmatize as a verb, then lemmatize that result as a noun.
+• "stem": Porter stem.
+• "none": leave tokens unchanged.
+• Any other value: raise ValueError.
+7. Return a list of strings.
+cat <<'EOF' > nlp_utils.py
+"""Shared text preprocessing for the ticket-triage lab."""
+import re
+from nltk.corpus import stopwords
+from nltk.stem import PorterStemmer, WordNetLemmatizer
+from nltk.tokenize import word_tokenize
+# (compiled regex, replacement) applied IN THIS ORDER before lower-casing
+PLACEHOLDERS = [
+    # TODO 1: e-mail addresses -> " EMAILTOKEN "  (must not swallow a trailing full stop)
+    # TODO 2: ORD-<6 digits>, case-insensitive -> " ORDERIDTOKEN "
+    # TODO 3: E-<3 digits>, case-insensitive -> " ERRORCODETOKEN "
+    # TODO 4: $<digits>[.<2 digits>] -> " MONEYTOKEN "
+]
+CONTRACTIONS = {}          # TODO 5: map n't -> not, ca -> can, wo -> will
+KEEP = {"not", "no", "nor"}
+STOPWORDS = set(stopwords.words("english")) - KEEP
+_stemmer = PorterStemmer()
+_lemmatizer = WordNetLemmatizer()
+def normalize(text: str) -> str:
+    """Apply placeholders, then lower-case."""
+    for pattern, repl in PLACEHOLDERS:
+        text = pattern.sub(repl, text)
+    return text.lower()
+def preprocess(text: str, method: str = "lemma") -> list:
+    """Return a list of normalized tokens. method in {'lemma', 'stem', 'none'}."""
+    # TODO 6: validate method (raise ValueError for anything else)
+    tokens = word_tokenize(normalize(text))
+    # TODO 7: map contraction fragments using CONTRACTIONS
+    # TODO 8: keep only alphanumeric tokens that are not in STOPWORDS
+    # TODO 9: apply lemmatization (verb then noun) or stemming depending on method
+    return tokens
+EOF
+Create the test file. It defines the expected results:
+cat <<'EOF' > test_nlp_utils.py
+from nlp_utils import preprocess
+s = "Hi team, I was charged $49.99 twice for order ORD-482913! Not happy."
+assert preprocess(s) == ["hi", "team", "charge", "moneytoken", "twice",
+                         "order", "orderidtoken", "not", "happy"], preprocess(s)
+assert preprocess(s, method="stem") == ["hi", "team", "charg", "moneytoken", "twice",
+                                        "order", "orderidtoken", "not", "happi"], preprocess(s, "stem")
+assert preprocess("I can't log in") == ["not", "log"], preprocess("I can't log in")
+assert preprocess("Error E-503 on anna7@example.com.") == ["error", "errorcodetoken", "emailtoken"]
+assert preprocess("The packages were delivered") == ["package", "deliver"]
+assert preprocess("Running fast", method="none") == ["running", "fast"]
+try:
+    preprocess("x", method="bogus")
+    raise SystemExit("FAIL: invalid method did not raise ValueError")
+except ValueError:
+    pass
+print("All preprocessing tests passed.")
+EOF
+Edit nlp_utils.py until python test_nlp_utils.py passes.
+Reference implementation (use only after attempting)
+cat <<'EOF' > nlp_utils.py
+"""Shared text preprocessing for the ticket-triage lab."""
+import re
+from nltk.corpus import stopwords
+from nltk.stem import PorterStemmer, WordNetLemmatizer
+from nltk.tokenize import word_tokenize
+PLACEHOLDERS = [
+    (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), " EMAILTOKEN "),
+    (re.compile(r"(?i)\bord-\d{6}\b"), " ORDERIDTOKEN "),
+    (re.compile(r"(?i)\be-\d{3}\b"), " ERRORCODETOKEN "),
+    (re.compile(r"\$\d+(?:\.\d{2})?"), " MONEYTOKEN "),
+]
+CONTRACTIONS = {"n't": "not", "ca": "can", "wo": "will"}
+KEEP = {"not", "no", "nor"}
+STOPWORDS = set(stopwords.words("english")) - KEEP
+_stemmer = PorterStemmer()
+_lemmatizer = WordNetLemmatizer()
+def normalize(text: str) -> str:
+    for pattern, repl in PLACEHOLDERS:
+        text = pattern.sub(repl, text)
+    return text.lower()
+def preprocess(text: str, method: str = "lemma") -> list:
+    if method not in {"lemma", "stem", "none"}:
+        raise ValueError(f"unknown method: {method!r}")
+    tokens = word_tokenize(normalize(text))
+    tokens = [CONTRACTIONS.get(t, t) for t in tokens]
+    tokens = [t for t in tokens if t.isalnum() and t not in STOPWORDS]
+    if method == "lemma":
+        tokens = [_lemmatizer.lemmatize(_lemmatizer.lemmatize(t, pos="v"), pos="n") for t in tokens]
+    elif method == "stem":
+        tokens = [_stemmer.stem(t) for t in tokens]
+    return tokens
+EOF
+Verification
+python test_nlp_utils.py
+python -c "from nlp_utils import preprocess; print(preprocess('URGENT: my order ORD-111222 hasn\'t arrived!'))"
+All preprocessing tests passed.
+['urgent', 'orderidtoken', 'not', 'arrive']
+
+Task 2: Generate and Explore the Ticket Corpus
+Goal: Create a reproducible corpus of 2,000 labelled tickets with realistic noise: typos, lower-cased text, overlapping vocabulary, class imbalance and 3% label noise. Store gold entity annotations alongside it, then run an exploratory analysis. Estimated time: 15 minutes.
+Step 1: Create the generator
+cat <<'EOF' > generate_tickets.py
+#!/usr/bin/env python3
+"""Generate a reproducible synthetic support-ticket corpus for the NLP lab."""
+import csv
+import json
+import random
+from collections import Counter
+from pathlib import Path
+random.seed(42)
+OUT = Path("data")
+OUT.mkdir(exist_ok=True)
+DEVICES = ["SmartHub X2", "AeroBuds", "HomeCam Pro", "FitBand 5", "PowerDock"]
+NAMES = ["anna", "brian", "chen", "divya", "elena", "farid", "grace", "hugo"]
+MONTHS = ["January", "February", "March", "April", "May", "June", "July",
+          "August", "September", "October", "November", "December"]
+TEMPLATES = {
+    "billing": [
+        "I was charged {amount} twice for order {order} on {date}. Please fix the invoice.",
+        "My credit card was billed {amount} but my subscription plan should be cheaper. Why is the invoice wrong?",
+        "Can you explain the extra fee of {amount} on my statement from {date}?",
+        "The payment for order {order} failed but {amount} was still taken from my bank account.",
+        "I need a refund of {amount} because I cancelled my subscription on {date}.",
+        "The billing page shows an error when I try to download my invoice for {date}.",
+    ],
+    "technical": [
+        "The {device} app crashes every time I open the settings screen.",
+        "After the update on {date} my {device} keeps showing error code {code}.",
+        "I cannot connect my {device} to the wifi network, it times out after a few seconds.",
+        "The {device} firmware update failed and now the device will not turn on.",
+        "Sync between the mobile app and my {device} stopped working on {date}.",
+        "My {device} shows error {code} and the battery drains in one hour.",
+    ],
+    "shipping": [
+        "My order {order} has not arrived yet and the tracking has not changed since {date}.",
+        "The package for order {order} was delivered to the wrong address.",
+        "The courier says my {device} was delivered but I never received the parcel.",
+        "Order {order} arrived damaged and the {device} box was crushed.",
+        "When will order {order} ship? I paid {amount} for express delivery.",
+    ],
+    "account": [
+        "I forgot my password and the reset email never arrives.",
+        "Please delete my account and all personal data linked to {email}.",
+        "I cannot log in because my account is locked after too many attempts.",
+        "How do I change the email address on my account from {email}?",
+        "The two-factor authentication codes stopped working on my account on {date}.",
+    ],
+}
+COUNTS = {"billing": 600, "technical": 700, "shipping": 450, "account": 250}
+OPENERS = ["", "", "Hi team, ", "Hello, ", "Good morning, ", "URGENT: "]
+CLOSERS = ["", " Thanks in advance!", " Thank you, you are great.", " Regards.",
+           " This is very frustrating!", " I am really angry about this.",
+           " Worst service ever.", " Please help as soon as possible."]
+GOLD_KEYS = {"order": "ORDER_ID", "amount": "MONEY", "device": "DEVICE",
+             "code": "ERROR_CODE", "email": "EMAIL"}
+PROTECTED = {w for d in DEVICES for w in d.split()}
+LABEL_NOISE = 0.03
+def make_slots():
+    return {
+        "amount": f"${random.randint(5, 400)}.{random.choice(['00', '49', '99'])}",
+        "order": f"ORD-{random.randint(100000, 999999)}",
+        "date": f"{random.choice(MONTHS)} {random.randint(1, 28)}",
+        "device": random.choice(DEVICES),
+        "code": f"E-{random.randint(100, 999)}",
+        "email": f"{random.choice(NAMES)}{random.randint(1, 99)}@example.com",
+    }
+def add_typo(text):
+    """Swap two adjacent letters in one ordinary word (entities are never touched)."""
+    words = text.split(" ")
+    idx = [i for i, w in enumerate(words) if w.isalpha() and len(w) > 3 and w not in PROTECTED]
+    if not idx:
+        return text
+    i = random.choice(idx)
+    w = words[i]
+    j = random.randint(0, len(w) - 2)
+    words[i] = w[:j] + w[j + 1] + w[j] + w[j + 2:]
+    return " ".join(words)
+records = []
+for category, n in COUNTS.items():
+    for _ in range(n):
+        tpl = random.choice(TEMPLATES[category])
+        slots = make_slots()
+        text = random.choice(OPENERS) + tpl.format(**slots) + random.choice(CLOSERS)
+        if random.random() < 0.10:
+            text = add_typo(text)
+        if random.random() < 0.15:
+            text = text.lower()
+        label = category
+        if random.random() < LABEL_NOISE:
+            label = random.choice([c for c in COUNTS if c != category])
+        ents = {lab: [slots[k]] for k, lab in GOLD_KEYS.items() if "{" + k + "}" in tpl}
+        records.append((text, label, ents))
+random.shuffle(records)
+with open(OUT / "tickets.csv", "w", newline="") as f:
+    w = csv.writer(f)
+    w.writerow(["ticket_id", "text", "category"])
+    for i, (text, label, _) in enumerate(records, 1):
+        w.writerow([f"T{i:05d}", text, label])
+with open(OUT / "entities.jsonl", "w") as f:
+    for i, (text, _, ents) in enumerate(records, 1):
+        f.write(json.dumps({"ticket_id": f"T{i:05d}", "text": text, "entities": ents}) + "\n")
+print(f"Wrote {len(records)} tickets to data/tickets.csv and data/entities.jsonl")
+print("Label counts:", dict(Counter(r[1] for r in records)))
+EOF
+python generate_tickets.py
+Expected output (counts are close to 600/700/450/250; label noise shifts them slightly):
+Wrote 2000 tickets to data/tickets.csv and data/entities.jsonl
+Label counts: {'technical': 69x, 'billing': 59x, 'shipping': 45x, 'account': 25x}
+head -4 data/tickets.csv
+head -2 data/entities.jsonl
+Step 2: Exploratory corpus analysis
+cat <<'EOF' > eda.py
+from collections import Counter
+import pandas as pd
+from nltk.util import ngrams
+from nlp_utils import preprocess
+df = pd.read_csv("data/tickets.csv")
+print("Shape:", df.shape)
+print("\nClass distribution:")
+print(df["category"].value_counts().to_string())
+df["n_chars"] = df["text"].str.len()
+df["tokens"] = df["text"].apply(preprocess)
+df["n_tokens"] = df["tokens"].apply(len)
+print("\nMean length per class (characters / tokens after preprocessing):")
+print(df.groupby("category")[["n_chars", "n_tokens"]].mean().round(1).to_string())
+print(f"\nExact duplicate texts: {df['text'].duplicated().sum()}")
+conflict = df.groupby("text")["category"].nunique()
+print(f"Distinct texts with conflicting labels: {(conflict > 1).sum()}")
+print("\nTop 8 unigrams per class:")
+for cat, grp in df.groupby("category"):
+    c = Counter(t for toks in grp["tokens"] for t in toks)
+    print(f"  {cat:10s}", ", ".join(w for w, _ in c.most_common(8)))
+print("\nTop 10 bigrams overall:")
+bg = Counter(b for toks in df["tokens"] for b in ngrams(toks, 2))
+for (a, b), n in bg.most_common(10):
+    print(f"  {a} {b}: {n}")
+vocab = Counter(t for toks in df["tokens"] for t in toks)
+hapax = sum(1 for v in vocab.values() if v == 1)
+print(f"\nVocabulary size: {len(vocab)}  |  hapax legomena (frequency 1): {hapax}")
+print("Sample hapax:", [w for w, n in vocab.items() if n == 1][:10])
+EOF
+python eda.py
+Expected key lines. Exact numbers will differ a little, but the pattern should match:
+Shape: (2000, 3)
+Class distribution:
+technical    69x
+billing      59x
+shipping     45x
+account      25x
+...
+Exact duplicate texts: <roughly 100-300>
+Distinct texts with conflicting labels: <a small number, e.g. 1-10>
+Top 8 unigrams per class:
+  account    account, not, email, ...
+  billing    moneytoken, invoice, ...
+  shipping   orderidtoken, order, deliver, ...
+  technical  app, error, ...
+...
+Vocabulary size: <a few hundred>  |  hapax legomena (frequency 1): <dozens>
+Sample hapax: [ ... misspelled words such as 'pelase', 'acount' ... ]
+Step 3: Interpret the results
+Write short answers in answers.txt. You will add to this file in later tasks.
+cat <<'EOF' >> answers.txt
+[Task 2]
+Q1 Which class is the minority class and by what ratio to the majority class?
+Q2 Why do most hapax legomena look like misspellings, and what does that mean for vocabulary size?
+Q3 Why are exact duplicates dangerous when we later split into train/test sets?
+EOF
+Verification
+wc -l data/tickets.csv data/entities.jsonl
+python -c "import pandas as pd; d=pd.read_csv('data/tickets.csv'); print(sorted(d.category.unique()), len(d))"
+  2001 data/tickets.csv
+  2000 data/entities.jsonl
+['account', 'billing', 'shipping', 'technical'] 2000
+
+Task 3: Vector Space Models: Bag-of-Words, TF-IDF and Similarity Search
+Goal: Build document-term matrices, inspect IDF weights, implement a keyword "find similar tickets" search, and detect near-duplicates. You will also see where lexical matching fails. Estimated time: 20 minutes.
+Step 1: Build the matrices and the search
+cat <<'EOF' > similarity.py
+import sys
+import numpy as np
+import pandas as pd
+from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+from nlp_utils import preprocess
+df = pd.read_csv("data/tickets.csv").drop_duplicates("text").reset_index(drop=True)
+docs = [" ".join(preprocess(t)) for t in df["text"]]
+bow = CountVectorizer()
+X_bow = bow.fit_transform(docs)
+tfidf = TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True)
+X_tfidf = tfidf.fit_transform(docs)
+def density(X):
+    return X.nnz / (X.shape[0] * X.shape[1])
+print(f"Documents after de-duplication: {len(df)}")
+print(f"BoW matrix   : {X_bow.shape}, density={density(X_bow):.4f}")
+print(f"TF-IDF matrix: {X_tfidf.shape}, density={density(X_tfidf):.4f}")
+idf = dict(zip(tfidf.get_feature_names_out(), tfidf.idf_))
+print("\nIDF weights (higher = rarer = more discriminative):")
+for term in ["order", "not", "crash", "password", "wrong address", "orderidtoken"]:
+    print(f"  {term:15s} {idf.get(term, float('nan')):.3f}")
+def search(query, k=3):
+    q = tfidf.transform([" ".join(preprocess(query))])
+    sims = cosine_similarity(q, X_tfidf).ravel()
+    top = np.argsort(-sims)[:k]
+    return [(sims[i], df.loc[i, "category"], df.loc[i, "text"]) for i in top]
+queries = sys.argv[1:] or [
+    "package delivered to the wrong address",
+    "app keeps crashing after the update",
+    "I am still waiting for my purchase to show up at my door",
+]
+for q in queries:
+    print(f"\nQuery: {q}")
+    for score, cat, text in search(q):
+        print(f"  {score:.3f}  [{cat}]  {text[:80]}")
+EOF
+python similarity.py
+Expected key lines:
+Documents after de-duplication: <about 1700-1900>
+BoW matrix   : (<n_docs>, <a few hundred>), density=0.0xxx
+TF-IDF matrix: (<n_docs>, <more columns: unigrams + bigrams>), density=0.0xxx
+...
+Query: package delivered to the wrong address
+  0.8xx  [shipping]  The package for order ORD-...... was delivered to the wrong address.
+...
+Query: app keeps crashing after the update
+  0.xxx  [technical]  ...
+...
+Query: I am still waiting for my purchase to show up at my door
+  0.1xx  [technical or billing]  ... shows error ...
+The third query is a paraphrase of "my order has not arrived". It shares almost no words with the shipping tickets. TF-IDF therefore matches on the lemma "show" ("shows an error") and returns irrelevant tickets with low scores. This is the vocabulary mismatch problem. You will solve it with embeddings in Task 6.
+Step 2: Near-duplicate detection (your code)
+Specification. Create near_dupes.py. It should:
+1. Import df and X_tfidf from similarity.py. Pass an empty argument list so the default queries still run.
+2. Compute the pairwise cosine similarity matrix.
+3. Count the distinct pairs (upper triangle only, excluding the diagonal) with similarity of at least 0.9.
+4. Print that count.
+5. Print up to 3 example pairs whose categories differ. These are candidates for label noise.
+Starter:
+cat <<'EOF' > near_dupes.py
+import sys
+sys.argv = sys.argv[:1]           # make similarity.py use its default queries
+import numpy as np
+from sklearn.metrics.pairwise import cosine_similarity
+from similarity import df, X_tfidf
+S = cosine_similarity(X_tfidf)
+# TODO 1: get indices (i, j) of the upper triangle with k=1 where S >= 0.9
+# TODO 2: print "Near-duplicate pairs (cos >= 0.9): <count>"
+# TODO 3: print up to 3 pairs where df.category differs, with score and both texts (first 70 chars)
+EOF
+Reference implementation
+cat <<'EOF' > near_dupes.py
+import sys
+sys.argv = sys.argv[:1]
+import numpy as np
+from sklearn.metrics.pairwise import cosine_similarity
+from similarity import df, X_tfidf
+S = cosine_similarity(X_tfidf)
+i_idx, j_idx = np.triu_indices_from(S, k=1)
+mask = S[i_idx, j_idx] >= 0.9
+pairs = list(zip(i_idx[mask], j_idx[mask]))
+print(f"\nNear-duplicate pairs (cos >= 0.9): {len(pairs)}")
+shown = 0
+for i, j in pairs:
+    if df.loc[i, "category"] != df.loc[j, "category"]:
+        print(f"  {S[i, j]:.3f} [{df.loc[i,'category']}] {df.loc[i,'text'][:70]}")
+        print(f"        [{df.loc[j,'category']}] {df.loc[j,'text'][:70]}")
+        shown += 1
+        if shown == 3:
+            break
+EOF
+python near_dupes.py | tail -8
+Expected key lines:
+Near-duplicate pairs (cos >= 0.9): <thousands: tickets built from the same template>
+  0.9xx [account] I cannot log in because my account is locked ...
+        [billing] I cannot log in because my account is locked ...
+Pairs that are almost identical yet carry different labels are a practical way to find annotation errors.
+Verification
+python similarity.py "my order arrived damaged and the box was crushed" | tail -4
+The top 3 results should all be [shipping] tickets containing "arrived damaged" and "crushed", with scores above 0.5.
+
+Task 4: Train, Tune and Evaluate a Ticket Classifier
+Goal: Diagnose data leakage, compare three classical classifiers with stratified cross-validation, tune the best one, evaluate it on a held-out test set, interpret it, and save a portable model. Estimated time: 25 minutes.
+Step 1: Diagnose leakage before training
+python - <<'EOF'
+import pandas as pd
+from sklearn.model_selection import train_test_split
+df = pd.read_csv("data/tickets.csv")
+tr, te = train_test_split(df, test_size=0.2, stratify=df["category"], random_state=42)
+leak = te["text"].isin(set(tr["text"])).sum()
+print(f"Test rows whose exact text also appears in train: {leak} of {len(te)} ({leak/len(te):.1%})")
+EOF
+Test rows whose exact text also appears in train: <dozens> of 400 (<several %>)
+These test rows are not unseen data. They inflate test scores. The training script below removes exact duplicates before splitting.
+Step 2: Create the training script
+The production pipeline deliberately uses the built-in TfidfVectorizer on raw text, not the custom preprocess(). A pickled pipeline that references a custom function only loads where that module can be imported. That is a common deployment failure (see Troubleshooting).
+cat <<'EOF' > train_classifier.py
+import json
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_val_score, train_test_split
+from sklearn.naive_bayes import MultinomialNB
+from sklearn.pipeline import Pipeline
+from sklearn.svm import LinearSVC
+SEED = 42
+df = pd.read_csv("data/tickets.csv")
+before = len(df)
+df = df.drop_duplicates("text").reset_index(drop=True)
+print(f"Rows: {before} -> {len(df)} after removing exact duplicates")
+X_train, X_test, y_train, y_test = train_test_split(
+    df["text"], df["category"], test_size=0.2, stratify=df["category"], random_state=SEED)
+print(f"Train: {len(X_train)}  Test: {len(X_test)}")
+def make_pipe(clf):
+    return Pipeline([
+        ("tfidf", TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True)),
+        ("clf", clf),
+    ])
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+candidates = {
+    "MultinomialNB": MultinomialNB(),
+    "LogisticRegression": LogisticRegression(max_iter=2000),
+    "LinearSVC": LinearSVC(),
+}
+print("\n5-fold CV macro-F1 on the training set:")
+for name, clf in candidates.items():
+    scores = cross_val_score(make_pipe(clf), X_train, y_train, cv=cv, scoring="f1_macro", n_jobs=2)
+    print(f"  {name:20s} {scores.mean():.3f} +/- {scores.std():.3f}")
+# Logistic Regression is tuned and deployed because it gives calibrated-ish probabilities
+param_grid = {
+    "tfidf__ngram_range": [(1, 1), (1, 2)],
+    "clf__C": [0.5, 2.0, 10.0],
+    "clf__class_weight": [None, "balanced"],
+}
+grid = GridSearchCV(make_pipe(LogisticRegression(max_iter=2000)), param_grid,
+                    cv=cv, scoring="f1_macro", n_jobs=2)
+grid.fit(X_train, y_train)
+print("\nBest params:", grid.best_params_)
+print(f"Best CV macro-F1: {grid.best_score_:.3f}")
+model = grid.best_estimator_
+pred = model.predict(X_test)
+labels = sorted(df["category"].unique())
+print("\nTest-set classification report:")
+print(classification_report(y_test, pred, digits=3))
+print("Confusion matrix (rows = true, columns = predicted):")
+print(pd.DataFrame(confusion_matrix(y_test, pred, labels=labels), index=labels, columns=labels).to_string())
+vec, clf = model.named_steps["tfidf"], model.named_steps["clf"]
+names = vec.get_feature_names_out()
+print("\nTop 6 features per class:")
+for i, cls in enumerate(clf.classes_):
+    top = np.argsort(clf.coef_[i])[-6:][::-1]
+    print(f"  {cls:10s}", ", ".join(names[top]))
+errors = pd.DataFrame({"text": X_test, "true": y_test, "pred": pred})
+errors = errors[errors["true"] != errors["pred"]]
+print(f"\nMisclassified test tickets: {len(errors)} (showing up to 5)")
+for _, r in errors.head(5).iterrows():
+    print(f"  [{r.true} -> {r.pred}] {r.text[:90]}")
+joblib.dump(model, "models/ticket_clf.joblib")
+metrics = {
+    "accuracy": round(float(accuracy_score(y_test, pred)), 4),
+    "macro_f1": round(float(f1_score(y_test, pred, average="macro")), 4),
+    "best_params": {k: str(v) for k, v in grid.best_params_.items()},
+    "n_train": int(len(X_train)),
+    "n_test": int(len(X_test)),
+}
+with open("models/metrics.json", "w") as f:
+    json.dump(metrics, f, indent=2)
+print("\nSaved models/ticket_clf.joblib and models/metrics.json")
+EOF
+python train_classifier.py
+Expected key lines. Your exact numbers will differ slightly. With 3% label noise the ceiling is about 0.97:
+Rows: 2000 -> <about 1700-1900> after removing exact duplicates
+...
+5-fold CV macro-F1 on the training set:
+  MultinomialNB        0.9xx +/- 0.0xx
+  LogisticRegression   0.9xx +/- 0.0xx
+  LinearSVC            0.9xx +/- 0.0xx
+Best params: {'clf__C': ..., 'clf__class_weight': ..., 'tfidf__ngram_range': ...}
+...
+              precision    recall  f1-score   support
+     account      0.9xx     0.9xx     0.9xx       ...
+...
+   macro avg      0.9xx     0.9xx     0.9xx       ...
+Top 6 features per class:
+  account    account, password, log, email, ...
+  billing    invoice, charged, refund, ...
+  shipping   order, delivered, arrived, ...
+  technical  error, app, update, ...
+Misclassified test tickets: <a handful>
+  [billing -> shipping] ...
+Step 3: Analyse the model
+Look at the misclassified tickets. Most will be one of two kinds:
+• Noisy labels. The text obviously belongs to the predicted class.
+• Genuine overlap. For example, "I paid $X for express delivery" mixes billing and shipping vocabulary.
+Record your findings:
+cat <<'EOF' >> answers.txt
+[Task 4]
+Q1 Which metric (accuracy or macro-F1) is more appropriate here and why? (hint: class imbalance)
+Q2 Did class_weight='balanced' help the minority class? Compare 'account' recall with and without it.
+Q3 Classify each of the misclassified examples as "label noise" or "genuine ambiguity".
+EOF
+Optional experiment: comment out the drop_duplicates line, re-run, and compare the test macro-F1. Restore the line and re-run before continuing, so that the saved model is the leakage-free one.
+Verification
+cat models/metrics.json
+python - <<'EOF'
+import joblib
+m = joblib.load("models/ticket_clf.joblib")
+for t in ["My package never arrived and tracking is stuck",
+          "Why was I billed twice this month?",
+          "The HomeCam Pro shows error E-404 after the update",
+          "I am locked out of my account"]:
+    p = m.predict_proba([t])[0]
+    print(f"{m.classes_[p.argmax()]:10s} {p.max():.2f}  {t}")
+EOF
+{
+  "accuracy": 0.9xx,
+  "macro_f1": 0.9xx,
+  ...
+}
+shipping   0.xx  My package never arrived and tracking is stuck
+billing    0.xx  Why was I billed twice this month?
+technical  0.xx  The HomeCam Pro shows error E-404 after the update
+account    0.xx  I am locked out of my account
+macro_f1 must be at least 0.85. Probabilities below 1.0 are normal for short, unseen phrasings.
+
+Task 5: Information Extraction with Hybrid Named-Entity Recognition
+Goal: Measure what a pre-trained spaCy NER model finds out of the box. Then add an EntityRuler for business-specific entities, evaluate precision and recall against the gold annotations, and save the combined pipeline. Estimated time: 25 minutes.
+Step 1: See what the statistical model does alone
+python - <<'EOF'
+import spacy
+nlp = spacy.load("en_core_web_sm")
+print("Built-in labels:", nlp.get_pipe("ner").labels)
+doc = nlp("URGENT: order ORD-583920 arrived damaged, the HomeCam Pro box was crushed. I paid $59.99 on March 3.")
+for e in doc.ents:
+    print(f"  {e.label_:10s} {e.text}")
+EOF
+Typical output (statistical predictions vary):
+Built-in labels: ('CARDINAL', 'DATE', 'EVENT', 'FAC', 'GPE', 'LANGUAGE', 'LAW', 'LOC', 'MONEY', 'NORP', 'ORDINAL', 'ORG', 'PERCENT', 'PERSON', 'PRODUCT', 'QUANTITY', 'TIME', 'WORK_OF_ART')
+  ORG        ORD-583920        (or no entity at all)
+  ORG        HomeCam Pro       (or PRODUCT / PERSON / nothing)
+  MONEY      59.99
+  DATE       March 3
+The model knows nothing about order IDs, error codes or Northwind's devices. It also labels them inconsistently. MONEY and DATE are generic and work reasonably well.
+We use the custom label DEVICE rather than the built-in PRODUCT. If we used PRODUCT, our rule matches would mix with the statistical model's own PRODUCT guesses and corrupt the evaluation.
+Step 2: Write the extraction script (your code: the patterns)
+Specification for build_patterns():
+Label	Pattern type	Rule
+ORDER_ID	single token, TEXT + REGEX	ORD- plus exactly 6 digits, case-insensitive, anchored ^...$
+ERROR_CODE	single token, TEXT + REGEX	E- plus exactly 3 digits, case-insensitive, anchored
+EMAIL	single token	token attribute LIKE_EMAIL is true
+DEVICE	one multi-token pattern per name in DEVICES	one {"LOWER": ...} dict per word, so matching is case-insensitive
+Remember that 15% of tickets are fully lower-cased. Case-sensitive patterns will lose recall.
+cat <<'EOF' > ner_extract.py
+import json
+from collections import defaultdict
+import spacy
+DEVICES = ["SmartHub X2", "AeroBuds", "HomeCam Pro", "FitBand 5", "PowerDock"]
+LABELS = ["ORDER_ID", "ERROR_CODE", "EMAIL", "DEVICE", "MONEY"]
+def build_patterns():
+    patterns = []
+    # TODO 1: ORDER_ID  e.g. {"label": "ORDER_ID", "pattern": [{"TEXT": {"REGEX": r"..."}}]}
+    # TODO 2: ERROR_CODE
+    # TODO 3: EMAIL     (use the LIKE_EMAIL token attribute)
+    # TODO 4: DEVICE    (one pattern per device name, one {"LOWER": word} per token)
+    return patterns
+def build_nlp():
+    nlp = spacy.load("en_core_web_sm")
+    ruler = nlp.add_pipe("entity_ruler", before="ner")   # rules first; ner respects them
+    ruler.add_patterns(build_patterns())
+    return nlp
+def norm(label, text):
+    t = text.lower().strip()
+    if label == "MONEY":
+        t = t.replace("$", "").replace(" ", "")
+    return t
+def evaluate(nlp, records, title):
+    tp, fp, fn = defaultdict(int), defaultdict(int), defaultdict(int)
+    texts = [r["text"] for r in records]
+    for rec, doc in zip(records, nlp.pipe(texts, batch_size=64)):
+        pred = {(e.label_, norm(e.label_, e.text)) for e in doc.ents if e.label_ in LABELS}
+        gold = {(lab, norm(lab, v)) for lab, vals in rec["entities"].items() for v in vals}
+        for lab in LABELS:
+            p = {x for x in pred if x[0] == lab}
+            g = {x for x in gold if x[0] == lab}
+            tp[lab] += len(p & g)
+            fp[lab] += len(p - g)
+            fn[lab] += len(g - p)
+    print(f"\n{title}")
+    print(f"  {'label':11s} {'P':>6s} {'R':>6s} {'F1':>6s} {'gold':>6s}")
+    for lab in LABELS:
+        p = tp[lab] / (tp[lab] + fp[lab]) if tp[lab] + fp[lab] else 0.0
+        r = tp[lab] / (tp[lab] + fn[lab]) if tp[lab] + fn[lab] else 0.0
+        f = 2 * p * r / (p + r) if p + r else 0.0
+        print(f"  {lab:11s} {p:6.3f} {r:6.3f} {f:6.3f} {tp[lab] + fn[lab]:6d}")
+if __name__ == "__main__":
+    with open("data/entities.jsonl") as fh:
+        records = [json.loads(line) for line in fh]
+evaluate(spacy.load("en_core_web_sm"), records, "Baseline: en_core_web_sm only")
+    nlp = build_nlp()
+    evaluate(nlp, records, "Hybrid: EntityRuler + en_core_web_sm")
+print("\nSample extractions:")
+    for s in ["URGENT: order ORD-583920 arrived damaged and the HomeCam Pro box was crushed.",
+              "after the update on march 3 my smarthub x2 keeps showing error code e-503.",
+              "Please delete my account and all personal data linked to grace12@example.com. Worst service ever."]:
+        print("  ", [(e.label_, e.text) for e in nlp(s).ents])
+nlp.to_disk("models/ner_pipeline")
+    print("\nSaved hybrid pipeline to models/ner_pipeline", nlp.pipe_names)
+EOF
+Reference implementation of build_patterns()
+def build_patterns():
+    patterns = [
+        {"label": "ORDER_ID", "pattern": [{"TEXT": {"REGEX": r"(?i)^ord-\d{6}$"}}]},
+        {"label": "ERROR_CODE", "pattern": [{"TEXT": {"REGEX": r"(?i)^e-\d{3}$"}}]},
+        {"label": "EMAIL", "pattern": [{"LIKE_EMAIL": True}]},
+    ]
+    for name in DEVICES:
+        patterns.append({"label": "DEVICE",
+                         "pattern": [{"LOWER": w.lower()} for w in name.split()]})
+    return patterns
+python ner_extract.py
+Expected key lines once your patterns are correct. MONEY numbers come from the statistical model and will vary:
+Baseline: en_core_web_sm only
+  label            P      R     F1   gold
+  ORDER_ID     0.000  0.000  0.000    ...
+  ERROR_CODE   0.000  0.000  0.000    ...
+  EMAIL        0.000  0.000  0.000    ...
+  DEVICE       0.000  0.000  0.000    ...
+  MONEY        0.9xx  0.9xx  0.9xx    ...
+Hybrid: EntityRuler + en_core_web_sm
+  label            P      R     F1   gold
+  ORDER_ID     1.000  1.000  1.000    ...
+  ERROR_CODE   1.000  1.000  1.000    ...
+  EMAIL        1.000  1.000  1.000    ...
+  DEVICE       1.000  1.000  1.000    ...
+  MONEY        0.9xx  0.9xx  0.9xx    ...
+Sample extractions:
+   [('ORDER_ID', 'ORD-583920'), ('DEVICE', 'HomeCam Pro')]
+   [('DATE', 'march 3'), ('DEVICE', 'smarthub x2'), ('ERROR_CODE', 'e-503')]
+   [('EMAIL', 'grace12@example.com')]
+Saved hybrid pipeline to models/ner_pipeline ['tok2vec', 'tagger', 'parser', 'attribute_ruler', 'lemmatizer', 'entity_ruler', 'ner']
+Step 3: Troubleshooting exercise
+Make the ORDER_ID regex case-sensitive by temporarily removing (?i), then re-run. ORDER_ID recall drops to roughly 0.85, because the lower-cased tickets no longer match. Restore (?i) and re-run so that the saved pipeline is correct.
+cat <<'EOF' >> answers.txt
+[Task 5]
+Q1 Why are rule-based labels near-perfect here, and why would that be less true on real tickets?
+Q2 Why must the entity_ruler be placed BEFORE the statistical ner component?
+Q3 MONEY is the only statistical label. Show one ticket where it fails and explain why.
+EOF
+Verification
+python - <<'EOF'
+import spacy
+nlp = spacy.load("models/ner_pipeline")
+assert "entity_ruler" in nlp.pipe_names
+doc = nlp("my fitband 5 shows error E-777, order ord-123456, contact hugo3@example.com")
+print([(e.label_, e.text) for e in doc.ents])
+EOF
+[('DEVICE', 'fitband 5'), ('ERROR_CODE', 'E-777'), ('ORDER_ID', 'ord-123456'), ('EMAIL', 'hugo3@example.com')]
+
+Task 6: Transformers: Sentiment Analysis and Semantic Search with Embeddings
+Goal: Use pre-trained transformer models on CPU in three ways:
+1. Score ticket sentiment and save the model for offline use.
+2. Encode tickets as sentence embeddings and show that they solve the vocabulary-mismatch problem from Task 3.
+3. Compare an embedding-based classifier with TF-IDF.
+Estimated time: 25 minutes. This includes about 360 MB of downloads.
+Step 1: Sentiment analysis with DistilBERT (SST-2)
+cat <<'EOF' > sentiment.py
+import time
+import pandas as pd
+from transformers import pipeline
+MODEL_ID = "distilbert/distilbert-base-uncased-finetuned-sst-2-english"
+clf = pipeline("sentiment-analysis", model=MODEL_ID, device=-1)
+samples = [
+    "Thank you, the replacement FitBand 5 works perfectly.",
+    "This is very frustrating! My order ORD-583920 still has not arrived.",
+    "The package for order ORD-120934 was delivered to the wrong address.",
+    "I am not unhappy with how quickly you fixed my invoice.",
+    "Great, the app crashed again. Just what I needed.",
+    "How do I change the email address on my account?",
+]
+for s, r in zip(samples, clf(samples, truncation=True)):
+    print(f"{r['label']:8s} {r['score']:.3f}  {s}")
+df = pd.read_csv("data/tickets.csv").drop_duplicates("text").sample(300, random_state=42)
+t0 = time.time()
+res = clf(df["text"].tolist(), truncation=True, batch_size=16)
+dt = time.time() - t0
+df["sentiment"] = [r["label"] for r in res]
+print(f"\nScored {len(df)} tickets in {dt:.1f}s ({len(df)/dt:.1f} tickets/s on CPU)")
+print("Share NEGATIVE per category:")
+print(df.groupby("category")["sentiment"].apply(lambda s: (s == "NEGATIVE").mean()).round(2).to_string())
+clf.model.save_pretrained("models/sentiment")
+clf.tokenizer.save_pretrained("models/sentiment")
+print("\nSaved model + tokenizer to models/sentiment")
+EOF
+python sentiment.py
+Expected key lines. The first two results are stable. Observe what the model does with the others.
+POSITIVE 0.99x  Thank you, the replacement FitBand 5 works perfectly.
+NEGATIVE 0.99x  This is very frustrating! My order ORD-583920 still has not arrived.
+NEGATIVE 0.9xx  The package for order ORD-120934 was delivered to the wrong address.
+...
+Scored 300 tickets in <10-40>s (<roughly 10-30> tickets/s on CPU)
+Share NEGATIVE per category:
+account      0.xx
+...
+Saved model + tokenizer to models/sentiment
+Discussion points:
+• SST-2 is a binary movie-review model. It has no "neutral" class, so neutral factual complaints get pushed towards NEGATIVE.
+• Double negation and sarcasm are known failure cases.
+• Most tickets are complaints, so the NEGATIVE share is high in every category.
+Step 2: Confirm the saved model works offline
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python -c "
+from transformers import pipeline
+p = pipeline('sentiment-analysis', model='models/sentiment', device=-1)
+print(p('This is very frustrating!'))"
+ls -lh models/sentiment
+[{'label': 'NEGATIVE', 'score': 0.99...}]
+... config.json
+... model.safetensors     (about 256M)
+... tokenizer.json  tokenizer_config.json  vocab.txt  special_tokens_map.json
+Step 3: Semantic search with sentence embeddings, compared with TF-IDF
+cat <<'EOF' > semantic_search.py
+import json
+import time
+import numpy as np
+import pandas as pd
+from sentence_transformers import SentenceTransformer
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import f1_score
+from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.model_selection import train_test_split
+from nlp_utils import preprocess
+df = pd.read_csv("data/tickets.csv").drop_duplicates("text").reset_index(drop=True)
+texts = df["text"].tolist()
+y = df["category"].values
+model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2", device="cpu")
+t0 = time.time()
+emb = model.encode(texts, batch_size=64, normalize_embeddings=True, show_progress_bar=False)
+print(f"Encoded {len(texts)} tickets -> {emb.shape} in {time.time() - t0:.1f}s")
+np.save("data/embeddings.npy", emb)
+tfidf = TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True)
+X = tfidf.fit_transform([" ".join(preprocess(t)) for t in texts])
+QUERIES = [
+    ("I am still waiting for my purchase to show up at my door", "shipping"),
+    ("you took money from me two times", "billing"),
+    ("the gadget freezes and reboots by itself", "technical"),
+    ("I would like to close my profile and erase my information", "account"),
+]
+K = 5
+hits = {"tfidf": [], "embed": []}
+for q, expected in QUERIES:
+    s_t = cosine_similarity(tfidf.transform([" ".join(preprocess(q))]), X).ravel()
+    s_e = emb @ model.encode([q], normalize_embeddings=True)[0]   # cosine: vectors are normalized
+    print(f"\nQuery ({expected}): {q}")
+    for name, s in [("tfidf", s_t), ("embed", s_e)]:
+        top = np.argsort(-s)[:K]
+        rate = float(np.mean(y[top] == expected))
+        hits[name].append(rate)
+        print(f"  {name:5s} hit@{K}={rate:.2f}  top1 {s[top[0]]:.3f} [{y[top[0]]}] {texts[top[0]][:60]}")
+print(f"\nMean hit@{K}: TF-IDF={np.mean(hits['tfidf']):.2f}  embeddings={np.mean(hits['embed']):.2f}")
+# Same split as Task 4 (same n, stratify labels and random_state -> same partition)
+idx_tr, idx_te = train_test_split(np.arange(len(df)), test_size=0.2, stratify=y, random_state=42)
+lr = LogisticRegression(max_iter=2000).fit(emb[idx_tr], y[idx_tr])
+f1_emb = f1_score(y[idx_te], lr.predict(emb[idx_te]), average="macro")
+with open("models/metrics.json") as f:
+    f1_tfidf = json.load(f)["macro_f1"]
+print(f"\nTest macro-F1  TF-IDF+LR (Task 4): {f1_tfidf:.3f}   MiniLM embeddings+LR: {f1_emb:.3f}")
+EOF
+python semantic_search.py
+Expected key lines (scores vary; the pattern is what matters):
+Encoded <n> tickets -> (<n>, 384) in <15-60>s
+Query (shipping): I am still waiting for my purchase to show up at my door
+  tfidf hit@5=0.0x  top1 0.1xx [technical] ...shows error...
+  embed hit@5=0.8x-1.00  top1 0.5xx [shipping] My order ORD-...... has not arrived yet ...
+...
+Mean hit@5: TF-IDF=<low>  embeddings=<clearly higher>
+Test macro-F1  TF-IDF+LR (Task 4): 0.9xx   MiniLM embeddings+LR: 0.9xx
+cat <<'EOF' >> answers.txt
+[Task 6]
+Q1 Why do embeddings retrieve the right tickets for paraphrased queries when TF-IDF does not?
+Q2 Embedding classification is NOT clearly better than TF-IDF on this corpus. Why? (hint: how was the corpus generated?)
+Q3 Name two risks of using an SST-2 movie-review sentiment model for support tickets.
+EOF
+Verification
+python -c "import numpy as np; e=np.load('data/embeddings.npy'); print(e.shape, round(float(np.linalg.norm(e[0])),3))"
+test -f models/sentiment/model.safetensors && echo "sentiment model saved"
+(<n>, 384) 1.0
+sentiment model saved
+
+Task 7: Serve the NLP Pipeline as a Containerized REST API
+Goal: Combine the classifier, the hybrid NER pipeline and the sentiment model into a FastAPI service with input validation and a business priority rule. Run it locally, then in Docker, and test everything with curl. Estimated time: 30 minutes.
+Step 1: Write the API (your code: entities and priority)
+Specification:
+• GET /health returns {"status": "ok", "classes": [...], "ner_pipes": [...]}.
+• POST /analyze takes the body {"text": "<3 to 5000 chars>"}. It returns:
+• category
+• confidence (probability of the top class, rounded to 3 places)
+• entities (a list of {label, text, start, end})
+• sentiment ({label, score})
+• priority
+• POST /analyze/batch takes {"texts": [1 to 32 strings]} and returns {"results": [...]}.
+• extract_entities(doc) keeps only the labels ORDER_ID, ERROR_CODE, EMAIL, DEVICE, MONEY and DATE. It removes duplicate (label, text) pairs while keeping their order, and uses character offsets.
+• compute_priority(text, label, score) applies these rules in order:
+1. "high" if the text contains the word urgent, asap or immediately (case-insensitive, whole word), or if the sentiment is NEGATIVE with a score of at least 0.98.
+2. "medium" if the sentiment is NEGATIVE.
+3. "low" otherwise.
+cat <<'EOF' > app.py
+import os
+import re
+from typing import List
+import joblib
+import spacy
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
+from transformers import pipeline
+MODEL_DIR = os.environ.get("MODEL_DIR", "models")
+clf = joblib.load(f"{MODEL_DIR}/ticket_clf.joblib")
+nlp = spacy.load(f"{MODEL_DIR}/ner_pipeline")
+sentiment = pipeline("sentiment-analysis", model=f"{MODEL_DIR}/sentiment",
+                     tokenizer=f"{MODEL_DIR}/sentiment", device=-1)
+ENTITY_LABELS = {"ORDER_ID", "ERROR_CODE", "EMAIL", "DEVICE", "MONEY", "DATE"}
+URGENT_RE = re.compile(r"(?i)\b(urgent|asap|immediately)\b")
+app = FastAPI(title="Northwind Ticket Triage API", version="1.0.0")
+class Ticket(BaseModel):
+    text: str = Field(..., min_length=3, max_length=5000)
+class Batch(BaseModel):
+    texts: List[str] = Field(..., min_length=1, max_length=32)
+def extract_entities(doc):
+    """TODO: return [{"label","text","start","end"}] for ents in ENTITY_LABELS,
+    de-duplicated on (label, text) while preserving order."""
+    return []
+def compute_priority(text: str, label: str, score: float) -> str:
+    """TODO: implement the high / medium / low rules from the specification."""
+    return "low"
+def analyze_text(text: str) -> dict:
+    proba = clf.predict_proba([text])[0]
+    top = int(proba.argmax())
+    doc = nlp(text)
+    s = sentiment(text, truncation=True)[0]
+    return {
+        "category": str(clf.classes_[top]),
+        "confidence": round(float(proba[top]), 3),
+        "entities": extract_entities(doc),
+        "sentiment": {"label": s["label"], "score": round(float(s["score"]), 3)},
+        "priority": compute_priority(text, s["label"], float(s["score"])),
+    }
+@app.get("/health")
+def health():
+    return {"status": "ok", "classes": [str(c) for c in clf.classes_], "ner_pipes": nlp.pipe_names}
+@app.post("/analyze")
+def analyze(ticket: Ticket):
+    return analyze_text(ticket.text)
+@app.post("/analyze/batch")
+def analyze_batch(batch: Batch):
+    return {"results": [analyze_text(t) for t in batch.texts]}
+EOF
+Reference implementation of the two functions
+def extract_entities(doc):
+    seen, out = set(), []
+    for e in doc.ents:
+        key = (e.label_, e.text)
+        if e.label_ in ENTITY_LABELS and key not in seen:
+            seen.add(key)
+            out.append({"label": e.label_, "text": e.text,
+                        "start": e.start_char, "end": e.end_char})
+    return out
+def compute_priority(text: str, label: str, score: float) -> str:
+    if URGENT_RE.search(text) or (label == "NEGATIVE" and score >= 0.98):
+        return "high"
+    if label == "NEGATIVE":
+        return "medium"
+    return "low"
+Step 2: Run and test locally
+HF_HUB_OFFLINE=1 nohup uvicorn app:app --host 127.0.0.1 --port 8000 > uvicorn.log 2>&1 &
+echo $! > uvicorn.pid
+for i in $(seq 1 30); do curl -sf localhost:8000/health >/dev/null && break; sleep 2; done
+curl -s localhost:8000/health | jq .
+{
+  "status": "ok",
+  "classes": ["account", "billing", "shipping", "technical"],
+  "ner_pipes": ["tok2vec", "tagger", "parser", "attribute_ruler", "lemmatizer", "entity_ruler", "ner"]
+}
+curl -s -X POST localhost:8000/analyze -H "Content-Type: application/json" \
+  -d '{"text":"Hi team, I was charged $49.99 twice for order ORD-482913 on March 3. This is very frustrating!"}' | jq .
+Expected shape. Confidence and score values vary, and the MONEY span may be $49.99 or 49.99:
+{
+  "category": "billing",
+  "confidence": 0.9,
+  "entities": [
+    {"label": "MONEY", "text": "49.99", "start": 24, "end": 29},
+    {"label": "ORDER_ID", "text": "ORD-482913", "start": 46, "end": 56},
+    {"label": "DATE", "text": "March 3", "start": 60, "end": 67}
+  ],
+  "sentiment": {"label": "NEGATIVE", "score": 0.99},
+  "priority": "high"
+}
+Test input validation. FastAPI rejects text that is too short with HTTP 422:
+curl -s -o /dev/null -w "%{http_code}\n" -X POST localhost:8000/analyze \
+  -H "Content-Type: application/json" -d '{"text":"hi"}'
+422
+Stop the local server:
+kill "$(cat uvicorn.pid)" && rm -f uvicorn.pid
+Step 3: Containerize
+The .dockerignore file is essential. Without it, Docker would send the multi-gigabyte .venv and the data directory into the build context.
+cat <<'EOF' > .dockerignore
+.venv
+data
+__pycache__
+*.log
+*.pid
+answers.txt
+EOF
+cat <<'EOF' > requirements-api.txt
+numpy==1.26.4
+scipy==1.11.4
+scikit-learn==1.4.2
+joblib==1.4.2
+spacy==3.7.4
+transformers==4.40.2
+huggingface_hub==0.23.4
+fastapi==0.110.0
+uvicorn==0.29.0
+pydantic==2.7.1
+EOF
+cat <<'EOF' > Dockerfile
+FROM python:3.10-slim-bookworm
+ENV PIP_NO_CACHE_DIR=1 \
+    PYTHONUNBUFFERED=1 \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    MODEL_DIR=/app/models
+WORKDIR /app
+COPY requirements-api.txt .
+RUN pip install torch==2.2.2 --index-url https://download.pytorch.org/whl/cpu \
+ && pip install -r requirements-api.txt
+COPY app.py .
+COPY models/ models/
+RUN useradd --create-home appuser && chown -R appuser /app
+USER appuser
+EXPOSE 8000
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+EOF
+sudo docker build -t ticket-nlp-api:1.0 .
+Expected final lines. The build takes 3 to 8 minutes. A "legacy builder is deprecated" notice is harmless.
+Successfully built <image-id>
+Successfully tagged ticket-nlp-api:1.0
+The scikit-learn, numpy and scipy versions in requirements-api.txt match the host. A pickled scikit-learn model is only guaranteed to load under the same versions.
+Step 4: Run the container and test it
+sudo docker run -d --name ticket-api -p 8080:8000 --memory 3g ticket-nlp-api:1.0
+for i in $(seq 1 60); do curl -sf localhost:8080/health >/dev/null && break; sleep 2; done
+sudo docker ps --filter name=ticket-api --format '{{.Names}}  {{.Status}}  {{.Ports}}'
+curl -s localhost:8080/health | jq -c .
+ticket-api  Up 30 seconds  0.0.0.0:8080->8000/tcp
+{"status":"ok","classes":["account","billing","shipping","technical"],"ner_pipes":[...,"entity_ruler","ner"]}
+Batch request:
+curl -s -X POST localhost:8080/analyze/batch -H "Content-Type: application/json" -d '{
+  "texts": [
+    "URGENT: my order ORD-777123 has not arrived and tracking is stuck since May 2.",
+    "My SmartHub X2 shows error E-503 after the firmware update.",
+    "Thank you, the refund of $20.00 arrived. Great service!",
+    "I cannot log in, my account is locked. Contact me at elena9@example.com"
+  ]}' | jq -c '.results[] | {category, priority, sentiment: .sentiment.label, entities: [.entities[].label]}'
+Expected (categories are reliable; sentiment and priority for the neutral tickets may differ):
+{"category":"shipping","priority":"high","sentiment":"NEGATIVE","entities":["ORDER_ID","DATE"]}
+{"category":"technical","priority":"...","sentiment":"NEGATIVE","entities":["DEVICE","ERROR_CODE"]}
+{"category":"billing","priority":"low","sentiment":"POSITIVE","entities":["MONEY"]}
+{"category":"account","priority":"...","sentiment":"NEGATIVE","entities":["EMAIL"]}
+Measure latency and resource usage:
+for i in $(seq 1 10); do
+  curl -s -o /dev/null -w "%{time_total}\n" -X POST localhost:8080/analyze \
+    -H "Content-Type: application/json" -d '{"text":"The AeroBuds app crashes every time I open settings."}'
+done | awk '{s+=$1} END {printf "mean latency: %.3f s over %d requests\n", s/NR, NR}'
+sudo docker stats --no-stream --format '{{.Name}}  CPU {{.CPUPerc}}  MEM {{.MemUsage}}' ticket-api
+sudo docker logs ticket-api 2>&1 | tail -3
+mean latency: 0.0xx-0.2xx s over 10 requests
+ticket-api  CPU 0.xx%  MEM <600-900>MiB / 3GiB
+INFO:     172.17.0.1:xxxxx - "POST /analyze HTTP/1.1" 200 OK
+Verification
+curl -s -X POST localhost:8080/analyze -H "Content-Type: application/json" \
+  -d '{"text":"urgent: the package for order ord-654321 was delivered to the wrong address"}' \
+  | jq -e '.category=="shipping" and .priority=="high" and (.entities|map(.label)|index("ORDER_ID")!=null)'
+curl -s -o /dev/null -w "%{http_code}\n" -X POST localhost:8080/analyze/batch \
+  -H "Content-Type: application/json" -d '{"texts":[]}'
+true
+422
+
+Troubleshooting
+Symptom	Likely cause	Fix
+pip install downloads nvidia-* packages of several GB; disk fills up	Standard PyTorch wheel (CUDA) installed, or a later package pulled it	pip uninstall -y torch then pip install torch==2.2.2 --index-url https://download.pytorch.org/whl/cpu. Always install torch first.
+LookupError: Resource punkt_tab not found	NLTK 3.9 needs punkt_tab, not the old punkt	python -m nltk.downloader -d ~/nltk_data punkt_tab stopwords wordnet omw-1.4
+OSError: [E050] Can't find model 'en_core_web_sm'	Model wheel not installed in the active venv	source .venv/bin/activate, then pip install -r requirements.txt
+ImportError: cannot import name 'cached_download' from 'huggingface_hub'	huggingface_hub newer than 0.25 is installed alongside sentence-transformers 2.7.0	pip install huggingface_hub==0.23.4
+ModuleNotFoundError: No module named 'nlp_utils'	Script run from a different directory	cd ~/nlp-lab before running scripts
+AttributeError: Can't get attribute 'preprocess' on <module '__main__'> when loading a joblib model	Pipeline was pickled with a custom function that is not importable where it is loaded	Keep production pipelines on built-in components (as in Task 4), or ship the module and import it before joblib.load
+InconsistentVersionWarning or errors loading ticket_clf.joblib in the container	Different scikit-learn, numpy or scipy versions on host and in the image	Pin identical versions in requirements.txt and requirements-api.txt, then rebuild
+ConvergenceWarning: lbfgs failed to converge	Too few iterations for the solver	Increase max_iter (already 2000 here) or scale features
+Hybrid NER recall about 0.85 for ORDER_ID or DEVICE	Case-sensitive patterns miss the lower-cased tickets	Use (?i) in REGEX and the LOWER attribute in token patterns
+Ruler entities missing or overwritten	entity_ruler added after ner	nlp.add_pipe("entity_ruler", before="ner")
+OSError: We couldn't connect to 'https://huggingface.co' inside the container	Model path wrong, so transformers falls back to downloading from the Hub	Check models/sentiment/config.json exists before docker build, and that MODEL_DIR is /app/models
+permission denied while trying to connect to the Docker daemon socket	User is not in the docker group	Prefix commands with sudo, or sudo usermod -aG docker $USER and log in again
+Bind for 0.0.0.0:8080 failed: port is already allocated or address already in use	Old container or uvicorn still running	sudo docker rm -f ticket-api; kill "$(cat uvicorn.pid)"; check with ss -ltnp | grep -E '8000|8080'
+Container exits with code 137	Out of memory (OOM kill)	sudo docker inspect ticket-api --format '{{.State.OOMKilled}}'. Raise --memory or close other workloads.
+curl: (52) Empty reply from server right after docker run	Models still loading	Wait. Use the health-check loop shown in Task 7.
+docker build is very slow or sends GBs of context	.dockerignore missing, so .venv is in the build context	Create .dockerignore exactly as in Task 7, Step 3
+Challenge Extension
+Fine-tune a transformer classifier on CPU and compare it with TF-IDF.
+Build finetune.py. It should fine-tune distilbert-base-uncased (or the faster prajjwal1/bert-mini) for 4-class ticket classification. Use the same de-duplicated data and the same 80/20 split as Task 4 (random_state=42, stratified).
+Requirements:
+1. Install pip install accelerate==0.30.1. The Trainer API needs it.
+2. Tokenize with max_length=64, truncation and padding. Map labels to integer IDs, and set id2label and label2id in the model config so that the saved model returns category names.
+3. Train for 2 epochs with per_device_train_batch_size=16, learning_rate=5e-5 and use_cpu=True. Budget roughly 5 to 15 minutes with DistilBERT on 2 vCPUs, or about 1 to 2 minutes with bert-mini.
+4. Report test macro-F1 with sklearn.metrics.f1_score. Add it to models/metrics.json under the key "transformer_macro_f1".
+5. Save the model to models/ticket_bert/. Add a /analyze?engine=bert query parameter to the API that switches the classifier. Rebuild the image as ticket-nlp-api:1.1.
+6. In answers.txt, compare accuracy, training time, image size (sudo docker images ticket-nlp-api) and per-request latency. Recommend one model for production and justify the choice.
+Success criteria:
+• Fine-tuned macro-F1 of at least 0.90.
+• curl "localhost:8080/analyze?engine=bert" returns a valid category.
+• A written trade-off analysis.
+Validation Checklist
+Create and run the final validation script. It checks the output of every task.
+cat <<'EOF' > validate_lab.sh
+#!/usr/bin/env bash
+cd ~/nlp-lab || exit 1
+source .venv/bin/activate
+PASS=0; FAIL=0
+run_check () {
+  local name="$1"; shift
+  if "$@" > /tmp/nlp_check.out 2>&1; then
+    echo "PASS  $name"; PASS=$((PASS+1))
+  else
+    echo "FAIL  $name"; tail -3 /tmp/nlp_check.out | sed 's/^/        /'; FAIL=$((FAIL+1))
+  fi
+}
+t1 () { python test_nlp_utils.py; }
+t2 () { python - <<'PY'
+import pandas as pd
+df = pd.read_csv("data/tickets.csv")
+assert len(df) == 2000 and set(df.category) == {"account", "billing", "shipping", "technical"}
+assert sum(1 for _ in open("data/entities.jsonl")) == 2000
+PY
+}
+t3 () { python similarity.py "my order arrived damaged and the box was crushed" | tail -3 | grep -c "\[shipping\]" | grep -qE "^[23]$"; }
+t4 () { python - <<'PY'
+import json, joblib
+m = joblib.load("models/ticket_clf.joblib")
+assert json.load(open("models/metrics.json"))["macro_f1"] >= 0.85
+assert m.predict(["My package never arrived and tracking is stuck"])[0] == "shipping"
+PY
+}
+t5 () { python - <<'PY'
+import spacy
+nlp = spacy.load("models/ner_pipeline")
+assert nlp.pipe_names.index("entity_ruler") < nlp.pipe_names.index("ner")
+labels = {e.label_ for e in nlp("order ord-123456 for my fitband 5 shows E-777, mail hugo3@example.com").ents}
+assert {"ORDER_ID", "DEVICE", "ERROR_CODE", "EMAIL"} <= labels, labels
+PY
+}
+t6 () { HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python - <<'PY'
+import numpy as np
+from transformers import pipeline
+p = pipeline("sentiment-analysis", model="models/sentiment", device=-1)
+assert p("This is very frustrating!")[0]["label"] == "NEGATIVE"
+e = np.load("data/embeddings.npy")
+assert e.shape[1] == 384
+PY
+}
+t7 () {
+  curl -sf localhost:8080/health | jq -e '.status=="ok"' >/dev/null &&
+  curl -s -X POST localhost:8080/analyze -H "Content-Type: application/json" \
+    -d '{"text":"urgent: the package for order ord-654321 was delivered to the wrong address"}' \
+    | jq -e '.category=="shipping" and .priority=="high"' >/dev/null &&
+  [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/analyze \
+       -H 'Content-Type: application/json' -d '{"text":"x"}')" = "422" ]
+}
+run_check "Task 1: preprocessing module passes unit tests" t1
+run_check "Task 2: corpus and gold entities generated"     t2
+run_check "Task 3: TF-IDF similarity search works"        t3
+run_check "Task 4: classifier saved, macro-F1 >= 0.85"    t4
+run_check "Task 5: hybrid NER pipeline saved and correct" t5
+run_check "Task 6: offline sentiment + embeddings exist"  t6
+run_check "Task 7: containerized API healthy and valid"   t7
+echo "----------------------------------------"
+echo "Passed: $PASS  Failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x validate_lab.sh
+./validate_lab.sh
+Expected output:
+PASS  Task 1: preprocessing module passes unit tests
+PASS  Task 2: corpus and gold entities generated
+PASS  Task 3: TF-IDF similarity search works
+PASS  Task 4: classifier saved, macro-F1 >= 0.85
+PASS  Task 5: hybrid NER pipeline saved and correct
+PASS  Task 6: offline sentiment + embeddings exist
+PASS  Task 7: containerized API healthy and valid
+----------------------------------------
+Passed: 7  Failed: 0
+Also confirm that answers.txt contains your written answers for Tasks 2, 4, 5 and 6.
+Cleanup
+# Stop and remove the container and image
+sudo docker rm -f ticket-api 2>/dev/null
+sudo docker rmi ticket-nlp-api:1.0 python:3.10-slim-bookworm 2>/dev/null
+sudo docker builder prune -f
+# Stop any local uvicorn left running
+[ -f ~/nlp-lab/uvicorn.pid ] && kill "$(cat ~/nlp-lab/uvicorn.pid)" 2>/dev/null
+# Leave the venv and remove downloaded model caches
+deactivate 2>/dev/null
+rm -rf ~/.cache/huggingface ~/.cache/torch ~/nltk_data
+# Remove the project (keep a copy of answers.txt first if you need it)
+cp ~/nlp-lab/answers.txt ~/nlp-lab-answers.txt 2>/dev/null
+rm -rf ~/nlp-lab
+# Optional: remove Docker entirely
+# sudo apt-get purge -y docker.io && sudo apt-get autoremove -y
+df -h ~ | tail -1
+Summary and Key Takeaways
+• Preprocessing is a design decision, not boilerplate.
+• Placeholders protect identifiers.
+• Contraction mapping and a custom stop-word list preserve negation.
+• Lemmatization keeps real words, while stemming trades readability for speed.
+• Every choice changes the downstream features.
+• Know your corpus before modelling.
+• Class imbalance argues for macro-F1 over accuracy.
+• Duplicates cause train/test leakage.
+• Near-identical texts with different labels expose annotation noise.
+• Hapax legomena often reveal typos.
+• Sparse vector models (BoW, TF-IDF) are fast, interpretable and strong baselines.
+• IDF rewards discriminative terms.
+• Cosine similarity enables retrieval and de-duplication.
+• They fail on paraphrases, which is the vocabulary-mismatch problem.
+• Classical classifiers with proper methodology go a long way. That means stratified CV, grid search, a held-out test set, confusion matrices, feature weights and error analysis. A tuned TF-IDF + Logistic Regression model rivals transformer embeddings on template-like data.
+• Hybrid NER combines the best of both worlds.
+• Rules give near-perfect precision for well-defined business identifiers.
+• Statistical models generalize to open-ended types such as MONEY and DATE.
+• Ordering pipeline components and choosing distinct label names both matter.
+• Always measure against a gold standard.
+• Pre-trained transformers add semantic understanding without training. Sentence embeddings fix paraphrase search, and sentiment models score tone. You must still check domain fit: SST-2 has no neutral class and struggles with sarcasm and double negation.
+• Deployment is part of NLP engineering.
+• Save models for offline loading.
+• Pin library versions so pickles stay compatible.
+• Validate input at the API boundary.
+• Keep build contexts small with .dockerignore.
+• Measure latency and memory before claiming a model is production-ready.
+
+ 
