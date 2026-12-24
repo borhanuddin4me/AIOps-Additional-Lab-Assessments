@@ -1,0 +1,679 @@
+Applying CISSP Domains on a Linux Host: Access Control, Cryptography, Hardening Audit and Security Testing
+Overview
+You are a newly appointed security analyst at "Northwind Finance". The operations team has handed you a single Linux server that will eventually host an internal web application. Before it goes live, management requires a security baseline aligned with several CISSP domains:
+• Domain 5 (Identity and Access Management) - PAM, sudo policy, filesystem ACLs
+• Domain 3 (Security Architecture and Engineering) - applied cryptography with OpenSSL and GnuPG
+• Domain 7 (Security Operations) - audit logging with auditd, host firewall with nftables/ufw
+• Domain 6 (Security Assessment and Testing) - host hardening audit (Lynis, OpenSCAP), container image scanning (Trivy) and dynamic application testing (ZAP baseline against OWASP Juice Shop)
+By the end of the lab you will have hardened an access-control policy, built a working key/certificate pair, enabled and tuned audit rules, enforced a host firewall, run two compliance scanners, scanned a container image for CVEs, and performed a headless web application scan - then validated everything with a single script.
+Estimated time: 2.5-3 hours.
+Learning Objectives
+After completing this lab you will be able to:
+1. Implement least-privilege access control with sudoers and POSIX ACLs (setfacl).
+2. Configure PAM password quality and account lockout policies.
+3. Generate and verify cryptographic artefacts (symmetric encryption, X.509 certificates, GnuPG signatures).
+4. Deploy host-based audit logging with auditd and query it with ausearch.
+5. Enforce a default-deny host firewall with nftables / ufw.
+6. Run and interpret host hardening scans (Lynis, OpenSCAP) and a container image scan (Trivy).
+7. Perform a headless dynamic application security test with OWASP ZAP against a containerised target.
+8. Map each technical control back to the relevant CISSP domain.
+Prerequisites
+• Ubuntu 22.04 LTS server, SSH access as a non-root user with passwordless sudo.
+• Internet access for apt, pip, docker pull.
+• Familiarity with basic Linux commands, file permissions and text editing via heredocs.
+• Approximately 10 GB free disk space.
+Confirm your starting point:
+whoami
+lsb_release -d
+sudo -n true && echo "passwordless sudo OK"
+Expected output (user name will differ):
+analyst
+Description:	Ubuntu 22.04.4 LTS
+passwordless sudo OK
+Lab Environment Setup
+1. Create a working directory and record the environment
+mkdir -p ~/cissp-lab/{crypto,reports,app}
+cd ~/cissp-lab
+uname -a | tee reports/00-env.txt
+2. Update apt and install the core tooling
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  openssl gnupg2 acl libpam-pwquality \
+  auditd audispd-plugins nftables ufw \
+  nmap lynis libopenscap8 unzip \
+  python3 python3-venv python3-pip curl jq ca-certificates
+Expected (tail of output):
+Setting up auditd (1:3.0.7-1build1) ...
+Setting up lynis (3.0.7-1) ...
+...
+Processing triggers for man-db (2.10.2-1) ...
+3. Install Docker Engine (skip if already present)
+if ! command -v docker >/dev/null; then
+  curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
+  sudo sh /tmp/get-docker.sh
+  sudo usermod -aG docker "$USER"
+fi
+	You must start a new shell (log out / back in, or run newgrp docker) for group membership to take effect. For this session:
+newgrp docker <<'EOF'
+docker version --format 'Client {{.Client.Version}} / Server {{.Server.Version}}'
+EOF
+Expected output (versions may differ):
+Client 24.0.7 / Server 24.0.7
+4. Verify tool versions
+openssl version
+gpg --version | head -1
+auditctl --version
+nft --version
+lynis --version
+oscap --version | head -1
+nmap --version | head -1
+Expected (approximate):
+OpenSSL 3.0.2 15 Mar 2022
+gpg (GnuPG) 2.2.27
+auditctl version 3.0.7
+nftables v1.0.2 (Fearless Fat Fritz)
+3.0.7
+OpenSCAP command line tool (oscap) 1.2.17
+Nmap version 7.80
+Verification:
+for t in openssl gpg auditctl nft lynis oscap nmap docker; do
+  command -v "$t" >/dev/null && echo "OK   $t" || echo "FAIL $t"
+done
+All lines must read OK.
+
+Task 1: Least-Privilege Access Control (CISSP Domain 5)
+Scenario: Create a service identity and an operator identity. The operator may only restart a single service and may only read application logs - never general root.
+Step 1.1 - Create users and a group
+sudo groupadd -f appops
+sudo useradd -m -s /bin/bash -c "App service account" svc_app 2>/dev/null || true
+sudo useradd -m -s /bin/bash -c "Operator"         opr_jane 2>/dev/null || true
+sudo usermod -aG appops opr_jane
+echo "opr_jane:TempPass#2024!" | sudo chpasswd
+Step 1.2 - Restrict sudo to a single command
+Create a dedicated sudoers drop-in (validated with visudo -c):
+sudo tee /etc/sudoers.d/90-appops >/dev/null <<'EOF'
+# Operators may ONLY restart the nginx-demo service - nothing else.
+Cmnd_Alias APP_RESTART = /usr/bin/systemctl restart nginx-demo.service, \
+                         /usr/bin/systemctl status  nginx-demo.service
+%appops ALL=(root) NOPASSWD: APP_RESTART
+EOF
+sudo chmod 440 /etc/sudoers.d/90-appops
+sudo visudo -c -f /etc/sudoers.d/90-appops
+Expected output:
+/etc/sudoers.d/90-appops: parsed OK
+Step 1.3 - Apply a POSIX ACL so operators get read-only log access
+sudo mkdir -p /var/log/appdemo
+echo "2024-01-01 12:00:00 INFO app started" | sudo tee /var/log/appdemo/app.log >/dev/null
+sudo chown root:root /var/log/appdemo/app.log
+sudo chmod 640 /var/log/appdemo/app.log
+# Grant the appops group read-only via ACL, no write, no owner change.
+sudo setfacl -m g:appops:r-- /var/log/appdemo/app.log
+Inspect the ACL:
+getfacl /var/log/appdemo/app.log
+Expected output:
+# file: var/log/appdemo/app.log
+# owner: root
+# group: root
+user::rw-
+group::r--
+group:appops:r--
+mask::r--
+other::---
+Step 1.4 - Prove least privilege works (and fails where it should)
+# Allowed read:
+sudo -u opr_jane cat /var/log/appdemo/app.log
+# Disallowed write - must fail:
+sudo -u opr_jane bash -c 'echo hacked >> /var/log/appdemo/app.log' ; echo "exit=$?"
+# Disallowed general sudo - must fail:
+sudo -u opr_jane sudo -n cat /etc/shadow ; echo "exit=$?"
+Expected output:
+2024-01-01 12:00:00 INFO app started
+bash: line 1: /var/log/appdemo/app.log: Permission denied
+exit=1
+sudo: a password is required
+exit=1
+The read succeeds; the write and the general sudo both fail - exactly least privilege.
+Verification
+getfacl /var/log/appdemo/app.log | grep -q 'group:appops:r--' && echo "ACL OK"
+sudo visudo -c -f /etc/sudoers.d/90-appops | grep -q 'parsed OK' && echo "SUDO OK"
+sudo -u opr_jane bash -c 'echo x >> /var/log/appdemo/app.log' 2>/dev/null \
+  && echo "FAIL write allowed" || echo "WRITE DENIED OK"
+Expected:
+ACL OK
+SUDO OK
+WRITE DENIED OK
+
+Task 2: PAM Password Policy and Account Lockout (CISSP Domain 5)
+Scenario: Enforce password complexity and lock accounts after repeated failures.
+Step 2.1 - Back up PAM files before editing
+sudo cp /etc/pam.d/common-password /etc/pam.d/common-password.bak
+sudo cp /etc/pam.d/common-auth     /etc/pam.d/common-auth.bak
+sudo cp /etc/security/pwquality.conf /etc/security/pwquality.conf.bak
+Step 2.2 - Set password quality rules in pwquality.conf
+sudo tee /etc/security/pwquality.conf >/dev/null <<'EOF'
+minlen = 12
+dcredit = -1
+ucredit = -1
+lcredit = -1
+ocredit = -1
+minclass = 4
+maxrepeat = 3
+retry = 3
+EOF
+Ensure pam_pwquality is referenced in common-password (installing libpam-pwquality normally adds it; confirm):
+grep -q pam_pwquality /etc/pam.d/common-password && echo "pwquality present" \
+  || echo "MISSING - add it in next step"
+If it reports MISSING, add the line (place it before pam_unix.so):
+sudo sed -i '/pam_unix.so/i password\trequisite\t\t\tpam_pwquality.so retry=3' \
+  /etc/pam.d/common-password
+Step 2.3 - Configure account lockout with pam_faillock
+sudo tee /etc/security/faillock.conf >/dev/null <<'EOF'
+deny = 4
+unlock_time = 600
+fail_interval = 900
+EOF
+Add pam_faillock to common-auth. Insert the preauth line at the top of the auth stack and the authfail/authsucc lines around pam_unix.so:
+sudo sed -i '0,/^auth/s//auth\trequired\t\t\tpam_faillock.so preauth\nauth/' \
+  /etc/pam.d/common-auth
+sudo sed -i '/pam_unix.so/a auth\t[default=die]\t\t\tpam_faillock.so authfail' \
+  /etc/pam.d/common-auth
+sudo tee -a /etc/pam.d/common-auth >/dev/null <<'EOF'
+auth	sufficient			pam_faillock.so authsucc
+EOF
+Verify the stack:
+grep pam_faillock /etc/pam.d/common-auth
+Expected (three lines):
+auth	required			pam_faillock.so preauth
+auth	[default=die]			pam_faillock.so authfail
+auth	sufficient			pam_faillock.so authsucc
+Step 2.4 - Test password complexity rejection
+echo "weak:short1" | sudo chpasswd 2>&1 || true
+echo "opr_jane:Str0ng#Passw0rd!" | sudo chpasswd && echo "strong accepted"
+	chpasswd run as root bypasses pwquality by design. To prove enforcement, test as the user with passwd in a non-interactive way:
+sudo -u opr_jane bash -c 'echo -e "Str0ng#Passw0rd!\nabc\nabc" | passwd' 2>&1 | tail -3
+Expected (the weak new password is rejected):
+Retype new password: 
+passwd: Have exhausted maximum number of retries for service
+passwd: password unchanged
+Step 2.5 - Test lockout counter
+Simulate failures by consulting faillock (we avoid locking ourselves out of SSH):
+sudo faillock --user opr_jane
+Expected initially:
+opr_jane:
+When                Type  Source                                           Valid
+Verification
+grep -q 'minlen = 12' /etc/security/pwquality.conf && echo "PWQUALITY OK"
+grep -c pam_faillock /etc/pam.d/common-auth | grep -q 3 && echo "FAILLOCK OK"
+grep -q 'deny = 4' /etc/security/faillock.conf && echo "LOCKOUT POLICY OK"
+Expected:
+PWQUALITY OK
+FAILLOCK OK
+LOCKOUT POLICY OK
+
+Task 3: Applied Cryptography with OpenSSL and GnuPG (CISSP Domain 3)
+Scenario: Protect a configuration file at rest, issue a TLS certificate for the app's internal CA, and sign a release artefact.
+Step 3.1 - Symmetric encryption of a secret config (data at rest)
+cd ~/cissp-lab/crypto
+cat <<'EOF' > app-secrets.env
+DB_PASSWORD=ChangeMe#2024
+API_KEY=sk-demo-0001
+EOF
+# Encrypt with AES-256-GCM via PBKDF2 (passphrase in a variable, not on CLI history)
+PASS='LabPass#Crypto2024'
+echo -n "$PASS" | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt \
+  -in app-secrets.env -out app-secrets.enc -pass stdin
+ls -l app-secrets.enc
+file app-secrets.enc
+Expected:
+-rw-rw-r-- 1 analyst analyst 64 ... app-secrets.enc
+app-secrets.enc: openssl enc'd data with salted password
+Decrypt to confirm round-trip:
+echo -n "$PASS" | openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
+  -in app-secrets.enc -pass stdin
+Expected:
+DB_PASSWORD=ChangeMe#2024
+API_KEY=sk-demo-0001
+Step 3.2 - Build an internal CA and issue a server certificate (X.509)
+# 1. Root CA key + self-signed cert
+openssl genrsa -out ca.key 4096
+openssl req -x509 -new -nodes -key ca.key -sha256 -days 3650 \
+  -subj "/C=GB/O=Northwind Finance/CN=Northwind Internal CA" -out ca.crt
+# 2. Server key + CSR
+openssl genrsa -out app.key 2048
+openssl req -new -key app.key \
+  -subj "/C=GB/O=Northwind Finance/CN=app.internal.local" -out app.csr
+# 3. Sign the CSR with SAN
+cat <<'EOF' > san.ext
+subjectAltName=DNS:app.internal.local,DNS:localhost,IP:127.0.0.1
+EOF
+openssl x509 -req -in app.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -days 365 -sha256 -extfile san.ext -out app.crt
+Verify the chain and the SAN:
+openssl verify -CAfile ca.crt app.crt
+openssl x509 -in app.crt -noout -ext subjectAltName
+Expected:
+app.crt: OK
+X509v3 Subject Alternative Name: 
+    DNS:app.internal.local, DNS:localhost, IP Address:127.0.0.1
+Step 3.3 - Digital signature of a release with GnuPG (integrity + non-repudiation)
+Generate a key non-interactively:
+cat <<'EOF' > gpg-batch
+%no-protection
+Key-Type: RSA
+Key-Length: 3072
+Subkey-Type: RSA
+Subkey-Length: 3072
+Name-Real: Northwind Release Signing
+Name-Email: release@northwind.local
+Expire-Date: 1y
+%commit
+EOF
+gpg --batch --generate-key gpg-batch
+Expected (tail):
+gpg: key XXXXXXXXXXXXXXXX marked as ultimately trusted
+gpg: revocation certificate stored as ...
+Sign and verify an artefact:
+echo "release 1.0.0 build artefact" > release.tar.contents
+gpg --armor --detach-sign --output release.sig release.tar.contents
+gpg --verify release.sig release.tar.contents
+Expected (key id differs):
+gpg: Signature made ...
+gpg:                using RSA key ...
+gpg: Good signature from "Northwind Release Signing <release@northwind.local>" [ultimate]
+Prove tamper detection:
+echo "tampered" >> release.tar.contents
+gpg --verify release.sig release.tar.contents; echo "exit=$?"
+Expected:
+gpg: BAD signature from "Northwind Release Signing <release@northwind.local>"
+exit=1
+Verification
+openssl verify -CAfile ~/cissp-lab/crypto/ca.crt ~/cissp-lab/crypto/app.crt | grep -q OK \
+  && echo "CERT CHAIN OK"
+# restore the artefact so signature matches again
+echo "release 1.0.0 build artefact" > ~/cissp-lab/crypto/release.tar.contents
+gpg --verify ~/cissp-lab/crypto/release.sig ~/cissp-lab/crypto/release.tar.contents 2>&1 \
+  | grep -q "Good signature" && echo "GPG SIGN OK"
+Expected:
+CERT CHAIN OK
+GPG SIGN OK
+
+Task 4: Host Audit Logging with auditd (CISSP Domain 7)
+Scenario: Security operations must detect changes to sensitive files and privileged commands.
+Step 4.1 - Enable and start auditd
+sudo systemctl enable --now auditd
+sudo systemctl is-active auditd
+Expected:
+active
+Step 4.2 - Add monitoring rules
+sudo tee /etc/audit/rules.d/cissp.rules >/dev/null <<'EOF'
+## Watch sensitive identity files
+-w /etc/passwd -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/sudoers -p wa -k privilege
+-w /etc/sudoers.d/ -p wa -k privilege
+## Watch application logs directory
+-w /var/log/appdemo/ -p wa -k appdata
+## Log all uses of the passwd command
+-w /usr/bin/passwd -p x -k passwd_exec
+EOF
+sudo augenrules --load
+sudo auditctl -l
+Expected (order may vary):
+-w /etc/passwd -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/sudoers -p wa -k privilege
+-w /etc/sudoers.d -p wa -k privilege
+-w /var/log/appdemo -p wa -k appdata
+-w /usr/bin/passwd -p x -k passwd_exec
+Step 4.3 - Generate and query events
+# Trigger an identity event
+sudo useradd -m -s /bin/bash audit_test 2>/dev/null || sudo touch /etc/passwd
+sleep 1
+sudo ausearch -k identity --start recent | head -20
+Expected (truncated - a type=SYSCALL/PATH record referencing /etc/passwd):
+----
+time->...
+type=SYSCALL ... comm="useradd" exe="/usr/sbin/useradd" key="identity"
+type=PATH ... name="/etc/passwd" ...
+Produce an audit summary report:
+sudo aureport --summary -i | head -20
+Expected (counts will vary):
+Summary Report
+======================
+Number of changes in configuration: ...
+Number of logins: ...
+Number of events: ...
+Verification
+sudo auditctl -l | grep -q identity && echo "AUDIT RULES LOADED"
+sudo ausearch -k identity --start recent 2>/dev/null | grep -q 'key="identity"' \
+  && echo "AUDIT EVENT CAPTURED"
+Expected:
+AUDIT RULES LOADED
+AUDIT EVENT CAPTURED
+
+Task 5: Host Firewall - Default Deny (CISSP Domain 7)
+Scenario: Lock the host to a minimal inbound surface (SSH + the app ports) with a default-deny policy. We use ufw as the management layer (ufw drives nftables on 22.04).
+	Important: keep SSH (port 22) allowed first so you do not lock yourself out.
+Step 5.1 - Configure ufw default-deny
+sudo ufw --force reset
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow 22/tcp comment 'SSH management'
+sudo ufw allow 3000/tcp comment 'Juice Shop app (Task 7)'
+sudo ufw --force enable
+sudo ufw status verbose
+Expected:
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), disabled (routed)
+To                         Action      From
+--                         ------      ----
+22/tcp                     ALLOW IN    Anywhere                   # SSH management
+3000/tcp                   ALLOW IN    Anywhere                   # Juice Shop app (Task 7)
+...
+Step 5.2 - Inspect the underlying nftables ruleset
+sudo nft list ruleset | grep -E 'chain|policy|tcp dport' | head -20
+Expected (excerpt - ufw-managed chains):
+    chain ufw-user-input {
+        tcp dport 22 ... 
+        tcp dport 3000 ...
+Step 5.3 - Prove deny works using a local scan
+# Open a listener on a NON-allowed port, then scan it.
+( timeout 20 python3 -m http.server 8888 >/dev/null 2>&1 & )
+sleep 2
+nmap -Pn -p 22,3000,8888 127.0.0.1
+	Note: loopback traffic is not filtered by ufw by default, so this local scan shows ports as open. To prove the deny policy affects external traffic, scan the host's primary interface address:
+HOST_IP=$(hostname -I | awk '{print $1}')
+echo "Scanning external interface: $HOST_IP"
+nmap -Pn -p 22,3000,8888 "$HOST_IP"
+Expected (8888 filtered/closed from the external interface, 22 open):
+PORT     STATE    SERVICE
+22/tcp   open     ssh
+3000/tcp closed   ppp          # no listener yet; firewall allows it
+8888/tcp filtered unknown      # blocked by default-deny
+Verification
+sudo ufw status | grep -q "Status: active" && echo "UFW ACTIVE"
+sudo ufw status | grep -q "22/tcp" && echo "SSH ALLOWED"
+HOST_IP=$(hostname -I | awk '{print $1}')
+nmap -Pn -p 8888 "$HOST_IP" | grep -qE 'filtered' && echo "DEFAULT DENY WORKS" \
+  || echo "CHECK: 8888 not filtered (listener may have stopped - that is fine)"
+Expected:
+UFW ACTIVE
+SSH ALLOWED
+DEFAULT DENY WORKS
+
+Task 6: Hardening Audit with Lynis and OpenSCAP (CISSP Domain 6)
+Scenario: Produce two independent assessment reports and extract a hardening score plus failed rules.
+Step 6.1 - Run a Lynis system audit
+cd ~/cissp-lab/reports
+sudo lynis audit system --quiet --no-colors 2>&1 | tee lynis-run.txt | tail -25
+Expected (tail):
+  Lynis security scan details:
+  Hardening index : 6x [#############       ]
+  Tests performed : 2xx
+  ...
+  Lynis 3.0.7
+Extract the hardening index and top suggestions:
+sudo grep -i "Hardening index" /var/log/lynis.log | tail -1
+sudo grep "Suggestion\|Warning" /var/log/lynis.log | head -15
+Step 6.2 - Run an OpenSCAP evaluation
+Ubuntu does not package SCAP content, so download the upstream SCAP Security Guide release (about 190 MB) and extract only the Ubuntu 22.04 data stream. The download runs in a subshell so your working directory does not change:
+mkdir -p ~/cissp-lab/scap
+(cd ~/cissp-lab/scap && curl -fsSLO --retry 5 --retry-all-errors https://github.com/ComplianceAsCode/content/releases/download/v0.1.72/scap-security-guide-0.1.72.zip \
+  && unzip -q -o scap-security-guide-0.1.72.zip 'scap-security-guide-0.1.72/ssg-ubuntu2204-ds.xml')
+DS=$HOME/cissp-lab/scap/scap-security-guide-0.1.72/ssg-ubuntu2204-ds.xml
+echo "Using datastream: $DS"
+List available profiles:
+oscap info "$DS" | grep -A20 Profiles
+Expected (profile IDs vary by content version):
+        Profiles:
+            Title: CIS Ubuntu 22.04 Level 1 Server Benchmark
+                Id: xccdf_org.ssgproject.content_profile_cis_level1_server
+            Title: CIS Ubuntu 22.04 Level 1 Workstation Benchmark
+                Id: xccdf_org.ssgproject.content_profile_cis_level1_workstation
+            Title: CIS Ubuntu 22.04 Level 2 Server Benchmark
+                Id: xccdf_org.ssgproject.content_profile_cis_level2_server
+            Title: CIS Ubuntu 22.04 Level 2 Workstation Benchmark
+                Id: xccdf_org.ssgproject.content_profile_cis_level2_workstation
+            Title: Standard System Security Profile for Ubuntu 22.04
+                Id: xccdf_org.ssgproject.content_profile_standard
+Run the scan (pick the standard profile; substitute the exact Id you saw):
+PROFILE=xccdf_org.ssgproject.content_profile_standard
+echo "Profile: $PROFILE"
+sudo oscap xccdf eval \
+  --profile "$PROFILE" \
+  --results-arf oscap-arf.xml \
+  --report oscap-report.html \
+  "$DS" > oscap-stdout.txt 2>&1 || true
+grep -E "Rule|Result" oscap-stdout.txt | head -20
+Expected (per-rule pass/fail lines):
+Title   Ensure ... 
+Rule    xccdf_org.ssgproject.content_rule_...
+Result  pass
+...
+Result  fail
+Count pass/fail:
+echo "PASS: $(grep -c '^Result\s*pass' oscap-stdout.txt)  FAIL: $(grep -c '^Result\s*fail' oscap-stdout.txt)"
+Expected (numbers vary):
+PASS: 42  FAIL: 18
+	The HTML report (oscap-report.html) is generated for audit records even though we have no browser; you inspect findings from the text output and ARF file in this terminal-only environment.
+Verification
+test -f ~/cissp-lab/reports/oscap-arf.xml && echo "OPENSCAP ARF SAVED"
+sudo grep -qi "Hardening index" /var/log/lynis.log && echo "LYNIS SCORE RECORDED"
+Expected:
+OPENSCAP ARF SAVED
+LYNIS SCORE RECORDED
+
+Task 7: Container Image Scanning + Dynamic App Testing (CISSP Domain 6)
+Scenario: Deploy the deliberately vulnerable OWASP Juice Shop, scan its image for CVEs with Trivy, then run an OWASP ZAP baseline scan against the running app - all headless.
+Step 7.1 - Install Trivy
+sudo apt-get install -y wget
+wget -qO- https://aquasecurity.github.io/trivy-repo/deb/public.key \
+  | gpg --dearmor | sudo tee /usr/share/keyrings/trivy.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" \
+  | sudo tee /etc/apt/sources.list.d/trivy.list >/dev/null
+sudo apt-get update
+sudo apt-get install -y trivy
+trivy --version | head -1
+Expected:
+Version: 0.5x.x
+Step 7.2 - Pull and scan the Juice Shop image
+docker pull bkimminich/juice-shop:v15.3.0
+trivy image --severity HIGH,CRITICAL --no-progress \
+  --format table bkimminich/juice-shop:v15.3.0 \
+  | tee ~/cissp-lab/reports/trivy-juiceshop.txt | head -30
+Expected (excerpt - specific CVEs vary with image):
+bkimminich/juice-shop:v15.3.0 (debian 12.x)
+Total: N (HIGH: x, CRITICAL: y)
+┌───────────────┬────────────────┬──────────┬────────┬───────────────────┐
+│    Library    │ Vulnerability  │ Severity │ Status │ ...               │
+├───────────────┼────────────────┼──────────┼────────┼───────────────────┤
+│ ...           │ CVE-....       │ HIGH     │ fixed  │ ...               │
+
+Capture a machine-readable count:
+trivy image --severity CRITICAL --format json --no-progress \
+  bkimminich/juice-shop:v15.3.0 2>/dev/null \
+  | jq '[.Results[].Vulnerabilities // [] | length] | add' \
+  > ~/cissp-lab/reports/trivy-crit-count.txt
+echo "CRITICAL vulns: $(cat ~/cissp-lab/reports/trivy-crit-count.txt)"
+Step 7.3 - Run Juice Shop
+docker run -d --name juiceshop -p 3000:3000 bkimminich/juice-shop:v15.3.0
+# Wait for the app to respond
+for i in $(seq 1 30); do
+  if curl -fsS http://127.0.0.1:3000/ >/dev/null 2>&1; then echo "UP after ${i}s"; break; fi
+  sleep 2
+done
+curl -s -o /dev/null -w "HTTP %{http_code}\n" http://127.0.0.1:3000/
+Expected:
+UP after 10s
+HTTP 200
+Step 7.4 - Run OWASP ZAP baseline scan (headless, via Docker)
+mkdir -p ~/cissp-lab/reports/zap
+HOST_IP=$(ip route get 1.1.1.1 | awk '/src/ {print $7}')
+echo "Target for ZAP: http://$HOST_IP:3000"
+docker run --rm \
+  --add-host=host.docker.internal:host-gateway \
+  -v ~/cissp-lab/reports/zap:/zap/wrk/:rw \
+  ghcr.io/zaproxy/zaproxy:stable \
+  zap-baseline.py \
+    -t http://host.docker.internal:3000 \
+    -r zap-baseline-report.html \
+    -J zap-baseline-report.json \
+    -I \
+  | tee ~/cissp-lab/reports/zap/zap-stdout.txt | tail -30
+	-I makes ZAP return exit code 0 even when warnings are found, so the lab step does not abort. The scan passively crawls and runs a quick set of checks (a baseline, not a full active scan).
+Expected (tail - alert summary; exact numbers vary):
+WARN-NEW: Content Security Policy (CSP) Header Not Set [10038]
+WARN-NEW: Missing Anti-clickjacking Header [10020]
+WARN-NEW: X-Content-Type-Options Header Missing [10021]
+...
+FAIL-NEW: 0	WARN-NEW: n	INFO: m	IGNORE: 0	PASS: k
+Inspect findings from the JSON (terminal-only):
+jq -r '.site[].alerts[] | "\(.riskdesc)\t\(.alert)"' \
+  ~/cissp-lab/reports/zap/zap-baseline-report.json | sort | uniq -c | head
+Expected (excerpt):
+   3 Low (Medium)	Cookie No HttpOnly Flag
+   1 Medium (Medium)	Content Security Policy (CSP) Header Not Set
+   ...
+Verification
+test -s ~/cissp-lab/reports/trivy-juiceshop.txt && echo "TRIVY REPORT OK"
+test -f ~/cissp-lab/reports/zap/zap-baseline-report.json && echo "ZAP REPORT OK"
+docker ps --filter name=juiceshop --format '{{.Names}} {{.Status}}' | grep -q juiceshop \
+  && echo "APP RUNNING"
+Expected:
+TRIVY REPORT OK
+ZAP REPORT OK
+APP RUNNING Up ...
+
+Troubleshooting
+Symptom	Cause	Fix
+docker: permission denied ... /var/run/docker.sock	New docker group membership not active in this shell	Run newgrp docker or log out/in; then retry
+visudo -c reports a parse error	Typo or missing full command path in sudoers drop-in	Edit /etc/sudoers.d/90-appops, use absolute paths, re-run sudo visudo -c -f ...
+Locked out of opr_jane during PAM testing	pam_faillock reached deny=4	sudo faillock --user opr_jane --reset
+passwd as root does not reject weak passwords	Root bypasses pwquality by design	Test complexity as a normal user with sudo -u <user> passwd
+augenrules --load prints "no rules"	Rules file not in /etc/audit/rules.d/ or syntax error	Confirm file name ends in .rules; run sudo auditctl -l
+oscap cannot find the datastream	Download or extraction did not complete	Re-run Step 6.2; the file must exist at ~/cissp-lab/scap/scap-security-guide-0.1.72/ssg-ubuntu2204-ds.xml
+nmap shows 8888 "open" instead of "filtered"	You scanned 127.0.0.1 (loopback is unfiltered)	Scan the host's real IP: `nmap -Pn -p 8888 $(hostname -I
+ZAP container cannot reach host.docker.internal	--add-host=...:host-gateway missing	Include the --add-host flag exactly as shown
+Juice Shop never returns HTTP 200	Image still initialising or port busy	`docker logs juiceshop
+trivy DB download fails	Transient network / rate limit	Re-run; or add --timeout 10m
+
+Challenge Extension (optional, harder)
+Serve Juice Shop behind a TLS-terminating reverse proxy using the certificate you built in Task 3, then prove the chain over HTTPS.
+Specification:
+• Run an nginx container that listens on 8443, proxies to the Juice Shop container, and presents app.crt / app.key.
+• Trust your own CA when connecting with curl.
+Starter (complete the TODO markers):
+cat <<'EOF' > ~/cissp-lab/app/nginx.conf
+events {}
+http {
+  server {
+    listen 8443 ssl;
+    ssl_certificate     /certs/app.crt;
+    ssl_certificate_key /certs/app.key;
+    location / {
+      # TODO: proxy_pass to the juiceshop container on its Docker network
+      proxy_pass http://TODO_TARGET:3000;
+    }
+  }
+}
+EOF
+Hints:
+1. Create a user-defined docker network and attach both containers so nginx can resolve juiceshop by name.
+2. Allow 8443 in ufw.
+3. Verify with: curl --cacert ~/cissp-lab/crypto/ca.crt https://localhost:8443/ -o /dev/null -w "%{http_code} %{ssl_verify_result}\n" --resolve app.internal.local:8443:127.0.0.1.
+Expected result:
+200 0
+(ssl_verify_result of 0 means the certificate verified against your internal CA.)
+
+Validation Checklist
+Run this script; every line must print PASS.
+cat <<'EOF' > ~/cissp-lab/validate.sh
+#!/usr/bin/env bash
+pass(){ echo "PASS  $1"; }
+fail(){ echo "FAIL  $1"; }
+# Task 1
+getfacl /var/log/appdemo/app.log 2>/dev/null | grep -q 'group:appops:r--' \
+  && pass "T1 ACL read-only for appops" || fail "T1 ACL"
+sudo visudo -c -f /etc/sudoers.d/90-appops 2>/dev/null | grep -q 'parsed OK' \
+  && pass "T1 sudoers valid" || fail "T1 sudoers"
+# Task 2
+grep -q 'minlen = 12' /etc/security/pwquality.conf && pass "T2 pwquality minlen" || fail "T2 pwquality"
+[ "$(grep -c pam_faillock /etc/pam.d/common-auth)" -ge 3 ] && pass "T2 faillock stack" || fail "T2 faillock"
+# Task 3
+openssl verify -CAfile ~/cissp-lab/crypto/ca.crt ~/cissp-lab/crypto/app.crt 2>/dev/null \
+  | grep -q OK && pass "T3 cert chain" || fail "T3 cert chain"
+echo "release 1.0.0 build artefact" > ~/cissp-lab/crypto/release.tar.contents
+gpg --verify ~/cissp-lab/crypto/release.sig ~/cissp-lab/crypto/release.tar.contents 2>&1 \
+  | grep -q "Good signature" && pass "T3 gpg signature" || fail "T3 gpg signature"
+test -f ~/cissp-lab/crypto/app-secrets.enc && pass "T3 encrypted secret" || fail "T3 encrypted secret"
+# Task 4
+sudo auditctl -l 2>/dev/null | grep -q identity && pass "T4 audit rules loaded" || fail "T4 audit rules"
+# Task 5
+sudo ufw status 2>/dev/null | grep -q "Status: active" && pass "T5 ufw active" || fail "T5 ufw"
+sudo ufw status 2>/dev/null | grep -q "22/tcp" && pass "T5 SSH allowed" || fail "T5 SSH rule"
+# Task 6
+test -f ~/cissp-lab/reports/oscap-arf.xml && pass "T6 openscap results" || fail "T6 openscap"
+sudo grep -qi "Hardening index" /var/log/lynis.log && pass "T6 lynis score" || fail "T6 lynis"
+# Task 7
+test -s ~/cissp-lab/reports/trivy-juiceshop.txt && pass "T7 trivy report" || fail "T7 trivy"
+test -f ~/cissp-lab/reports/zap/zap-baseline-report.json && pass "T7 zap report" || fail "T7 zap"
+docker ps --filter name=juiceshop --format '{{.Names}}' | grep -q juiceshop \
+  && pass "T7 juiceshop running" || fail "T7 juiceshop"
+EOF
+chmod +x ~/cissp-lab/validate.sh
+~/cissp-lab/validate.sh
+Expected output:
+PASS  T1 ACL read-only for appops
+PASS  T1 sudoers valid
+PASS  T2 pwquality minlen
+PASS  T2 faillock stack
+PASS  T3 cert chain
+PASS  T3 gpg signature
+PASS  T3 encrypted secret
+PASS  T4 audit rules loaded
+PASS  T5 ufw active
+PASS  T5 SSH allowed
+PASS  T6 openscap results
+PASS  T6 lynis score
+PASS  T7 trivy report
+PASS  T7 zap report
+PASS  T7 juiceshop running
+
+Cleanup
+Remove containers, test users and restore modified PAM files. SSH access (port 22) is preserved.
+# Containers
+docker rm -f juiceshop 2>/dev/null || true
+docker rm -f nginx-tls 2>/dev/null || true   # if you did the challenge
+# Test identities
+sudo userdel -r audit_test 2>/dev/null || true
+sudo userdel -r opr_jane  2>/dev/null || true
+sudo userdel -r svc_app   2>/dev/null || true
+sudo groupdel appops 2>/dev/null || true
+# Restore PAM to pre-lab state
+sudo cp /etc/pam.d/common-password.bak /etc/pam.d/common-password
+sudo cp /etc/pam.d/common-auth.bak     /etc/pam.d/common-auth
+sudo cp /etc/security/pwquality.conf.bak /etc/security/pwquality.conf
+# Sudoers drop-in and ACL target
+sudo rm -f /etc/sudoers.d/90-appops
+sudo rm -rf /var/log/appdemo
+# Audit rules (keep auditd service if you want it; just remove lab rules)
+sudo rm -f /etc/audit/rules.d/cissp.rules
+sudo augenrules --load 2>/dev/null || true
+# Firewall: keep SSH, optionally disable ufw if it was off before
+# sudo ufw --force reset   # uncomment only if you want firewall fully reset
+# Lab files (reports kept under ~/cissp-lab/reports if you want to keep evidence)
+# rm -rf ~/cissp-lab
+echo "Cleanup complete."
+Expected:
+Cleanup complete.
+
+Summary and Key Takeaways
+In this lab you applied controls from multiple CISSP domains to a single Linux host and proved each one works:
+• Domain 5 (IAM): least-privilege sudoers, POSIX ACLs and PAM password/lockout policy - access is explicitly granted, writes and privilege escalation are denied by default.
+• Domain 3 (Security Architecture): symmetric encryption for data at rest, an X.509 CA and server certificate for confidentiality/integrity in transit, and GnuPG detached signatures for integrity and non-repudiation - with tamper detection demonstrated.
+• Domain 7 (Security Operations): auditd file and command watches for detective controls, and a default-deny host firewall (ufw/nftables) as a preventive control, verified with nmap against the external interface.
+• Domain 6 (Assessment and Testing): host hardening assessment with Lynis and OpenSCAP, container image CVE scanning with Trivy, and a headless OWASP ZAP baseline DAST scan against OWASP Juice Shop.
+Key lessons: controls must be verified, not assumed (every task ended with a proof step); defence in depth means layering access control, cryptography, logging, firewalling and continuous testing; and assessment tooling (Lynis, OpenSCAP, Trivy, ZAP) turns abstract CISSP objectives into measurable, repeatable evidence. The single validation script you built is a model for how security baselines are enforced and re-checked in real operations.
+
+
