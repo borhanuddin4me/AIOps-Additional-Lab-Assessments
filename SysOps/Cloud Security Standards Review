@@ -1,0 +1,1449 @@
+Cloud Security Standards Review: Benchmarking a Containerised Workload Against CIS, NIST and ISO Controls
+Overview
+Scenario. NimbusRetail is moving its inventory service to an IaaS cloud platform. Before go-live, the CISO has asked the SysOps team for a Cloud Security Standards Review. The review must show how the platform measures against recognised benchmarks and must produce a gap register that auditors can trace to NIST SP 800-53 Rev. 5 and ISO/IEC 27001:2022 Annex A.
+The platform has five layers, and each one is covered by a different part of the review:
+Layer	Customer responsibility under IaaS	Standard used	Tool
+Linux host OS	Yes	CIS Ubuntu 22.04 Benchmark (indicative)	Lynis
+Container engine and runtime	Yes	CIS Docker Benchmark	docker-bench-security
+Container images	Yes	NIST SP 800-190, CIS Docker section 4	Trivy
+Cloud infrastructure (Terraform)	Yes (configuration)	CIS AWS Foundations Benchmark v3.0.0	Checkov
+Kubernetes cluster and workloads	Yes (workloads, RBAC)	CIS Kubernetes Benchmark, Pod Security Standards	kube-bench, Pod Security Admission, Trivy
+You do not have a cloud account, so the AWS estate is reviewed as Infrastructure-as-Code before deployment, which is how most organisations shift cloud compliance left. A local kind cluster provides the Kubernetes layer.
+What you will build:
+• A scoped control baseline.
+• Before and after scan evidence for every layer.
+• Remediations: a hardened kernel, Docker daemon, container, Dockerfile, Terraform and Kubernetes namespace.
+• A consolidated, standards-mapped gap register.
+• A repeatable compliance gate script.
+• A checksummed evidence pack.
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Define the scope of a cloud security review using the shared responsibility model and build a control baseline mapped to CIS, NIST SP 800-53 and ISO/IEC 27001:2022.
+2. Assess a Linux host with Lynis and remediate kernel parameters according to CIS guidance.
+3. Run the CIS Docker Benchmark with docker-bench-security, harden the Docker daemon and a container runtime, and measure the improvement.
+4. Scan container images and Dockerfiles with Trivy, produce a CycloneDX SBOM and apply a severity-based quality gate.
+5. Review Terraform against CIS AWS Foundations controls with Checkov, remediate it, and record documented exceptions.
+6. Benchmark a Kubernetes cluster with kube-bench, enforce the Restricted Pod Security Standard and review cluster-admin RBAC bindings.
+7. Consolidate multi-tool findings into a risk-rated gap register, build a compliance gate and package audit evidence with integrity hashes.
+Prerequisites
+• Comfortable with the bash shell, file permissions, systemctl, sudo and editing files with nano or vim.
+• Basic Docker knowledge (run, inspect, build) and basic Kubernetes knowledge (namespaces, pods, deployments).
+• Awareness of what CIS Benchmarks, NIST SP 800-53 and ISO/IEC 27001 are. You do not need to have memorised them.
+• An Ubuntu 22.04 server with at least 2 vCPU, 4 GB RAM and 15 GB free disk, a sudo-capable user and internet access.
+Lab Environment Setup
+All work happens under ~/csr-lab. Tool versions are pinned so that your output matches this guide as closely as possible.
+Tool	Version
+Docker Engine	current stable from the Docker apt repository
+Trivy	0.69.3
+Checkov	3.2.x in a Python venv
+kind	v0.23.0
+Kubernetes node image	v1.29.4
+kubectl	v1.29.4
+kube-bench	v0.8.0
+docker-bench-security	v1.6.0
+Lynis	3.0.x from Ubuntu
+Step 1: Base packages and workspace
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq git unzip python3-venv python3-pip lynis
+mkdir -p ~/csr-lab/{reports/{host,docker,images,sbom,iac/before,iac/after,k8s},docker,iac,k8s,tools,evidence}
+cd ~/csr-lab && ls
+Expected output:
+docker  evidence  iac  k8s  reports  tools
+Step 2: Docker Engine from the official repository
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Log out of SSH and log back in so that your new docker group membership takes effect. Then run:
+cd ~/csr-lab
+docker run --rm hello-world | grep "Hello from Docker"
+Expected output:
+Hello from Docker!
+Step 3: Trivy, kind and kubectl
+cd /tmp
+curl -fsSLO https://github.com/aquasecurity/trivy/releases/download/v0.69.3/trivy_0.69.3_Linux-64bit.deb
+sudo dpkg -i trivy_0.69.3_Linux-64bit.deb
+curl -fsSLo kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+sudo install -m 0755 kind /usr/local/bin/kind
+curl -fsSLO https://dl.k8s.io/release/v1.29.4/bin/linux/amd64/kubectl
+sudo install -m 0755 kubectl /usr/local/bin/kubectl
+cd ~/csr-lab
+Step 4: Checkov in a Python virtual environment
+python3 -m venv ~/csr-lab/venv
+source ~/csr-lab/venv/bin/activate
+pip install --upgrade pip
+pip install "checkov>=3.2,<3.3"
+This step can take 3 to 5 minutes. Every time you open a new SSH session, re-run source ~/csr-lab/venv/bin/activate.
+Step 5: Kernel limits that kind needs
+sudo tee /etc/sysctl.d/99-kind.conf > /dev/null <<'EOF'
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+EOF
+sudo sysctl --system > /dev/null
+Step 6: Confirm the toolchain
+docker version --format 'Docker {{.Server.Version}}'
+trivy --version | head -1
+checkov --version
+kind version
+kubectl version --client | head -1
+lynis show version
+Expected output (Docker and Checkov patch numbers may differ):
+Docker 27.x.x
+Version: 0.69.3
+3.2.xxx
+kind v0.23.0 go1.21.10 linux/amd64
+Client Version: v1.29.4
+3.0.7
+
+Task 1: Define the Review Scope and Control Baseline
+A standards review that has no written scope cannot be audited. You will first record what is in scope and which party owns each layer. Then you will build a control baseline: the single source of truth that links each technical check to a benchmark reference, a NIST SP 800-53 control and an ISO/IEC 27001:2022 Annex A control. The gap register script in Task 7 reads this file directly.
+Step 1: Write the scope statement
+cd ~/csr-lab
+cat <<'EOF' > scope.md
+# Cloud Security Standards Review - Scope Statement
+Organisation : NimbusRetail
+System       : inventory-service (pre-production)
+Service model: IaaS (customer manages OS, container platform, workloads, cloud configuration)
+## In scope
+1. Linux host OS hardening (CIS Ubuntu 22.04 - indicative, via Lynis)
+2. Container engine and runtime (CIS Docker Benchmark)
+3. Container images and Dockerfiles (NIST SP 800-190; CIS Docker section 4)
+4. Cloud infrastructure as code - Terraform for AWS (CIS AWS Foundations v3.0.0)
+5. Kubernetes cluster and workloads (CIS Kubernetes Benchmark; Pod Security Standards)
+## Out of scope
+- Physical and hypervisor security (cloud provider responsibility)
+- Managed-service internals (provider responsibility)
+- Application source code review (separate SAST engagement)
+## Mapping frameworks
+- NIST SP 800-53 Rev. 5 control families
+- ISO/IEC 27001:2022 Annex A controls
+## Method
+Automated benchmark scans -> remediation -> re-scan -> gap register -> evidence pack.
+Residual findings must be either remediated or recorded as risk accepted with justification.
+EOF
+Step 2: Create the control baseline (starter with TODOs)
+Fields must not contain commas. Multiple values inside one field are separated with ;.
+cat <<'EOF' > control-baseline.csv
+control_id,domain,standard_ref,requirement,nist_800_53,iso_27001_2022,tool,check
+HOST-01,Host OS,CIS Ubuntu 22.04 s3.3,Kernel network parameters hardened (redirects and martians),CM-6;SC-7,A.8.9;A.8.20,lynis,KRNL-6000
+HOST-02,Host OS,CIS Ubuntu 22.04 s1.5,Core dumps and kernel information exposure restricted,CM-6,A.8.9,lynis,KRNL-5820
+CTR-01,Container host,CIS Docker s2,Inter-container traffic restricted on default bridge,SC-7,A.8.22,docker-bench,icc
+CTR-02,Container host,CIS Docker s2,Live restore enabled and container logs rotated,CM-6;AU-4,A.8.9;A.8.15,docker-bench,live-restore
+CTR-03,Container runtime,CIS Docker s5,No privileged containers and capabilities dropped,AC-6;CM-7,A.8.2,docker-bench,privileged
+CTR-04,Container runtime,CIS Docker s5,Read-only root filesystem and no-new-privileges,CM-7,A.8.9,docker-bench,read-only
+CTR-05,Container runtime,CIS Docker s5,Memory CPU and PID limits applied,SC-6,A.8.6,docker-bench,limits
+IMG-01,Container image,CIS Docker 4.1,Image runs as a non-root user,AC-6,A.8.2,trivy,AVD-DS-0002
+IMG-02,Container image,CIS Docker 4.6,HEALTHCHECK instruction defined,CM-6,A.8.16,trivy,AVD-DS-0026
+IMG-03,Container image,NIST SP 800-190 s4.1,No fixable CRITICAL vulnerabilities,RA-5;SI-2,A.8.8,trivy,image-vulns
+IMG-04,Container image,NIST SP 800-190 s4.1,Software bill of materials produced,CM-8,A.5.9,trivy,sbom
+IAC-01,AWS network,CIS AWS v3.0.0 5.2,No security group ingress from 0.0.0.0/0 to ports 22 or 3389,SC-7,A.8.20,checkov,CKV_AWS_24;CKV_AWS_25
+IAC-02,AWS compute,CIS AWS v3.0.0 5.6,EC2 instances require IMDSv2,AC-3;CM-6,A.8.9,checkov,CKV_AWS_79
+IAC-03,AWS storage,CIS AWS v3.0.0 2.2.1,EBS volumes encrypted at rest,SC-28,A.8.24,checkov,CKV_AWS_3;CKV_AWS_8
+IAC-04,AWS storage,CIS AWS v3.0.0 2.1.4,S3 Block Public Access enabled,AC-3;SC-7,A.8.3,checkov,CKV_AWS_53;CKV_AWS_54;CKV_AWS_55;CKV_AWS_56;CKV2_AWS_6
+IAC-05,AWS logging,CIS AWS v3.0.0 3.1;3.2,CloudTrail multi-region with log file validation,AU-2;AU-9;AU-12,A.8.15,checkov,CKV_AWS_67;CKV_AWS_36
+IAC-06,AWS logging,CIS AWS v3.0.0 3.5,CloudTrail logs encrypted with a KMS CMK,TODO,TODO,checkov,CKV_AWS_35
+IAC-07,AWS crypto,CIS AWS v3.0.0 3.6,Customer managed KMS keys rotated,TODO,TODO,checkov,CKV_AWS_7
+IAC-08,AWS IAM,CIS AWS v3.0.0 1.16,No IAM policy grants full *:* administrative privileges,AC-6,A.8.2,checkov,CKV_AWS_62
+IAC-09,AWS IAM,CIS AWS v3.0.0 1.15,IAM users receive permissions only through groups,AC-2;AC-6,A.5.18,checkov,CKV_AWS_40
+K8S-01,Kubernetes,CIS Kubernetes v1.9,Control plane and worker configuration benchmarked,CM-6,A.8.9,kube-bench,cis
+K8S-02,Kubernetes,K8s Pod Security Standards,Workload namespaces enforce the restricted profile,AC-6;CM-7,A.8.9,kubectl,psa-restricted
+K8S-03,Kubernetes,K8s Pod Security Standards,Workload manifests free of HIGH/CRITICAL misconfigurations,CM-6,A.8.9,trivy,KSV
+K8S-04,Kubernetes,CIS Kubernetes v1.9 5.1.1,cluster-admin role bound only where required,AC-6,A.8.2,kubectl,rbac
+EOF
+CIS section numbers in this file are indicative. Always confirm them against the benchmark version your organisation has adopted.
+Step 3: Complete the TODO mappings yourself
+Specification. Replace the four TODO values:
+• IAC-06 (CloudTrail encrypted with KMS). Choose the NIST control that protects audit information and the NIST control for protection of information at rest. Then choose the ISO controls for logging and for use of cryptography.
+• IAC-07 (KMS rotation). Choose the NIST control for cryptographic key establishment and management, and the ISO control for use of cryptography.
+Edit the file with nano control-baseline.csv, or use sed.
+Expected result:
+IAC-06,...,AU-9;SC-28,A.8.15;A.8.24,checkov,CKV_AWS_35
+IAC-07,...,SC-12,A.8.24,checkov,CKV_AWS_7
+Reference solution (use it only after you have attempted the step):
+sed -i 's/^\(IAC-06,.*\),TODO,TODO,/\1,AU-9;SC-28,A.8.15;A.8.24,/' control-baseline.csv
+sed -i 's/^\(IAC-07,.*\),TODO,TODO,/\1,SC-12,A.8.24,/' control-baseline.csv
+Verification
+cd ~/csr-lab
+grep -c TODO control-baseline.csv
+awk -F, 'NR>1{print NF}' control-baseline.csv | sort -u
+awk -F, 'NR>1{print $2}' control-baseline.csv | sort | uniq -c
+grep -E '^IAC-0[67]' control-baseline.csv | cut -d, -f1,5,6
+Expected output:
+0
+8
+      4 AWS IAM? (see note)
+Exact domain counts:
+      1 AWS compute
+      1 AWS crypto
+      1 AWS IAM
+      2 AWS logging
+      1 AWS network
+      2 AWS storage
+      2 Container host
+      4 Container image
+      3 Container runtime
+      2 Host OS
+      4 Kubernetes
+IAC-06,AU-9;SC-28,A.8.15;A.8.24
+IAC-07,SC-12,A.8.24
+Note: AWS IAM contains two rows (IAC-08 and IAC-09), so the line will read 2 AWS IAM. The first block above only shows the format. If every row has exactly 8 fields, the CSV is well formed.
+
+Task 2: Host OS Baseline Assessment and Kernel Hardening (Lynis)
+In IaaS, the guest OS belongs to the customer. You will take a Lynis baseline, harden kernel parameters following CIS Ubuntu section 1.5 and section 3.3 guidance, and then re-measure.
+Step 1: Baseline scan
+cd ~/csr-lab
+sudo lynis audit system --quick --no-colors > reports/host/lynis-before.txt 2>&1
+sudo cp /var/log/lynis-report.dat reports/host/lynis-report-before.dat
+sudo chown "$USER": reports/host/*
+grep -A3 "Hardening index" reports/host/lynis-before.txt
+Expected output (the values vary by image):
+  Hardening index : 6x [############        ]
+  Tests performed : 2xx
+  Plugins enabled : 1
+Step 2: Analyse the sysctl findings
+grep '^hardening_index=' reports/host/lynis-report-before.dat
+grep -E '^(warning|suggestion)\[\]=KRNL' reports/host/lynis-report-before.dat
+for k in kernel.dmesg_restrict kernel.kptr_restrict kernel.sysrq fs.suid_dumpable \
+         net.ipv4.conf.all.accept_redirects net.ipv4.conf.all.send_redirects \
+         net.ipv4.conf.all.log_martians net.ipv6.conf.all.accept_redirects dev.tty.ldisc_autoload; do
+  printf '%-40s %s\n' "$k" "$(sysctl -n $k)"; done
+Expected key lines (stock Ubuntu values):
+suggestion[]=KRNL-6000|One or more sysctl values differ from the scan profile and could be tweaked|...
+net.ipv4.conf.all.accept_redirects       1
+net.ipv4.conf.all.send_redirects         1
+net.ipv4.conf.all.log_martians           0
+Step 3: Apply CIS-aligned kernel hardening
+Do not change net.ipv4.ip_forward. Docker and Kubernetes need IP forwarding. In your gap register this becomes a documented exception to the CIS recommendation, not a fix.
+sudo tee /etc/sysctl.d/60-csr-hardening.conf > /dev/null <<'EOF'
+# CSR HOST-02: process hardening (CIS Ubuntu 1.5.x)
+kernel.dmesg_restrict = 1
+kernel.kptr_restrict = 2
+kernel.sysrq = 0
+kernel.core_uses_pid = 1
+fs.suid_dumpable = 0
+fs.protected_fifos = 2
+dev.tty.ldisc_autoload = 0
+net.core.bpf_jit_harden = 2
+# CSR HOST-01: network parameters (CIS Ubuntu 3.3.x)
+# net.ipv4.ip_forward intentionally NOT changed (required by Docker/Kubernetes - documented exception)
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.log_martians = 1
+net.ipv4.conf.default.log_martians = 1
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+EOF
+sudo sysctl --system | grep -A2 60-csr
+Expected output:
+* Applying /etc/sysctl.d/60-csr-hardening.conf ...
+kernel.dmesg_restrict = 1
+kernel.kptr_restrict = 2
+Step 4: Re-assess
+sudo lynis audit system --quick --no-colors > reports/host/lynis-after.txt 2>&1
+sudo cp /var/log/lynis-report.dat reports/host/lynis-report-after.dat
+sudo chown "$USER": reports/host/*
+grep '^hardening_index=' reports/host/lynis-report-{before,after}.dat
+Expected output (the after value should be higher, typically by 1 to 4 points):
+reports/host/lynis-report-before.dat:hardening_index=63
+reports/host/lynis-report-after.dat:hardening_index=66
+Verification
+b=$(grep -oP '^hardening_index=\K\d+' ~/csr-lab/reports/host/lynis-report-before.dat)
+a=$(grep -oP '^hardening_index=\K\d+' ~/csr-lab/reports/host/lynis-report-after.dat)
+echo "before=$b after=$a"; [ "$a" -gt "$b" ] && echo "HOST: PASS" || echo "HOST: CHECK"
+sysctl kernel.dmesg_restrict net.ipv4.conf.all.accept_redirects net.ipv4.ip_forward
+Expected output:
+before=63 after=66
+HOST: PASS
+kernel.dmesg_restrict = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.ip_forward = 1
+
+Task 3: CIS Docker Benchmark Review and Runtime Hardening
+The previous team left a "legacy" web container running privileged and as root, with no resource limits. You will benchmark the engine, harden the daemon, replace the container with a hardened equivalent, and prove the improvement.
+Step 1: Recreate the legacy state and obtain the benchmark tool
+cd ~/csr-lab
+docker run -d --name legacy-web --privileged -p 8080:80 nginx:1.25
+git -c advice.detachedHead=false clone --depth 1 --branch v1.6.0 \
+  https://github.com/docker/docker-bench-security.git tools/docker-bench-security
+Step 2: Baseline benchmark
+docker-bench-security must run as root and must be run from its own directory.
+cd ~/csr-lab/tools/docker-bench-security
+sudo sh docker-bench-security.sh -b -l ~/csr-lab/reports/docker/bench-before.log | tail -n 3
+sudo chown -R "$USER": ~/csr-lab/reports/docker
+cd ~/csr-lab
+grep -c '^\[WARN\] [0-9]' reports/docker/bench-before.log
+grep -E '^\[WARN\]' reports/docker/bench-before.log | grep -Ei 'privileged|default bridge|live restore|memory usage|PIDs cgroup|read only|privilege' 
+Expected key lines (the check numbers depend on the benchmark version, so match on the text):
+[INFO] Checks: 1xx
+[INFO] Score: x
+3x
+[WARN] 2.2 - Ensure network traffic is restricted between containers on the default bridge (Automated)
+[WARN] 2.15 - Ensure live restore is enabled (Automated)
+[WARN] 5.5 - Ensure that privileged containers are not used (Automated)
+[WARN] 5.11 - Ensure that the memory usage for containers is limited (Automated)
+[WARN] 5.13 - Ensure that the container's root filesystem is mounted as read only (Automated)
+[WARN] 5.26 - Ensure that the container is restricted from acquiring additional privileges (Automated)
+[WARN] 5.29 - Ensure that the PIDs cgroup limit is used (Automated)
+Some warnings, such as host audit rules, user namespace remapping and content trust, will remain after this task. In a real review those are either remediated in production or recorded as risk accepted. That decision is part of the gap register in Task 7.
+Step 3: Harden the Docker daemon (CTR-01, CTR-02)
+[ -f /etc/docker/daemon.json ] && sudo cp /etc/docker/daemon.json /etc/docker/daemon.json.bak
+sudo tee /etc/docker/daemon.json > /dev/null <<'EOF'
+{
+  "icc": false,
+  "live-restore": true,
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "10m", "max-file": "3" }
+}
+EOF
+sudo dockerd --validate --config-file /etc/docker/daemon.json
+sudo systemctl restart docker
+docker info --format 'live-restore={{.LiveRestoreEnabled}}'
+docker network inspect bridge --format 'icc={{index .Options "com.docker.network.bridge.enable_icc"}}'
+Expected output:
+configuration OK
+live-restore=true
+icc=false
+Step 4: Replace legacy-web with a hardened container (CTR-03, CTR-04, CTR-05)
+Specification. Complete tools/run-hardened-web.sh so that the container:
+• runs nginxinc/nginx-unprivileged:1.25-alpine as UID/GID 101;
+• has a read-only root filesystem with a 16 MB tmpfs at /tmp (noexec,nosuid);
+• drops ALL capabilities and sets no-new-privileges;
+• is limited to 128 MB of memory, 0.5 CPU and 100 PIDs;
+• uses restart policy on-failure:5;
+• has a health check (wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1, interval 10s);
+• publishes only on 127.0.0.1:8081.
+Starter:
+cat <<'EOF' > tools/run-hardened-web.sh
+#!/usr/bin/env bash
+# Launch the hardened replacement for legacy-web (controls CTR-03, CTR-04, CTR-05)
+set -euo pipefail
+docker rm -f hardened-web >/dev/null 2>&1 || true
+OPTS=(
+  --name hardened-web
+  --user 101:101
+  # TODO(CTR-03): drop ALL Linux capabilities
+  # TODO(CTR-04): set no-new-privileges via --security-opt
+  # TODO(CTR-04): read-only root filesystem
+  # TODO(CTR-04): tmpfs at /tmp with rw,noexec,nosuid,size=16m
+  # TODO(CTR-05): memory 128m, cpus 0.5, pids-limit 100
+  # TODO: restart policy on-failure:5
+  # TODO: health check command and 10s interval
+  --publish 127.0.0.1:8081:8080
+)
+docker run -d "${OPTS[@]}" nginxinc/nginx-unprivileged:1.25-alpine
+EOF
+chmod +x tools/run-hardened-web.sh
+Reference solution (use it only after attempting the step):
+cat <<'EOF' > tools/run-hardened-web.sh
+#!/usr/bin/env bash
+# Launch the hardened replacement for legacy-web (controls CTR-03, CTR-04, CTR-05)
+set -euo pipefail
+docker rm -f hardened-web >/dev/null 2>&1 || true
+OPTS=(
+  --name hardened-web
+  --user 101:101
+  --cap-drop ALL
+  --security-opt no-new-privileges:true
+  --read-only
+  --tmpfs /tmp:rw,noexec,nosuid,size=16m
+  --memory 128m
+  --cpus 0.5
+  --pids-limit 100
+  --restart on-failure:5
+  --health-cmd "wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1"
+  --health-interval 10s
+  --publish 127.0.0.1:8081:8080
+)
+docker run -d "${OPTS[@]}" nginxinc/nginx-unprivileged:1.25-alpine
+EOF
+chmod +x tools/run-hardened-web.sh
+Run it and retire the legacy container:
+docker rm -f legacy-web
+./tools/run-hardened-web.sh
+sleep 15
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8081/
+docker inspect -f '{{.State.Health.Status}}' hardened-web
+Expected output:
+200
+healthy
+Step 5: Re-benchmark and compare
+cd ~/csr-lab/tools/docker-bench-security
+sudo sh docker-bench-security.sh -b -l ~/csr-lab/reports/docker/bench-after.log | tail -n 2
+sudo chown -R "$USER": ~/csr-lab/reports/docker
+cd ~/csr-lab
+for f in before after; do printf '%-7s WARN=%s\n' $f "$(grep -c '^\[WARN\] [0-9]' reports/docker/bench-$f.log)"; done
+grep -E '^\[WARN\]' reports/docker/bench-after.log | grep -Ei 'privileged containers|default bridge|live restore' || echo "Targeted controls no longer warn"
+Expected output (the after count must be lower and the score higher):
+[INFO] Checks: 1xx
+[INFO] Score: 1x
+before  WARN=3x
+after   WARN=2x
+Targeted controls no longer warn
+Verification
+docker inspect hardened-web --format 'ro={{.HostConfig.ReadonlyRootfs}} priv={{.HostConfig.Privileged}} capdrop={{.HostConfig.CapDrop}} secopt={{.HostConfig.SecurityOpt}} mem={{.HostConfig.Memory}} pids={{.HostConfig.PidsLimit}} user={{.Config.User}}'
+docker ps -a --filter name=legacy-web --format '{{.Names}}' | wc -l
+Expected output:
+ro=true priv=false capdrop=[ALL] secopt=[no-new-privileges:true] mem=134217728 pids=100 user=101:101
+0
+
+Task 4: Container Image Assurance with Trivy (Vulnerabilities, Dockerfile Misconfiguration, SBOM)
+NIST SP 800-190 requires image vulnerability management and trusted, minimal images. You will compare an outdated image with a current one, fix an insecure Dockerfile, generate an SBOM and apply a gate.
+Step 1: Compare an outdated image with the hardened base
+The first run downloads the vulnerability database, which is about 60 MB.
+cd ~/csr-lab
+trivy image --severity HIGH,CRITICAL --format json -o reports/images/nginx-1.21.json nginx:1.21
+trivy image --severity HIGH,CRITICAL --format json -o reports/images/nginx-unprivileged.json nginx-unprivileged-placeholder 2>/dev/null || true
+trivy image --severity HIGH,CRITICAL --format json -o reports/images/nginx-unprivileged.json nginxinc/nginx-unprivileged:1.25-alpine
+for f in reports/images/*.json; do
+  printf '%-45s ' "$(jq -r .ArtifactName $f)"
+  jq -c '[.Results[]?.Vulnerabilities[]?.Severity] | group_by(.) | map({(.[0]): length}) | add // {}' "$f"
+done
+The placeholder line is only there to show that a failed scan leaves no partial report. It is safe to skip it.
+Expected output (the counts change daily as new CVEs are published, but the 1.21 image will be far worse):
+nginx:1.21                                    {"CRITICAL":2x,"HIGH":1xx}
+nginxinc/nginx-unprivileged:1.25-alpine       {"HIGH":x}
+Step 2: Review the insecure Dockerfile for the inventory API
+cat <<'EOF' > docker/app.py
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/healthz":
+            body, ctype = b"ok", "text/plain"
+        else:
+            body = json.dumps({"service": "inventory-api", "items": 3}).encode()
+            ctype = "application/json"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+HTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+EOF
+cat <<'EOF' > docker/Dockerfile
+FROM ubuntu:latest
+RUN apt-get update
+RUN apt-get install -y python3 curl
+COPY app.py /app/app.py
+EXPOSE 22 8000
+CMD ["python3", "/app/app.py"]
+EOF
+trivy config docker/
+Expected key lines (the exact counts depend on the Trivy check bundle):
+Dockerfile (dockerfile)
+Tests: 2x (SUCCESSES: 2x, FAILURES: x)
+Failures: x (UNKNOWN: 0, LOW: x, MEDIUM: x, HIGH: x, CRITICAL: 0)
+AVD-DS-0001 (MEDIUM): Specify a tag in the 'FROM' statement for image 'ubuntu'
+AVD-DS-0002 (HIGH): Specify at least 1 USER command in Dockerfile with non-root user as argument
+AVD-DS-0004 (LOW): Port 22 should not be exposed in Dockerfile
+AVD-DS-0017 (HIGH): The instruction 'RUN <package-manager> update' should always be followed by '<package-manager> install' in the same RUN statement.
+AVD-DS-0026 (LOW): Add HEALTHCHECK instruction in your Dockerfile
+AVD-DS-0029 (HIGH): '--no-install-recommends' flag is missed: 'apt-get install -y python3 curl'
+Step 3: Fix the Dockerfile (IMG-01, IMG-02)
+Specification. Rewrite docker/Dockerfile so that trivy config --severity HIGH,CRITICAL --exit-code 1 docker/ exits 0. The image must:
+• use a pinned minimal base (python3:3.12-alpine3.20 is the reference);
+• run as a non-root numeric UID of at least 10000;
+• expose only port 8000;
+• define a HEALTHCHECK against /healthz;
+• copy the app with non-root ownership.
+Starter:
+cat <<'EOF' > docker/Dockerfile
+# TODO(IMG-03): pinned, minimal base image (no 'latest')
+FROM ubuntu:latest
+# TODO(IMG-01): create an unprivileged user/group with UID 10001
+WORKDIR /app
+# TODO(IMG-01): copy with --chown to the unprivileged user
+COPY app.py /app/app.py
+# TODO(IMG-01): switch to the unprivileged UID
+# TODO: expose only the application port
+EXPOSE 22 8000
+# TODO(IMG-02): HEALTHCHECK against http://127.0.0.1:8000/healthz
+CMD ["python3", "/app/app.py"]
+EOF
+Reference solution (use it only after attempting the step):
+cat <<'EOF' > docker/Dockerfile
+FROM python:3.12-alpine3.20
+RUN addgroup -S -g 10001 app && adduser -S -D -u 10001 -G app app
+WORKDIR /app
+COPY --chown=10001:10001 app.py /app/app.py
+USER 10001
+EXPOSE 8000
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s \
+  CMD wget -q -O /dev/null http://127.0.0.1:8000/healthz || exit 1
+CMD ["python3", "/app/app.py"]
+EOF
+Re-scan, build and test:
+trivy config --severity HIGH,CRITICAL --exit-code 1 docker/ ; echo "config gate exit=$?"
+docker build -t csr/inventory-api:1.0 docker/
+docker rm -f inventory-api >/dev/null 2>&1
+docker run -d --name inventory-api --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  --memory 128m --pids-limit 100 -p 127.0.0.1:8000:8000 csr/inventory-api:1.0
+sleep 15; curl -s http://127.0.0.1:8000/; echo; docker inspect -f '{{.State.Health.Status}} user={{.Config.User}}' inventory-api
+Expected output:
+Tests: 2x (SUCCESSES: 2x, FAILURES: 0)
+config gate exit=0
+...
+{"service": "inventory-api", "items": 3}
+healthy user=10001
+Step 4: Vulnerability gate and SBOM (IMG-03, IMG-04)
+trivy image --severity HIGH,CRITICAL --format json -o reports/images/inventory-api.json csr/inventory-api:1.0
+trivy image --quiet --severity CRITICAL --ignore-unfixed --exit-code 1 csr/inventory-api:1.0; echo "vuln gate exit=$?"
+trivy image --format cyclonedx --output reports/sbom/inventory-api.cdx.json csr/inventory-api:1.0
+jq -r '"format=\(.bomFormat) spec=\(.specVersion) components=\(.components|length)"' reports/sbom/inventory-api.cdx.json
+trivy sbom --severity CRITICAL --quiet reports/sbom/inventory-api.cdx.json | tail -n 3
+Expected output:
+vuln gate exit=0
+format=CycloneDX spec=1.6 components=4x
+If the vulnerability gate exits with 1, a fixable CRITICAL CVE has been published for the base image since this guide was written. Rebuild with docker build --pull or move to a newer python:3.12-alpine tag, then re-run the scan. That rebuild is exactly the SI-2 flaw-remediation workflow.
+Verification
+ls reports/images/
+trivy config --quiet --severity HIGH,CRITICAL --exit-code 1 docker/ && echo "IMG-01/02 PASS"
+jq -e '.bomFormat=="CycloneDX"' reports/sbom/inventory-api.cdx.json >/dev/null && echo "IMG-04 PASS"
+Expected output:
+inventory-api.json  nginx-1.21.json  nginx-unprivileged.json
+IMG-01/02 PASS
+IMG-04 PASS
+
+Task 5: Reviewing Cloud Infrastructure-as-Code Against CIS AWS Foundations (Checkov)
+The cloud team has submitted Terraform for the AWS landing zone. Your job is to review it before anything is deployed. Checkov parses HCL statically, so no AWS account and no Terraform binary are needed.
+Step 1: Create the submitted Terraform
+Each TODO(IAC-xx) tag points to the matching row in your control baseline.
+cd ~/csr-lab
+cat <<'EOF' > iac/main.tf
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
+}
+provider "aws" {
+  region = "eu-west-1"
+}
+# ---------- Cryptography ----------
+resource "aws_kms_key" "logs" {
+  description         = "CMK for CloudTrail log encryption"
+  enable_key_rotation = false # TODO(IAC-07)
+}
+# ---------- Network ----------
+resource "aws_vpc" "main" {
+  cidr_block = "10.0.0.0/16"
+}
+resource "aws_security_group" "web" {
+  name        = "inventory-web"
+  description = "Inventory web tier"
+  vpc_id      = aws_vpc.main.id
+ingress {
+    description = "HTTPS from internet"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+ingress { # TODO(IAC-01)
+    description = "SSH"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+ingress { # TODO(IAC-01)
+    description = "RDP"
+    from_port   = 3389
+    to_port     = 3389
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+egress {
+    description = "Outbound HTTPS"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+# ---------- Compute ----------
+resource "aws_instance" "app" {
+  ami                    = "ami-0123456789abcdef0"
+  instance_type          = "t3.micro"
+  vpc_security_group_ids = [aws_security_group.web.id]
+metadata_options {
+    http_endpoint = "enabled"
+    http_tokens   = "optional" # TODO(IAC-02)
+  }
+root_block_device {
+    encrypted = false # TODO(IAC-03)
+  }
+}
+resource "aws_ebs_volume" "data" {
+  availability_zone = "eu-west-1a"
+  size              = 20
+  encrypted         = false # TODO(IAC-03)
+}
+# ---------- Storage and logging ----------
+resource "aws_s3_bucket" "trail_logs" {
+  bucket = "nimbusretail-cloudtrail-logs-example"
+}
+resource "aws_s3_bucket_public_access_block" "trail_logs" { # TODO(IAC-04)
+  bucket                  = aws_s3_bucket.trail_logs.id
+  block_public_acls       = false
+  block_public_policy     = false
+  ignore_public_acls      = false
+  restrict_public_buckets = false
+}
+resource "aws_cloudtrail" "main" {
+  name                       = "nimbus-trail"
+  s3_bucket_name             = aws_s3_bucket.trail_logs.id
+  is_multi_region_trail      = false # TODO(IAC-05)
+  enable_log_file_validation = false # TODO(IAC-05)
+  # TODO(IAC-06): encrypt with the CMK above
+}
+# ---------- Identity ----------
+resource "aws_iam_user" "ops_admin" {
+  name = "ops-admin"
+}
+resource "aws_iam_policy" "ops_full_access" { # TODO(IAC-08)
+  name = "ops-full-access"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = "*"
+      Resource = "*"
+    }]
+  })
+}
+resource "aws_iam_user_policy_attachment" "ops_admin" { # TODO(IAC-09)
+  user       = aws_iam_user.ops_admin.name
+  policy_arn = aws_iam_policy.ops_full_access.arn
+}
+EOF
+Step 2: Baseline scan
+source ~/csr-lab/venv/bin/activate
+checkov -d iac --framework terraform -o json --output-file-path reports/iac/before > /dev/null
+jq '.summary | {passed, failed, resource_count}' reports/iac/before/results_json.json
+IN_SCOPE=$(awk -F, 'NR>1 && $7=="checkov"{print $8}' control-baseline.csv | tr ';' '\n' | paste -sd, -)
+echo "$IN_SCOPE"
+checkov -d iac --framework terraform --compact --quiet --check "$IN_SCOPE" | grep -E '^Check:|FAILED for|Passed checks'
+Expected key lines (the totals depend on the Checkov version):
+{ "passed": 2x, "failed": 4x, "resource_count": 1x }
+CKV_AWS_24,CKV_AWS_25,CKV_AWS_79,CKV_AWS_3,CKV_AWS_8,CKV_AWS_53,CKV_AWS_54,CKV_AWS_55,CKV_AWS_56,CKV2_AWS_6,CKV_AWS_67,CKV_AWS_36,CKV_AWS_35,CKV_AWS_7,CKV_AWS_62,CKV_AWS_40
+Passed checks: 0, Failed checks: 16, Skipped checks: 0
+Check: CKV_AWS_7: "Ensure rotation for customer created CMKs is enabled"
+    FAILED for resource: aws_kms_key.logs
+Check: CKV_AWS_24: "Ensure no security groups allow ingress from 0.0.0.0:0 to port 22"
+    FAILED for resource: aws_security_group.web
+Check: CKV_AWS_62: "Ensure IAM policies that allow full "*-*" administrative privileges are not created"
+    FAILED for resource: aws_iam_policy.ops_full_access
+...
+Note the difference between the two numbers. The full scan reports many more failures, such as S3 versioning, access logging, cross-region replication and KMS key policy. Your review scope (the baseline) decides which of these block go-live. The others are recorded as informational. This scope-driven triage is a core reviewer skill.
+Step 3: Remediate the Terraform
+Specification. Fix every TODO(IAC-xx) so that the in-scope scan reports Failed checks: 0. Constraints:
+• SSH must remain available, but only from the admin network 10.0.0.0/16. RDP must be removed entirely.
+• HTTPS from the internet is a business requirement and must stay.
+• CloudTrail must use aws_kms_key.logs.
+• ops-admin must receive only s3:GetObject and s3:ListBucket on the trail bucket, and only through an IAM group.
+Reference solution (use it only after attempting the step). It replaces the file:
+cat <<'EOF' > iac/main.tf
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
+}
+provider "aws" {
+  region = "eu-west-1"
+}
+resource "aws_kms_key" "logs" {
+  description         = "CMK for CloudTrail log encryption"
+  enable_key_rotation = true
+}
+resource "aws_vpc" "main" {
+  cidr_block = "10.0.0.0/16"
+}
+resource "aws_security_group" "web" {
+  name        = "inventory-web"
+  description = "Inventory web tier"
+  vpc_id      = aws_vpc.main.id
+ingress {
+    description = "HTTPS from internet"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+ingress {
+    description = "SSH from admin network only"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["10.0.0.0/16"]
+  }
+egress {
+    description = "Outbound HTTPS"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+resource "aws_instance" "app" {
+  ami                    = "ami-0123456789abcdef0"
+  instance_type          = "t3.micro"
+  vpc_security_group_ids = [aws_security_group.web.id]
+metadata_options {
+    http_endpoint = "enabled"
+    http_tokens   = "required"
+  }
+root_block_device {
+    encrypted = true
+  }
+}
+resource "aws_ebs_volume" "data" {
+  availability_zone = "eu-west-1a"
+  size              = 20
+  encrypted         = true
+}
+resource "aws_s3_bucket" "trail_logs" {
+  bucket = "nimbusretail-cloudtrail-logs-example"
+}
+resource "aws_s3_bucket_public_access_block" "trail_logs" {
+  bucket                  = aws_s3_bucket.trail_logs.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+resource "aws_cloudtrail" "main" {
+  name                       = "nimbus-trail"
+  s3_bucket_name             = aws_s3_bucket.trail_logs.id
+  is_multi_region_trail      = true
+  enable_log_file_validation = true
+  kms_key_id                 = aws_kms_key.logs.arn
+}
+resource "aws_iam_user" "ops_admin" {
+  name = "ops-admin"
+}
+resource "aws_iam_group" "ops_readers" {
+  name = "ops-trail-readers"
+}
+resource "aws_iam_user_group_membership" "ops_admin" {
+  user   = aws_iam_user.ops_admin.name
+  groups = [aws_iam_group.ops_readers.name]
+}
+resource "aws_iam_policy" "ops_read_trail" {
+  name = "ops-read-trail-logs"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["s3:GetObject", "s3:ListBucket"]
+      Resource = [aws_s3_bucket.trail_logs.arn, "${aws_s3_bucket.trail_logs.arn}/*"]
+    }]
+  })
+}
+resource "aws_iam_group_policy_attachment" "ops_readers" {
+  group      = aws_iam_group.ops_readers.name
+  policy_arn = aws_iam_policy.ops_read_trail.arn
+}
+EOF
+Step 4: Re-scan, record evidence and cross-check with a second engine
+checkov -d iac --framework terraform --compact --quiet --check "$IN_SCOPE" | grep -E 'Passed checks'
+checkov -d iac --framework terraform -o json --output-file-path reports/iac/after > /dev/null
+jq '.summary | {passed, failed}' reports/iac/after/results_json.json
+trivy config --severity CRITICAL iac/ | grep -E 'Tests:|Failures:'
+Expected output:
+Passed checks: 15, Failed checks: 0, Skipped checks: 0
+{ "passed": 3x, "failed": 1x }
+Tests: x (SUCCESSES: x, FAILURES: 0)
+Failures: 0 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 0, CRITICAL: 0)
+The passed count drops to 15 because the aws_iam_user_policy_attachment resource no longer exists, so CKV_AWS_40 no longer applies. Removing the risky construct entirely is the strongest remediation.
+Verification
+jq -r --arg s "$IN_SCOPE" '($s|split(",")) as $ids | [.results.failed_checks[] | select(.check_id as $c | $ids | index($c))] | length' reports/iac/after/results_json.json
+jq -r --arg s "$IN_SCOPE" '($s|split(",")) as $ids | [.results.failed_checks[] | select(.check_id as $c | $ids | index($c))] | length' reports/iac/before/results_json.json
+Expected output (in-scope failures after, then before):
+0
+16
+
+Task 6: Kubernetes Cluster Benchmark, Pod Security Standards and RBAC Review
+Step 1: Create the cluster
+cd ~/csr-lab
+cat <<'EOF' > k8s/kind-config.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: csr
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.29.4
+EOF
+kind create cluster --config k8s/kind-config.yaml
+kubectl get nodes
+Expected key lines (progress icons are omitted here):
+Creating cluster "csr" ...
+Set kubectl context to "kind-csr"
+NAME                STATUS   ROLES           AGE   VERSION
+csr-control-plane   Ready    control-plane   40s   v1.29.4
+Step 2: Run the CIS Kubernetes Benchmark with kube-bench
+cat <<'EOF' > k8s/kube-bench-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kube-bench
+  namespace: default
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: kube-bench
+    spec:
+      hostPID: true
+      restartPolicy: Never
+      containers:
+        - name: kube-bench
+          image: docker.io/aquasec/kube-bench:v0.8.0
+          command: ["kube-bench", "--json"]
+          volumeMounts:
+            - { name: var-lib-etcd, mountPath: /var/lib/etcd, readOnly: true }
+            - { name: var-lib-kubelet, mountPath: /var/lib/kubelet, readOnly: true }
+            - { name: var-lib-kube-scheduler, mountPath: /var/lib/kube-scheduler, readOnly: true }
+            - { name: var-lib-kube-controller-manager, mountPath: /var/lib/kube-controller-manager, readOnly: true }
+            - { name: etc-systemd, mountPath: /etc/systemd, readOnly: true }
+            - { name: lib-systemd, mountPath: /lib/systemd/, readOnly: true }
+            - { name: srv-kubernetes, mountPath: /srv/kubernetes/, readOnly: true }
+            - { name: etc-kubernetes, mountPath: /etc/kubernetes, readOnly: true }
+            - { name: usr-bin, mountPath: /usr/local/mount-from-host/bin, readOnly: true }
+            - { name: etc-cni-netd, mountPath: /etc/cni/net.d/, readOnly: true }
+            - { name: opt-cni-bin, mountPath: /opt/cni/bin/, readOnly: true }
+      volumes:
+        - { name: var-lib-etcd, hostPath: { path: /var/lib/etcd } }
+        - { name: var-lib-kubelet, hostPath: { path: /var/lib/kubelet } }
+        - { name: var-lib-kube-scheduler, hostPath: { path: /var/lib/kube-scheduler } }
+        - { name: var-lib-kube-controller-manager, hostPath: { path: /var/lib/kube-controller-manager } }
+        - { name: etc-systemd, hostPath: { path: /etc/systemd } }
+        - { name: lib-systemd, hostPath: { path: /lib/systemd } }
+        - { name: srv-kubernetes, hostPath: { path: /srv/kubernetes } }
+        - { name: etc-kubernetes, hostPath: { path: /etc/kubernetes } }
+        - { name: usr-bin, hostPath: { path: /usr/bin } }
+        - { name: etc-cni-netd, hostPath: { path: /etc/cni/net.d/ } }
+        - { name: opt-cni-bin, hostPath: { path: /opt/cni/bin/ } }
+EOF
+kubectl apply -f k8s/kube-bench-job.yaml
+kubectl wait --for=condition=complete job/kube-bench --timeout=300s
+kubectl logs job/kube-bench > reports/k8s/kube-bench.json
+sed -n '/{/,$p' reports/k8s/kube-bench.json | jq '.Totals'
+sed -n '/{/,$p' reports/k8s/kube-bench.json | jq -r '.Controls[].tests[].results[] | select(.status=="FAIL") | "\(.test_number)\t\(.test_desc)"' | head
+Expected key lines (the numbers vary):
+job.batch/kube-bench condition met
+{
+  "total_pass": 6x,
+  "total_fail": x,
+  "total_warn": 4x,
+  "total_info": 0
+}
+1.1.12	Ensure that the etcd data directory ownership is set to etcd:etcd (Automated)
+1.2.x	Ensure that the --profiling argument is set to false (Automated)
+...
+Reviewer note. kind's control plane uses development defaults. For example, there is no etcd user, and profiling is enabled. Record these FAIL items as findings for the production cluster build. Do not "fix" the test cluster by hand.
+Step 3: Impact analysis before enforcing Pod Security Standards
+A server-side dry run shows which existing pods would violate the Restricted profile, without changing anything:
+kubectl label --dry-run=server --overwrite ns default pod-security.kubernetes.io/enforce=restricted
+Expected key lines:
+Warning: existing pods in namespace "default" violate the new PodSecurity enforce level "restricted:latest"
+Warning: kube-bench-xxxxx: host namespaces, hostPath volumes, allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
+namespace/default labeled (server dry run)
+Step 4: Enforce Restricted on the workload namespace and test rejection (K8S-02)
+cat <<'EOF' > k8s/namespace.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: payments
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+EOF
+cat <<'EOF' > k8s/insecure-pod.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: legacy-debug
+  namespace: payments
+spec:
+  hostNetwork: true
+  containers:
+    - name: debug
+      image: busybox:1.36
+      command: ["sleep", "3600"]
+      securityContext:
+        privileged: true
+      volumeMounts:
+        - name: host-root
+          mountPath: /host
+  volumes:
+    - name: host-root
+      hostPath:
+        path: /
+EOF
+kubectl apply -f k8s/namespace.yaml
+kubectl apply -f k8s/insecure-pod.yaml 2> reports/k8s/psa-rejection.txt; cat reports/k8s/psa-rejection.txt
+Expected output (abridged):
+namespace/payments created
+Error from server (Forbidden): error when creating "k8s/insecure-pod.yaml": pods "legacy-debug" is forbidden: violates PodSecurity "restricted:latest": host namespaces (hostNetwork=true), privileged (container "debug" must not set securityContext.privileged=true), allowPrivilegeEscalation != false (...), unrestricted capabilities (...), restricted volume types (volume "host-root" uses restricted volume type "hostPath"), runAsNonRoot != true (...), seccompProfile (...)
+Step 5: Write a compliant deployment
+Specification. Complete k8s/inventory-web.yaml so that it is admitted to payments and trivy config --severity HIGH,CRITICAL --exit-code 1 k8s/inventory-web.yaml exits 0. It must:
+• run 2 replicas of nginxinc/nginx-unprivileged:1.25-alpine as UID/GID 101;
+• set runAsNonRoot and a RuntimeDefault seccomp profile;
+• set allowPrivilegeEscalation: false, drop ALL capabilities and use a read-only root filesystem with an emptyDir at /tmp;
+• set CPU and memory requests and limits;
+• disable service-account token automount.
+Starter:
+cat <<'EOF' > k8s/inventory-web.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory-web
+  namespace: payments
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: inventory-web }
+  template:
+    metadata:
+      labels: { app: inventory-web }
+    spec:
+      # TODO: disable service account token automount
+      # TODO: pod securityContext - runAsNonRoot, runAsUser/runAsGroup 101, seccompProfile RuntimeDefault
+      containers:
+        - name: web
+          image: nginxinc/nginx-unprivileged:1.25-alpine
+          ports:
+            - containerPort: 8080
+          # TODO: container securityContext - allowPrivilegeEscalation, capabilities, readOnlyRootFilesystem
+          # TODO: resources requests and limits
+          # TODO: mount an emptyDir volume at /tmp
+      # TODO: declare the emptyDir volume
+EOF
+Reference solution (use it only after attempting the step):
+cat <<'EOF' > k8s/inventory-web.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory-web
+  namespace: payments
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: inventory-web }
+  template:
+    metadata:
+      labels: { app: inventory-web }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: nginxinc/nginx-unprivileged:1.25-alpine
+          ports:
+            - containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }
+            limits: { cpu: 250m, memory: 128Mi }
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+EOF
+Deploy and test:
+trivy config --severity HIGH,CRITICAL --exit-code 1 k8s/inventory-web.yaml; echo "manifest gate exit=$?"
+kubectl apply -f k8s/inventory-web.yaml
+kubectl -n payments rollout status deploy/inventory-web --timeout=180s
+kubectl -n payments port-forward deploy/inventory-web 18080:8080 >/dev/null 2>&1 &
+sleep 3; curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/; kill %1
+trivy config --severity HIGH,CRITICAL k8s/insecure-pod.yaml | grep -E '^Failures:'
+Expected output:
+manifest gate exit=0
+deployment.apps/inventory-web created
+deployment "inventory-web" successfully rolled out
+200
+Failures: x (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: x, CRITICAL: 0)
+Step 6: Review cluster-admin bindings (K8S-04)
+kubectl get clusterrolebindings -o json | jq -r '.items[] | select(.roleRef.name=="cluster-admin") | .metadata.name as $b | (.subjects // [])[] | "\($b)\t\(.kind)\t\(.name)"' | tee reports/k8s/cluster-admin-bindings.txt
+Expected output:
+cluster-admin	Group	system:masters
+kubeadm:cluster-admins	Group	kubeadm:cluster-admins
+Both bindings are expected bootstrap groups. Any ServiceAccount or named user in this list would be a high-risk finding.
+Verification
+kubectl get ns payments -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}{"\n"}'
+kubectl -n payments get deploy inventory-web -o jsonpath='{.status.readyReplicas}{"\n"}'
+grep -c "violates PodSecurity" reports/k8s/psa-rejection.txt
+sed -n '/{/,$p' reports/k8s/kube-bench.json | jq -e '.Totals.total_pass > 0' >/dev/null && echo "kube-bench evidence OK"
+Expected output:
+restricted
+2
+1
+kube-bench evidence OK
+
+Task 7: Consolidated, Standards-Mapped Gap Register
+Auditors do not want five tool reports. They want one register that states each finding, the control it maps to, its risk and its status. The script below reads the baseline from Task 1, so your mappings flow through automatically.
+Step 1: Create the register builder (starter with two TODOs)
+Specification.
+• iac_status(key, after_failed, after_skipped) returns:
+• "Risk accepted" if the key is in after_skipped;
+• "Open" if the key is in after_failed;
+• otherwise "Remediated".
+• rate_image(critical, high) returns:
+• "High" if critical > 0;
+• "Medium" if high > 0;
+• otherwise "Low".
+cat <<'EOF' > tools/build_register.py
+#!/usr/bin/env python3
+"""Consolidate scan results into a standards-mapped gap register."""
+import csv
+import json
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+LAB = Path.home() / "csr-lab"
+REP = LAB / "reports"
+IAC_RISK = {
+    "CKV_AWS_62": "Critical", "CKV_AWS_24": "High", "CKV_AWS_25": "High",
+    "CKV_AWS_79": "High", "CKV_AWS_53": "High", "CKV_AWS_54": "High",
+    "CKV_AWS_55": "High", "CKV_AWS_56": "High", "CKV2_AWS_6": "High",
+    "CKV_AWS_67": "Medium", "CKV_AWS_36": "Medium", "CKV_AWS_35": "Medium",
+    "CKV_AWS_7": "Medium", "CKV_AWS_3": "Medium", "CKV_AWS_8": "Medium",
+    "CKV_AWS_40": "Medium",
+}
+DOMAIN_MAP = {
+    "Host OS": ("CIS Ubuntu 22.04 (Lynis)", "CM-6", "A.8.9"),
+    "Container host": ("CIS Docker Benchmark", "CM-6;CM-7", "A.8.9"),
+    "Kubernetes": ("CIS Kubernetes Benchmark", "CM-6;AC-6", "A.8.9"),
+    "Container image": ("NIST SP 800-190", "RA-5;SI-2", "A.8.8"),
+}
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+WARN = re.compile(r"^\[WARN\]\s+(\d+(?:\.\d+)+)\s+-\s+(.+)$")
+def load_baseline():
+    with open(LAB / "control-baseline.csv", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    by_check = {}
+    for row in rows:
+        for chk in row["check"].split(";"):
+            by_check[chk.strip()] = row
+    return rows, by_check
+def load_checkov(path):
+    data = json.loads(Path(path).read_text())
+    if isinstance(data, list):
+        data = next(d for d in data if d.get("check_type") == "terraform")
+    res = data.get("results", {})
+    failed = {(c["check_id"], c["resource"]): c["check_name"] for c in res.get("failed_checks", [])}
+    skipped = {(c["check_id"], c["resource"]) for c in res.get("skipped_checks", [])}
+    return failed, skipped
+def iac_status(key, after_failed, after_skipped):
+    """Return the remediation status of an in-scope IaC finding."""
+    # TODO 1: implement the three rules from the specification
+    return "TODO"
+def rate_image(critical, high):
+    """Return a risk rating from vulnerability counts."""
+    # TODO 2: implement the rating rules from the specification
+    return "TODO"
+def main():
+    baseline, by_check = load_baseline()
+    rows = []
+def add(domain, tool, ref, title, resource, nist, iso, risk, status):
+        rows.append({
+            "finding_id": f"F-{len(rows) + 1:03d}", "domain": domain, "source_tool": tool,
+            "control_ref": ref, "title": title.strip(), "resource": resource,
+            "nist_800_53": nist, "iso_27001_2022": iso, "risk": risk, "status": status,
+        })
+# 1. Cloud IaC (before vs after)
+    before_failed, _ = load_checkov(REP / "iac/before/results_json.json")
+    after_failed, after_skipped = load_checkov(REP / "iac/after/results_json.json")
+    out_of_scope = 0
+    for key, name in sorted(before_failed.items()):
+        base = by_check.get(key[0])
+        if base is None:
+            out_of_scope += 1
+            continue
+        add(base["domain"], "checkov", f'{base["control_id"]} / {base["standard_ref"]} / {key[0]}',
+            name, key[1], base["nist_800_53"], base["iso_27001_2022"],
+            IAC_RISK.get(key[0], "Medium"), iac_status(key, after_failed, after_skipped))
+# 2. Host OS (Lynis warnings remaining after hardening)
+    ref, nist, iso = DOMAIN_MAP["Host OS"]
+    for line in (REP / "host/lynis-report-after.dat").read_text(errors="ignore").splitlines():
+        if line.startswith("warning[]="):
+            parts = line.split("=", 1)[1].split("|")
+            add("Host OS", "lynis", f"{ref} / {parts[0]}", parts[1] if len(parts) > 1 else "",
+                "localhost", nist, iso, "Medium", "Open")
+# 3. Container host (docker-bench WARNs remaining after hardening)
+    ref, nist, iso = DOMAIN_MAP["Container host"]
+    for raw in (REP / "docker/bench-after.log").read_text(errors="ignore").splitlines():
+        m = WARN.match(ANSI.sub("", raw).strip())
+        if m:
+            add("Container host", "docker-bench", f"{ref} {m.group(1)}", m.group(2),
+                "docker-engine", nist, iso, "Low", "Open")
+# 4. Container images (Trivy)
+    ref, nist, iso = DOMAIN_MAP["Container image"]
+    for path in sorted((REP / "images").glob("*.json")):
+        data = json.loads(path.read_text())
+        sev = Counter(v["Severity"] for r in data.get("Results", [])
+                      for v in (r.get("Vulnerabilities") or []))
+        crit, high = sev.get("CRITICAL", 0), sev.get("HIGH", 0)
+        add("Container image", "trivy", ref, f"{crit} CRITICAL / {high} HIGH vulnerabilities",
+            data.get("ArtifactName", path.stem), nist, iso, rate_image(crit, high),
+            "Open" if (crit or high) else "Compliant")
+# 5. Kubernetes (kube-bench FAILs)
+    ref, nist, iso = DOMAIN_MAP["Kubernetes"]
+    text = (REP / "k8s/kube-bench.json").read_text()
+    kb, _ = json.JSONDecoder().raw_decode(text[text.find("{"):])
+    for ctl in kb.get("Controls", []):
+        for test in ctl.get("tests", []):
+            for res in test.get("results", []):
+                if res.get("status") == "FAIL":
+                    add("Kubernetes", "kube-bench", f'{ref} {res.get("test_number")}',
+                        res.get("test_desc", ""), "kind-csr", nist, iso, "Medium", "Open")
+out = REP / "gap-register.csv"
+    with open(out, "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+md = REP / "gap-register.md"
+    with open(md, "w") as fh:
+        fh.write("# Gap Register - Open Critical/High Findings\n\n")
+        fh.write("| ID | Domain | Control | Title | Risk | Status |\n|---|---|---|---|---|---|\n")
+        for r in rows:
+            if r["risk"] in ("Critical", "High") and r["status"] == "Open":
+                fh.write(f'| {r["finding_id"]} | {r["domain"]} | {r["control_ref"]} | '
+                         f'{r["title"]} | {r["risk"]} | {r["status"]} |\n')
+print(f"Loaded {len(baseline)} baseline controls")
+    print(f"Wrote {len(rows)} findings to {out}")
+    print(f"Out-of-scope IaC failures (informational, not registered): {out_of_scope}")
+    print("By domain and status:")
+    for (d, s), n in sorted(Counter((r["domain"], r["status"]) for r in rows).items()):
+        print(f"  {d:<18} {s:<15} {n}")
+    print("By risk:")
+    for risk in ("Critical", "High", "Medium", "Low"):
+        print(f"  {risk:<9} {sum(1 for r in rows if r['risk'] == risk)}")
+    todo = sum(1 for r in rows if any("TODO" in v for v in r.values()))
+    if todo:
+        print(f"WARNING: {todo} rows contain TODO - finish the baseline/script TODOs")
+        sys.exit(2)
+if __name__ == "__main__":
+    main()
+EOF
+chmod +x tools/build_register.py
+Reference implementation for the two functions (use it only after attempting them):
+def iac_status(key, after_failed, after_skipped):
+    if key in after_skipped:
+        return "Risk accepted"
+    if key in after_failed:
+        return "Open"
+    return "Remediated"
+def rate_image(critical, high):
+    if critical > 0:
+        return "High"
+    if high > 0:
+        return "Medium"
+    return "Low"
+Step 2: Build the register
+cd ~/csr-lab
+python3 tools/build_register.py
+Expected output (the non-IaC numbers vary):
+Loaded 24 baseline controls
+Wrote 5x findings to /home/<user>/csr-lab/reports/gap-register.csv
+Out-of-scope IaC failures (informational, not registered): 2x
+By domain and status:
+  AWS IAM            Remediated      2
+  AWS compute        Remediated      2
+  AWS crypto         Remediated      1
+  AWS logging        Remediated      3
+  AWS network        Remediated      2
+  AWS storage        Remediated      6
+  Container host     Open            2x
+  Container image    Compliant       1
+  Container image    Open            2
+  Host OS            Open            x
+  Kubernetes         Open            x
+By risk:
+  Critical  1
+  High      1x
+  Medium    2x
+  Low       2x
+Step 3: Interrogate the register
+column -s, -t < <(cut -d, -f1,2,4,9,10 reports/gap-register.csv) | head -20
+awk -F, 'NR>1 && $10=="Open" && ($9=="High" || $9=="Critical")' reports/gap-register.csv | cut -d, -f1,5,6
+cat reports/gap-register.md | head
+Open High findings should normally come only from images, for example nginx:1.21. That image is not deployed, but it still exists on the host, which is itself a finding. Remove or replace it before go-live.
+Verification
+grep -c TODO reports/gap-register.csv
+awk -F, 'NR>1 && $3=="checkov" && $10!="Remediated"' reports/gap-register.csv | wc -l
+head -1 reports/gap-register.csv
+Expected output:
+0
+0
+finding_id,domain,source_tool,control_ref,title,resource,nist_800_53,iso_27001_2022,risk,status
+
+Task 8: Compliance Gate and Audit Evidence Pack
+A review is only valuable if it can be repeated. You will codify the key controls as a gate that exits non-zero on failure, which is suitable for CI or scheduled runs. Then you will package the evidence with SHA-256 integrity hashes.
+Step 1: Create the compliance gate
+cd ~/csr-lab
+cat <<'EOF' > tools/compliance-gate.sh
+#!/usr/bin/env bash
+# Repeatable technical control checks for the Cloud Security Standards Review
+set -u
+cd "$HOME/csr-lab"
+source venv/bin/activate
+PASS=0; FAIL=0
+check() {
+  local id="$1" desc="$2"; shift 2
+  if "$@" >/dev/null 2>&1; then printf '%-8s %-58s PASS\n' "$id" "$desc"; PASS=$((PASS+1))
+  else printf '%-8s %-58s FAIL\n' "$id" "$desc"; FAIL=$((FAIL+1)); fi
+}
+no_privileged_workloads() {
+  # kind node containers are privileged by design: documented exception
+  for c in $(docker ps -q); do
+    [ -n "$(docker inspect -f '{{index .Config.Labels "io.x-k8s.kind.cluster"}}' "$c")" ] && continue
+    [ "$(docker inspect -f '{{.HostConfig.Privileged}}' "$c")" = "true" ] && return 1
+  done
+  return 0
+}
+no_sa_cluster_admin() {
+  local n
+  n=$(kubectl get clusterrolebindings -o json | jq '[.items[] | select(.roleRef.name=="cluster-admin") | (.subjects // [])[] | select(.kind=="ServiceAccount")] | length')
+  [ "$n" -eq 0 ]
+}
+IAC=$(awk -F, 'NR>1 && $7=="checkov"{print $8}' control-baseline.csv | tr ';' '\n' | paste -sd, -)
+check HOST-01 "IPv4 redirects not accepted"            test "$(sysctl -n net.ipv4.conf.all.accept_redirects)" = 0
+check HOST-02 "dmesg restricted / suid core dumps off" test "$(sysctl -n kernel.dmesg_restrict)$(sysctl -n fs.suid_dumpable)" = 10
+check CTR-01  "ICC disabled on default bridge"         test "$(docker network inspect bridge -f '{{index .Options "com.docker.network.bridge.enable_icc"}}')" = false
+check CTR-02  "Docker live-restore enabled"            test "$(docker info -f '{{.LiveRestoreEnabled}}')" = true
+check CTR-03  "No privileged workload containers"      no_privileged_workloads
+check CTR-04  "hardened-web read-only + caps dropped"  test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}{{.HostConfig.CapDrop}}' hardened-web)" = "true[ALL]"
+check CTR-05  "hardened-web memory and PID limits"     test "$(docker inspect -f '{{.HostConfig.Memory}}/{{.HostConfig.PidsLimit}}' hardened-web)" = "134217728/100"
+check IMG-01  "Dockerfile free of HIGH/CRITICAL"       trivy config --quiet --severity HIGH,CRITICAL --exit-code 1 docker/
+check IMG-03  "No fixable CRITICAL CVEs in app image"  trivy image --quiet --severity CRITICAL --ignore-unfixed --exit-code 1 csr/inventory-api:1.0
+check IMG-04  "SBOM present (CycloneDX)"               jq -e '.bomFormat=="CycloneDX"' reports/sbom/inventory-api.cdx.json
+check IAC-ALL "In-scope CIS AWS checks pass"           checkov -d iac --framework terraform --quiet --compact --check "$IAC"
+check K8S-02  "payments enforces PSS restricted"       test "$(kubectl get ns payments -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')" = restricted
+check K8S-03  "Workload manifest free of HIGH/CRIT"    trivy config --quiet --severity HIGH,CRITICAL --exit-code 1 k8s/inventory-web.yaml
+check K8S-04  "No ServiceAccount bound to cluster-admin" no_sa_cluster_admin
+echo "------------------------------------------------------------------------"
+echo "Controls passed: $PASS  failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x tools/compliance-gate.sh
+./tools/compliance-gate.sh | tee reports/compliance-gate.txt; echo "gate exit=${PIPESTATUS[0]}"
+Expected output:
+HOST-01  IPv4 redirects not accepted                                PASS
+HOST-02  dmesg restricted / suid core dumps off                     PASS
+CTR-01   ICC disabled on default bridge                             PASS
+CTR-02   Docker live-restore enabled                                PASS
+CTR-03   No privileged workload containers                          PASS
+CTR-04   hardened-web read-only + caps dropped                      PASS
+CTR-05   hardened-web memory and PID limits                         PASS
+IMG-01   Dockerfile free of HIGH/CRITICAL                           PASS
+IMG-03   No fixable CRITICAL CVEs in app image                      PASS
+IMG-04   SBOM present (CycloneDX)                                   PASS
+IAC-ALL  In-scope CIS AWS checks pass                               PASS
+K8S-02   payments enforces PSS restricted                           PASS
+K8S-03   Workload manifest free of HIGH/CRIT                        PASS
+K8S-04   No ServiceAccount bound to cluster-admin                   PASS
+------------------------------------------------------------------------
+Controls passed: 14  failed: 0
+gate exit=0
+Step 2: Prove that the gate detects drift (troubleshooting exercise)
+Introduce a regression and watch the gate catch it, then restore the control:
+kubectl create serviceaccount drift-sa -n default
+kubectl create clusterrolebinding drift-admin --clusterrole=cluster-admin --serviceaccount=default:drift-sa
+./tools/compliance-gate.sh | grep -E 'K8S-04|Controls'; echo "exit=${PIPESTATUS[0]}"
+kubectl delete clusterrolebinding drift-admin; kubectl delete serviceaccount drift-sa -n default
+./tools/compliance-gate.sh | tail -1
+Expected output:
+K8S-04   No ServiceAccount bound to cluster-admin                   FAIL
+Controls passed: 13  failed: 1
+exit=1
+Controls passed: 14  failed: 0
+Step 3: Write the review summary and package the evidence
+OPEN=$(awk -F, 'NR>1 && $10=="Open"' reports/gap-register.csv | wc -l)
+REMED=$(awk -F, 'NR>1 && $10=="Remediated"' reports/gap-register.csv | wc -l)
+HB=$(grep -oP '^hardening_index=\K\d+' reports/host/lynis-report-before.dat)
+HA=$(grep -oP '^hardening_index=\K\d+' reports/host/lynis-report-after.dat)
+cat <<EOF > reports/review-summary.md
+# Cloud Security Standards Review - Summary
+Date: $(date -u +%Y-%m-%dT%H:%MZ)
+Scope: see scope.md; control baseline: control-baseline.csv
+## Results
+- Findings remediated: ${REMED}
+- Findings open (require remediation in production or formal risk acceptance): ${OPEN}
+- Host hardening index: ${HB} -> ${HA}
+- Compliance gate: $(tail -1 reports/compliance-gate.txt)
+## Documented exceptions
+- net.ipv4.ip_forward=1 required by container networking (CIS Ubuntu 3.3 deviation)
+- kind node containers run privileged (test cluster only; not applicable to managed production nodes)
+- kube-bench FAILs reflect kind development defaults; carry forward as production build requirements
+## Recommendation
+Go-live is conditional on closing all Open High/Critical items in reports/gap-register.md.
+EOF
+sha256sum scope.md control-baseline.csv iac/main.tf docker/Dockerfile k8s/*.yaml $(find reports -type f | sort) > evidence/MANIFEST.sha256
+tar czf evidence/csr-evidence-$(date +%Y%m%d).tar.gz scope.md control-baseline.csv iac docker k8s reports evidence/MANIFEST.sha256
+ls -lh evidence/
+Expected output:
+-rw-rw-r-- 1 user user 1.xK ... MANIFEST.sha256
+-rw-rw-r-- 1 user user 2xxK ... csr-evidence-YYYYMMDD.tar.gz
+Verification
+cd ~/csr-lab
+sha256sum -c --quiet evidence/MANIFEST.sha256 && echo "Evidence integrity OK"
+tar tzf evidence/csr-evidence-*.tar.gz | grep -E 'gap-register.csv|review-summary.md|MANIFEST'
+Expected output:
+Evidence integrity OK
+reports/gap-register.csv
+reports/review-summary.md
+evidence/MANIFEST.sha256
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your new docker group membership is not active	Log out of SSH and back in, then check that id -nG includes docker
+Trivy: TOOMANYREQUESTS or failed to download vulnerability DB	Registry rate limit	Re-run with --db-repository mirror.gcr.io/aquasec/trivy-db --checks-bundle-repository mirror.gcr.io/aquasec/trivy-checks
+Docker Hub pull fails with toomanyrequests	Anonymous pull limit reached	Wait and retry, or run docker login with a free Docker Hub account
+git clone --branch v1.6.0 fails	The tag is not available	Clone without --branch (default branch); check numbers may differ slightly
+docker-bench prints This script must be run as root	It was run without sudo	Use sudo sh docker-bench-security.sh ... from inside its directory
+systemctl restart docker fails after editing daemon.json	JSON syntax error or a duplicate key also set in a systemd drop-in	Run sudo dockerd --validate --config-file /etc/docker/daemon.json, fix the file and restart. Restore daemon.json.bak if needed
+hardened-web keeps restarting	A path nginx writes to is not on the tmpfs, or --user does not match the image	docker logs hardened-web. Make sure --tmpfs /tmp is present and the image is nginx-unprivileged
+pip install checkov fails while building wheels	Old pip or memory pressure	pip install --upgrade pip setuptools wheel, close other workloads, then retry
+Checkov results_json.json missing	The output path is wrong, or Checkov failed to parse the HCL	Run checkov -d iac --framework terraform without -o to see parse errors. Check for unbalanced braces
+kind create cluster fails with too many open files	inotify limits are too low	Re-apply /etc/sysctl.d/99-kind.conf with sudo sysctl --system
+kube-bench job stuck Pending or ImagePullBackOff	The image is still pulling or a pull limit was hit	kubectl describe pod -l app=kube-bench, then retry after a minute
+kube-bench output says it cannot determine the benchmark	Version auto-detection failed	Change the command to ["kube-bench", "--json", "--benchmark", "cis-1.8"], delete the job and re-apply
+jq: parse error on kube-bench.json	Warning lines printed before the JSON	Use sed -n '/{/,$p' as shown. The Python script already skips the prefix
+Insecure pod is admitted to payments	The namespace label is missing or has a typo	kubectl get ns payments --show-labels and re-apply k8s/namespace.yaml
+port-forward reports address already in use	An earlier forward is still running	pkill -f "port-forward deploy/inventory-web"
+build_register.py exits with code 2	TODOs remain in the baseline or script	Complete the Task 1 mappings and the two Task 7 functions
+sha256sum -c reports FAILED	Reports changed after the manifest was created	Re-generate the manifest and the tarball as the final step
+Challenge Extension
+Organisation-specific policy-as-code. NimbusRetail's data governance policy (mapped to ISO/IEC 27001:2022 A.5.12 "Classification of information" and NIST CM-8) requires every S3 bucket and EC2 instance to carry Owner and DataClassification tags. No public benchmark contains this rule, so you must write it yourself.
+1. Create policies/tagging.yaml as a Checkov custom YAML policy with ID CKV2_NR_1. Use two cond_type: attribute conditions combined with and, with operator: exists on tags.Owner and tags.DataClassification, for resource_types aws_s3_bucket and aws_instance.
+2. Run checkov -d iac --framework terraform --external-checks-dir policies --check CKV2_NR_1 --compact. Confirm that it fails for both resources.
+3. Add the tags to iac/main.tf and confirm that the check passes.
+4. Add a CKV2_NR_1 row to control-baseline.csv, add a matching check line to tools/compliance-gate.sh, and re-run the register builder and the gate.
+5. Record one out-of-scope Checkov finding as a formal exception. Use an inline #checkov:skip=<ID>:<justification> comment inside the relevant resource block, re-scan into reports/iac/after, and add that check ID to the baseline. Confirm that the register now shows it as Risk accepted.
+Success criteria:
+• The gate prints 15 PASS lines.
+• The register contains at least one Risk accepted row with a justification visible in the Checkov JSON (skipped_checks[].suppress_comment).
+Validation Checklist
+Run this script for a final check of all tasks. It prints PASS or FAIL per item.
+cat <<'EOF' > ~/csr-lab/tools/validate-lab.sh
+#!/usr/bin/env bash
+set -u
+cd "$HOME/csr-lab"
+source venv/bin/activate
+ok=0; bad=0
+v() { if eval "$2" >/dev/null 2>&1; then echo "PASS  $1"; ok=$((ok+1)); else echo "FAIL  $1"; bad=$((bad+1)); fi; }
+IAC=$(awk -F, 'NR>1 && $7=="checkov"{print $8}' control-baseline.csv | tr ';' '\n' | paste -sd, -)
+v "T1 scope and baseline complete"          '[ -s scope.md ] && ! grep -q TODO control-baseline.csv && [ "$(awk -F, "NR>1{print NF}" control-baseline.csv | sort -u)" = 8 ]'
+v "T2 hardening index improved"             '[ $(grep -oP "^hardening_index=\K\d+" reports/host/lynis-report-after.dat) -gt $(grep -oP "^hardening_index=\K\d+" reports/host/lynis-report-before.dat) ]'
+v "T2 sysctl hardening persistent"          'grep -q "accept_redirects = 0" /etc/sysctl.d/60-csr-hardening.conf'
+v "T3 docker WARN count reduced"            '[ $(grep -c "^\[WARN\] [0-9]" reports/docker/bench-after.log) -lt $(grep -c "^\[WARN\] [0-9]" reports/docker/bench-before.log) ]'
+v "T3 legacy-web removed"                   '[ -z "$(docker ps -aq -f name=^legacy-web$)" ]'
+v "T3 hardened-web healthy"                 '[ "$(docker inspect -f "{{.State.Health.Status}}" hardened-web)" = healthy ]'
+v "T4 three image reports"                  '[ $(ls reports/images/*.json | wc -l) -ge 3 ]'
+v "T4 Dockerfile passes config gate"        'trivy config --quiet --severity HIGH,CRITICAL --exit-code 1 docker/'
+v "T4 SBOM generated"                       'jq -e ".bomFormat==\"CycloneDX\"" reports/sbom/inventory-api.cdx.json'
+v "T5 before/after Checkov evidence"        '[ -s reports/iac/before/results_json.json ] && [ -s reports/iac/after/results_json.json ]'
+v "T5 in-scope CIS AWS checks pass"         'checkov -d iac --framework terraform --quiet --compact --check "$IAC"'
+v "T6 kube-bench evidence"                  'sed -n "/{/,\$p" reports/k8s/kube-bench.json | jq -e ".Totals.total_pass > 0"'
+v "T6 PSA rejection evidence"               'grep -q "violates PodSecurity" reports/k8s/psa-rejection.txt'
+v "T6 inventory-web ready"                  '[ "$(kubectl -n payments get deploy inventory-web -o jsonpath={.status.readyReplicas})" -ge 2 ]'
+v "T6 RBAC review recorded"                 'grep -q system:masters reports/k8s/cluster-admin-bindings.txt'
+v "T7 gap register complete"                '[ -s reports/gap-register.csv ] && ! grep -q TODO reports/gap-register.csv'
+v "T7 all in-scope IaC remediated"          '[ $(awk -F, "NR>1 && \$3==\"checkov\" && \$10==\"Open\"" reports/gap-register.csv | wc -l) -eq 0 ]'
+v "T8 compliance gate passes"               './tools/compliance-gate.sh'
+v "T8 evidence pack integrity"              'ls evidence/csr-evidence-*.tar.gz && sha256sum -c --quiet evidence/MANIFEST.sha256'
+echo "======================================"
+echo "Validation: $ok passed, $bad failed"
+[ "$bad" -eq 0 ]
+EOF
+chmod +x ~/csr-lab/tools/validate-lab.sh
+~/csr-lab/tools/validate-lab.sh
+Expected output:
+PASS  T1 scope and baseline complete
+PASS  T2 hardening index improved
+PASS  T2 sysctl hardening persistent
+PASS  T3 docker WARN count reduced
+PASS  T3 legacy-web removed
+PASS  T3 hardened-web healthy
+PASS  T4 three image reports
+PASS  T4 Dockerfile passes config gate
+PASS  T4 SBOM generated
+PASS  T5 before/after Checkov evidence
+PASS  T5 in-scope CIS AWS checks pass
+PASS  T6 kube-bench evidence
+PASS  T6 PSA rejection evidence
+PASS  T6 inventory-web ready
+PASS  T6 RBAC review recorded
+PASS  T7 gap register complete
+PASS  T7 all in-scope IaC remediated
+PASS  T8 compliance gate passes
+PASS  T8 evidence pack integrity
+======================================
+Validation: 19 passed, 0 failed
+If the "T8 evidence pack integrity" check fails because you re-ran scans after packaging, repeat Task 8 Step 3.
+Cleanup
+Copy the evidence tarball off the server first if you need to submit it:
+scp user@server:~/csr-lab/evidence/csr-evidence-*.tar.gz .
+Run that command from your own machine. Then clean up on the server:
+cd ~
+kind delete cluster --name csr
+docker rm -f hardened-web inventory-api 2>/dev/null
+docker rmi csr/inventory-api:1.0 nginx:1.21 nginx:1.25 nginxinc/nginx-unprivileged:1.25-alpine 2>/dev/null
+docker system prune -f
+trivy clean --all 2>/dev/null || rm -rf ~/.cache/trivy
+Optional: revert the Docker daemon and kernel changes. Keep them if the server stays in use, because they are good practice.
+sudo rm -f /etc/docker/daemon.json
+[ -f /etc/docker/daemon.json.bak ] && sudo mv /etc/docker/daemon.json.bak /etc/docker/daemon.json
+sudo systemctl restart docker
+sudo rm -f /etc/sysctl.d/60-csr-hardening.conf /etc/sysctl.d/99-kind.conf
+sudo sysctl --system > /dev/null
+Optional: remove the whole workspace. Do this only after you have saved the evidence.
+rm -rf ~/csr-lab
+Expected output from kind delete cluster:
+Deleting cluster "csr" ...
+Deleted nodes: ["csr-control-plane"]
+Summary and Key Takeaways
+• Scope first. The shared responsibility model determines what you review. Under IaaS, the OS, container platform, workloads and cloud configuration all belong to the customer.
+• A control baseline is the backbone of a standards review. Mapping each technical check to CIS, NIST SP 800-53 and ISO/IEC 27001:2022 lets one scan result satisfy several frameworks, and lets auditors trace evidence to requirements.
+• Benchmark tools give measurable before and after deltas:
+• Lynis hardening index for the host OS.
+• docker-bench WARN count and score for the container engine.
+• Checkov pass/fail for infrastructure-as-code.
+• kube-bench totals for the Kubernetes cluster.
+Always keep both the "before" and the "after" artefacts.
+• Not every benchmark recommendation applies. IP forwarding on container hosts and privileged kind nodes are legitimate deviations. A mature review records them as documented exceptions rather than silently ignoring them.
+• Review cloud configuration as code before deployment. Checkov reviews Terraform with no cloud account, and scoping to in-scope controls separates go-live blockers from informational findings.
+• Prevent as well as detect. Pod Security Admission and Dockerfile and manifest gates stop non-compliant workloads at admission or build time. They complement point-in-time benchmark scans.
+• Consolidate, rate and track. A single gap register with risk and status turns many tool outputs into a management decision: go-live, or go-live with conditions.
+• Make compliance repeatable and provable. A gate script that exits non-zero catches drift, as shown by the injected cluster-admin binding. SHA-256 manifests give your evidence pack integrity that auditors can verify.
+
+ 
