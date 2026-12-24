@@ -1,0 +1,1442 @@
+Ansible Configuration Management: Building and Operating a Multi-Tier Platform
+Overview
+Scenario. You are a junior platform engineer at Acme Shop. The team is replacing hand-configured servers with Ansible. You have three Ubuntu 22.04 managed nodes: two web servers and one database server. They run as systemd-enabled Docker containers on your lab server and are reached over SSH, the same way real hosts are. Your job is to bring them under configuration management, secure them, deploy the application stack, and run a safe rolling release.
+What you will build:
+• A control node: Ansible in a Python virtual environment, a project ansible.cfg, and a YAML inventory with nested groups, group_vars and host_vars.
+• A baseline playbook that installs packages, creates users and sudo rules, deploys a templated MOTD and hardens sshd with validation and handlers.
+• Custom facts, registered variables and a hands-on demonstration of variable precedence.
+• Two roles: webserver (nginx) and database (MariaDB). The database credentials are protected with Ansible Vault.
+• A deliberately broken playbook that you diagnose and repair with --syntax-check, -v, ansible-doc and ansible-lint.
+• A rolling deployment (serial: 1) with health checks, delegation and an automatic rollback using block/rescue.
+• A top-level site.yml with tags, limits, check mode, an idempotency proof, a lint gate and a generated inventory report.
+Estimated time: 2.5 to 3 hours.
+Task	Topic	Time
+1	Managed nodes, inventory, ansible.cfg, ad-hoc commands	25 min
+2	Baseline playbook: loops, templates, validation, handlers, idempotency	25 min
+3	Facts, custom facts, registered variables, variable precedence	20 min
+4	Role webserver: role structure, templates, handlers with listen	25 min
+5	Role database and Ansible Vault	25 min
+6	Troubleshooting a broken playbook	20 min
+7	Rolling deployment with block/rescue, delegation and rollback	25 min
+8	Orchestration with site.yml, tags, check mode, lint and reporting	20 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Install a pinned Ansible toolchain in a virtual environment and configure a project with ansible.cfg.
+2. Write a YAML inventory with nested groups and inspect it with ansible-inventory.
+3. Use ad-hoc commands with privilege escalation for quick operational tasks.
+4. Write idempotent playbooks that use loops, Jinja2 templates, file validation and handlers. Use --check --diff to preview changes.
+5. Use gathered facts, custom local facts, register and set_fact, and explain the variable precedence order.
+6. Create reusable roles with defaults, templates, handlers and metadata.
+7. Protect secrets with Ansible Vault and keep them out of logs with no_log.
+8. Troubleshoot playbooks systematically with syntax checks, verbosity, ansible-doc and ansible-lint.
+9. Implement rolling updates with serial, max_fail_percentage, delegate_to, block/rescue and assert.
+10. Orchestrate a full environment with import_playbook, tags and --limit, and prove idempotency.
+Prerequisites
+• Comfortable with the Linux shell, SSH keys, sudo and editing files.
+• Basic YAML syntax: indentation, lists and mappings.
+• Basic knowledge of what Ansible is: control node, managed nodes, modules, playbooks.
+• The lab server described in the environment: Ubuntu 22.04, sudo access and Internet access.
+Lab Environment Setup
+Step 1: Install system packages and Docker
+sudo apt-get update
+sudo apt-get install -y docker.io python3-venv python3-pip git curl jq openssh-client
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+Log out of the SSH session and log back in so the new docker group membership applies. Then run:
+docker run --rm hello-world | grep "Hello from Docker"
+stat -fc %T /sys/fs/cgroup
+Expected output:
+Hello from Docker!
+cgroup2fs
+cgroup2fs confirms the host uses cgroup v2. The container run options in Task 1 are written for that.
+Step 2: Create the Ansible virtual environment
+Ansible 9.x ships ansible-core 2.16. That version supports Python 3.10 on the control node and Python 3.10 on the managed nodes. It also includes the collections used in this lab: community.mysql, community.general and ansible.posix.
+python3 -m venv ~/ansible-venv
+source ~/ansible-venv/bin/activate
+pip install --upgrade pip
+pip install "ansible>=9.1,<10" "ansible-lint>=24.2,<24.3"
+echo 'source ~/ansible-venv/bin/activate' >> ~/.bashrc
+ansible --version | head -1
+ansible-galaxy collection list 2>/dev/null | grep -E "community.mysql|ansible.posix|community.general"
+ansible-lint --version | head -1
+Expected output (patch versions may differ):
+ansible [core 2.16.x]
+ansible.posix                            1.5.x
+community.general                        8.6.x
+community.mysql                          3.x.x
+ansible-lint 24.2.x using ansible-core:2.16.x ...
+Step 3: Create the project skeleton and SSH key
+mkdir -p ~/ansible-lab/{docker,scripts,inventory/group_vars,inventory/host_vars,playbooks/templates,roles,reports}
+cd ~/ansible-lab
+ssh-keygen -t ed25519 -N "" -C "ansible-lab" -f ~/.ssh/ansible_lab_ed25519
+cp ~/.ssh/ansible_lab_ed25519.pub docker/authorized_keys
+Expected output (key line):
+Your public key has been saved in /home/<you>/.ssh/ansible_lab_ed25519.pub
+All remaining commands assume your working directory is ~/ansible-lab and the virtual environment is active.
+
+Task 1: Managed Nodes, Inventory and Ad-hoc Commands
+Goal: Start three SSH-reachable managed nodes, describe them in an inventory, configure the project, and run your first ad-hoc commands.
+Step 1.1: Build the managed node image
+The image runs real systemd as PID 1. As a result, service and systemctl behave exactly as they would on a VM. Each node has an ansible user with key-only SSH access and passwordless sudo, which is the standard pattern for an automation account.
+cat <<'EOF' > docker/Dockerfile
+FROM ubuntu:22.04
+ENV DEBIAN_FRONTEND=noninteractive container=docker
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      systemd systemd-sysv openssh-server sudo python3 python3-apt \
+      iproute2 procps ca-certificates \
+ && apt-get clean && rm -rf /var/lib/apt/lists/*
+# Units that make no sense inside a container
+RUN systemctl mask getty.target console-getty.service systemd-logind.service \
+ && systemctl enable ssh
+# Automation account: key-only SSH, passwordless sudo
+RUN useradd -m -s /bin/bash ansible \
+ && echo 'ansible ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/ansible \
+ && chmod 0440 /etc/sudoers.d/ansible \
+ && install -d -m 0700 -o ansible -g ansible /home/ansible/.ssh
+COPY --chown=ansible:ansible authorized_keys /home/ansible/.ssh/authorized_keys
+RUN chmod 0600 /home/ansible/.ssh/authorized_keys
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]
+EOF
+docker build -t ansible-node:22.04 docker/
+Expected output (last line):
+Successfully tagged ansible-node:22.04
+With BuildKit enabled, the last line is instead naming to docker.io/library/ansible-node:22.04 done.
+Step 1.2: Start the nodes
+cat <<'EOF' > scripts/start-nodes.sh
+#!/usr/bin/env bash
+# Starts (or restarts) the three lab managed nodes.
+set -euo pipefail
+NET=ansible-lab
+IMAGE=ansible-node:22.04
+docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/dev/null
+start_node() {
+  local name="$1" ssh_port="$2"; shift 2
+  if docker ps -a --format '{{.Names}}' | grep -qx "$name"; then
+    docker start "$name" >/dev/null
+  else
+    docker run -d --name "$name" --hostname "$name" --network "$NET" \
+      --privileged --cgroupns=host \
+      -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+      --tmpfs /run --tmpfs /run/lock \
+      -p "127.0.0.1:${ssh_port}:22" "$@" "$IMAGE" >/dev/null
+  fi
+  echo "started $name (ssh on 127.0.0.1:${ssh_port})"
+}
+start_node web1 2221 -p 127.0.0.1:8081:80
+start_node web2 2222 -p 127.0.0.1:8082:80
+start_node db1  2223
+EOF
+chmod +x scripts/start-nodes.sh
+./scripts/start-nodes.sh
+Expected output:
+started web1 (ssh on 127.0.0.1:2221)
+started web2 (ssh on 127.0.0.1:2222)
+started db1 (ssh on 127.0.0.1:2223)
+Wait about 5 seconds, then check systemd and SSH:
+for n in web1 web2 db1; do echo -n "$n: "; docker exec "$n" systemctl is-system-running; done
+ssh -i ~/.ssh/ansible_lab_ed25519 -p 2221 -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null ansible@127.0.0.1 hostname
+Expected output (running or degraded are both fine):
+web1: running
+web2: running
+db1: running
+Warning: Permanently added '[127.0.0.1]:2221' (ED25519) to the list of known hosts.
+web1
+Step 1.3: Configure the project
+cat <<'EOF' > ansible.cfg
+[defaults]
+inventory = inventory/hosts.yml
+roles_path = roles
+host_key_checking = False
+interpreter_python = /usr/bin/python3
+retry_files_enabled = False
+forks = 10
+[privilege_escalation]
+become_method = sudo
+[ssh_connection]
+pipelining = True
+ssh_args = -o ControlMaster=auto -o ControlPersist=60s -o UserKnownHostsFile=/dev/null
+EOF
+host_key_checking = False is acceptable here only because the nodes are disposable lab containers. Production inventories should manage known_hosts properly.
+Step 1.4: Write the inventory (your turn)
+Specification:
+• Everything lives under a group production with two child groups, webservers (web1, web2) and dbservers (db1).
+• Every host connects to 127.0.0.1 as user ansible with key ~/.ssh/ansible_lab_ed25519. Define these once at the all level.
+• Each host has its own ansible_port: web1 = 2221, web2 = 2222, db1 = 2223.
+• Web hosts also carry http_published_port (8081 and 8082). Task 7 uses it.
+Starter (complete the TODOs):
+cat <<'EOF' > inventory/hosts.yml
+---
+all:
+  vars:
+    ansible_host: 127.0.0.1
+    ansible_user: ansible
+    ansible_ssh_private_key_file: ~/.ssh/ansible_lab_ed25519
+  children:
+    production:
+      children:
+        webservers:
+          hosts:
+            web1:
+              ansible_port: 2221
+              http_published_port: 8081
+            # TODO: add web2 (ssh port 2222, published http port 8082)
+        # TODO: add the dbservers group containing db1 (ssh port 2223)
+EOF
+Reference solution (check after attempting):
+---
+all:
+  vars:
+    ansible_host: 127.0.0.1
+    ansible_user: ansible
+    ansible_ssh_private_key_file: ~/.ssh/ansible_lab_ed25519
+  children:
+    production:
+      children:
+        webservers:
+          hosts:
+            web1:
+              ansible_port: 2221
+              http_published_port: 8081
+            web2:
+              ansible_port: 2222
+              http_published_port: 8082
+        dbservers:
+          hosts:
+            db1:
+              ansible_port: 2223
+ansible-inventory --graph
+ansible-config dump --only-changed | grep -E "CONFIG_FILE|DEFAULT_HOST_LIST|DEFAULT_ROLES_PATH"
+Expected output:
+@all:
+  |--@production:
+  |  |--@dbservers:
+  |  |  |--db1
+  |  |--@webservers:
+  |  |  |--web1
+  |  |  |--web2
+  |--@ungrouped:
+CONFIG_FILE() = /home/<you>/ansible-lab/ansible.cfg
+DEFAULT_HOST_LIST(/home/<you>/ansible-lab/ansible.cfg) = ['/home/<you>/ansible-lab/inventory/hosts.yml']
+DEFAULT_ROLES_PATH(/home/<you>/ansible-lab/ansible.cfg) = ['/home/<you>/ansible-lab/roles']
+Step 1.5: Ad-hoc commands
+ansible all -m ansible.builtin.ping
+Expected output (host order may vary):
+web1 | SUCCESS => {
+    "changed": false,
+    "ping": "pong"
+}
+web2 | SUCCESS => { ... "ping": "pong" }
+db1 | SUCCESS => { ... "ping": "pong" }
+ansible webservers -m ansible.builtin.command -a "hostname"
+ansible all -b -m ansible.builtin.command -a "whoami" -o
+ansible db1 -m ansible.builtin.setup -a "filter=ansible_distribution*"
+Expected output (key lines):
+web1 | CHANGED | rc=0 >>
+web1
+web2 | CHANGED | rc=0 >>
+web2
+db1 | CHANGED | rc=0 | (stdout) root
+...
+        "ansible_distribution": "Ubuntu",
+        "ansible_distribution_release": "jammy",
+        "ansible_distribution_version": "22.04",
+Ad-hoc commands also demonstrate idempotency. Run this twice:
+ansible all -b -m ansible.builtin.apt -a "name=tree state=present update_cache=true" -o | cut -c1-60
+ansible all -b -m ansible.builtin.apt -a "name=tree state=present" -o | cut -c1-60
+Expected output: the first run reports CHANGED, the second reports SUCCESS, because the package is already present.
+web1 | CHANGED => {...
+web1 | SUCCESS => {...
+The command module always reports CHANGED because Ansible cannot know what an arbitrary command did. Modules such as apt check the current state first. This is the core of idempotency.
+Verification
+ansible all -m ansible.builtin.ping -o | grep -c SUCCESS
+ansible-inventory --host web2 | jq -r '.ansible_port, .http_published_port'
+Expected output:
+3
+2222
+8082
+
+Task 2: Baseline Playbook with Loops, Templates, Validation and Handlers
+Goal: Every server gets the same baseline: tools, an admin group with users, sudo rights, a MOTD and a hardened SSH daemon. Running the playbook a second time must change nothing.
+Step 2.1: Define group variables for all hosts
+cat <<'EOF' > inventory/group_vars/all.yml
+---
+baseline_packages:
+  - curl
+  - htop
+  - jq
+  - tree
+  - vim-tiny
+baseline_admin_group: devops
+baseline_users:
+  - name: alice
+    uid: 2001
+    comment: Alice Admin
+  - name: bob
+    uid: 2002
+    comment: Bob Builder
+motd_banner: "Authorised access only - managed by Ansible"
+sshd_settings:
+  - key: PermitRootLogin
+    value: "no"
+  - key: PasswordAuthentication
+    value: "no"
+  - key: X11Forwarding
+    value: "no"
+owner_team: platform
+app_env: dev
+EOF
+Step 2.2: Create the MOTD template
+cat <<'EOF' > playbooks/templates/motd.j2
+# {{ ansible_managed }}
+==========================================================
+ {{ motd_banner }}
+ Host       : {{ ansible_facts['hostname'] }}
+ OS         : {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}
+ IP address : {{ ansible_facts['default_ipv4']['address'] | default('n/a') }}
+ Groups     : {{ group_names | join(', ') }}
+==========================================================
+EOF
+Step 2.3: Write the baseline playbook (your turn)
+Specification:
+• TODO 1: Create one user per entry in baseline_users. Use the entry's uid and comment and the shell /bin/bash. Add the user to baseline_admin_group without removing other groups (append). Use loop_control.label so only the user name is printed.
+• TODO 2: For each entry in sshd_settings, make sure exactly one active line <key> <value> exists in /etc/ssh/sshd_config. Commented defaults such as #PermitRootLogin prohibit-password must be replaced, not duplicated. The file must be validated with sshd -t before it is written, and SSH is restarted only if something changed.
+cat <<'EOF' > playbooks/baseline.yml
+---
+- name: Apply baseline configuration
+  hosts: all
+  become: true
+  tasks:
+    - name: Install baseline packages
+      ansible.builtin.apt:
+        name: "{{ baseline_packages }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+- name: Create admin group
+      ansible.builtin.group:
+        name: "{{ baseline_admin_group }}"
+        state: present
+# TODO 1: create the users from baseline_users (see specification)
+    - name: Create admin users
+      ansible.builtin.user:
+        name: "{{ item.name }}"
+        # TODO: uid, comment, groups, append, shell, state
+      loop: "{{ baseline_users }}"
+      # TODO: loop_control with a label
+- name: Grant admin group sudo rights
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/90-devops
+        content: "%{{ baseline_admin_group }} ALL=(ALL:ALL) ALL\n"
+        owner: root
+        group: root
+        mode: "0440"
+        validate: /usr/sbin/visudo -cf %s
+- name: Deploy message of the day
+      ansible.builtin.template:
+        src: motd.j2
+        dest: /etc/motd
+        owner: root
+        group: root
+        mode: "0644"
+# TODO 2: harden sshd (see specification)
+    - name: Harden SSH daemon
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: "TODO"
+        line: "TODO"
+        validate: /usr/sbin/sshd -t -f %s
+      loop: "{{ sshd_settings }}"
+      loop_control:
+        label: "{{ item.key }}"
+      notify: Restart ssh
+handlers:
+    - name: Restart ssh
+      ansible.builtin.service:
+        name: ssh
+        state: restarted
+EOF
+Reference solution for the two TODO tasks:
+    - name: Create admin users
+      ansible.builtin.user:
+        name: "{{ item.name }}"
+        uid: "{{ item.uid }}"
+        comment: "{{ item.comment }}"
+        groups: "{{ baseline_admin_group }}"
+        append: true
+        shell: /bin/bash
+        state: present
+      loop: "{{ baseline_users }}"
+      loop_control:
+        label: "{{ item.name }}"
+- name: Harden SSH daemon
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?\s*{{ item.key }}\s'
+        line: "{{ item.key }} {{ item.value }}"
+        validate: /usr/sbin/sshd -t -f %s
+      loop: "{{ sshd_settings }}"
+      loop_control:
+        label: "{{ item.key }}"
+      notify: Restart ssh
+Step 2.4: Run, then re-run to prove idempotency
+ansible-playbook playbooks/baseline.yml --syntax-check
+ansible-playbook playbooks/baseline.yml
+Expected output (key lines of the first run):
+playbook: playbooks/baseline.yml
+...
+TASK [Create admin users] ******************************************************
+changed: [web1] => (item=alice)
+changed: [web1] => (item=bob)
+...
+RUNNING HANDLER [Restart ssh] **************************************************
+changed: [web1]
+...
+PLAY RECAP *********************************************************************
+db1    : ok=9    changed=6    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0
+The changed count depends on what was already installed.
+ansible-playbook playbooks/baseline.yml | tail -5
+Expected output: every host has changed=0.
+PLAY RECAP *********************************************************************
+db1    : ok=8    changed=0    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0
+web1   : ok=8    changed=0    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0
+web2   : ok=8    changed=0    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0
+Step 2.5: Preview a change with check and diff mode
+ansible-playbook playbooks/baseline.yml --check --diff --limit web1 \
+  -e 'motd_banner="Maintenance window Saturday 22:00"'
+ansible web1 -m ansible.builtin.command -a "grep Authorised /etc/motd"
+Expected output (key lines):
+TASK [Deploy message of the day] ***********************************************
+--- before: /etc/motd
++++ after: /home/<you>/.ansible/tmp/.../motd.j2
+@@ -1,6 +1,6 @@
+...
+- Authorised access only - managed by Ansible
++ Maintenance window Saturday 22:00
+changed: [web1]
+...
+web1 | CHANGED | rc=0 >>
+ Authorised access only - managed by Ansible
+Check mode reported the change but did not apply it.
+Verification
+ansible all -m ansible.builtin.command -a "id alice"
+ansible all -b -m ansible.builtin.shell -a "sshd -T | grep -Ei '^(permitrootlogin|passwordauthentication|x11forwarding) '"
+ansible web2 -m ansible.builtin.command -a "cat /etc/motd"
+Expected output (key lines; GIDs may differ slightly, line order of sshd -T may differ):
+web1 | CHANGED | rc=0 >>
+uid=2001(alice) gid=2001(alice) groups=2001(alice),1001(devops)
+...
+permitrootlogin no
+passwordauthentication no
+x11forwarding no
+...
+ Host       : web2
+ OS         : Ubuntu 22.04
+ Groups     : production, webservers
+
+Task 3: Facts, Custom Facts, Registered Variables and Precedence
+Goal: Publish custom facts on each node, combine facts and command output into a summary, and prove which variable definition wins when a variable is defined in several places.
+Step 3.1: Add group and host variables that compete with each other
+cat <<'EOF' > inventory/group_vars/webservers.yml
+---
+app_env: staging
+app_version: "1.0.0"
+site_title: Acme Shop
+EOF
+cat <<'EOF' > inventory/host_vars/web2.yml
+---
+app_env: canary
+EOF
+cat <<'EOF' > playbooks/precedence.yml
+---
+- name: Show variable precedence
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Show the effective app_env of each host
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} -> app_env={{ app_env }}"
+- name: Read another host's variable through hostvars
+      ansible.builtin.debug:
+        msg: "db1 sees web2 as {{ hostvars['web2']['app_env'] }}; webservers = {{ groups['webservers'] }}"
+      run_once: true
+EOF
+ansible-playbook playbooks/precedence.yml
+ansible-playbook playbooks/precedence.yml -e app_env=hotfix | grep '"msg"'
+Expected output (key lines):
+ok: [db1] => {
+    "msg": "db1 -> app_env=dev"
+}
+ok: [web1] => {
+    "msg": "web1 -> app_env=staging"
+}
+ok: [web2] => {
+    "msg": "web2 -> app_env=canary"
+}
+...
+    "msg": "db1 -> app_env=hotfix"
+    "msg": "web1 -> app_env=hotfix"
+    "msg": "web2 -> app_env=hotfix"
+The "db1 sees web2" message shows the host that run_once happened to pick. The output shows the precedence order, from lowest to highest:
+group_vars/all  <  group_vars/<child group>  <  host_vars/<host>  <  extra vars (-e)
+Role defaults are below all of these. Extra vars are always the highest. You will rely on this in Task 7.
+Step 3.2: Publish custom facts and build a summary (your turn)
+Ansible reads every *.fact file in /etc/ansible/facts.d/ into the ansible_local variable. INI and JSON formats are both supported.
+Specification for the TODO: Use set_fact to create host_summary with exactly this format:
+<hostname> | tier=<tier from ansible_local> | team=<team from ansible_local> | env=<environment from ansible_local> | <output of uptime -p>
+cat <<'EOF' > playbooks/facts.yml
+---
+- name: Publish custom facts and summarise hosts
+  hosts: all
+  become: true
+  tasks:
+    - name: Create custom facts directory
+      ansible.builtin.file:
+        path: /etc/ansible/facts.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+- name: Deploy lab custom fact
+      ansible.builtin.copy:
+        dest: /etc/ansible/facts.d/lab.fact
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [owner]
+          team={{ owner_team }}
+          environment={{ app_env }}
+          [tier]
+          name={{ group_names | difference(['production']) | first }}
+      notify: Reload local facts
+- name: Flush handlers so new facts are available now
+      ansible.builtin.meta: flush_handlers
+- name: Measure uptime
+      ansible.builtin.command:
+        cmd: uptime -p
+      register: uptime_result
+      changed_when: false
+# TODO: build host_summary with set_fact (see specification)
+    - name: Build host summary
+      ansible.builtin.set_fact:
+        host_summary: "TODO"
+- name: Print host summary
+      ansible.builtin.debug:
+        var: host_summary
+handlers:
+    - name: Reload local facts
+      ansible.builtin.setup:
+        filter: ansible_local
+EOF
+Reference solution:
+    - name: Build host summary
+      ansible.builtin.set_fact:
+        host_summary: >-
+          {{ ansible_facts['hostname'] }} | tier={{ ansible_local['lab']['tier']['name'] }}
+          | team={{ ansible_local['lab']['owner']['team'] }}
+          | env={{ ansible_local['lab']['owner']['environment'] }}
+          | {{ uptime_result.stdout }}
+ansible-playbook playbooks/facts.yml
+Expected output (key lines):
+RUNNING HANDLER [Reload local facts] *******************************************
+ok: [web1]
+...
+TASK [Print host summary] ******************************************************
+ok: [web1] => {
+    "host_summary": "web1 | tier=webservers | team=platform | env=staging | up 34 minutes"
+}
+ok: [web2] => {
+    "host_summary": "web2 | tier=webservers | team=platform | env=canary | up 34 minutes"
+}
+ok: [db1] => {
+    "host_summary": "db1 | tier=dbservers | team=platform | env=dev | up 34 minutes"
+}
+Why a handler? On the first run, facts were gathered before the fact file existed. The handler re-reads only ansible_local, and only when the file changed. meta: flush_handlers runs it immediately instead of at the end of the play.
+Verification
+ansible all -m ansible.builtin.setup -a "filter=ansible_local" | grep -E '"team"|"name"'
+ansible-inventory --host web2 | jq -r .app_env
+ansible-playbook playbooks/facts.yml | grep -E "changed=" | awk '{print $1, $4}'
+Expected output:
+                "team": "platform"
+                "name": "webservers"
+...
+canary
+db1 changed=0
+web1 changed=0
+web2 changed=0
+
+Task 4: The webserver Role
+Goal: Package the nginx web tier as a reusable role with defaults, templates, handlers and metadata. Then serve a page that is built from facts and variables.
+Step 4.1: Generate the role skeleton
+ansible-galaxy role init webserver --init-path roles
+rm -rf roles/webserver/tests
+ls roles/webserver
+Expected output:
+- Role webserver was created successfully
+README.md  defaults  files  handlers  meta  tasks  templates  vars
+Step 4.2: Defaults, metadata, templates and handlers
+cat <<'EOF' > roles/webserver/defaults/main.yml
+---
+web_port: 80
+web_root: /var/www/app
+site_title: Acme Shop
+app_version: "1.0.0"
+app_env: unknown
+EOF
+cat <<'EOF' > roles/webserver/meta/main.yml
+---
+galaxy_info:
+  author: DevOps L4 Student
+  description: Nginx web tier for the Acme Shop lab
+  license: MIT
+  min_ansible_version: "2.16"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - jammy
+dependencies: []
+EOF
+cat <<'EOF' > roles/webserver/templates/app.conf.j2
+# {{ ansible_managed }}
+server {
+    listen {{ web_port }} default_server;
+    server_name _;
+    root {{ web_root }};
+    index index.html;
+location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok";
+    }
+location / {
+        try_files $uri $uri/ =404;
+    }
+}
+EOF
+cat <<'EOF' > roles/webserver/templates/index.html.j2
+<!-- {{ ansible_managed }} -->
+<html>
+<head><title>{{ site_title }}</title></head>
+<body>
+<h1>{{ site_title }}</h1>
+<p>Host: {{ ansible_facts['hostname'] }}</p>
+<p>Version: {{ app_version }}</p>
+<p>Environment: {{ app_env }}</p>
+<p>Database: {{ groups['dbservers'] | default([]) | join(', ') }}</p>
+</body>
+</html>
+EOF
+cat <<'EOF' > roles/webserver/handlers/main.yml
+---
+- name: Check nginx configuration
+  ansible.builtin.command:
+    cmd: nginx -t
+  changed_when: false
+  listen: nginx config changed
+- name: Reload nginx
+  ansible.builtin.service:
+    name: nginx
+    state: reloaded
+  listen: nginx config changed
+EOF
+Both handlers subscribe to the topic nginx config changed. Handlers run in the order they are defined, so the configuration is always tested before nginx reloads. If nginx -t fails, the reload never happens and the running site stays up.
+Step 4.3: Role tasks (your turn)
+Specification:
+• TODO 1: Enable the vhost by creating a symlink /etc/nginx/sites-enabled/app.conf pointing to /etc/nginx/sites-available/app.conf. Notify nginx config changed.
+• TODO 2: Remove /etc/nginx/sites-enabled/default. Notify nginx config changed.
+• TODO 3: Make sure nginx is started and enabled at boot.
+cat <<'EOF' > roles/webserver/tasks/main.yml
+---
+- name: Install nginx
+  ansible.builtin.apt:
+    name: nginx
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+- name: Create document root
+  ansible.builtin.file:
+    path: "{{ web_root }}"
+    state: directory
+    owner: www-data
+    group: www-data
+    mode: "0755"
+- name: Deploy virtual host
+  ansible.builtin.template:
+    src: app.conf.j2
+    dest: /etc/nginx/sites-available/app.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: nginx config changed
+# TODO 1: enable the virtual host (symlink)
+# TODO 2: disable the default site
+- name: Deploy index page
+  ansible.builtin.template:
+    src: index.html.j2
+    dest: "{{ web_root }}/index.html"
+    owner: www-data
+    group: www-data
+    mode: "0644"
+- name: Record deployed version
+  ansible.builtin.copy:
+    content: "{{ app_version }}\n"
+    dest: "{{ web_root }}/VERSION"
+    owner: www-data
+    group: www-data
+    mode: "0644"
+# TODO 3: nginx started and enabled
+EOF
+Reference solution for the three TODOs:
+- name: Enable virtual host
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/app.conf
+    dest: /etc/nginx/sites-enabled/app.conf
+    state: link
+  notify: nginx config changed
+- name: Disable default site
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  notify: nginx config changed
+- name: Ensure nginx is running and enabled
+  ansible.builtin.service:
+    name: nginx
+    state: started
+    enabled: true
+Step 4.4: Apply the role
+cat <<'EOF' > playbooks/webservers.yml
+---
+- name: Configure web tier
+  hosts: webservers
+  become: true
+  roles:
+    - role: webserver
+EOF
+ansible-playbook playbooks/webservers.yml
+Expected output (key lines):
+TASK [webserver : Install nginx] ***********************************************
+changed: [web1]
+changed: [web2]
+...
+RUNNING HANDLER [webserver : Check nginx configuration] ************************
+ok: [web1]
+RUNNING HANDLER [webserver : Reload nginx] *************************************
+changed: [web1]
+...
+web1   : ok=11   changed=7    unreachable=0    failed=0 ...
+Verification
+curl -s http://127.0.0.1:8081/ | grep -E "Host|Version|Environment|Database"
+curl -s http://127.0.0.1:8082/ | grep -E "Host|Environment"
+curl -s http://127.0.0.1:8081/healthz; echo
+ansible-playbook playbooks/webservers.yml | grep -E "^web"
+Expected output:
+<p>Host: web1</p>
+<p>Version: 1.0.0</p>
+<p>Environment: staging</p>
+<p>Database: db1</p>
+<p>Host: web2</p>
+<p>Environment: canary</p>
+ok
+web1   : ok=10   changed=0    unreachable=0    failed=0 ...
+web2   : ok=10   changed=0    unreachable=0    failed=0 ...
+
+Task 5: The database Role and Ansible Vault
+Goal: Deploy MariaDB with an application database and user. The password must never appear in plain text in the repository or in Ansible output.
+Step 5.1: Create a vault password file and enable it
+openssl rand -base64 24 > ~/.ansible-lab-vault-pass
+chmod 600 ~/.ansible-lab-vault-pass
+cat <<'EOF' > ansible.cfg
+[defaults]
+inventory = inventory/hosts.yml
+roles_path = roles
+host_key_checking = False
+interpreter_python = /usr/bin/python3
+retry_files_enabled = False
+forks = 10
+vault_password_file = ~/.ansible-lab-vault-pass
+[privilege_escalation]
+become_method = sudo
+[ssh_connection]
+pipelining = True
+ssh_args = -o ControlMaster=auto -o ControlPersist=60s -o UserKnownHostsFile=/dev/null
+EOF
+The vault password file lives outside the project directory. It is a secret and must never be committed.
+Step 5.2: Split variables into plain and vaulted files (your turn)
+This uses the indirection pattern. vars.yml is readable and points to vault_* variables, and only vault.yml is encrypted. Anyone can grep the project and see that db_password exists without seeing its value.
+Specification for the TODO: In vault.yml, define vault_db_password with a strong password of your choice. The examples below use S3cure-Lab-Pass-2024.
+mkdir -p inventory/group_vars/dbservers
+cat <<'EOF' > inventory/group_vars/dbservers/vars.yml
+---
+db_name: appdb
+db_user: appuser
+db_password: "{{ vault_db_password }}"
+db_bind_address: 0.0.0.0
+EOF
+cat <<'EOF' > inventory/group_vars/dbservers/vault.yml
+---
+# TODO: replace the value with your own strong password
+vault_db_password: "S3cure-Lab-Pass-2024"
+EOF
+ansible-vault encrypt inventory/group_vars/dbservers/vault.yml
+head -2 inventory/group_vars/dbservers/vault.yml
+ansible-vault view inventory/group_vars/dbservers/vault.yml
+Expected output:
+Encryption successful
+$ANSIBLE_VAULT;1.1;AES256
+3863313437663166383239...
+---
+# TODO: replace the value with your own strong password
+vault_db_password: "S3cure-Lab-Pass-2024"
+You can also embed a single encrypted value in a normal YAML file:
+ansible-vault encrypt_string 'demo-token-123' --name vault_api_token
+Expected output (begins with):
+vault_api_token: !vault |
+          $ANSIBLE_VAULT;1.1;AES256
+          6532...
+Encryption successful
+Step 5.3: Build the database role (your turn)
+Read the module documentation first:
+ansible-doc community.mysql.mysql_user | grep -E "^\s+(login_unix_socket|priv|host|password)\b" -A2 | head -20
+Specification for the TODO: Create user {{ db_user }} with password {{ db_password }}. The user may connect from any host (%) and has ALL privileges on {{ db_name }}.*. The task connects through the local unix socket /run/mysqld/mysqld.sock, because on Ubuntu MariaDB's root uses socket authentication, and become makes the task run as root. The task must use no_log: true.
+ansible-galaxy role init database --init-path roles
+rm -rf roles/database/tests
+cat <<'EOF' > roles/database/defaults/main.yml
+---
+db_name: appdb
+db_user: appuser
+db_bind_address: 127.0.0.1
+db_socket: /run/mysqld/mysqld.sock
+EOF
+cat <<'EOF' > roles/database/meta/main.yml
+---
+galaxy_info:
+  author: DevOps L4 Student
+  description: MariaDB database tier for the Acme Shop lab
+  license: MIT
+  min_ansible_version: "2.16"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - jammy
+dependencies: []
+EOF
+cat <<'EOF' > roles/database/handlers/main.yml
+---
+- name: Restart mariadb
+  ansible.builtin.service:
+    name: mariadb
+    state: restarted
+EOF
+cat <<'EOF' > roles/database/tasks/main.yml
+---
+- name: Install MariaDB server and Python driver
+  ansible.builtin.apt:
+    name:
+      - mariadb-server
+      - python3-pymysql
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+- name: Configure listen address
+  ansible.builtin.lineinfile:
+    path: /etc/mysql/mariadb.conf.d/50-server.cnf
+    regexp: '^bind-address'
+    line: "bind-address = {{ db_bind_address }}"
+  notify: Restart mariadb
+- name: Ensure MariaDB is running and enabled
+  ansible.builtin.service:
+    name: mariadb
+    state: started
+    enabled: true
+- name: Create application database
+  community.mysql.mysql_db:
+    name: "{{ db_name }}"
+    state: present
+    login_unix_socket: "{{ db_socket }}"
+# TODO: create the application user (see specification)
+EOF
+Reference solution:
+- name: Create application user
+  community.mysql.mysql_user:
+    name: "{{ db_user }}"
+    password: "{{ db_password }}"
+    host: "%"
+    priv: "{{ db_name }}.*:ALL"
+    state: present
+    login_unix_socket: "{{ db_socket }}"
+  no_log: true
+cat <<'EOF' > playbooks/database.yml
+---
+- name: Configure database tier
+  hosts: dbservers
+  become: true
+  roles:
+    - role: database
+EOF
+ansible-playbook playbooks/database.yml
+Expected output (key lines):
+TASK [database : Create application database] **********************************
+changed: [db1]
+TASK [database : Create application user] **************************************
+changed: [db1]
+RUNNING HANDLER [database : Restart mariadb] ***********************************
+changed: [db1]
+PLAY RECAP *********************************************************************
+db1    : ok=7    changed=5    unreachable=0    failed=0 ...
+The user task output shows no password, because no_log censors it.
+Step 5.4: Test the database from the web tier
+Install the client on the web nodes with an ad-hoc command. Then connect across the Docker network to db1. The password is read through hostvars, which shows how one host can use another host's (vaulted) variables.
+ansible webservers -b -m ansible.builtin.apt -a "name=mariadb-client state=present update_cache=true" -o | cut -c1-40
+ansible web1 -m ansible.builtin.command \
+  -a "mysql -h db1 -u appuser -p{{ hostvars['db1']['db_password'] }} -e 'SHOW DATABASES;'"
+Expected output:
+web1 | CHANGED => {
+web2 | CHANGED => {
+web1 | CHANGED | rc=0 >>
+Database
+appdb
+information_schema
+Verification
+ansible db1 -b -m ansible.builtin.shell -a "ss -tlnp | grep 3306"
+grep -c "S3cure" inventory/group_vars/dbservers/vault.yml
+ansible-playbook playbooks/database.yml | grep "^db1"
+Expected output:
+db1 | CHANGED | rc=0 >>
+LISTEN 0      80           0.0.0.0:3306       0.0.0.0:*    users:(("mariadbd",pid=...,fd=...))
+0
+db1    : ok=6    changed=0    unreachable=0    failed=0 ...
+
+Task 6: Troubleshooting a Broken Playbook
+Goal: A colleague wrote a playbook that publishes a status page on the web tier. It contains six problems of different kinds. Find and fix them one at a time, using the right tool for each.
+Step 6.1: Create the broken playbook
+cat <<'EOF' > playbooks/broken.yml
+---
+- name: Publish a status page on the web tier
+  hosts: webservers
+  vars:
+    status_dir: /var/www/app/status
+  tasks:
+    - name: install ncdu
+      apt:
+        name: ncdu
+        state: present
+        update_cache: true
+- name: Create status directory
+      ansible.builtin.file:
+        path: "{{ status_dir }}"
+        state: folder
+        mode: "0755"
+- name: Write status page
+      ansible.builtin.copy:
+        dest: "{{ status_dir }}/index.html"
+        content: "status=ok version={{ app_ver }}\n"
+       mode: "0644"
+      notify: restart nginx
+- name: Show uptime
+      command: uptime
+handlers:
+    - name: Reload nginx
+      ansible.builtin.service:
+        name: nginx
+        state: reloaded
+EOF
+Step 6.2: Diagnose systematically
+Work through these tools in order. Fix each problem before moving on.
+ansible-playbook playbooks/broken.yml --syntax-check
+Expected output (key lines):
+ERROR! We were unable to read either as JSON nor YAML, these are the errors we got from each:
+...
+Syntax Error while loading YAML.
+  did not find expected key
+The error appears to be in '/home/<you>/ansible-lab/playbooks/broken.yml': line 23, column 8 ...
+After you fix the YAML, let the linter find the problems that are only visible to something that understands modules:
+ansible-lint playbooks/broken.yml
+Expected output (rule IDs to look for; the exact wording may vary):
+args[module]: value of state must be one of: absent, directory, file, hard, link, touch, got: folder
+fqcn[action-core]: Use FQCN for builtin module actions (apt).
+name[casing]: All names should start with an uppercase letter.
+no-changed-when: Commands should not change things if nothing needs doing.
+Then run the playbook to find the runtime problems. Use -v or -vvv to see full module results and the SSH or become details:
+ansible-playbook playbooks/broken.yml --limit web1 -v
+You will meet errors similar to these. Each appears only after the previous one is fixed:
+fatal: [web1]: FAILED! => {... "msg": "... Could not open lock file /var/lib/dpkg/lock-frontend - open (13: Permission denied) ..."}
+fatal: [web1]: FAILED! => {"msg": "The task includes an option with an undefined variable. The error was: 'app_ver' is undefined ..."}
+ERROR! The requested handler 'restart nginx' was not found in either the main handlers list nor in the listening handlers list
+Useful supporting commands:
+ansible-playbook playbooks/broken.yml --list-tasks
+ansible-doc ansible.builtin.file | grep -A3 "state:"
+ansible web1 -m ansible.builtin.debug -a "var=app_version"
+Step 6.3: Fix it (your turn)
+Specification: The fixed playbook must:
+• pass --syntax-check and ansible-lint with no findings;
+• run twice on webservers, with changes on the first run and changed=0 on the second;
+• serve http://127.0.0.1:8081/status/ with the content status=ok version=1.0.0.
+Problem summary, for checking your diagnosis afterwards:
+#	Symptom	Root cause	Tool that finds it
+1	YAML parse error, line 23	mode indented by 7 spaces instead of 8	--syntax-check
+2	Permission denied on dpkg lock	Play has no become: true	runtime, -v
+3	value of state must be one of	folder is not a valid state; use directory	ansible-lint / ansible-doc
+4	'app_ver' is undefined	Typo; the variable is app_version	runtime, debug
+5	Handler not found	notify must match the handler name Reload nginx	runtime
+6	Lint findings	Short module names, lowercase task name, command without changed_when	ansible-lint
+Reference solution:
+cat <<'EOF' > playbooks/broken.yml
+---
+- name: Publish a status page on the web tier
+  hosts: webservers
+  become: true
+  vars:
+    status_dir: /var/www/app/status
+  tasks:
+    - name: Install ncdu
+      ansible.builtin.apt:
+        name: ncdu
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+- name: Create status directory
+      ansible.builtin.file:
+        path: "{{ status_dir }}"
+        state: directory
+        mode: "0755"
+- name: Write status page
+      ansible.builtin.copy:
+        dest: "{{ status_dir }}/index.html"
+        content: "status=ok version={{ app_version }}\n"
+        mode: "0644"
+      notify: Reload nginx
+- name: Show uptime
+      ansible.builtin.command:
+        cmd: uptime
+      register: uptime_out
+      changed_when: false
+handlers:
+    - name: Reload nginx
+      ansible.builtin.service:
+        name: nginx
+        state: reloaded
+EOF
+Verification
+ansible-playbook playbooks/broken.yml --syntax-check
+ansible-lint playbooks/broken.yml && echo "LINT OK"
+ansible-playbook playbooks/broken.yml >/dev/null
+ansible-playbook playbooks/broken.yml | grep -E "^web"
+curl -s http://127.0.0.1:8081/status/
+Expected output:
+playbook: playbooks/broken.yml
+Passed: 0 failure(s), 0 warning(s) on 1 files. ...
+LINT OK
+web1   : ok=5    changed=0    unreachable=0    failed=0 ...
+web2   : ok=5    changed=0    unreachable=0    failed=0 ...
+status=ok version=1.0.0
+
+Task 7: Rolling Deployment with Health Checks and Automatic Rollback
+Goal: Release a new application version one server at a time. After each server is updated, check its health from the control node. If the check fails, roll that server back to the version it ran before and stop the rollout, so the remaining servers are never touched.
+Step 7.1: Understand the design
+• serial: 1 with max_fail_percentage: 0 means one host per batch, and any failure stops the play.
+• An assert in pre_tasks rejects malformed versions before anything changes.
+• slurp reads /var/www/app/VERSION to remember the current version for rollback.
+• block deploys and health-checks. rescue rolls back and then fails on purpose.
+• The health check uses delegate_to: localhost to test through the published port. This is the path a user or load balancer would take.
+• The requested version is passed as target_version, not app_version. Extra vars (-e) override everything, including the vars: of include_role. If the release were passed as -e app_version=..., the rollback could never set the old version back.
+Step 7.2: Write the deployment playbook (your turn)
+Specification for the TODO (rescue section):
+1. Print a message that shows the host and the version being restored.
+2. Re-apply the webserver role with app_version set to previous_version.
+3. Fail with the message Deployment of <target_version> failed on <host>; rolled back to <previous_version>.
+cat <<'EOF' > playbooks/deploy.yml
+---
+- name: Rolling deployment of the web tier
+  hosts: webservers
+  become: true
+  serial: 1
+  max_fail_percentage: 0
+  vars:
+    health_path: /healthz
+    version_file: /var/www/app/VERSION
+pre_tasks:
+    - name: Validate the requested version
+      ansible.builtin.assert:
+        that:
+          - target_version is defined
+          - target_version is match('^[0-9]+[.][0-9]+[.][0-9]+$')
+        fail_msg: "Pass a semantic version, e.g. -e target_version=1.1.0"
+        success_msg: "Deploying version {{ target_version | default('') }}"
+- name: Read the currently deployed version
+      ansible.builtin.slurp:
+        src: "{{ version_file }}"
+      register: current_version
+      failed_when: false
+- name: Remember the version to roll back to
+      ansible.builtin.set_fact:
+        previous_version: "{{ (current_version.content | b64decode | trim) if current_version.content is defined else '0.0.0' }}"
+tasks:
+    - name: Deploy, verify and roll back on failure
+      block:
+        - name: Deploy the requested version
+          ansible.builtin.include_role:
+            name: webserver
+          vars:
+            app_version: "{{ target_version }}"
+- name: Flush handlers before health checks
+          ansible.builtin.meta: flush_handlers
+- name: Health check through the published port
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ http_published_port }}{{ health_path }}"
+            status_code: 200
+          delegate_to: localhost
+          become: false
+          register: health
+          retries: 5
+          delay: 2
+          until: health.status == 200
+- name: Verify the new version is served
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ http_published_port }}/"
+            return_content: true
+          delegate_to: localhost
+          become: false
+          register: page
+          failed_when: "('Version: ' ~ target_version) not in page.content"
+rescue:
+        # TODO 1: debug message announcing the rollback
+        # TODO 2: include_role webserver with app_version = previous_version
+        # TODO 3: fail with the specified message
+        - name: Placeholder - replace with the rescue tasks
+          ansible.builtin.debug:
+            msg: "TODO"
+EOF
+Reference solution for the rescue: section:
+      rescue:
+        - name: Announce rollback
+          ansible.builtin.debug:
+            msg: "Health check failed on {{ inventory_hostname }}; restoring {{ previous_version }}"
+- name: Roll back to the previous version
+          ansible.builtin.include_role:
+            name: webserver
+          vars:
+            app_version: "{{ previous_version }}"
+- name: Abort the rolling deployment
+          ansible.builtin.fail:
+            msg: "Deployment of {{ target_version }} failed on {{ inventory_hostname }}; rolled back to {{ previous_version }}"
+Step 7.3: Test input validation
+ansible-playbook playbooks/deploy.yml -e target_version=latest | grep -E "fatal|msg"
+Expected output:
+fatal: [web1]: FAILED! => {
+    "msg": "Pass a semantic version, e.g. -e target_version=1.1.0"
+Step 7.4: Successful rolling release
+ansible-playbook playbooks/deploy.yml -e target_version=1.1.0
+Expected output (key lines). Note the two separate PLAY batches, one per host:
+PLAY [Rolling deployment of the web tier] **************************************
+TASK [Validate the requested version] ******************************************
+ok: [web1] => { ... "msg": "Deploying version 1.1.0" }
+...
+TASK [Health check through the published port] *********************************
+ok: [web1 -> localhost]
+...
+PLAY [Rolling deployment of the web tier] **************************************
+...
+ok: [web2 -> localhost]
+PLAY RECAP *********************************************************************
+web1   : ok=16   changed=2    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0
+web2   : ok=16   changed=2    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0
+The two changes on each host are index.html and VERSION. The ok count may differ slightly.
+curl -s http://127.0.0.1:8081/ | grep Version; curl -s http://127.0.0.1:8082/ | grep Version
+<p>Version: 1.1.0</p>
+<p>Version: 1.1.0</p>
+Step 7.5: Simulate a broken release
+Point the health check at a path that does not exist. To Ansible, this looks exactly like a release that broke the health endpoint.
+ansible-playbook playbooks/deploy.yml -e target_version=1.2.0 -e health_path=/does-not-exist
+Expected output (key lines):
+FAILED - RETRYING: [web1 -> localhost]: Health check through the published port (5 retries left).
+...
+fatal: [web1 -> localhost]: FAILED! => {... "status": 404, ...}
+TASK [Announce rollback] *******************************************************
+ok: [web1] => { "msg": "Health check failed on web1; restoring 1.1.0" }
+TASK [Roll back to the previous version] ***************************************
+...
+TASK [Abort the rolling deployment] ********************************************
+fatal: [web1]: FAILED! => {"changed": false, "msg": "Deployment of 1.2.0 failed on web1; rolled back to 1.1.0"}
+NO MORE HOSTS LEFT *************************************************************
+PLAY RECAP *********************************************************************
+web1   : ok=...  changed=4    unreachable=0    failed=1    skipped=0    rescued=1    ignored=0
+web2 does not appear in the recap because the rollout stopped before its batch started.
+Verification
+for p in 8081 8082; do curl -s http://127.0.0.1:$p/ | grep -o "Version: [0-9.]*"; done
+ansible webservers -m ansible.builtin.command -a "cat /var/www/app/VERSION" -o
+Expected output: both servers are on 1.1.0. web1 was rolled back and web2 was never touched.
+Version: 1.1.0
+Version: 1.1.0
+web1 | CHANGED | rc=0 | (stdout) 1.1.0
+web2 | CHANGED | rc=0 | (stdout) 1.1.0
+
+Task 8: Orchestration, Tags, Drift Control, Lint Gate and Reporting
+Goal: Tie everything into one entry point, control what runs with tags and limits, remove the configuration drift created by the release, pass a lint gate, and generate an inventory report on the control node.
+Step 8.1: Create site.yml
+cat <<'EOF' > site.yml
+---
+- name: Baseline for all hosts
+  ansible.builtin.import_playbook: playbooks/baseline.yml
+  tags: [baseline]
+- name: Custom facts for all hosts
+  ansible.builtin.import_playbook: playbooks/facts.yml
+  tags: [facts]
+- name: Web tier
+  ansible.builtin.import_playbook: playbooks/webservers.yml
+  tags: [web]
+- name: Database tier
+  ansible.builtin.import_playbook: playbooks/database.yml
+  tags: [db]
+EOF
+ansible-playbook site.yml --list-tags
+Expected output (key lines):
+playbook: site.yml
+play #1 (all): Apply baseline configuration	TAGS: [baseline]
+      TASK TAGS: [baseline]
+  play #2 (all): Publish custom facts and summarise hosts	TAGS: [facts]
+      TASK TAGS: [facts]
+  play #3 (webservers): Configure web tier	TAGS: [web]
+      TASK TAGS: [web]
+  play #4 (dbservers): Configure database tier	TAGS: [db]
+      TASK TAGS: [db]
+Step 8.2: Detect and fix configuration drift
+The servers run 1.1.0, but group_vars/webservers.yml still says 1.0.0. Use check mode to see what site.yml would do:
+ansible-playbook site.yml --tags web --limit web2 --check --diff | grep -E "^[-+]<p>Version|changed="
+Expected output:
+-<p>Version: 1.1.0</p>
++<p>Version: 1.0.0</p>
+web2   : ok=... changed=2 ...
+If you ran this without check mode, it would silently downgrade production. The inventory is the source of truth, so record the release there:
+sed -i 's/^app_version: .*/app_version: "1.1.0"/' inventory/group_vars/webservers.yml
+grep app_version inventory/group_vars/webservers.yml
+ansible-playbook site.yml --tags web --check --diff | grep -E "^web"
+Expected output:
+app_version: "1.1.0"
+web1   : ok=... changed=0 ...
+web2   : ok=... changed=0 ...
+Step 8.3: Full run and idempotency proof
+ansible-playbook site.yml | tail -4
+Expected output: every host has changed=0, which means the entire estate matches the code.
+PLAY RECAP *********************************************************************
+db1    : ok=...  changed=0    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0
+web1   : ok=...  changed=0    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0
+web2   : ok=...  changed=0    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0
+Step 8.4: Lint gate for the whole project
+cat <<'EOF' > .ansible-lint
+---
+offline: true
+exclude_paths:
+  - .ansible/
+  - docker/
+  - reports/
+  - inventory/group_vars/dbservers/vault.yml
+skip_list:
+  # Lab roles share app_* variables with inventory on purpose
+  - var-naming[no-role-prefix]
+  - run-once[task]
+EOF
+ansible-lint
+Expected output (last line):
+Passed: 0 failure(s), 0 warning(s) on NN files. ...
+If findings appear, fix them. The rule ID and file/line in the output tell you exactly where. Typical causes are a missing ---, a lowercase task name, a mode that is not quoted, or a short module name.
+Step 8.5: Generate an inventory report on the control node (your turn)
+Specification for the TODO: Inside the loop, output one Markdown table row per host with these columns: host name, its groups joined by commas, distribution and version, default IPv4 address, and app_env. Use hostvars[host].
+cat <<'EOF' > playbooks/templates/report.md.j2
+# Acme Shop inventory report
+Managed hosts: {{ groups['all'] | length }}
+| Host | Groups | OS | IPv4 | App env |
+|------|--------|----|------|---------|
+{% for host in groups['all'] | sort %}
+{# TODO: one row per host using hostvars[host] #}
+{% endfor %}
+EOF
+cat <<'EOF' > playbooks/report.yml
+---
+- name: Generate inventory report on the control node
+  hosts: all
+  gather_facts: true
+  tasks:
+    - name: Render report
+      ansible.builtin.template:
+        src: report.md.j2
+        dest: "{{ playbook_dir }}/../reports/inventory.md"
+        mode: "0644"
+      delegate_to: localhost
+      run_once: true
+EOF
+Reference solution for the row line:
+| {{ host }} | {{ hostvars[host]['group_names'] | join(',') }} | {{ hostvars[host]['ansible_facts']['distribution'] }} {{ hostvars[host]['ansible_facts']['distribution_version'] }} | {{ hostvars[host]['ansible_facts']['default_ipv4']['address'] }} | {{ hostvars[host]['app_env'] }} |
+ansible-playbook playbooks/report.yml
+cat reports/inventory.md
+Expected output (IP addresses will differ):
+# Acme Shop inventory report
+Managed hosts: 3
+| Host | Groups | OS | IPv4 | App env |
+|------|--------|----|------|---------|
+| db1 | dbservers,production | Ubuntu 22.04 | 172.18.0.4 | dev |
+| web1 | production,webservers | Ubuntu 22.04 | 172.18.0.2 | staging |
+| web2 | production,webservers | Ubuntu 22.04 | 172.18.0.3 | canary |
+Verification
+ansible-playbook site.yml --list-hosts | grep -A3 "play #3"
+ansible-playbook site.yml | grep -cE "changed=0 +unreachable=0 +failed=0"
+ansible-lint -q && echo "LINT OK"
+grep -c "^| web" reports/inventory.md
+Expected output:
+  play #3 (webservers): Configure web tier	TAGS: [web]
+    pattern: ['webservers']
+    hosts (2):
+      web1
+3
+LINT OK
+2
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	The docker group membership is not active in your session	Log out and back in; check with id -nG | grep docker
+Container exits immediately, or docker logs web1 shows systemd cgroup errors	Run options missing --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw	docker rm -f web1 web2 db1 and rerun scripts/start-nodes.sh unchanged
+UNREACHABLE! ... Connection refused or Connection reset by peer	Container stopped, or sshd not yet started	docker ps; docker exec web1 systemctl status ssh; ./scripts/start-nodes.sh
+Permission denied (publickey)	Key regenerated after the image was built	cp ~/.ssh/ansible_lab_ed25519.pub docker/authorized_keys, rebuild the image, recreate the containers
+Errors right after recreating containers	Stale SSH ControlPersist socket from the old container	rm -rf ~/.ansible/cp/*, or wait 60 seconds
+[WARNING]: Ansible is being run in a world writable directory ... ignoring ansible.cfg	Directory permissions too open	chmod 755 ~/ansible-lab
+pip cannot find the requested Ansible version	Mirror lag or index issue	pip install "ansible>=9,<10"; any 9.x release (ansible-core 2.16) works for this lab
+Attempting to decrypt but no vault secrets found	vault_password_file missing from ansible.cfg, or the file was deleted	Recreate ~/.ansible-lab-vault-pass and the ansible.cfg from Task 5; if the password is lost, recreate vault.yml and encrypt it again
+Decryption failed (no vault secrets were found that could decrypt)	The vault file was encrypted with a different password	ansible-vault decrypt with the old password, or recreate vault.yml
+mysql_user ... unable to connect to database	Task not run as root, wrong socket path, or PyMySQL missing	Make sure the play has become: true, login_unix_socket: /run/mysqld/mysqld.sock, and python3-pymysql is installed
+Deprecation warning mentioning column_case_sensitive from mysql_user	Informational notice in community.mysql 3.x	Harmless for this lab; it can be ignored
+ERROR 2002 (HY000): Can't connect to server on 'db1' from web1	bind-address still 127.0.0.1, or the handler has not restarted MariaDB	Rerun playbooks/database.yml; check ss -tlnp on db1
+Handler did not run after a failed play	Handlers are skipped on hosts that fail	Fix the error and rerun, or use --force-handlers
+Could not get lock /var/lib/dpkg/lock-frontend (with become)	Another apt process is running on that node	Wait and retry; check with ansible web1 -b -m shell -a "ps aux | grep -i apt"
+Rollback in Task 7 redeploys the new version	Version was passed as -e app_version=...; extra vars override include_role vars	Pass the release as -e target_version=...
+curl: (56) Recv failure on port 8081	nginx not running, or the config test failed in the handler	ansible web1 -b -m command -a "nginx -t"; ansible web1 -b -m command -a "systemctl status nginx"
+ansible-lint reports var-naming[no-role-prefix]	Role variables lack a role-name prefix	Skipped in .ansible-lint for this lab; in shared roles, prefix the variables (for example webserver_port)
+site.yml would downgrade the web tier	Inventory app_version not updated after a release	Update inventory/group_vars/webservers.yml (Task 8.2)
+Challenge Extension
+Goal: replace the static inventory with a dynamic Docker inventory and connection plugin.
+Real estates rarely have static host lists. Build an alternative inventory that discovers the lab containers from the Docker API and connects with docker exec instead of SSH.
+Requirements:
+1. Install the Docker Python SDK in the virtual environment: pip install "docker==7.1.0".
+2. Create inventory-dynamic/lab.docker.yml for the community.docker.docker_containers inventory plugin. The file name must end in docker.yml. Configure it so that:
+• only running containers whose names are web1, web2 or db1 are included;
+• containers are placed into groups webservers and dbservers using the plugin's groups option with Jinja conditions on the container name;
+• the connection type is docker-cli, so Ansible uses docker exec with no SSH involved.
+3. ansible-inventory -i inventory-dynamic/lab.docker.yml --graph must show both groups with the right hosts.
+4. ansible -i inventory-dynamic/lab.docker.yml all -m ansible.builtin.ping must succeed.
+5. Run playbooks/facts.yml against the dynamic inventory. Consider what changes for group_vars: they are resolved relative to the inventory source, so you must provide them for the new inventory directory, for example with symlinks.
+Hints:
+• ansible-doc -t inventory community.docker.docker_containers lists every option. Look at connection_type, groups, compose and filters (or keyed_groups).
+• Run ansible-inventory -i inventory-dynamic/lab.docker.yml --list first to see the variable names the plugin exposes for each container, then use them in your conditions.
+• Your SSH-specific variables (ansible_port, ansible_host) must not leak into this inventory.
+Success criterion:
+@all:
+  |--@dbservers:
+  |  |--db1
+  |--@ungrouped:
+  |--@webservers:
+  |  |--web1
+  |  |--web2
+The exact grouping may include extra plugin-generated groups.
+Validation Checklist
+Run this script at the end. Every line should read PASS.
+cat <<'EOF' > scripts/validate.sh
+#!/usr/bin/env bash
+# Final validation for the Ansible lab
+cd "$HOME/ansible-lab" || exit 1
+# shellcheck disable=SC1091
+source "$HOME/ansible-venv/bin/activate"
+PASS=0; FAIL=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    printf 'PASS  %s\n' "$desc"; PASS=$((PASS+1))
+  else
+    printf 'FAIL  %s\n' "$desc"; FAIL=$((FAIL+1))
+  fi
+}
+t1_nodes()   { [ "$(docker inspect -f '{{.State.Running}}' web1 web2 db1 | grep -c true)" -eq 3 ]; }
+t1_ping()    { ansible all -m ansible.builtin.ping; }
+t1_groups()  { ansible-inventory --graph | grep -q '@webservers' && ansible-inventory --graph | grep -q '@dbservers'; }
+t2_users()   { [ "$(ansible all -m ansible.builtin.command -a 'id -nG alice' | grep -c devops)" -eq 3 ]; }
+t2_sshd()    { [ "$(ansible all -b -m ansible.builtin.shell -a 'sshd -T | grep -i ^permitrootlogin' | grep -ci 'permitrootlogin no')" -eq 3 ]; }
+t3_facts()   { [ "$(ansible all -m ansible.builtin.setup -a 'filter=ansible_local' | grep -c '"team": "platform"')" -eq 3 ]; }
+t3_prec()    { ansible-inventory --host web2 | grep -q '"app_env": "canary"'; }
+t4_page()    { curl -fs http://127.0.0.1:8081/ | grep -q 'Acme Shop' && curl -fs http://127.0.0.1:8082/ | grep -q 'canary'; }
+t4_health()  { curl -fs http://127.0.0.1:8082/healthz | grep -q ok; }
+t5_vault()   { head -1 inventory/group_vars/dbservers/vault.yml | grep -q 'ANSIBLE_VAULT;1.1;AES256'; }
+t5_db()      { ansible web1 -m ansible.builtin.command \
+                 -a "mysql -h db1 -u appuser -p{{ hostvars['db1']['db_password'] }} -e 'SHOW DATABASES;'" | grep -q appdb; }
+t6_status()  { curl -fs http://127.0.0.1:8081/status/ | grep -q 'status=ok' && ansible-lint -q playbooks/broken.yml; }
+t7_version() { curl -fs http://127.0.0.1:8081/ | grep -q 'Version: 1.1.0' && curl -fs http://127.0.0.1:8082/ | grep -q 'Version: 1.1.0'; }
+t7_rescue()  { grep -q 'rescue:' playbooks/deploy.yml && grep -q 'previous_version' playbooks/deploy.yml; }
+t8_idem()    { [ "$(ansible-playbook site.yml | grep -cE 'changed=0 +unreachable=0 +failed=0')" -eq 3 ]; }
+t8_lint()    { ansible-lint -q; }
+t8_report()  { grep -q '^| web1 |' reports/inventory.md && grep -q '^| db1 |' reports/inventory.md; }
+check "T1 three managed nodes are running"           t1_nodes
+check "T1 all nodes answer ansible ping"              t1_ping
+check "T1 inventory has webservers and dbservers"     t1_groups
+check "T2 alice is in devops on every node"           t2_users
+check "T2 root SSH login disabled everywhere"         t2_sshd
+check "T3 custom fact present on every node"          t3_facts
+check "T3 web2 overrides app_env via host_vars"       t3_prec
+check "T4 web tier serves the Acme Shop page"         t4_page
+check "T4 health endpoint answers ok"                 t4_health
+check "T5 database password file is vault-encrypted"  t5_vault
+check "T5 appuser reaches appdb from web1"            t5_db
+check "T6 status page deployed and playbook lint-clean" t6_status
+check "T7 both web nodes serve version 1.1.0"         t7_version
+check "T7 deploy playbook has rescue/rollback"        t7_rescue
+check "T8 site.yml is idempotent (changed=0 x3)"      t8_idem
+check "T8 whole project passes ansible-lint"          t8_lint
+check "T8 inventory report generated"                 t8_report
+echo "----------------------------------------"
+echo "Passed: $PASS   Failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x scripts/validate.sh
+./scripts/validate.sh
+Expected output:
+PASS  T1 three managed nodes are running
+PASS  T1 all nodes answer ansible ping
+PASS  T1 inventory has webservers and dbservers
+PASS  T2 alice is in devops on every node
+PASS  T2 root SSH login disabled everywhere
+PASS  T3 custom fact present on every node
+PASS  T3 web2 overrides app_env via host_vars
+PASS  T4 web tier serves the Acme Shop page
+PASS  T4 health endpoint answers ok
+PASS  T5 database password file is vault-encrypted
+PASS  T5 appuser reaches appdb from web1
+PASS  T6 status page deployed and playbook lint-clean
+PASS  T7 both web nodes serve version 1.1.0
+PASS  T7 deploy playbook has rescue/rollback
+PASS  T8 site.yml is idempotent (changed=0 x3)
+PASS  T8 whole project passes ansible-lint
+PASS  T8 inventory report generated
+----------------------------------------
+Passed: 17   Failed: 0
+Cleanup
+Remove the lab containers, network and image:
+docker rm -f web1 web2 db1
+docker network rm ansible-lab
+docker image rm ansible-node:22.04
+Optionally remove all lab files, the virtual environment and the secrets:
+rm -rf ~/ansible-lab ~/ansible-venv ~/.ansible/cp
+rm -f ~/.ssh/ansible_lab_ed25519 ~/.ssh/ansible_lab_ed25519.pub ~/.ansible-lab-vault-pass
+sed -i '/source ~\/ansible-venv\/bin\/activate/d' ~/.bashrc
+docker ps -a --filter name=web1 --format '{{.Names}}' | wc -l
+Expected output:
+0
+Summary and Key Takeaways
+• Project-scoped configuration with a local ansible.cfg, a YAML inventory and inventory-adjacent group_vars/host_vars makes behaviour reproducible for every engineer and every CI job.
+• Idempotency is the contract. State-based modules (apt, user, lineinfile, template) converge to a desired state. A second run with changed=0 is your proof, and command/shell need changed_when to keep that proof honest.
+• Validate before you write. validate: with sshd -t and visudo -cf, plus a nginx -t handler ordered before reload, stops a typo from locking you out or taking a site down.
+• Handlers run once, at the end of the play or at meta: flush_handlers, and only when notified. listen lets several handlers react to one event in a defined order.
+• Facts and precedence: gathered facts, custom facts in /etc/ansible/facts.d and hostvars let templates describe each machine. Extra vars beat everything, which is why the release uses target_version.
+• Roles package tasks, templates, handlers and defaults into reusable units. Role defaults are the lowest-precedence layer, intended to be overridden by inventory.
+• Ansible Vault with the vars.yml/vault.yml indirection pattern keeps secrets encrypted in the repository but discoverable by name. no_log keeps them out of output.
+• Troubleshoot in layers: --syntax-check for YAML, ansible-lint and ansible-doc for module usage, -v/-vvv and debug for runtime and variable problems.
+• Safe change combines serial, max_fail_percentage, assert, delegated health checks and block/rescue rollback. A bad release then affects one server, not the fleet.
+• The inventory is the source of truth. Check mode with --diff reveals drift before it causes damage, and a lint gate keeps the codebase consistent as it grows.
+ 
