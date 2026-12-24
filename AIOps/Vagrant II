@@ -1,0 +1,1582 @@
+
+Vagrant II: Multi-Machine Provisioning, Triggers and Fault Diagnosis with the Docker Provider
+Overview
+Scenario. You are a platform engineer on an AIOps team. Developers keep reporting that they "cannot reproduce" production incidents on their laptops. Your lead asks for a reproducible, version-controlled lab environment. Anyone should be able to rebuild it with vagrant up, inject a fault into it, and use it to test automated anomaly detection.
+You will build a three-node environment on a single Ubuntu server using Vagrant with the Docker provider. Containers replace VMs because the lab host has no nested virtualisation. The environment contains:
+Node	Role	Private IP	Host ports
+web1	nginx application node, JSON access logs	172.30.50.11	SSH 2211
+web2	nginx application node, JSON access logs	172.30.50.12	SSH 2212
+lb	nginx reverse proxy / load balancer	172.30.50.10	SSH 2210, HTTP 8080
+You will move through these steps:
+1. Build a custom base image that fulfils the Vagrant base box contract.
+2. Drive a multi-machine Vagrantfile from a YAML inventory.
+3. Provision with shell provisioners that are named, use arguments and environment variables, and use run: always and run: never.
+4. Provision with the Ansible provisioner, including groups, extra_vars, host_vars and an idempotency check.
+5. Add triggers and practise lifecycle operations.
+6. Diagnose and fix five realistic faults.
+7. Close the loop with an AIOps exercise: inject a fault, collect logs, detect the anomaly with a Python detector you complete yourself, then remediate.
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+• Explain the Vagrant base box contract (user, sudo, SSH, key) and implement it as a container image for the Docker provider.
+• Write a data-driven multi-machine Vagrantfile in Ruby that reads node definitions from YAML. The Vagrantfile will configure private networking, forwarded ports, SSH settings and provider-specific options.
+• Use named shell provisioners with args, env, run: "always" and run: "never", and select them with --provision-with.
+• Use the Vagrant Ansible provisioner with inventory groups, extra_vars, group_vars and host_vars, and prove idempotency.
+• Configure host-side and guest-side triggers (run and run_remote) on lifecycle events.
+• Operate the machine lifecycle (up, halt, reload, provision, destroy, status, global-status, ssh-config, validate).
+• Troubleshoot these failures systematically:
+• Vagrantfile load errors
+• SSH key errors
+• Port collisions
+• Ansible template errors
+• Latent configuration faults
+• Use a Vagrant environment as a reproducible test bed for an AIOps detection-and-remediation workflow.
+Prerequisites
+• Comfortable with the Linux shell, SSH, systemctl, and editing files with nano or vim.
+• Vagrant fundamentals from Vagrant I: vagrant init, up, ssh, destroy, and the purpose of a Vagrantfile.
+• Basic YAML and basic Ansible (playbook, task, handler, template).
+• Basic Docker concepts (image, container, network).
+Lab Environment Setup
+All commands run as your normal user. Use sudo only where shown.
+Step 1: Check the host resources
+lsb_release -ds
+nproc
+free -h | awk 'NR<=2'
+df -h / | tail -1
+Expected output (values will differ slightly):
+Ubuntu 22.04.x LTS
+2
+               total        used        free      shared  buff/cache   available
+Mem:           3.8Gi       ...
+/dev/sda1        29G  ...
+You need at least 2 GB of free RAM and 8 GB of free disk.
+Step 2: Install base packages and Docker Engine
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg lsb-release jq python3-venv python3-pip docker.io
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+The group change only applies to new login sessions. Log out and SSH back in now.
+exit
+After reconnecting, check Docker:
+id -nG | tr ' ' '\n' | grep -x docker
+docker run --rm hello-world | grep "Hello from Docker"
+Expected output:
+docker
+Hello from Docker!
+Step 3: Install a pinned Vagrant release from the HashiCorp apt repository
+Vagrant is free to download and use.
+curl -fsSL https://apt.releases.hashicorp.com/gpg | sudo gpg --dearmor --yes -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" \
+  | sudo tee /etc/apt/sources.list.d/hashicorp.list
+sudo apt-get update
+apt-cache madison vagrant | head -5
+sudo apt-get install -y vagrant=2.4.3-1
+sudo apt-mark hold vagrant
+vagrant --version
+Expected output:
+Vagrant 2.4.3
+If apt reports Version '2.4.3-1' for 'vagrant' was not found, choose the newest 2.4.x line from the apt-cache madison output and install that exact version string instead.
+Step 4: Create the lab workspace and an Ansible virtual environment
+mkdir -p ~/vagrant2-lab
+python3 -m venv ~/vagrant2-lab/.venv
+source ~/vagrant2-lab/.venv/bin/activate
+pip install --upgrade pip
+pip install "ansible-core==2.15.12"
+ansible --version | head -1
+Expected output:
+ansible [core 2.15.12]
+Step 5: Create a shell environment file
+Source this file in every new SSH session.
+cat <<'EOF' > ~/vagrant2-lab/env.sh
+# Source this in every new shell:  source ~/vagrant2-lab/env.sh
+source "$HOME/vagrant2-lab/.venv/bin/activate"
+# The Docker provider is never auto-selected by Vagrant; make it the default.
+export VAGRANT_DEFAULT_PROVIDER=docker
+EOF
+source ~/vagrant2-lab/env.sh
+echo "provider=$VAGRANT_DEFAULT_PROVIDER ansible=$(command -v ansible-playbook)"
+Expected output:
+provider=docker ansible=/home/<you>/vagrant2-lab/.venv/bin/ansible-playbook
+
+Task 1: Build a Base Image that Honours the Vagrant Box Contract
+Goal: Build an image that behaves like a Vagrant base box.
+A classic Vagrant base box (for VirtualBox, libvirt and similar providers) must provide:
+• a vagrant user
+• passwordless sudo
+• a running sshd
+• an authorised SSH key
+• a Python or shell environment for provisioners
+The Docker provider has no .box files. A container image plays the box role instead, but the same contract applies. You will:
+• generate a lab-specific key pair instead of the public insecure key
+• map the container vagrant UID to your host UID so that files in the synced folder /vagrant have sane ownership
+Steps
+8. Generate a dedicated key pair:
+mkdir -p ~/vagrant2-lab/{keys,base}
+ssh-keygen -t ed25519 -N '' -C 'vagrant2-lab' -f ~/vagrant2-lab/keys/vagrant_lab_key
+cp ~/vagrant2-lab/keys/vagrant_lab_key.pub ~/vagrant2-lab/base/
+ls -l ~/vagrant2-lab/keys
+Expected output:
+-rw------- 1 <you> <you> 411 ... vagrant_lab_key
+-rw-r--r-- 1 <you> <you>  94 ... vagrant_lab_key.pub
+9. Create the Dockerfile:
+cat <<'EOF' > ~/vagrant2-lab/base/Dockerfile
+# Base "box" for the Vagrant Docker provider.
+# Contract: vagrant user, passwordless sudo, sshd, authorised key, python3.
+FROM ubuntu:22.04
+ARG UID=1000
+ARG GID=1000
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      openssh-server sudo python3 python3-apt ca-certificates \
+      iproute2 iputils-ping curl procps less \
+ && rm -rf /var/lib/apt/lists/*
+# vagrant user with the SAME uid/gid as the host user (sane /vagrant ownership)
+RUN groupadd -g "${GID}" vagrant \
+ && useradd -m -u "${UID}" -g "${GID}" -s /bin/bash vagrant \
+ && echo 'vagrant ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/vagrant \
+ && chmod 0440 /etc/sudoers.d/vagrant
+COPY vagrant_lab_key.pub /home/vagrant/.ssh/authorized_keys
+RUN chmod 700 /home/vagrant/.ssh \
+ && chmod 600 /home/vagrant/.ssh/authorized_keys \
+ && chown -R vagrant:vagrant /home/vagrant/.ssh \
+ && sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config \
+ && mkdir -p /run/sshd \
+ && rm -f /etc/ssh/ssh_host_*
+EXPOSE 22
+# Generate unique host keys per container at first start, then run sshd as PID 1
+CMD ["/bin/sh", "-c", "ssh-keygen -A && exec /usr/sbin/sshd -D -e"]
+EOF
+10. Build the image with your host UID and GID:
+cd ~/vagrant2-lab
+docker build -t aiops/vagrant-base:22.04 \
+  --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" base/
+docker image ls aiops/vagrant-base
+Expected output (last lines):
+REPOSITORY           TAG     IMAGE ID       CREATED          SIZE
+aiops/vagrant-base   22.04   1a2b3c4d5e6f   10 seconds ago   ~200MB
+11. Probe the contract manually before Vagrant ever touches it. When Vagrant later fails to connect, you will already know the image works.
+docker run -d --name probe -p 127.0.0.1:2299:22 aiops/vagrant-base:22.04
+sleep 3
+ssh -i ~/vagrant2-lab/keys/vagrant_lab_key -p 2299 \
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    vagrant@127.0.0.1 'id; sudo -n true && echo SUDO_OK; python3 --version'
+docker rm -f probe
+Expected output (UID and GID match id -u / id -g on the host):
+uid=1000(vagrant) gid=1000(vagrant) groups=1000(vagrant)
+SUDO_OK
+Python 3.10.12
+probe
+12. Confirm that Vagrant ships the Docker provider built in. No plugin is needed.
+vagrant plugin list
+vagrant up --help | grep -A1 -- '--provider'
+Expected output:
+No plugins installed.
+        --provider PROVIDER          Back the machine with a specific provider
+Verification
+docker image inspect aiops/vagrant-base:22.04 --format '{{.Config.Cmd}}'
+docker run --rm aiops/vagrant-base:22.04 id vagrant
+Expected output:
+[/bin/sh -c ssh-keygen -A && exec /usr/sbin/sshd -D -e]
+uid=1000(vagrant) gid=1000(vagrant) groups=1000(vagrant)
+
+Task 2: Single-Machine Lifecycle with the Docker Provider
+Goal: Run one machine through its full lifecycle and map each Vagrant command to what Docker does underneath.
+Steps
+13. Create a sandbox project:
+mkdir -p ~/vagrant2-lab/sandbox && cd ~/vagrant2-lab/sandbox
+cat <<'EOF' > Vagrantfile
+# -*- mode: ruby -*-
+# Sandbox: one machine, Docker provider, custom key.
+ENV["VAGRANT_DEFAULT_PROVIDER"] ||= "docker"
+lab_root = File.dirname(File.expand_path(__FILE__))
+Vagrant.configure("2") do |config|
+  config.ssh.username         = "vagrant"
+  config.ssh.private_key_path = File.expand_path(File.join(lab_root, "..", "keys", "vagrant_lab_key"))
+  config.ssh.insert_key       = false   # keep our key; do not replace it on first boot
+config.vm.define "sandbox" do |sb|
+    sb.vm.hostname = "sandbox"
+    sb.vm.provider "docker" do |d|
+      d.image           = "aiops/vagrant-base:22.04"
+      d.name            = "sandbox"
+      d.has_ssh         = true   # Vagrant waits for SSH and enables ssh/provisioners
+      d.remains_running = true   # fail 'up' if the container exits
+    end
+  end
+end
+EOF
+vagrant validate
+Expected output:
+Vagrantfile validated successfully.
+14. Bring the machine up:
+vagrant up
+Expected output (key lines):
+Bringing machine 'sandbox' up with 'docker' provider...
+==> sandbox: Creating and configuring docker networks...
+==> sandbox: Creating the container...
+    sandbox:   Name: sandbox
+    sandbox:  Image: aiops/vagrant-base:22.04
+    sandbox: Volume: /home/<you>/vagrant2-lab/sandbox:/vagrant
+    sandbox:   Port: 127.0.0.1:2222:22
+==> sandbox: Starting container...
+==> sandbox: Waiting for machine to boot. This may take a few minutes...
+    sandbox: SSH address: 127.0.0.1:2222
+    sandbox: SSH username: vagrant
+    sandbox: SSH auth method: private key
+==> sandbox: Machine booted and ready!
+15. Inspect the machine from both the Vagrant side and the Docker side:
+vagrant status
+docker ps --filter name=sandbox --format '{{.Names}}  {{.Image}}  {{.Ports}}'
+vagrant ssh-config
+Expected output (key lines):
+sandbox                   running (docker)
+sandbox  aiops/vagrant-base:22.04  127.0.0.1:2222->22/tcp
+Host sandbox
+  HostName 127.0.0.1
+  User vagrant
+  Port 2222
+  IdentityFile /home/<you>/vagrant2-lab/keys/vagrant_lab_key
+16. Run commands remotely and test the synced folder. The project directory is bind-mounted at /vagrant.
+vagrant ssh -c 'hostname; whoami; touch /vagrant/hello-from-guest.txt'
+ls -ln ~/vagrant2-lab/sandbox/hello-from-guest.txt
+Expected output: the numeric owner equals your host UID because of the build arguments in Task 1.
+sandbox
+vagrant
+-rw-rw-r-- 1 1000 1000 0 ... /home/<you>/vagrant2-lab/sandbox/hello-from-guest.txt
+17. Run the halt, start and destroy cycle:
+vagrant halt
+vagrant status | grep sandbox
+vagrant up
+vagrant status | grep sandbox
+vagrant destroy -f
+docker ps -a --filter name=sandbox --format '{{.Names}}' | wc -l
+Expected output (key lines):
+==> sandbox: Stopping container...
+sandbox                   stopped (docker)
+==> sandbox: Starting container...
+sandbox                   running (docker)
+==> sandbox: Deleting the container...
+0
+18. Note one provider limitation. Snapshots are a provider capability, and the Docker provider does not implement it.
+vagrant snapshot list 2>&1 | head -3 || true
+Expected output: an error stating that the machine is not created, or that the provider does not support snapshots.
+In this lab, reproducibility therefore comes from destroy plus up with provisioning, not from snapshots.
+Verification
+cd ~/vagrant2-lab/sandbox
+vagrant status --machine-readable | grep ',state,'
+test -f hello-from-guest.txt && echo "synced folder OK"
+Expected output:
+...,sandbox,state,not_created
+synced folder OK
+
+Task 3: A Data-Driven Multi-Machine Vagrantfile
+Goal: Define all nodes in nodes.yml and have the Vagrantfile build machines from that data.
+This is the standard pattern for keeping a Vagrantfile small while the environment grows. Each node needs:
+• a hostname
+• a static IP on a private Docker network that Vagrant creates
+• a unique SSH port
+• a memory limit
+• optional extra forwarded ports
+Steps
+19. Create the project directory and the inventory:
+mkdir -p ~/vagrant2-lab/platform && cd ~/vagrant2-lab/platform
+cat <<'EOF' > nodes.yml
+# Single source of truth for the lab topology.
+defaults:
+  image: aiops/vagrant-base:22.04
+  network_prefix: "172.30.50"
+  memory: 256m
+nodes:
+  - name: web1
+    role: web
+    ip_suffix: 11
+    ssh_port: 2211
+  - name: web2
+    role: web
+    ip_suffix: 12
+    ssh_port: 2212
+  - name: lb
+    role: lb
+    ip_suffix: 10
+    ssh_port: 2210
+    memory: 192m
+    forwarded_ports:
+      - guest: 80
+        host: 8080
+EOF
+20. Write the Vagrantfile from this starter. Complete the five TODOs (edit with nano Vagrantfile).
+cat <<'EOF' > Vagrantfile
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+require "yaml"
+ENV["VAGRANT_DEFAULT_PROVIDER"] ||= "docker"
+lab_root = File.dirname(File.expand_path(__FILE__))
+settings = YAML.load_file(File.join(lab_root, "nodes.yml"))
+defaults = settings.fetch("defaults")
+nodes    = settings.fetch("nodes")
+prefix   = defaults.fetch("network_prefix")
+key_path = File.expand_path(File.join(lab_root, "..", "keys", "vagrant_lab_key"))
+node_ip = ->(n) { "#{prefix}.#{n.fetch('ip_suffix')}" }
+Vagrant.configure("2") do |config|
+  config.ssh.username         = "vagrant"
+  config.ssh.private_key_path = key_path
+  config.ssh.insert_key       = false
+nodes.each do |n|
+    config.vm.define n.fetch("name") do |node|
+      # TODO 1: set the hostname to the node name
+      # TODO 2: add a "private_network" with ip: node_ip.call(n) and netmask: 24
+      # TODO 3: override the SSH forwarded port: id "ssh", guest 22, host n["ssh_port"],
+      #         host_ip "127.0.0.1", auto_correct true
+      # TODO 4: for each entry in n["forwarded_ports"] (may be absent) add a
+      #         forwarded_port with guest/host from the entry and host_ip "127.0.0.1"
+      node.vm.provider "docker" do |d|
+        # TODO 5: image from defaults, container name = node name, has_ssh true,
+        #         remains_running true, create_args ["--memory", <node memory or default>]
+      end
+    end
+  end
+end
+EOF
+Specification:
+• vagrant validate passes.
+• vagrant status lists web1, web2 and lb.
+• After vagrant up, each container has an IP in 172.30.50.0/24.
+• SSH for each node is on its own host port.
+• lb publishes 127.0.0.1:8080->80.
+• Containers are memory-limited (256 MiB, or 192 MiB for lb).
+21. Check your work against the reference solution. If you are stuck, overwrite your file with it.
+cat <<'EOF' > Vagrantfile
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+require "yaml"
+ENV["VAGRANT_DEFAULT_PROVIDER"] ||= "docker"
+lab_root = File.dirname(File.expand_path(__FILE__))
+settings = YAML.load_file(File.join(lab_root, "nodes.yml"))
+defaults = settings.fetch("defaults")
+nodes    = settings.fetch("nodes")
+prefix   = defaults.fetch("network_prefix")
+key_path = File.expand_path(File.join(lab_root, "..", "keys", "vagrant_lab_key"))
+node_ip = ->(n) { "#{prefix}.#{n.fetch('ip_suffix')}" }
+Vagrant.configure("2") do |config|
+  config.ssh.username         = "vagrant"
+  config.ssh.private_key_path = key_path
+  config.ssh.insert_key       = false
+nodes.each do |n|
+    config.vm.define n.fetch("name") do |node|
+      node.vm.hostname = n["name"]
+      node.vm.network "private_network", ip: node_ip.call(n), netmask: 24
+      node.vm.network "forwarded_port", id: "ssh", guest: 22, host: n.fetch("ssh_port"),
+                      host_ip: "127.0.0.1", auto_correct: true
+      (n["forwarded_ports"] || []).each do |fp|
+        node.vm.network "forwarded_port", guest: fp["guest"], host: fp["host"], host_ip: "127.0.0.1"
+      end
+      node.vm.provider "docker" do |d|
+        d.image           = defaults.fetch("image")
+        d.name            = n["name"]
+        d.has_ssh         = true
+        d.remains_running = true
+        d.create_args     = ["--memory", n.fetch("memory", defaults.fetch("memory"))]
+      end
+    end
+  end
+end
+EOF
+vagrant validate
+vagrant status
+Expected output:
+Vagrantfile validated successfully.
+Current machine states:
+web1                      not created (docker)
+web2                      not created (docker)
+lb                        not created (docker)
+22. Bring up the whole environment:
+vagrant up
+Expected output (key lines; the Docker provider may start machines in parallel, so lines can interleave):
+Bringing machine 'web1' up with 'docker' provider...
+Bringing machine 'web2' up with 'docker' provider...
+Bringing machine 'lb' up with 'docker' provider...
+==> web1: Creating and configuring docker networks...
+    lb:   Port: 127.0.0.1:8080:80
+    lb:   Port: 127.0.0.1:2210:22
+==> web1: Machine booted and ready!
+==> web2: Machine booted and ready!
+==> lb: Machine booted and ready!
+23. Inspect the networks and addressing:
+docker network ls --format '{{.Name}}' | grep vagrant_network
+docker inspect -f '{{.Name}} {{range $k,$v := .NetworkSettings.Networks}}{{$k}}={{$v.IPAddress}} {{end}} mem={{.HostConfig.Memory}}' web1 web2 lb
+vagrant ssh-config web2 | grep -E 'HostName|Port'
+Expected output (the bridge IPs will vary):
+vagrant_network_172.30.50.0/24
+/web1 bridge=172.17.0.2 vagrant_network_172.30.50.0/24=172.30.50.11  mem=268435456
+/web2 bridge=172.17.0.3 vagrant_network_172.30.50.0/24=172.30.50.12  mem=268435456
+/lb bridge=172.17.0.4 vagrant_network_172.30.50.0/24=172.30.50.10  mem=201326592
+  HostName 127.0.0.1
+  Port 2212
+Verification
+vagrant status --machine-readable | grep ',state,'
+vagrant ssh web1 -c 'ping -c1 -W2 172.30.50.10 | grep "1 received"; ping -c1 -W2 172.30.50.12 | grep "1 received"'
+Expected output:
+...,web1,state,running
+...,web2,state,running
+...,lb,state,running
+1 packets transmitted, 1 received, 0% packet loss, time 0ms
+1 packets transmitted, 1 received, 0% packet loss, time 0ms
+
+Task 4: Shell Provisioners (Named, Parameterised, Always and Never)
+Goal: Add three shell provisioners:
+• bootstrap runs once. It takes the node role as an argument and the lab environment name from a host environment variable.
+• facts runs on every up, reload and provision.
+• diag runs only when requested explicitly.
+Steps
+24. Create the provisioning scripts:
+cd ~/vagrant2-lab/platform
+mkdir -p scripts
+cat <<'EOF' > scripts/bootstrap.sh
+#!/usr/bin/env bash
+# bootstrap.sh <role>   (env: LAB_ENV)  - runs as root inside the guest
+set -euo pipefail
+ROLE="${1:?usage: bootstrap.sh <role>}"
+export DEBIAN_FRONTEND=noninteractive
+echo "[bootstrap] $(hostname) role=${ROLE} env=${LAB_ENV:-unset}"
+apt-get update -qq
+apt-get install -y -qq jq tzdata >/dev/null
+mkdir -p /etc/aiops
+cat > /etc/aiops/node.env <<NODEENV
+NODE_NAME=$(hostname)
+NODE_ROLE=${ROLE}
+LAB_ENV=${LAB_ENV:-unset}
+PROVISIONED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+NODEENV
+echo "[bootstrap] wrote /etc/aiops/node.env"
+EOF
+cat <<'EOF' > scripts/diag.sh
+#!/usr/bin/env bash
+# diag.sh <peer-ip>...  - on-demand diagnostics, run with --provision-with diag
+echo "== $(hostname) interfaces =="
+ip -brief address | grep -v '^lo'
+echo "== listening TCP sockets =="
+ss -ltn | awk 'NR>1 {print $4}'
+echo "== peer reachability =="
+for ip in "$@"; do
+  if ping -c1 -W2 "$ip" >/dev/null 2>&1; then echo "$ip reachable"; else echo "$ip UNREACHABLE"; fi
+done
+EOF
+chmod +x scripts/*.sh
+25. Replace the Vagrantfile with version 2. It is version 1 plus the provisioners and LAB_ENV.
+cat <<'EOF' > Vagrantfile
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+require "yaml"
+ENV["VAGRANT_DEFAULT_PROVIDER"] ||= "docker"
+lab_root = File.dirname(File.expand_path(__FILE__))
+settings = YAML.load_file(File.join(lab_root, "nodes.yml"))
+defaults = settings.fetch("defaults")
+nodes    = settings.fetch("nodes")
+prefix   = defaults.fetch("network_prefix")
+key_path = File.expand_path(File.join(lab_root, "..", "keys", "vagrant_lab_key"))
+lab_env  = ENV.fetch("LAB_ENV", "dev")
+node_ip = ->(n) { "#{prefix}.#{n.fetch('ip_suffix')}" }
+all_ips = nodes.map { |m| node_ip.call(m) }
+Vagrant.configure("2") do |config|
+  config.ssh.username         = "vagrant"
+  config.ssh.private_key_path = key_path
+  config.ssh.insert_key       = false
+nodes.each do |n|
+    config.vm.define n.fetch("name") do |node|
+      node.vm.hostname = n["name"]
+      node.vm.network "private_network", ip: node_ip.call(n), netmask: 24
+      node.vm.network "forwarded_port", id: "ssh", guest: 22, host: n.fetch("ssh_port"),
+                      host_ip: "127.0.0.1", auto_correct: true
+      (n["forwarded_ports"] || []).each do |fp|
+        node.vm.network "forwarded_port", guest: fp["guest"], host: fp["host"], host_ip: "127.0.0.1"
+      end
+      node.vm.provider "docker" do |d|
+        d.image           = defaults.fetch("image")
+        d.name            = n["name"]
+        d.has_ssh         = true
+        d.remains_running = true
+        d.create_args     = ["--memory", n.fetch("memory", defaults.fetch("memory"))]
+      end
+# --- Provisioners (executed in the order defined) ---
+      node.vm.provision "bootstrap", type: "shell",
+        path: "scripts/bootstrap.sh", args: [n["role"]], env: { "LAB_ENV" => lab_env }
+node.vm.provision "facts", type: "shell", run: "always",
+        inline: 'echo "[facts] $(hostname) $(grep -h -E "^(NODE_ROLE|LAB_ENV)=" /etc/aiops/node.env 2>/dev/null | tr "\n" " ")uptime=$(cut -d. -f1 /proc/uptime)s"'
+node.vm.provision "diag", type: "shell", run: "never",
+        path: "scripts/diag.sh", args: all_ips
+    end
+  end
+end
+EOF
+vagrant validate
+Expected output:
+Vagrantfile validated successfully.
+26. The machines are already running, so up would not run the "once" provisioners. Run them explicitly. This executes every provisioner except run: "never" ones.
+vagrant provision
+Expected output (key lines, per machine):
+==> web1: Running provisioner: bootstrap (shell)...
+    web1: Running: /tmp/vagrant-shell...
+    web1: [bootstrap] web1 role=web env=dev
+    web1: [bootstrap] wrote /etc/aiops/node.env
+==> web1: Running provisioner: facts (shell)...
+    web1: [facts] web1 NODE_ROLE=web LAB_ENV=dev uptime=412s
+...
+==> lb: Running provisioner: facts (shell)...
+    lb: [facts] lb NODE_ROLE=lb LAB_ENV=dev uptime=415s
+27. Run the on-demand diagnostic provisioner on one node:
+vagrant provision web1 --provision-with diag
+Expected output (key lines):
+==> web1: Running provisioner: diag (shell)...
+    web1: == web1 interfaces ==
+    web1: eth0@...   UP   172.17.0.2/16
+    web1: eth1@...   UP   172.30.50.11/24
+    web1: == listening TCP sockets ==
+    web1: 0.0.0.0:22
+    web1: == peer reachability ==
+    web1: 172.30.50.11 reachable
+    web1: 172.30.50.12 reachable
+    web1: 172.30.50.10 reachable
+28. Override the host environment variable for one run and select provisioners by name:
+LAB_ENV=staging vagrant provision web2 --provision-with bootstrap,facts
+vagrant ssh web2 -c 'cat /etc/aiops/node.env'
+Expected output (key lines):
+    web2: [bootstrap] web2 role=web env=staging
+    web2: [facts] web2 NODE_ROLE=web LAB_ENV=staging uptime=...s
+NODE_NAME=web2
+NODE_ROLE=web
+LAB_ENV=staging
+PROVISIONED_AT=2024-...Z
+29. Return web2 to the default environment:
+vagrant provision web2 --provision-with bootstrap
+Verification
+for m in web1 web2 lb; do vagrant ssh $m -c 'grep -E "NODE_ROLE|LAB_ENV" /etc/aiops/node.env | tr "\n" " "; echo'; done
+Expected output:
+NODE_ROLE=web LAB_ENV=dev
+NODE_ROLE=web LAB_ENV=dev
+NODE_ROLE=lb LAB_ENV=dev
+
+Task 5: Ansible Provisioner with Groups, extra_vars and Idempotency
+Goal: Configure the web tier and the load balancer with Ansible, driven by Vagrant. The requirements are:
+• Vagrant generates the inventory and the groups.
+• The list of backend IPs is passed from nodes.yml as extra_vars, so there is a single source of truth.
+• A second run must report changed=0.
+Containers here have no init system (PID 1 is sshd). The playbook therefore starts nginx directly, and a run: "always" shell provisioner restarts it after a container restart.
+Steps
+30. Create the Ansible tree:
+cd ~/vagrant2-lab/platform
+mkdir -p ansible/{templates,group_vars,host_vars}
+cat <<'EOF' > ansible/group_vars/all.yml
+---
+app_version: "1.0.0"
+# Percentage of requests to "/" that a web node answers with HTTP 503 (fault injection).
+fault_rate: 0
+EOF
+cat <<'EOF' > ansible/site.yml
+---
+- name: Configure web tier
+  hosts: web
+  become: true
+  tasks:
+    - name: Install nginx
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+- name: Deploy web site configuration
+      ansible.builtin.template:
+        src: templates/web-site.conf.j2
+        dest: /etc/nginx/sites-available/default
+        mode: "0644"
+      notify: Validate and reload nginx
+- name: Deploy application page
+      ansible.builtin.template:
+        src: templates/index.html.j2
+        dest: /var/www/html/index.html
+        mode: "0644"
+- name: Check whether nginx is running
+      ansible.builtin.command: pgrep -x nginx
+      register: nginx_running
+      changed_when: false
+      failed_when: false
+- name: Start nginx if it is not running
+      ansible.builtin.command: nginx
+      when: nginx_running.rc != 0
+handlers:
+    - name: Validate and reload nginx
+      ansible.builtin.shell: nginx -t && nginx -s reload
+- name: Configure load balancer
+  hosts: lb
+  become: true
+  tasks:
+    - name: Install nginx
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+- name: Deploy load balancer configuration
+      ansible.builtin.template:
+        src: templates/lb-site.conf.j2
+        dest: /etc/nginx/sites-available/default
+        mode: "0644"
+      notify: Validate and reload nginx
+- name: Check whether nginx is running
+      ansible.builtin.command: pgrep -x nginx
+      register: nginx_running
+      changed_when: false
+      failed_when: false
+- name: Start nginx if it is not running
+      ansible.builtin.command: nginx
+      when: nginx_running.rc != 0
+handlers:
+    - name: Validate and reload nginx
+      ansible.builtin.shell: nginx -t && nginx -s reload
+EOF
+cat <<'EOF' > ansible/templates/index.html.j2
+<!doctype html>
+<html><body>
+<h1>AIOps demo app {{ app_version }} ({{ lab_env }})</h1>
+<p id="node">node={{ inventory_hostname }}</p>
+</body></html>
+EOF
+cat <<'EOF' > ansible/templates/web-site.conf.j2
+# Managed by Ansible on {{ inventory_hostname }} - do not edit by hand
+log_format aiops_json escape=json '{"time":"$time_iso8601","host":"$hostname","remote":"$remote_addr","method":"$request_method","uri":"$request_uri","status":$status,"rt":$request_time,"rid":"$request_id"}';
+{% if fault_rate | int > 0 %}
+# FAULT INJECTION ACTIVE: {{ fault_rate }}% of requests to / return 503
+split_clients "${request_id}" $aiops_fault {
+    {{ fault_rate }}%    1;
+    *                    0;
+}
+{% endif %}
+server {
+    listen 80 default_server;
+    server_name _;
+    root /var/www/html;
+    index index.html;
+    access_log /var/log/nginx/access.json aiops_json;
+location = /health {
+        access_log off;
+        default_type application/json;
+        return 200 '{"status":"ok","node":"{{ inventory_hostname }}","version":"{{ app_version }}"}';
+    }
+location / {
+{% if fault_rate | int > 0 %}
+        if ($aiops_fault) {
+            return 503;
+        }
+{% endif %}
+        try_files $uri $uri/ =404;
+    }
+}
+EOF
+31. Complete the load balancer template. Write the starter below and fill in the two TODOs.
+cat <<'EOF' > ansible/templates/lb-site.conf.j2
+# Managed by Ansible on {{ inventory_hostname }} - do not edit by hand
+log_format aiops_lb escape=json '{"time":"$time_iso8601","host":"$hostname","status":$status,"upstream":"$upstream_addr","ust":"$upstream_status","rt":$request_time,"rid":"$request_id"}';
+upstream web_pool {
+    # TODO 1: loop over web_backends (a list of {name, ip}) and emit one line per backend:
+    #         server <ip>:80 max_fails=3 fail_timeout=10s;  # <name>
+}
+server {
+    listen 80 default_server;
+    server_name _;
+    access_log /var/log/nginx/lb.json aiops_lb;
+location = /lb-health {
+        default_type text/plain;
+        return 200 "lb ok\n";
+    }
+location / {
+        # TODO 2: proxy to the upstream "web_pool", with a 2s connect timeout, and pass
+        #         the Host header and an X-Request-ID header set to $request_id
+    }
+}
+EOF
+Specification:
+• The rendered upstream web_pool block contains exactly one server line per web node, with its private IP.
+• location / proxies to http://web_pool.
+• proxy_connect_timeout 2s is set.
+• The Host and X-Request-ID headers are set.
+The expected rendered upstream block (checked in the Verification step) is:
+upstream web_pool {
+    server 172.30.50.11:80 max_fails=3 fail_timeout=10s;  # web1
+    server 172.30.50.12:80 max_fails=3 fail_timeout=10s;  # web2
+}
+Reference solution (compare after you try):
+cat <<'EOF' > ansible/templates/lb-site.conf.j2
+# Managed by Ansible on {{ inventory_hostname }} - do not edit by hand
+log_format aiops_lb escape=json '{"time":"$time_iso8601","host":"$hostname","status":$status,"upstream":"$upstream_addr","ust":"$upstream_status","rt":$request_time,"rid":"$request_id"}';
+upstream web_pool {
+{% for backend in web_backends %}
+    server {{ backend.ip }}:80 max_fails=3 fail_timeout=10s;  # {{ backend.name }}
+{% endfor %}
+}
+server {
+    listen 80 default_server;
+    server_name _;
+    access_log /var/log/nginx/lb.json aiops_lb;
+location = /lb-health {
+        default_type text/plain;
+        return 200 "lb ok\n";
+    }
+location / {
+        proxy_pass http://web_pool;
+        proxy_connect_timeout 2s;
+        proxy_set_header Host $host;
+        proxy_set_header X-Request-ID $request_id;
+    }
+}
+EOF
+32. Replace the Vagrantfile with version 3. It adds the Ansible provisioner and an ensure-services provisioner.
+cat <<'EOF' > Vagrantfile
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+require "yaml"
+ENV["VAGRANT_DEFAULT_PROVIDER"] ||= "docker"
+lab_root = File.dirname(File.expand_path(__FILE__))
+settings = YAML.load_file(File.join(lab_root, "nodes.yml"))
+defaults = settings.fetch("defaults")
+nodes    = settings.fetch("nodes")
+prefix   = defaults.fetch("network_prefix")
+key_path = File.expand_path(File.join(lab_root, "..", "keys", "vagrant_lab_key"))
+lab_env  = ENV.fetch("LAB_ENV", "dev")
+node_ip      = ->(n) { "#{prefix}.#{n.fetch('ip_suffix')}" }
+all_ips      = nodes.map { |m| node_ip.call(m) }
+web_nodes    = nodes.select { |m| m["role"] == "web" }
+lb_nodes     = nodes.select { |m| m["role"] == "lb" }
+web_backends = web_nodes.map { |m| { "name" => m["name"], "ip" => node_ip.call(m) } }
+Vagrant.configure("2") do |config|
+  config.ssh.username         = "vagrant"
+  config.ssh.private_key_path = key_path
+  config.ssh.insert_key       = false
+nodes.each do |n|
+    config.vm.define n.fetch("name") do |node|
+      node.vm.hostname = n["name"]
+      node.vm.network "private_network", ip: node_ip.call(n), netmask: 24
+      node.vm.network "forwarded_port", id: "ssh", guest: 22, host: n.fetch("ssh_port"),
+                      host_ip: "127.0.0.1", auto_correct: true
+      (n["forwarded_ports"] || []).each do |fp|
+        node.vm.network "forwarded_port", guest: fp["guest"], host: fp["host"], host_ip: "127.0.0.1"
+      end
+      node.vm.provider "docker" do |d|
+        d.image           = defaults.fetch("image")
+        d.name            = n["name"]
+        d.has_ssh         = true
+        d.remains_running = true
+        d.create_args     = ["--memory", n.fetch("memory", defaults.fetch("memory"))]
+      end
+node.vm.provision "bootstrap", type: "shell",
+        path: "scripts/bootstrap.sh", args: [n["role"]], env: { "LAB_ENV" => lab_env }
+node.vm.provision "ansible", type: "ansible" do |a|
+        a.playbook           = "ansible/site.yml"
+        a.compatibility_mode = "2.0"
+        a.groups = {
+          "web"      => web_nodes.map { |m| m["name"] },
+          "lb"       => lb_nodes.map { |m| m["name"] },
+          "all:vars" => { "ansible_python_interpreter" => "/usr/bin/python3" }
+        }
+        a.extra_vars = { "web_backends" => web_backends, "lab_env" => lab_env }
+      end
+# No init system in the container: restart nginx after every up/reload.
+      node.vm.provision "ensure-services", type: "shell", run: "always",
+        inline: 'if command -v nginx >/dev/null 2>&1; then pgrep -x nginx >/dev/null || nginx; echo "[ensure-services] nginx running on $(hostname)"; fi'
+node.vm.provision "facts", type: "shell", run: "always",
+        inline: 'echo "[facts] $(hostname) $(grep -h -E "^(NODE_ROLE|LAB_ENV)=" /etc/aiops/node.env 2>/dev/null | tr "\n" " ")uptime=$(cut -d. -f1 /proc/uptime)s"'
+node.vm.provision "diag", type: "shell", run: "never",
+        path: "scripts/diag.sh", args: all_ips
+    end
+  end
+end
+EOF
+vagrant validate
+33. Run the Ansible and service provisioners on all machines:
+vagrant provision --provision-with ansible,ensure-services
+Expected output for web1 (key lines). Exact ok and changed counts may differ by one, depending on whether the nginx package auto-started the daemon. failed=0 is what matters.
+==> web1: Running provisioner: ansible...
+    web1: Running ansible-playbook...
+PLAY [Configure web tier] ******************************************************
+TASK [Gathering Facts] *********************************************************
+ok: [web1]
+TASK [Install nginx] ***********************************************************
+changed: [web1]
+TASK [Deploy web site configuration] *******************************************
+changed: [web1]
+...
+RUNNING HANDLER [Validate and reload nginx] ************************************
+changed: [web1]
+PLAY [Configure load balancer] *************************************************
+skipping: no hosts matched
+PLAY RECAP *********************************************************************
+web1                       : ok=7    changed=5    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0
+==> web1: Running provisioner: ensure-services (shell)...
+    web1: [ensure-services] nginx running on web1
+34. Look at the inventory Vagrant generated:
+cat .vagrant/provisioners/ansible/inventory/vagrant_ansible_inventory
+Expected output (key lines):
+web1 ansible_host=127.0.0.1 ansible_port=2211 ansible_user='vagrant' ansible_ssh_private_key_file='/home/<you>/vagrant2-lab/keys/vagrant_lab_key'
+...
+[web]
+web1
+web2
+[lb]
+lb
+[all:vars]
+ansible_python_interpreter='/usr/bin/python3'
+35. Prove idempotency. A second run must change nothing.
+vagrant provision web1 --provision-with ansible 2>&1 | grep -E 'web1 +: ok='
+vagrant provision lb   --provision-with ansible 2>&1 | grep -E 'lb +: ok='
+Expected output:
+web1                       : ok=5    changed=0    unreachable=0    failed=0    skipped=1    rescued=0    ignored=0
+lb                         : ok=4    changed=0    unreachable=0    failed=0    skipped=1    rescued=0    ignored=0
+Verification
+vagrant ssh lb -c 'grep -A3 "upstream web_pool" /etc/nginx/sites-available/default'
+for i in 1 2 3 4; do curl -s http://127.0.0.1:8080/ | grep -o 'node=web[0-9]*'; done
+curl -s http://127.0.0.1:8080/lb-health
+vagrant ssh web1 -c 'curl -s http://127.0.0.1/health; echo'
+Expected output:
+upstream web_pool {
+    server 172.30.50.11:80 max_fails=3 fail_timeout=10s;  # web1
+    server 172.30.50.12:80 max_fails=3 fail_timeout=10s;  # web2
+}
+node=web1
+node=web2
+node=web1
+node=web2
+lb ok
+{"status":"ok","node":"web1","version":"1.0.0"}
+
+Task 6: Triggers and Lifecycle Operations
+Goal: Automate actions around Vagrant lifecycle events with three triggers:
+• A config-level before :up trigger that only prints information.
+• A host-side after [:up, :provision] trigger on lb that runs a smoke test from the host.
+• A guest-side before :destroy trigger on the web nodes that archives access logs into the synced folder before the container disappears.
+You will then exercise halt, up, destroy and re-create, and watch the load balancer route around a stopped node.
+Steps
+36. Create the host-side smoke test:
+cd ~/vagrant2-lab/platform
+cat <<'EOF' > scripts/smoke.sh
+#!/usr/bin/env bash
+# smoke.sh [url] - runs on the HOST; passes when the lb serves >= 2 distinct backends.
+set -uo pipefail
+URL="${1:-http://127.0.0.1:8080/}"
+for attempt in $(seq 1 60); do
+  seen=$(for i in 1 2 3 4 5 6; do curl -s --max-time 3 "$URL"; done \
+         | grep -o 'node=web[0-9]\+' | sort -u | tr '\n' ' ')
+  count=$(echo "$seen" | wc -w)
+  if [ "$count" -ge 2 ]; then
+    echo "SMOKE PASS: backends seen: ${seen}(attempt ${attempt})"
+    exit 0
+  fi
+  sleep 3
+done
+echo "SMOKE FAIL: fewer than 2 backends answered via ${URL} (seen: ${seen:-none})"
+exit 1
+EOF
+chmod +x scripts/smoke.sh
+./scripts/smoke.sh
+Expected output:
+SMOKE PASS: backends seen: node=web1 node=web2 (attempt 1)
+37. Replace the Vagrantfile with version 4, the final version. It is version 3 plus the triggers.
+cat <<'EOF' > Vagrantfile
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+require "yaml"
+ENV["VAGRANT_DEFAULT_PROVIDER"] ||= "docker"
+lab_root = File.dirname(File.expand_path(__FILE__))
+settings = YAML.load_file(File.join(lab_root, "nodes.yml"))
+defaults = settings.fetch("defaults")
+nodes    = settings.fetch("nodes")
+prefix   = defaults.fetch("network_prefix")
+key_path = File.expand_path(File.join(lab_root, "..", "keys", "vagrant_lab_key"))
+lab_env  = ENV.fetch("LAB_ENV", "dev")
+node_ip      = ->(n) { "#{prefix}.#{n.fetch('ip_suffix')}" }
+all_ips      = nodes.map { |m| node_ip.call(m) }
+web_nodes    = nodes.select { |m| m["role"] == "web" }
+lb_nodes     = nodes.select { |m| m["role"] == "lb" }
+web_backends = web_nodes.map { |m| { "name" => m["name"], "ip" => node_ip.call(m) } }
+Vagrant.configure("2") do |config|
+  config.ssh.username         = "vagrant"
+  config.ssh.private_key_path = key_path
+  config.ssh.insert_key       = false
+# Config-level trigger: applies to every machine.
+  config.trigger.before :up do |t|
+    t.info = "AIOps lab: starting machine (LAB_ENV=#{lab_env})"
+  end
+nodes.each do |n|
+    config.vm.define n.fetch("name") do |node|
+      node.vm.hostname = n["name"]
+      node.vm.network "private_network", ip: node_ip.call(n), netmask: 24
+      node.vm.network "forwarded_port", id: "ssh", guest: 22, host: n.fetch("ssh_port"),
+                      host_ip: "127.0.0.1", auto_correct: true
+      (n["forwarded_ports"] || []).each do |fp|
+        node.vm.network "forwarded_port", guest: fp["guest"], host: fp["host"], host_ip: "127.0.0.1"
+      end
+      node.vm.provider "docker" do |d|
+        d.image           = defaults.fetch("image")
+        d.name            = n["name"]
+        d.has_ssh         = true
+        d.remains_running = true
+        d.create_args     = ["--memory", n.fetch("memory", defaults.fetch("memory"))]
+      end
+node.vm.provision "bootstrap", type: "shell",
+        path: "scripts/bootstrap.sh", args: [n["role"]], env: { "LAB_ENV" => lab_env }
+node.vm.provision "ansible", type: "ansible" do |a|
+        a.playbook           = "ansible/site.yml"
+        a.compatibility_mode = "2.0"
+        a.groups = {
+          "web"      => web_nodes.map { |m| m["name"] },
+          "lb"       => lb_nodes.map { |m| m["name"] },
+          "all:vars" => { "ansible_python_interpreter" => "/usr/bin/python3" }
+        }
+        a.extra_vars = { "web_backends" => web_backends, "lab_env" => lab_env }
+      end
+node.vm.provision "ensure-services", type: "shell", run: "always",
+        inline: 'if command -v nginx >/dev/null 2>&1; then pgrep -x nginx >/dev/null || nginx; echo "[ensure-services] nginx running on $(hostname)"; fi'
+node.vm.provision "facts", type: "shell", run: "always",
+        inline: 'echo "[facts] $(hostname) $(grep -h -E "^(NODE_ROLE|LAB_ENV)=" /etc/aiops/node.env 2>/dev/null | tr "\n" " ")uptime=$(cut -d. -f1 /proc/uptime)s"'
+node.vm.provision "diag", type: "shell", run: "never",
+        path: "scripts/diag.sh", args: all_ips
+# --- Machine-scoped triggers ---
+      if n["role"] == "lb"
+        node.trigger.after [:up, :provision] do |t|
+          t.name     = "lb-smoke-test"
+          t.info     = "Running host-side smoke test against http://127.0.0.1:8080/"
+          t.run      = { path: File.join(lab_root, "scripts", "smoke.sh") }
+          t.on_error = :continue
+        end
+      end
+if n["role"] == "web"
+        node.trigger.before :destroy do |t|
+          t.name       = "archive-logs"
+          t.info       = "Archiving nginx access log from #{n['name']} to ./archive/"
+          t.run_remote = {
+            inline: "mkdir -p /vagrant/archive && sudo cat /var/log/nginx/access.json > /vagrant/archive/#{n['name']}-access-$(date +%Y%m%d%H%M%S).jsonl",
+            privileged: false
+          }
+          t.on_error   = :continue
+        end
+      end
+    end
+  end
+end
+EOF
+vagrant validate
+38. Fire the lb trigger through a provision run:
+vagrant provision lb --provision-with facts
+Expected output (key lines):
+==> lb: Running provisioner: facts (shell)...
+    lb: [facts] lb NODE_ROLE=lb LAB_ENV=dev uptime=...s
+==> lb: Running action triggers after provision ...
+==> lb: Running trigger: lb-smoke-test...
+==> lb: Running host-side smoke test against http://127.0.0.1:8080/
+    lb: Running local script: /home/<you>/vagrant2-lab/platform/scripts/smoke.sh
+    lb: SMOKE PASS: backends seen: node=web1 node=web2 (attempt 1)
+39. Stop a backend and watch the load balancer route around it. Passive health checking comes from max_fails and proxy_connect_timeout.
+vagrant halt web1
+vagrant status web1 | grep web1
+for i in 1 2 3 4 5 6; do curl -s --max-time 10 http://127.0.0.1:8080/ | grep -o 'node=web[0-9]*'; done
+Expected output (the first request may take about 2 s while the lb times out on web1):
+web1                      stopped (docker)
+node=web2
+node=web2
+node=web2
+node=web2
+node=web2
+node=web2
+40. Restart web1. The once-only provisioners do not run, but the run: "always" ones do, so nginx comes back.
+vagrant up web1
+Expected output (key lines):
+==> web1: AIOps lab: starting machine (LAB_ENV=dev)
+==> web1: Starting container...
+==> web1: Machine booted and ready!
+==> web1: Running provisioner: ensure-services (shell)...
+    web1: [ensure-services] nginx running on web1
+==> web1: Running provisioner: facts (shell)...
+    web1: [facts] web1 NODE_ROLE=web LAB_ENV=dev uptime=5s
+41. Generate traffic, then destroy web2. The before :destroy trigger archives its log first.
+for i in $(seq 1 20); do curl -s -o /dev/null http://127.0.0.1:8080/; done
+vagrant destroy -f web2
+ls -l archive/
+wc -l archive/web2-access-*.jsonl
+head -1 archive/web2-access-*.jsonl | jq .
+Expected output (key lines):
+==> web2: Running action triggers before destroy ...
+==> web2: Running trigger: archive-logs...
+==> web2: Archiving nginx access log from web2 to ./archive/
+==> web2: Stopping container...
+==> web2: Deleting the container...
+-rw-rw-r-- 1 <you> <you> ... web2-access-20240101120000.jsonl
+10 archive/web2-access-20240101120000.jsonl
+{
+  "time": "...",
+  "host": "web2",
+  "remote": "172.30.50.10",
+  "method": "GET",
+  "uri": "/",
+  "status": 200,
+  "rt": 0,
+  "rid": "..."
+}
+The archive file belongs to you, not root. The trigger ran as the vagrant user (privileged: false), whose UID matches yours.
+42. Re-create web2 from scratch. This is the reproducibility test: every once-only provisioner runs again.
+vagrant up web2
+vagrant global-status --prune | grep -E 'web1|web2|lb'
+Expected output (key lines):
+==> web2: Running provisioner: bootstrap (shell)...
+==> web2: Running provisioner: ansible...
+web2                       : ok=7    changed=5    unreachable=0    failed=0 ...
+==> web2: Running provisioner: ensure-services (shell)...
+a1b2c3d  web1    docker running /home/<you>/vagrant2-lab/platform
+e4f5a6b  web2    docker running /home/<you>/vagrant2-lab/platform
+c7d8e9f  lb      docker running /home/<you>/vagrant2-lab/platform
+Verification
+ls archive/web2-access-*.jsonl >/dev/null && echo "archive trigger OK"
+./scripts/smoke.sh
+vagrant status --machine-readable | grep ',state,' | cut -d, -f2,4
+Expected output:
+archive trigger OK
+SMOKE PASS: backends seen: node=web1 node=web2 (attempt 1)
+web1,running
+web2,running
+lb,running
+
+Task 7: Break and Fix (Systematic Troubleshooting)
+Goal: Practise the Vagrant diagnostic workflow. For each fault:
+43. Reproduce it.
+44. Read the exact error.
+45. Locate the layer where it occurs: Vagrantfile load, config validation, provider, communicator or provisioner.
+46. Fix it.
+47. Re-verify.
+Useful tools: vagrant validate, vagrant status, vagrant ssh-config, VAGRANT_LOG=info|debug, --debug, ss -ltnp, docker ps -a and docker logs.
+Fault 1: Vagrantfile load error caused by broken YAML
+48. Break the YAML:
+cd ~/vagrant2-lab/platform
+cp nodes.yml nodes.yml.bak
+sed -i 's/^    ssh_port: 2212/   ssh_port: 2212/' nodes.yml
+vagrant status
+Expected output (key lines):
+There was an error loading a Vagrantfile. The file being loaded
+and the error message are shown below. This is usually caused by
+an invalid or undefined variable.
+Path: /home/<you>/vagrant2-lab/platform/Vagrantfile
+...
+Message: Psych::SyntaxError: (/home/<you>/vagrant2-lab/platform/nodes.yml): did not find expected '-' indicator while parsing a block collection at line ... column ...
+Diagnosis: the error is raised while Ruby loads the Vagrantfile, before any machine is touched. Psych is Ruby's YAML parser, and the line and column point at the mis-indented key.
+49. Fix and re-verify:
+diff nodes.yml.bak nodes.yml
+cp nodes.yml.bak nodes.yml
+vagrant validate
+Expected output:
+<     ssh_port: 2212
+---
+>    ssh_port: 2212
+Vagrantfile validated successfully.
+Fault 2: Missing SSH private key
+50. Move the key out of place:
+mv ../keys/vagrant_lab_key ../keys/vagrant_lab_key.moved
+vagrant validate
+Expected output (key lines):
+There are errors in the configuration of this machine. Please fix
+the following errors and try again:
+SSH:
+* `private_key_path` file must exist: /home/<you>/vagrant2-lab/keys/vagrant_lab_key
+Diagnosis: this is a configuration validation error, caught before the communicator runs. Compare it with an authentication failure, which would appear as Warning: Authentication failure. Retrying... during "Waiting for machine to boot".
+51. Fix and re-verify:
+mv ../keys/vagrant_lab_key.moved ../keys/vagrant_lab_key
+vagrant validate && vagrant ssh web1 -c 'echo SSH_OK'
+Expected output:
+Vagrantfile validated successfully.
+SSH_OK
+Fault 3: Host port collision
+52. Simulate another process squatting on the lb's HTTP port:
+vagrant destroy -f lb
+python3 -m http.server 8080 --bind 127.0.0.1 >/tmp/squatter.log 2>&1 &
+echo $! > /tmp/squatter.pid
+sleep 1
+vagrant up lb
+Expected output (key lines; one of the two messages depending on where the collision is detected):
+Vagrant cannot forward the specified ports on this VM, since they
+would collide with some other application that is already listening
+on these ports. The forwarded port to 8080 is already in use
+on the host machine.
+or, if Docker reports it:
+... Error starting userland proxy: listen tcp4 127.0.0.1:8080: bind: address already in use
+53. Find the owner of the port:
+ss -ltnp | grep ':8080'
+Expected output:
+LISTEN 0  5  127.0.0.1:8080  0.0.0.0:*  users:(("python3",pid=12345,fd=3))
+Diagnosis: SSH ports in this Vagrantfile use auto_correct: true, so Vagrant would silently pick another port. Service ports deliberately do not, because a load balancer that moves to a random port is worse than a clear failure.
+54. Fix and re-verify. Bringing lb back up re-provisions it fully and fires the smoke trigger.
+kill "$(cat /tmp/squatter.pid)"
+vagrant up lb 2>&1 | grep -E 'Running provisioner|SMOKE'
+Expected output:
+==> lb: Running provisioner: bootstrap (shell)...
+==> lb: Running provisioner: ansible...
+==> lb: Running provisioner: ensure-services (shell)...
+==> lb: Running provisioner: facts (shell)...
+    lb: SMOKE PASS: backends seen: node=web1 node=web2 (attempt 1)
+Fault 4: Ansible undefined variable
+55. Introduce a typo in a variable name:
+sed -i 's/^app_version:/app_verison:/' ansible/group_vars/all.yml
+vagrant provision web1 --provision-with ansible
+Expected output (key lines):
+TASK [Deploy web site configuration] *******************************************
+fatal: [web1]: FAILED! => {"changed": false, "msg": "AnsibleUndefinedVariable: 'app_version' is undefined. 'app_version' is undefined"}
+...
+Ansible failed to complete successfully. Any error output should be
+visible above. Please fix these errors and try again.
+56. Confirm the running service was not harmed. The template failed before any file was written.
+curl -s http://127.0.0.1:8080/ | grep -o 'app [0-9.]*'
+Expected output:
+app 1.0.0
+57. Fix and re-verify:
+sed -i 's/^app_verison:/app_version:/' ansible/group_vars/all.yml
+vagrant provision web1 --provision-with ansible 2>&1 | grep -E 'web1 +: ok='
+Expected output:
+web1                       : ok=5    changed=0    unreachable=0    failed=0    skipped=1    rescued=0    ignored=0
+Fault 5: Mystery latent fault (independent diagnosis)
+A colleague left a "small improvement" in the repository. Treat the script as a black box and do not read it before diagnosing.
+58. Apply the change:
+cat <<'EOF' > scripts/mystery.sh
+#!/usr/bin/env bash
+sed -i 's|proxy_pass http://web_pool;|proxy_pass http://web_poll;|' ansible/templates/lb-site.conf.j2
+echo "A change has been applied to the repository."
+EOF
+chmod +x scripts/mystery.sh
+./scripts/mystery.sh
+vagrant provision lb --provision-with ansible
+59. Using only the provisioner output and the commands below, answer these questions:
+60. Which task failed?
+61. What is the root cause?
+62. Why is the site still serving traffic?
+63. What would happen at the next container restart?
+curl -s http://127.0.0.1:8080/ | grep -o 'node=web[0-9]*'
+vagrant ssh lb -c 'sudo nginx -t'
+Expected observations:
+RUNNING HANDLER [Validate and reload nginx] ************************************
+fatal: [lb]: FAILED! => {... "stderr": "nginx: [emerg] host not found in upstream \"web_poll\" in /etc/nginx/sites-enabled/default:..."...}
+node=web1
+nginx: [emerg] host not found in upstream "web_poll" in /etc/nginx/sites-enabled/default:...
+nginx: configuration file /etc/nginx/nginx.conf test failed
+Answers to check yourself against:
+64. The handler failed. Its nginx -t guard refused to reload.
+65. The root cause is a typo in the upstream name in the template.
+66. The running nginx still holds the previous good configuration in memory.
+67. The broken file is already on disk, so after a vagrant reload lb the ensure-services step would fail to start nginx. This is a latent outage.
+68. Fix and re-verify:
+sed -i 's|proxy_pass http://web_poll;|proxy_pass http://web_pool;|' ansible/templates/lb-site.conf.j2
+vagrant provision lb --provision-with ansible 2>&1 | grep -E 'lb +: ok='
+vagrant ssh lb -c 'sudo nginx -t 2>&1 | tail -1'
+Expected output:
+lb                         : ok=5    changed=2    unreachable=0    failed=0    skipped=1    rescued=0    ignored=0
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+Verification
+vagrant validate
+grep -c 'web_pool' ansible/templates/lb-site.conf.j2
+grep '^app_version' ansible/group_vars/all.yml
+ss -ltn | grep -c '127.0.0.1:8080'
+./scripts/smoke.sh
+Expected output:
+Vagrantfile validated successfully.
+2
+app_version: "1.0.0"
+1
+SMOKE PASS: backends seen: node=web1 node=web2 (attempt 1)
+
+Task 8: AIOps Loop (Inject, Detect, Remediate)
+Goal: Use the reproducible environment as a test bed for anomaly detection. You will:
+69. Write a traffic generator and a log collector.
+70. Complete a Python anomaly detector and test it against synthetic fixtures.
+71. Inject a fault into web2 through Ansible host_vars.
+72. Detect the fault and identify the probable source.
+73. Remediate and prove recovery.
+Steps
+74. Create the traffic generator and the log collector. The collector uses vagrant ssh-config, so plain ssh reuses Vagrant's connection details, which is faster than vagrant ssh in loops.
+cd ~/vagrant2-lab/platform
+cat <<'EOF' > scripts/traffic.sh
+#!/usr/bin/env bash
+# traffic.sh [count] - send requests through the lb, print a status-code histogram
+set -euo pipefail
+COUNT="${1:-300}"
+for i in $(seq 1 "$COUNT"); do
+  curl -s -o /dev/null --max-time 5 -w '%{http_code}\n' http://127.0.0.1:8080/
+done | sort | uniq -c
+EOF
+cat <<'EOF' > scripts/collect.sh
+#!/usr/bin/env bash
+# collect.sh [--reset] - fetch (or truncate) JSON access logs from all nodes into ./data
+set -euo pipefail
+cd "$(dirname "$0")/.."
+vagrant ssh-config > .ssh_config 2>/dev/null
+mkdir -p data
+for n in web1 web2 lb; do
+  if [ "$n" = "lb" ]; then log=/var/log/nginx/lb.json; else log=/var/log/nginx/access.json; fi
+  if [ "${1:-}" = "--reset" ]; then
+    ssh -F .ssh_config "$n" "sudo truncate -s 0 $log"
+    rm -f "data/$n.jsonl"
+  else
+    ssh -F .ssh_config "$n" "sudo cat $log" > "data/$n.jsonl"
+    echo "collected $(wc -l < "data/$n.jsonl") lines from $n"
+  fi
+done
+EOF
+chmod +x scripts/traffic.sh scripts/collect.sh
+75. Write the detector starter and complete the three TODOs.
+cat <<'EOF' > scripts/detect.py
+#!/usr/bin/env python3
+"""detect.py - per-node anomaly detection for nginx JSON access logs.
+Usage: python3 scripts/detect.py [DATA_DIR]
+Each DATA_DIR/<node>.jsonl holds one JSON object per line with at least
+"status" (int) and "rt" (request time in seconds).
+Exit code: 0 = all healthy, 1 = at least one anomaly, 2 = no data.
+"""
+import glob
+import json
+import os
+import sys
+ERROR_RATE_THRESHOLD = 0.05   # > 5 % of responses with status >= 500 is anomalous
+P95_THRESHOLD_MS = 500.0      # 95th percentile latency above 500 ms is anomalous
+def load(path):
+    records = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return records
+def p95(values):
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    return ordered[int(round(0.95 * (len(ordered) - 1)))]
+def analyse(records):
+    total = len(records)
+    # TODO 1: count the records whose integer "status" is >= 500
+    errors = 0
+    # TODO 2: error_rate = errors / total, but 0.0 when total is 0
+    error_rate = 0.0
+    latencies_ms = [float(r.get("rt", 0)) * 1000.0 for r in records]
+    return {"requests": total, "errors": errors,
+            "error_rate": error_rate, "p95_ms": p95(latencies_ms)}
+def classify(stats):
+    # TODO 3: return "ANOMALY" if error_rate > ERROR_RATE_THRESHOLD
+    #         or p95_ms > P95_THRESHOLD_MS, otherwise "OK"
+    return "OK"
+def main():
+    data_dir = sys.argv[1] if len(sys.argv) > 1 else "data"
+    files = sorted(glob.glob(os.path.join(data_dir, "*.jsonl")))
+    if not files:
+        print(f"no *.jsonl files in {data_dir}")
+        return 2
+    anomalies = {}
+    for path in files:
+        node = os.path.basename(path)[: -len(".jsonl")]
+        stats = analyse(load(path))
+        status = classify(stats)
+        print(f"{node:<5} requests={stats['requests']:<4} errors={stats['errors']:<4} "
+              f"error_rate={stats['error_rate']:6.1%} p95_ms={stats['p95_ms']:7.1f} status={status}")
+        if status == "ANOMALY":
+            anomalies[node] = stats["error_rate"]
+    if not anomalies:
+        print("SUMMARY: all nodes healthy")
+        return 0
+    # Correlation: the edge (lb) shows symptoms; prefer a backend as probable source.
+    backends = {k: v for k, v in anomalies.items() if k != "lb"}
+    suspect = max(backends, key=backends.get) if backends else "lb"
+    print(f"SUMMARY: {len(anomalies)} anomalous node(s); probable source: {suspect}")
+    return 1
+if __name__ == "__main__":
+    sys.exit(main())
+EOF
+chmod +x scripts/detect.py
+Specification:
+• analyse() must count 5xx responses and compute the error rate safely.
+• classify() must apply both thresholds.
+Build the fixtures and test your implementation:
+mkdir -p tests
+for i in $(seq 1 18); do echo '{"status":200,"rt":0.002}'; done > tests/healthy.jsonl
+for i in $(seq 1 16); do echo '{"status":200,"rt":0.002}'; done > tests/faulty.jsonl
+for i in $(seq 1 4);  do echo '{"status":503,"rt":0.001}'; done >> tests/faulty.jsonl
+for i in $(seq 1 18); do echo '{"status":200,"rt":0.010}'; done > tests/slow.jsonl
+for i in $(seq 1 2);  do echo '{"status":200,"rt":0.900}'; done >> tests/slow.jsonl
+python3 scripts/detect.py tests; echo "exit=$?"
+Expected output once your TODOs are correct:
+faulty requests=20   errors=4    error_rate= 20.0% p95_ms=    2.0 status=ANOMALY
+healthy requests=18   errors=0    error_rate=  0.0% p95_ms=    2.0 status=OK
+slow  requests=20   errors=0    error_rate=  0.0% p95_ms=  900.0 status=ANOMALY
+SUMMARY: 2 anomalous node(s); probable source: faulty
+exit=1
+Reference solution for the three TODOs. Apply it only if you are stuck; it replaces the two functions in place.
+python3 - <<'EOF'
+import re, pathlib
+p = pathlib.Path("scripts/detect.py")
+s = p.read_text()
+s = s.replace(
+    "    # TODO 1: count the records whose integer \"status\" is >= 500\n    errors = 0\n",
+    "    errors = sum(1 for r in records if int(r.get(\"status\", 0)) >= 500)\n")
+s = s.replace(
+    "    # TODO 2: error_rate = errors / total, but 0.0 when total is 0\n    error_rate = 0.0\n",
+    "    error_rate = errors / total if total else 0.0\n")
+s = re.sub(
+    r"    # TODO 3:.*?return \"OK\"\n",
+    "    if stats[\"error_rate\"] > ERROR_RATE_THRESHOLD or stats[\"p95_ms\"] > P95_THRESHOLD_MS:\n"
+    "        return \"ANOMALY\"\n    return \"OK\"\n",
+    s, flags=re.S)
+p.write_text(s)
+print("detect.py patched")
+EOF
+python3 scripts/detect.py tests; echo "exit=$?"
+76. Establish a healthy baseline:
+./scripts/collect.sh --reset
+./scripts/traffic.sh 300
+./scripts/collect.sh
+python3 scripts/detect.py data; echo "exit=$?"
+Expected output:
+    300 200
+collected 300 lines from ... 
+collected 150 lines from web1
+collected 150 lines from web2
+collected 300 lines from lb
+lb    requests=300  errors=0    error_rate=  0.0% p95_ms=    1.0 status=OK
+web1  requests=150  errors=0    error_rate=  0.0% p95_ms=    0.0 status=OK
+web2  requests=150  errors=0    error_rate=  0.0% p95_ms=    0.0 status=OK
+SUMMARY: all nodes healthy
+exit=0
+77. Inject a fault into web2 only. host_vars override group_vars.
+cat <<'EOF' > ansible/host_vars/web2.yml
+---
+# Incident simulation: web2 answers 30 % of requests with HTTP 503
+fault_rate: 30
+EOF
+vagrant provision web2 --provision-with ansible 2>&1 | grep -E 'web2 +: ok='
+vagrant ssh web2 -c 'grep -A3 split_clients /etc/nginx/sites-available/default'
+Expected output:
+web2                       : ok=6    changed=2    unreachable=0    failed=0    skipped=1    rescued=0    ignored=0
+split_clients "${request_id}" $aiops_fault {
+    30%    1;
+    *                    0;
+}
+78. Run the incident and detect it:
+./scripts/collect.sh --reset
+./scripts/traffic.sh 300
+./scripts/collect.sh
+python3 scripts/detect.py data; echo "exit=$?"
+Expected output (error counts vary around 45 because the fault is probabilistic):
+    255 200
+     45 503
+...
+lb    requests=300  errors=45   error_rate= 15.0% p95_ms=    1.0 status=ANOMALY
+web1  requests=150  errors=0    error_rate=  0.0% p95_ms=    0.0 status=OK
+web2  requests=150  errors=45   error_rate= 30.0% p95_ms=    0.0 status=ANOMALY
+SUMMARY: 2 anomalous node(s); probable source: web2
+exit=1
+The edge (lb) shows about half the error rate of the source because round-robin sends only half the traffic to web2. Correlating the edge and backend views points to the root cause.
+79. Investigate the faulty requests across tiers using the request ID:
+jq -r 'select(.status==503) | .rid' data/web2.jsonl | head -1 > /tmp/rid
+grep -F "$(cat /tmp/rid)" data/lb.jsonl | jq '{status, upstream, ust}'
+Expected output:
+{
+  "status": 503,
+  "upstream": "172.30.50.12:80",
+  "ust": "503"
+}
+The lb passes its $request_id as X-Request-ID. The web node logs its own $request_id, which is a different value. To correlate on a shared ID, you would log $http_x_request_id on the web tier, as in the Challenge Extension.
+If the grep above returns nothing, correlate by upstream address instead:
+jq -r 'select(.ust=="503") | .upstream' data/lb.jsonl | sort | uniq -c
+Expected output:
+     45 172.30.50.12:80
+80. Remediate through configuration as code, then prove recovery:
+cat <<'EOF' > ansible/host_vars/web2.yml
+---
+# Incident resolved: fault injection disabled
+fault_rate: 0
+EOF
+vagrant provision web2 --provision-with ansible 2>&1 | grep -E 'web2 +: ok='
+./scripts/collect.sh --reset
+./scripts/traffic.sh 300
+./scripts/collect.sh
+python3 scripts/detect.py data; echo "exit=$?"
+Expected output (key lines):
+web2                       : ok=6    changed=2    unreachable=0    failed=0 ...
+    300 200
+lb    requests=300  errors=0    error_rate=  0.0% p95_ms=    1.0 status=OK
+web1  requests=150  errors=0    error_rate=  0.0% p95_ms=    0.0 status=OK
+web2  requests=150  errors=0    error_rate=  0.0% p95_ms=    0.0 status=OK
+SUMMARY: all nodes healthy
+exit=0
+Verification
+python3 scripts/detect.py tests >/dev/null; echo "fixtures exit=$? (expect 1)"
+python3 scripts/detect.py data  >/dev/null; echo "live exit=$? (expect 0)"
+vagrant ssh web2 -c 'grep -c split_clients /etc/nginx/sites-available/default || true'
+Expected output:
+fixtures exit=1 (expect 1)
+live exit=0 (expect 0)
+0
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your session predates usermod -aG docker	Log out, SSH back in, then check with id -nG | grep docker
+No usable default provider could be found for your system	The Docker provider is never auto-selected	source ~/vagrant2-lab/env.sh (sets VAGRANT_DEFAULT_PROVIDER=docker) or use vagrant up --provider=docker
+Stuck at Warning: Authentication failure. Retrying...	Image built with a different public key, or insert_key left at default	Rebuild the image after regenerating keys (Task 1), keep config.ssh.insert_key = false, and test with the manual ssh -i probe
+`private_key_path` file must exist	Key path wrong or key moved	Check ls ~/vagrant2-lab/keys and the path computed in the Vagrantfile
+There was an error loading a Vagrantfile ... Psych::SyntaxError	Invalid YAML in nodes.yml	Fix the indentation at the reported line, then run vagrant validate
+The forwarded port to 8080 is already in use on the host machine	Another process listens on 127.0.0.1:8080	ss -ltnp | grep :8080, stop that process or change host: in nodes.yml
+The executable 'ansible-playbook' Vagrant is trying to run was not found	venv not activated in this shell	source ~/vagrant2-lab/env.sh
+Conflict. The container name "/web1" is already in use	Leftover container from a previous run that Vagrant no longer tracks	docker rm -f web1; rm -rf .vagrant/machines/web1, then vagrant up web1
+Pool overlaps with other one on this address space	172.30.50.0/24 collides with an existing Docker network	docker network ls, then change network_prefix in nodes.yml
+An action 'up' was attempted on the machine 'web1', but another process is already executing an action	A second Vagrant command, or an interrupted earlier run, holds the machine lock	Wait for the other command; if it is dead, ps aux | grep [v]agrant and kill the stale process
+nginx not running after halt/up or reload	No init system in containers	vagrant provision <m> --provision-with ensure-services, and keep that provisioner run: "always"
+Container exits immediately; up fails with "container stopped unexpectedly"	remains_running = true and PID 1 (sshd) crashed	docker logs <name>; usually missing /run/sshd or host keys; check the Dockerfile CMD
+apt-get update inside a guest hangs or fails	DNS or egress problem on the Docker bridge	vagrant ssh web1 -c 'cat /etc/resolv.conf; curl -sI http://archive.ubuntu.com', and check host connectivity
+Ansible UNREACHABLE	Port or key mismatch between inventory and machine	vagrant ssh-config <m> and compare with .vagrant/provisioners/ansible/inventory/vagrant_ansible_inventory
+Files in /vagrant owned by root on the host	Written by a privileged provisioner (root in the container is root on the host)	Write as the vagrant user (privileged: false), or sudo chown -R $USER: <path>
+vagrant snapshot errors	The Docker provider does not implement snapshots	Use destroy plus up with provisioning, as the lab design intends
+Need more detail on any failure	Default output is terse	VAGRANT_LOG=info vagrant up web1, or vagrant up web1 --debug 2>&1 | tee /tmp/vagrant-debug.log
+Challenge Extension
+Scale the web tier dynamically and correlate requests end to end.
+Requirements:
+81. Make the number of web nodes configurable at run time with WEB_COUNT (default 2, maximum 5), without editing nodes.yml by hand.
+• Generate nodes web1..webN in the Vagrantfile.
+• Use IP suffix 10+i and SSH port 2210+i.
+• Still read defaults, and the lb entry, from nodes.yml.
+82. The lb upstream must include every web node automatically. Hint: web_backends is already derived from the node list.
+83. Change scripts/smoke.sh to accept the expected backend count as a second argument, and have the trigger pass WEB_COUNT.
+84. Change the web log format to record $http_x_request_id as "lb_rid". Then show that jq can join one lb.jsonl record to exactly one web record by request ID.
+85. Extend collect.sh and detect.py to cover any number of web nodes.
+Hints:
+• In Ruby, build the list with (1..web_count).map { |i| { "name" => "web#{i}", "role" => "web", "ip_suffix" => 10 + i, "ssh_port" => 2210 + i } }.
+• After scaling up, run vagrant up and then vagrant provision lb --provision-with ansible. The existing lb must learn about the new backends.
+Acceptance criteria:
+WEB_COUNT=3 vagrant up
+WEB_COUNT=3 vagrant provision lb --provision-with ansible
+WEB_COUNT=3 vagrant status | grep -c 'running (docker)'      # expect 4
+for i in $(seq 1 9); do curl -s http://127.0.0.1:8080/ | grep -o 'node=web[0-9]*'; done | sort -u | wc -l   # expect 3
+Scale back with WEB_COUNT=2 vagrant destroy -f web3 before continuing. Machines that no longer appear in the Vagrantfile cannot be targeted by name, so destroy web3 while it is still defined:
+WEB_COUNT=3 vagrant destroy -f web3
+Validation Checklist
+Run this script at the end. Every line must show PASS.
+cat <<'EOF' > ~/vagrant2-lab/validate.sh
+#!/usr/bin/env bash
+# validate.sh - final checks for the Vagrant II lab
+cd "$HOME/vagrant2-lab/platform" || { echo "FAIL  platform directory missing"; exit 1; }
+source "$HOME/vagrant2-lab/env.sh"
+pass=0; fail=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "PASS  $desc"; pass=$((pass+1))
+  else echo "FAIL  $desc"; fail=$((fail+1)); fi
+}
+vagrant_24()      { vagrant --version | grep -q 'Vagrant 2\.4\.'; }
+ansible_215()     { ansible --version | head -1 | grep -q 'core 2\.15'; }
+running()         { vagrant status "$1" --machine-readable | grep -q ",$1,state,running"; }
+private_net()     { docker network ls --format '{{.Name}}' | grep -q '^vagrant_network'; }
+health_ok()       { ssh -F .ssh_config "$1" 'curl -s http://127.0.0.1/health' | grep -q '"status":"ok"'; }
+bootstrap_done()  { ssh -F .ssh_config "$1" 'test -s /etc/aiops/node.env'; }
+lb_balances()     { for i in 1 2 3 4; do curl -s http://127.0.0.1:8080/; done | grep -o 'node=web[0-9]*' | sort -u | wc -l | grep -qx 2; }
+idempotent_web1() { vagrant provision web1 --provision-with ansible 2>&1 | grep -E 'web1 +: ok=' | grep -q 'changed=0'; }
+no_fault_web2()   { ! ssh -F .ssh_config web2 'grep -q split_clients /etc/nginx/sites-available/default'; }
+lb_config_valid() { ssh -F .ssh_config lb 'sudo nginx -t'; }
+detector_tests()  { python3 scripts/detect.py tests; [ $? -eq 1 ]; }
+detector_live()   { ./scripts/collect.sh --reset && ./scripts/traffic.sh 100 && ./scripts/collect.sh && python3 scripts/detect.py data; }
+archive_exists()  { ls archive/web*-access-*.jsonl; }
+check "docker usable without sudo"            docker info
+check "vagrant 2.4.x installed"               vagrant_24
+check "ansible-core 2.15 in venv"             ansible_215
+check "base image aiops/vagrant-base:22.04"   docker image inspect aiops/vagrant-base:22.04
+check "Vagrantfile validates"                 vagrant validate
+for m in web1 web2 lb; do check "$m is running" running "$m"; done
+check "Vagrant private docker network exists" private_net
+vagrant ssh-config > .ssh_config 2>/dev/null
+for m in web1 web2; do
+  check "$m /health returns ok"               health_ok "$m"
+  check "$m bootstrap marker present"         bootstrap_done "$m"
+done
+check "lb configuration passes nginx -t"      lb_config_valid
+check "lb balances across web1 and web2"      lb_balances
+check "smoke test passes"                     ./scripts/smoke.sh
+check "ansible run on web1 is idempotent"     idempotent_web1
+check "fault injection removed from web2"     no_fault_web2
+check "detector flags fixture anomalies"      detector_tests
+check "detector reports live env healthy"     detector_live
+check "destroy trigger archived logs"         archive_exists
+echo
+echo "Result: ${pass} passed, ${fail} failed"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x ~/vagrant2-lab/validate.sh
+~/vagrant2-lab/validate.sh
+Expected output:
+PASS  docker usable without sudo
+PASS  vagrant 2.4.x installed
+PASS  ansible-core 2.15 in venv
+PASS  base image aiops/vagrant-base:22.04
+PASS  Vagrantfile validates
+PASS  web1 is running
+PASS  web2 is running
+PASS  lb is running
+PASS  Vagrant private docker network exists
+PASS  web1 /health returns ok
+PASS  web1 bootstrap marker present
+PASS  web2 /health returns ok
+PASS  web2 bootstrap marker present
+PASS  lb configuration passes nginx -t
+PASS  lb balances across web1 and web2
+PASS  smoke test passes
+PASS  ansible run on web1 is idempotent
+PASS  fault injection removed from web2
+PASS  detector flags fixture anomalies
+PASS  detector reports live env healthy
+PASS  destroy trigger archived logs
+Result: 21 passed, 0 failed
+Cleanup
+86. Destroy the environment. The archive trigger runs one last time for each web node.
+source ~/vagrant2-lab/env.sh
+cd ~/vagrant2-lab/platform
+vagrant destroy -f
+ls archive/
+vagrant global-status --prune
+Expected output (key lines):
+==> web2: Running trigger: archive-logs...
+==> web1: Running trigger: archive-logs...
+==> lb: Deleting the container...
+web1-access-....jsonl
+web2-access-....jsonl
+...
+There are no active Vagrant environments on this computer!
+87. Confirm that Docker resources are gone and remove the images:
+docker ps -a --filter name='web\|lb\|sandbox' --format '{{.Names}}'
+docker network ls --format '{{.Name}}' | grep vagrant_network || echo "no vagrant networks left"
+docker rmi aiops/vagrant-base:22.04 ubuntu:22.04
+Expected output:
+no vagrant networks left
+Untagged: aiops/vagrant-base:22.04
+...
+88. Optionally, keep a copy of your work, then remove the workspace:
+tar -czf ~/vagrant2-lab-backup.tgz -C ~ --exclude='vagrant2-lab/.venv' --exclude='vagrant2-lab/platform/.vagrant' vagrant2-lab
+rm -rf ~/vagrant2-lab
+89. Optionally, uninstall the tooling:
+sudo apt-mark unhold vagrant
+sudo apt-get remove -y vagrant
+sudo rm -f /etc/apt/sources.list.d/hashicorp.list /usr/share/keyrings/hashicorp-archive-keyring.gpg
+sudo apt-get update
+Summary and Key Takeaways
+• The box contract is what matters, not the box format. A vagrant user, passwordless sudo, sshd and an authorised key turned a plain Ubuntu image into something any Vagrant provider can drive. Mapping the UID kept the synced folder usable.
+• Providers have different capabilities. The Docker provider gives fast, lightweight machines on hosts without nested virtualisation. It does not support snapshots and has no init system, so reproducibility comes from destroy plus up with provisioning, and services need a run: "always" restart step.
+• Keep data separate from logic. A YAML inventory plus a Ruby loop gives one source of truth. Derived values such as backend IPs flow into Ansible through extra_vars and are never duplicated.
+• Provisioner control is a daily skill.
+• Named provisioners, args, env, run: "once" | "always" | "never" and --provision-with let you re-run exactly what you need.
+• Ansible's generated inventory, groups, group_vars and host_vars scale configuration per role and per host.
+• A second run with changed=0 is your proof of idempotency.
+• Triggers attach automation to the lifecycle.
+• Host-side (run) triggers suit smoke tests.
+• Guest-side (run_remote) triggers suit tasks such as archiving logs before destroy.
+• on_error decides whether a trigger failure blocks the workflow.
+• Troubleshoot by layer. Work through Vagrantfile load (Ruby/YAML), config validation (vagrant validate), provider (ports, containers, networks), communicator (SSH) and provisioner (Ansible/shell). Config-test guards such as nginx -t in handlers stop broken configurations from going live, but they can leave latent faults on disk.
+• A Vagrant environment is an AIOps test bed. You built a full loop: inject a fault as code, generate traffic, collect structured logs, detect and correlate, then remediate as code and prove recovery. Detectors and runbooks can be validated this way before they ever touch
+
+ 
