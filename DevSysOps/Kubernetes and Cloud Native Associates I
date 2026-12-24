@@ -1,0 +1,1911 @@
+Kubernetes and Cloud Native Associates I: Operating a Cloud Native Bookshop on Kubernetes
+Overview
+Scenario. You are a junior platform engineer at Bookshop Ltd, a small online retailer that is moving from hand-managed virtual machines to Kubernetes. Your team lead has asked you to build a proof of concept on a single lab server. The proof of concept has five parts:
+• A local multi-node Kubernetes cluster.
+• A containerised storefront (built by you) and a catalog API.
+• A Redis cache with persistent storage.
+• Basic security guard rails.
+• Autoscaling and monitoring.
+Along the way, things will break the way they break in production: bad image tags, failing probes, wrong selectors, unschedulable pods and denied security requests. You will diagnose and fix each one.
+What you will build
+                    curl -H "Host: bookshop.local" http://localhost:8080
+                                        |
+                          +-------------v--------------+
+                          |  ingress-nginx controller  |   (control-plane node)
+                          +------+--------------+------+
+                                 | /            | /api
+                     +-----------v---+      +---v-----------+
+                     | Service       |      | Service       |
+                     | frontend:80   |      | catalog:80    |
+                     +-------+-------+      +-------+-------+
+                             |                      |
+                  Deployment frontend (3)   Deployment catalog (2..5, HPA)
+                  ConfigMap + Secret        ConfigMap-driven, probes
+                                                    
+     StatefulSet redis (2) + PVCs  --> pinned to tainted node bookshop-worker2
+     RBAC ServiceAccount "inventory-bot", Pod Security "restricted" namespace
+     metrics-server + HPA, Prometheus + kube-state-metrics (Helm)
+Tooling (all free and open source, pinned): Docker Engine (from Docker's apt repository), kind v0.23.0, Kubernetes v1.30.0 node image, kubectl v1.30.2, Helm v3.15.2, ingress-nginx v1.10.1, metrics-server v0.7.1, and the prometheus-community/prometheus chart 25.27.0.
+KCNA domain alignment
+KCNA domain (weight)	Where it is practised
+Kubernetes Fundamentals (46%): architecture, API, resources, containers, scheduling	Tasks 1, 2, 3, 6
+Container Orchestration (22%): runtime, networking, security, storage	Tasks 2, 4, 5, 6, 7
+Cloud Native Architecture (16%): autoscaling, self-healing, standards	Tasks 3, 8
+Cloud Native Observability (8%): metrics, Prometheus, logs, events	Task 8
+Cloud Native Application Delivery (8%): declarative config, rollouts, Helm	Tasks 3, 8, Challenge
+Estimated time: 2.5 to 3 hours (plus 30 to 45 minutes for the optional challenge).
+Learning Objectives
+By the end of this lab you will be able to:
+1. Create a multi-node Kubernetes cluster with kind. You will identify the control plane components, the node components and the container runtime, and talk to the API server directly.
+2. Build an OCI container image, run it with Docker, load it into cluster nodes and run it as a Pod, including a Pod with an init container and a shared volume.
+3. Manage Deployments and ReplicaSets: scale, run rolling updates, inspect revision history, and diagnose and roll back a failed rollout.
+4. Externalise configuration with ConfigMaps and Secrets. Use readiness and liveness probes and resource requests and limits, and explain QoS classes.
+5. Expose workloads with ClusterIP, NodePort and Ingress. Verify service discovery through cluster DNS and EndpointSlices, and fix a selector mismatch.
+6. Run a stateful workload with a StatefulSet, a headless Service and PersistentVolumeClaims. Control placement with labels, taints and tolerations, and fix a Pending pod.
+7. Apply least-privilege RBAC to a ServiceAccount and enforce Pod Security Standards. Harden a container with a securityContext.
+8. Install metrics-server and Prometheus. Autoscale with a HorizontalPodAutoscaler, and query cluster telemetry with PromQL over HTTP.
+Prerequisites
+• Comfortable with the Linux shell: files, pipes, grep, environment variables and background jobs (&, kill).
+• Basic understanding of containers (image vs container, ports) and YAML syntax.
+• Ability to edit a file in the terminal with nano or vim.
+• An SSH session to the lab server (Ubuntu 22.04, user with sudo, internet access).
+Conventions used in this lab:
+• All work happens under ~/k8s-lab.
+• Lines starting with # inside code blocks are comments.
+• The "Expected output" blocks show key lines. IDs, IPs, ages and hashes will differ on your machine.
+Lab Environment Setup
+Step 1: Install base packages and Docker Engine
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq git
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Group membership only applies to new sessions. Log out of SSH and log back in, then continue:
+docker version --format 'Client {{.Client.Version}} / Server {{.Server.Version}}'
+docker run --rm hello-world | grep "Hello from Docker"
+Expected output:
+Client 27.x.x / Server 27.x.x
+Hello from Docker!
+Step 2: Raise inotify limits (required for multi-node kind)
+Each kind node runs a full kubelet and systemd. The Ubuntu default inotify limits are too low for three nodes.
+cat <<'EOF' | sudo tee /etc/sysctl.d/99-kind.conf
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+EOF
+sudo sysctl --system | grep inotify
+Expected output:
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+Step 3: Install kind, kubectl and Helm (pinned versions)
+curl -fsSLo /tmp/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+sudo install -m 0755 /tmp/kind /usr/local/bin/kind
+curl -fsSLo /tmp/kubectl https://dl.k8s.io/release/v1.30.2/bin/linux/amd64/kubectl
+sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+curl -fsSL https://get.helm.sh/helm-v3.15.2-linux-amd64.tar.gz | tar -xz -C /tmp
+sudo install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm
+kind version
+kubectl version --client
+helm version --short
+Expected output:
+kind v0.23.0 go1.21.10 linux/amd64
+Client Version: v1.30.2
+Kustomize Version: v5.0.4-0.20230601165947-6ce0bf390ce3
+v3.15.2+g1a500d5
+Step 4: Enable kubectl shell completion and create the working directory
+echo 'source <(kubectl completion bash)' >> ~/.bashrc
+source ~/.bashrc
+mkdir -p ~/k8s-lab/{cluster,frontend,manifests}
+cd ~/k8s-lab
+Task 1: Build the Cluster and Explore Kubernetes Architecture
+Goal: Create a three-node cluster: one control plane and two workers. Map every running component to its role in the architecture, and talk to the API server directly.
+Estimated time: 20 minutes.
+Step 1.1: Write the kind cluster configuration
+The control-plane node gets the label ingress-ready=true, and its ports 80 and 443 are mapped to host ports 8080 and 8443. Task 5 uses these.
+cat <<'EOF' > ~/k8s-lab/cluster/kind-bookshop.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: bookshop
+nodes:
+- role: control-plane
+  image: kindest/node:v1.30.0
+  kubeadmConfigPatches:
+  - |
+    kind: InitConfiguration
+    nodeRegistration:
+      kubeletExtraArgs:
+        node-labels: "ingress-ready=true"
+  extraPortMappings:
+  - containerPort: 80
+    hostPort: 8080
+    protocol: TCP
+  - containerPort: 443
+    hostPort: 8443
+    protocol: TCP
+- role: worker
+  image: kindest/node:v1.30.0
+- role: worker
+  image: kindest/node:v1.30.0
+EOF
+Step 1.2: Create the cluster
+kind create cluster --config ~/k8s-lab/cluster/kind-bookshop.yaml --wait 180s
+Expected output (key lines):
+Creating cluster "bookshop" ...
+Ensuring node image (kindest/node:v1.30.0)
+Preparing nodes
+Starting control-plane
+Joining worker nodes
+Waiting <= 3m0s for control-plane = Ready
+Set kubectl context to "kind-bookshop"
+kubectl cluster-info
+kubectl get nodes -o wide
+Expected output:
+Kubernetes control plane is running at https://127.0.0.1:<port>
+CoreDNS is running at https://127.0.0.1:<port>/api/v1/namespaces/kube-system/services/kube-dns:dns/proxy
+NAME                     STATUS   ROLES           AGE   VERSION   INTERNAL-IP   ...   CONTAINER-RUNTIME
+bookshop-control-plane   Ready    control-plane   90s   v1.30.0   172.18.0.4    ...   containerd://1.7.x
+bookshop-worker          Ready    <none>          70s   v1.30.0   172.18.0.3    ...   containerd://1.7.x
+bookshop-worker2         Ready    <none>          70s   v1.30.0   172.18.0.2    ...   containerd://1.7.x
+Step 1.3: Find the "nodes" behind the cluster
+With kind, every Kubernetes node is a Docker container on your server.
+docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Ports}}'
+Expected output:
+NAMES                    IMAGE                  PORTS
+bookshop-control-plane   kindest/node:v1.30.0   0.0.0.0:8080->80/tcp, 0.0.0.0:8443->443/tcp, 127.0.0.1:xxxxx->6443/tcp
+bookshop-worker          kindest/node:v1.30.0
+bookshop-worker2         kindest/node:v1.30.0
+Step 1.4: Identify the control plane and node components
+kubectl get pods -n kube-system -o wide
+Expected output (key lines):
+coredns-xxxxxxxxxx-xxxxx                         1/1   Running   bookshop-worker...
+etcd-bookshop-control-plane                      1/1   Running   bookshop-control-plane
+kindnet-xxxxx                                    1/1   Running   (one per node)
+kube-apiserver-bookshop-control-plane            1/1   Running   bookshop-control-plane
+kube-controller-manager-bookshop-control-plane   1/1   Running   bookshop-control-plane
+kube-proxy-xxxxx                                 1/1   Running   (one per node)
+kube-scheduler-bookshop-control-plane            1/1   Running   bookshop-control-plane
+The control plane components (etcd, kube-apiserver, kube-controller-manager, kube-scheduler) are static pods. The kubelet starts them from files on disk, not through the API server:
+docker exec bookshop-control-plane ls /etc/kubernetes/manifests
+Expected output:
+etcd.yaml
+kube-apiserver.yaml
+kube-controller-manager.yaml
+kube-scheduler.yaml
+Every node runs the kubelet as a systemd service and uses containerd as its CRI runtime. Check both:
+docker exec bookshop-worker systemctl is-active kubelet
+docker exec bookshop-worker crictl ps --name kube-proxy
+Expected output:
+active
+CONTAINER      IMAGE          CREATED        STATE     NAME         ATTEMPT   POD ID   POD
+xxxxxxxxxxxx   xxxxxxxxxxxx   3 minutes ago  Running   kube-proxy   0         xxxxxx   kube-proxy-xxxxx
+Step 1.5: Explore the API
+kubectl api-resources --api-group=apps
+kubectl explain deployment.spec.strategy.rollingUpdate.maxSurge | head -n 12
+kubectl get --raw='/readyz?verbose' | tail -n 4
+Expected output (key lines):
+NAME                  SHORTNAMES   APIVERSION   NAMESPACED   KIND
+controllerrevisions                apps/v1      true         ControllerRevision
+daemonsets            ds           apps/v1      true         DaemonSet
+deployments           deploy       apps/v1      true         Deployment
+replicasets           rs           apps/v1      true         ReplicaSet
+statefulsets          sts          apps/v1      true         StatefulSet
+...
+FIELD: maxSurge <IntOrString>
+...
+[+]poststarthook/apiservice-openapiv3-controller ok
+[+]shutdown ok
+readyz check passed
+Now call the REST API with plain curl through kubectl proxy. The proxy handles authentication for you.
+kubectl proxy --port=8001 >/tmp/kproxy.log 2>&1 &
+PROXY_PID=$!
+sleep 2
+curl -s http://127.0.0.1:8001/version | jq -r .gitVersion
+curl -s http://127.0.0.1:8001/api/v1/namespaces/kube-system/pods | jq -r '.items[].metadata.name' | sort | head -n 5
+kill $PROXY_PID
+Expected output:
+v1.30.0
+coredns-xxxxxxxxxx-xxxxx
+coredns-xxxxxxxxxx-yyyyy
+etcd-bookshop-control-plane
+kindnet-xxxxx
+kindnet-yyyyy
+Step 1.6: Your turn (custom columns)
+Specification: write one kubectl get nodes command that prints exactly three columns: NAME, KUBELET (the kubelet version) and RUNTIME (the container runtime version). Both values live under .status.nodeInfo. Use kubectl explain node.status.nodeInfo to find the field names.
+Starter:
+# TODO: replace the two ??? with the correct JSON paths
+kubectl get nodes -o custom-columns=NAME:.metadata.name,KUBELET:???,RUNTIME:???
+Expected result:
+NAME                     KUBELET   RUNTIME
+bookshop-control-plane   v1.30.0   containerd://1.7.x
+bookshop-worker          v1.30.0   containerd://1.7.x
+bookshop-worker2         v1.30.0   containerd://1.7.x
+Reference solution (check only after attempting):
+kubectl get nodes -o custom-columns=NAME:.metadata.name,KUBELET:.status.nodeInfo.kubeletVersion,RUNTIME:.status.nodeInfo.containerRuntimeVersion
+Verification
+kubectl get nodes --no-headers | awk '{print $1, $2}'
+docker exec bookshop-control-plane test -f /etc/kubernetes/manifests/kube-scheduler.yaml && echo "static pod manifests present"
+kubectl config current-context
+Expected output:
+bookshop-control-plane Ready
+bookshop-worker Ready
+bookshop-worker2 Ready
+static pod manifests present
+kind-bookshop
+Task 2: Build a Container Image and Run It as Pods
+Goal: Build the storefront image in two versions and test it with Docker. Load it into the cluster's containerd image stores. Run it as a Pod, and extend it with an init container that shares a volume.
+Estimated time: 25 minutes.
+Step 2.1: Create the storefront source files
+The base image nginxinc/nginx-unprivileged runs nginx as UID 101 on port 8080. This matters later for Pod Security.
+cd ~/k8s-lab/frontend
+cat <<'EOF' > index.html.tpl
+<!DOCTYPE html>
+<html>
+<head><title>Bookshop</title></head>
+<body>
+<h1>Bookshop Storefront</h1>
+<p>version: __VERSION__</p>
+</body>
+</html>
+EOF
+cat <<'EOF' > default.conf
+server {
+    listen       8080;
+    server_name  _;
+    root   /usr/share/nginx/html;
+    index  index.html;
+location = /healthz {
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+location / {
+        try_files $uri $uri/ =404;
+    }
+}
+EOF
+cat <<'EOF' > Dockerfile
+FROM nginxinc/nginx-unprivileged:1.27-alpine
+COPY default.conf /etc/nginx/conf.d/default.conf
+COPY index.html /usr/share/nginx/html/index.html
+EXPOSE 8080
+EOF
+Step 2.2: Build versions 1.0 and 2.0
+for v in 1.0 2.0; do
+  sed "s/__VERSION__/$v/" index.html.tpl > index.html
+  docker build -q -t bookshop/frontend:$v .
+done
+docker image ls bookshop/frontend
+docker image inspect bookshop/frontend:1.0 --format 'User={{.Config.User}} Ports={{json .Config.ExposedPorts}}'
+Expected output:
+sha256:...
+sha256:...
+REPOSITORY          TAG   IMAGE ID       CREATED          SIZE
+bookshop/frontend   2.0   xxxxxxxxxxxx   10 seconds ago   ~50MB
+bookshop/frontend   1.0   xxxxxxxxxxxx   12 seconds ago   ~50MB
+User=101 Ports={"8080/tcp":{}}
+Look at the image layers. Your two COPY instructions appear as the top layers:
+docker image history bookshop/frontend:2.0 | head -n 4
+Step 2.3: Test the image locally with Docker
+docker run -d --name fe-test -p 9090:8080 bookshop/frontend:1.0
+sleep 2
+curl -s http://localhost:9090/ | grep version
+curl -s http://localhost:9090/healthz
+docker rm -f fe-test
+Expected output:
+<p>version: 1.0</p>
+ok
+fe-test
+Step 2.4: Load the images into the cluster nodes
+The kind nodes run containerd, not Docker, and they cannot see your local Docker images. Load the images into every node:
+kind load docker-image bookshop/frontend:1.0 bookshop/frontend:2.0 --name bookshop
+docker exec bookshop-worker crictl images | grep bookshop
+Expected output:
+Image: "bookshop/frontend:1.0" with ID "sha256:..." not yet present on node "bookshop-worker", loading...
+...
+docker.io/bookshop/frontend   1.0   xxxxxxxxxxxxx   ~20MB
+docker.io/bookshop/frontend   2.0   xxxxxxxxxxxxx   ~20MB
+Because the tags are not :latest, the default imagePullPolicy is IfNotPresent. The kubelet will use the loaded image instead of trying Docker Hub.
+Step 2.5: Generate a Pod manifest imperatively, then apply it declaratively
+cd ~/k8s-lab/manifests
+kubectl run fe-pod --image=bookshop/frontend:1.0 --port=8080 \
+  --labels="app=fe-pod,tier=web" --dry-run=client -o yaml > fe-pod.yaml
+cat fe-pod.yaml
+Expected output:
+apiVersion: v1
+kind: Pod
+metadata:
+  creationTimestamp: null
+  labels:
+    app: fe-pod
+    tier: web
+  name: fe-pod
+spec:
+  containers:
+  - image: bookshop/frontend:1.0
+    name: fe-pod
+    ports:
+    - containerPort: 8080
+    resources: {}
+  dnsPolicy: ClusterFirst
+  restartPolicy: Always
+status: {}
+kubectl apply -f fe-pod.yaml
+kubectl wait --for=condition=Ready pod/fe-pod --timeout=90s
+kubectl get pod fe-pod -o wide --show-labels
+kubectl get pod fe-pod -o jsonpath='{.status.qosClass}{"\n"}'
+Expected output:
+pod/fe-pod created
+pod/fe-pod condition met
+NAME     READY   STATUS    RESTARTS   AGE   IP           NODE              ...   LABELS
+fe-pod   1/1     Running   0          10s   10.244.x.x   bookshop-workerX  ...   app=fe-pod,tier=web
+BestEffort
+The QoS class is BestEffort because the Pod declares no resource requests or limits. In Task 3 you will see Burstable.
+Step 2.6: Interact with the Pod
+kubectl logs fe-pod | tail -n 3
+kubectl exec fe-pod -- id
+kubectl exec fe-pod -- wget -qO- http://localhost:8080/healthz
+kubectl port-forward pod/fe-pod 9091:8080 >/tmp/pf-fe.log 2>&1 &
+PF_PID=$!
+sleep 2
+curl -s http://localhost:9091/ | grep version
+kill $PF_PID
+Expected output:
+... /docker-entrypoint.sh: Configuration complete; ready for start up
+uid=101(nginx) gid=101(nginx) groups=101(nginx)
+ok
+<p>version: 1.0</p>
+Now demonstrate kubelet self-healing at container level. Stop nginx inside the container and watch the restart counter:
+kubectl exec fe-pod -- nginx -s stop
+sleep 5
+kubectl get pod fe-pod
+Expected output:
+NAME     READY   STATUS    RESTARTS     AGE
+fe-pod   1/1     Running   1 (3s ago)   2m
+Step 2.7: Your turn (init container and shared volume)
+Specification: create a Pod fe-init (label app=fe-init) in the default namespace that meets these requirements:
+• It declares an emptyDir volume named extra.
+• It has an init container generate (image busybox:1.36). This container writes the single line generated-by: init-container into /work/info.txt, with the volume mounted at /work.
+• It has a main container web (image bookshop/frontend:1.0, port 8080). This container mounts the same volume read-only at /usr/share/nginx/html/extra.
+Starter:
+cat <<'EOF' > ~/k8s-lab/manifests/fe-init.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fe-init
+  namespace: default
+  labels:
+    app: fe-init
+spec:
+  # TODO 1: replace [] with a volume named "extra" of type emptyDir
+  volumes: []
+  initContainers:
+  - name: generate
+    image: busybox:1.36
+    # TODO 2: make the command write "generated-by: init-container" into /work/info.txt
+    command: ["sh", "-c", "echo TODO"]
+    # TODO 3: mount volume "extra" at /work
+  containers:
+  - name: web
+    image: bookshop/frontend:1.0
+    ports:
+    - containerPort: 8080
+    # TODO 4: mount volume "extra" at /usr/share/nginx/html/extra with readOnly: true
+EOF
+Edit the file (nano ~/k8s-lab/manifests/fe-init.yaml), then apply it and watch the init phase:
+kubectl apply -f ~/k8s-lab/manifests/fe-init.yaml
+kubectl get pod fe-init -w
+# press Ctrl+C once STATUS is Running
+Expected result:
+NAME      READY   STATUS            RESTARTS   AGE
+fe-init   0/1     Init:0/1          0          1s
+fe-init   0/1     PodInitializing   0          3s
+fe-init   1/1     Running           0          4s
+Reference solution (check only after attempting):
+spec:
+  volumes:
+  - name: extra
+    emptyDir: {}
+  initContainers:
+  - name: generate
+    image: busybox:1.36
+    command: ["sh", "-c", "echo 'generated-by: init-container' > /work/info.txt"]
+    volumeMounts:
+    - name: extra
+      mountPath: /work
+  containers:
+  - name: web
+    image: bookshop/frontend:1.0
+    ports:
+    - containerPort: 8080
+    volumeMounts:
+    - name: extra
+      mountPath: /usr/share/nginx/html/extra
+      readOnly: true
+Verification
+docker exec bookshop-worker2 crictl images | grep -c 'bookshop/frontend'
+kubectl get pod fe-pod -o jsonpath='{.status.phase} restarts={.status.containerStatuses[0].restartCount}{"\n"}'
+kubectl exec fe-init -c web -- wget -qO- http://localhost:8080/extra/info.txt
+kubectl logs fe-init -c generate; echo "init exit code: $(kubectl get pod fe-init -o jsonpath='{.status.initContainerStatuses[0].state.terminated.exitCode}')"
+Expected output:
+2
+Running restarts=1
+generated-by: init-container
+init exit code: 0
+Task 3: Deployments, Rolling Updates and a Failed Rollout
+Goal: Run the storefront as a self-healing, scalable Deployment in its own namespace. Upgrade it with zero downtime, then diagnose and roll back a broken release.
+Estimated time: 25 minutes.
+Step 3.1: Create the namespace and make it the default
+kubectl create namespace bookshop
+kubectl config set-context --current --namespace=bookshop
+kubectl config view --minify -o jsonpath='{..namespace}{"\n"}'
+Expected output:
+namespace/bookshop created
+Context "kind-bookshop" modified.
+bookshop
+Step 3.2: Create the frontend Deployment
+cat <<'EOF' > ~/k8s-lab/manifests/frontend.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: bookshop
+  labels:
+    app: frontend
+    tier: web
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: frontend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: frontend
+        tier: web
+    spec:
+      containers:
+      - name: web
+        image: bookshop/frontend:1.0
+        ports:
+        - name: http
+          containerPort: 8080
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          periodSeconds: 5
+        resources:
+          requests:
+            cpu: 25m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 64Mi
+EOF
+kubectl apply -f ~/k8s-lab/manifests/frontend.yaml
+kubectl annotate deployment/frontend kubernetes.io/change-cause="initial release 1.0" --overwrite
+kubectl rollout status deployment/frontend --timeout=120s
+kubectl get deploy,rs,pods -l app=frontend -o wide
+Expected output (key lines):
+deployment "frontend" successfully rolled out
+NAME                       READY   UP-TO-DATE   AVAILABLE
+deployment.apps/frontend   3/3     3            3
+NAME                                  DESIRED   CURRENT   READY
+replicaset.apps/frontend-xxxxxxxxxx   3         3         3
+NAME                            READY   STATUS    NODE
+pod/frontend-xxxxxxxxxx-aaaaa   1/1     Running   bookshop-worker
+pod/frontend-xxxxxxxxxx-bbbbb   1/1     Running   bookshop-worker2
+pod/frontend-xxxxxxxxxx-ccccc   1/1     Running   bookshop-worker
+Step 3.3: Understand ownership, QoS and self-healing
+POD=$(kubectl get pods -l app=frontend -o jsonpath='{.items[0].metadata.name}')
+kubectl get pod "$POD" -o jsonpath='owner={.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name} qos={.status.qosClass}{"\n"}'
+kubectl delete pod "$POD"
+kubectl get pods -l app=frontend
+Expected output:
+owner=ReplicaSet/frontend-xxxxxxxxxx qos=Burstable
+pod "frontend-xxxxxxxxxx-aaaaa" deleted
+NAME                        READY   STATUS    RESTARTS   AGE
+frontend-xxxxxxxxxx-bbbbb   1/1     Running   0          2m
+frontend-xxxxxxxxxx-ccccc   1/1     Running   0          2m
+frontend-xxxxxxxxxx-ddddd   1/1     Running   0          4s
+The ReplicaSet controller (inside kube-controller-manager) noticed that the actual state (2 pods) differed from the desired state (3 pods) and reconciled it. This reconciliation loop is the core Kubernetes pattern.
+Scale out and back:
+kubectl scale deployment/frontend --replicas=5
+kubectl rollout status deployment/frontend
+kubectl scale deployment/frontend --replicas=3
+kubectl get deployment frontend
+Step 3.4: Rolling update to 2.0
+Open a second SSH session if you want to watch the update live with kubectl get pods -l app=frontend -w. Otherwise, run:
+kubectl set image deployment/frontend web=bookshop/frontend:2.0
+kubectl annotate deployment/frontend kubernetes.io/change-cause="upgrade to 2.0" --overwrite
+kubectl rollout status deployment/frontend
+kubectl get rs -l app=frontend
+kubectl rollout history deployment/frontend
+Expected output:
+deployment.apps/frontend image updated
+Waiting for deployment "frontend" rollout to finish: 1 out of 3 new replicas have been updated...
+...
+deployment "frontend" successfully rolled out
+NAME                  DESIRED   CURRENT   READY
+frontend-yyyyyyyyyy   3         3         3
+frontend-xxxxxxxxxx   0         0         0
+REVISION  CHANGE-CAUSE
+1         initial release 1.0
+2         upgrade to 2.0
+The old ReplicaSet is kept, scaled to 0, so that a rollback is instant.
+Step 3.5: Incident (a broken release)
+A colleague announced release 2.1, but the image was never built or pushed. Deploy it anyway:
+kubectl set image deployment/frontend web=bookshop/frontend:2.1
+kubectl annotate deployment/frontend kubernetes.io/change-cause="upgrade to 2.1" --overwrite
+kubectl rollout status deployment/frontend --timeout=60s
+Expected output:
+Waiting for deployment "frontend" rollout to finish: 1 out of 3 new replicas have been updated...
+error: timed out waiting for the condition
+Diagnose it yourself first. Answer these three questions before reading on:
+1. Which pod is failing, and what is its status?
+2. What exact error does the kubelet report?
+3. Why are users still being served? Look at the strategy in frontend.yaml.
+Diagnostic commands:
+kubectl get pods -l app=frontend
+BAD=$(kubectl get pods -l app=frontend --field-selector=status.phase=Pending -o jsonpath='{.items[0].metadata.name}')
+kubectl describe pod "$BAD" | sed -n '/Events:/,$p'
+kubectl get events --field-selector reason=Failed --sort-by=.lastTimestamp | tail -n 3
+Expected output (key lines):
+NAME                        READY   STATUS             RESTARTS   AGE
+frontend-yyyyyyyyyy-aaaaa   1/1     Running            0          5m
+frontend-yyyyyyyyyy-bbbbb   1/1     Running            0          5m
+frontend-yyyyyyyyyy-ccccc   1/1     Running            0          5m
+frontend-zzzzzzzzzz-ddddd   0/1     ImagePullBackOff   0          70s
+...
+Warning  Failed  ...  Failed to pull image "bookshop/frontend:2.1": ... pull access denied, repository does not exist or may require authorization ...
+Warning  Failed  ...  Error: ErrImagePull
+Answers:
+1. One new pod is stuck in ErrImagePull / ImagePullBackOff.
+2. The tag 2.1 does not exist locally, so the kubelet tried docker.io/bookshop/frontend:2.1 and the pull failed.
+3. maxUnavailable: 0 means no old pod is removed until a new pod becomes Ready. The three 2.0 pods keep serving.
+Step 3.6: Roll back
+kubectl rollout undo deployment/frontend
+kubectl rollout status deployment/frontend
+kubectl get deployment frontend -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+kubectl rollout history deployment/frontend
+Expected output:
+deployment.apps/frontend rolled back
+deployment "frontend" successfully rolled out
+bookshop/frontend:2.0
+REVISION  CHANGE-CAUSE
+1         initial release 1.0
+3         upgrade to 2.1
+4         upgrade to 2.0
+Revision 2 was re-used and became revision 4. You can also target a specific revision with kubectl rollout undo deployment/frontend --to-revision=1.
+Verification
+kubectl get deployment frontend -o jsonpath='ready={.status.readyReplicas} image={.spec.template.spec.containers[0].image}{"\n"}'
+kubectl get pods -l app=frontend --no-headers | grep -vc Running || true
+kubectl rollout history deployment/frontend | grep -cE '^[0-9]+'
+Expected output:
+ready=3 image=bookshop/frontend:2.0
+0
+3
+Task 4: Configuration, Secrets, Probes and the Catalog API
+Goal: Externalise configuration and credentials. Deploy the catalog API (written by you from a specification) with health probes and resource limits. Then troubleshoot a misconfigured readiness probe.
+Estimated time: 30 minutes.
+Step 4.1: Create ConfigMaps and a Secret
+cat <<'EOF' > ~/k8s-lab/manifests/config.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: catalog-config
+  namespace: bookshop
+data:
+  CATALOG_MESSAGE: "catalog-api: 3 books in stock"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: frontend-content
+  namespace: bookshop
+data:
+  banner.txt: |
+    Welcome to Bookshop - free shipping this week
+EOF
+kubectl apply -f ~/k8s-lab/manifests/config.yaml
+kubectl create secret generic frontend-api-credentials \
+  --from-literal=API_KEY='bk-7f3a9c2e-lab' \
+  --from-literal=API_USER='storefront'
+kubectl get configmap,secret
+Expected output (key lines):
+configmap/catalog-config created
+configmap/frontend-content created
+secret/frontend-api-credentials created
+NAME                         DATA
+configmap/catalog-config     1
+configmap/frontend-content   1
+configmap/kube-root-ca.crt   1
+NAME                              TYPE     DATA
+secret/frontend-api-credentials   Opaque   2
+Secrets are only base64-encoded, not encrypted. Anyone with get secrets permission can read them:
+kubectl get secret frontend-api-credentials -o jsonpath='{.data.API_KEY}'; echo
+kubectl get secret frontend-api-credentials -o jsonpath='{.data.API_KEY}' | base64 -d; echo
+Expected output:
+YmstN2YzYTljMmUtbGFi
+bk-7f3a9c2e-lab
+Step 4.2: Mount configuration and credentials into the frontend
+Update the full frontend manifest. The image stays at 2.0, which is the version you rolled back to.
+cat <<'EOF' > ~/k8s-lab/manifests/frontend.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: bookshop
+  labels:
+    app: frontend
+    tier: web
+  annotations:
+    kubernetes.io/change-cause: "2.0 with config and secret volumes"
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: frontend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: frontend
+        tier: web
+    spec:
+      securityContext:
+        fsGroup: 101
+      containers:
+      - name: web
+        image: bookshop/frontend:2.0
+        ports:
+        - name: http
+          containerPort: 8080
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          periodSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          requests:
+            cpu: 25m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 64Mi
+        volumeMounts:
+        - name: content
+          mountPath: /usr/share/nginx/html/banner
+          readOnly: true
+        - name: api-credentials
+          mountPath: /etc/bookshop
+          readOnly: true
+      volumes:
+      - name: content
+        configMap:
+          name: frontend-content
+      - name: api-credentials
+        secret:
+          secretName: frontend-api-credentials
+          defaultMode: 0440
+EOF
+kubectl apply -f ~/k8s-lab/manifests/frontend.yaml
+kubectl rollout status deployment/frontend
+kubectl exec deploy/frontend -- wget -qO- http://localhost:8080/banner/banner.txt
+kubectl exec deploy/frontend -- ls -ln /etc/bookshop/
+kubectl exec deploy/frontend -- cat /etc/bookshop/API_KEY; echo
+Expected output:
+deployment "frontend" successfully rolled out
+Welcome to Bookshop - free shipping this week
+total 0
+lrwxrwxrwx    1 0   101   14 ... API_KEY -> ..data/API_KEY
+lrwxrwxrwx    1 0   101   15 ... API_USER -> ..data/API_USER
+bk-7f3a9c2e-lab
+Why fsGroup: 101? The Secret files are created with mode 0440 (owner and group read only). Without fsGroup, they are owned by root's group, and nginx (UID 101) gets Permission denied. fsGroup makes the kubelet set the volume's group to 101.
+Step 4.3: Live-update a ConfigMap volume
+ConfigMap volumes (when not mounted with subPath) are refreshed by the kubelet without a pod restart. This normally takes up to about 60 to 90 seconds.
+kubectl create configmap frontend-content \
+  --from-literal=banner.txt='Summer sale: 20% off all DevOps books' \
+  --dry-run=client -o yaml | kubectl apply -f -
+for i in $(seq 1 24); do
+  OUT=$(kubectl exec deploy/frontend -- wget -qO- http://localhost:8080/banner/banner.txt)
+  echo "[$((i*5))s] $OUT"
+  echo "$OUT" | grep -q "Summer sale" && break
+  sleep 5
+done
+kubectl get pods -l app=frontend
+Expected output:
+configmap/frontend-content configured
+[5s] Welcome to Bookshop - free shipping this week
+...
+[45s] Summer sale: 20% off all DevOps books
+NAME                        READY   STATUS    RESTARTS   AGE
+...                         1/1     Running   0          3m
+Environment variables, unlike volumes, are only read at container start. Changing a ConfigMap does not change env vars in running pods.
+Step 4.4: Your turn (write the catalog Deployment)
+The catalog API uses the tiny hashicorp/http-echo:0.2.3 server. It returns the text given in its -text= argument on every path. The image has no shell. It is configured purely through arguments.
+Specification for catalog (namespace bookshop):
+Item	Requirement
+Replicas / labels	2 replicas; pod labels app: catalog, tier: api
+Container	name api, image hashicorp/http-echo:0.2.3, named port http = 5678
+Config	load all keys of ConfigMap catalog-config as env vars (envFrom)
+Args	-listen=:5678 and -text=$(CATALOG_MESSAGE) (Kubernetes expands $(VAR) in args)
+Readiness	HTTP GET / on port http, initialDelaySeconds: 2, periodSeconds: 5
+Liveness	HTTP GET / on port http, initialDelaySeconds: 5, periodSeconds: 10, failureThreshold: 3
+Resources	requests cpu: 10m, memory: 16Mi; limits cpu: 100m, memory: 32Mi
+Starter:
+cat <<'EOF' > ~/k8s-lab/manifests/catalog.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog
+  namespace: bookshop
+  labels:
+    app: catalog
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: catalog
+  template:
+    metadata:
+      labels:
+        app: catalog
+        tier: api
+    spec:
+      containers:
+      - name: api
+        image: hashicorp/http-echo:0.2.3
+        # TODO 1: envFrom -> configMapRef catalog-config
+        # TODO 2: args: listen on :5678 and return $(CATALOG_MESSAGE)
+        ports:
+        - name: http
+          containerPort: 5678
+        # TODO 3: readinessProbe (see specification)
+        # TODO 4: livenessProbe (see specification)
+        # TODO 5: resources (see specification)
+EOF
+Complete the TODOs, then apply the manifest and test the API:
+kubectl apply -f ~/k8s-lab/manifests/catalog.yaml
+kubectl rollout status deployment/catalog --timeout=120s
+kubectl port-forward deploy/catalog 15678:5678 >/tmp/pf-catalog.log 2>&1 &
+PF_PID=$!
+sleep 2
+curl -s http://localhost:15678/books
+kill $PF_PID
+Expected result:
+deployment.apps/catalog created
+deployment "catalog" successfully rolled out
+catalog-api: 3 books in stock
+If you see the literal text $(CATALOG_MESSAGE), the variable was not defined. Check your envFrom block.
+Reference solution (check only after attempting):
+      containers:
+      - name: api
+        image: hashicorp/http-echo:0.2.3
+        envFrom:
+        - configMapRef:
+            name: catalog-config
+        args:
+        - "-listen=:5678"
+        - "-text=$(CATALOG_MESSAGE)"
+        ports:
+        - name: http
+          containerPort: 5678
+        readinessProbe:
+          httpGet:
+            path: /
+            port: http
+          initialDelaySeconds: 2
+          periodSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          failureThreshold: 3
+        resources:
+          requests:
+            cpu: 10m
+            memory: 16Mi
+          limits:
+            cpu: 100m
+            memory: 32Mi
+Step 4.5: Incident (readiness probe on the wrong port)
+Simulate a bad configuration change: a developer "standardised" all probes on port 8080.
+kubectl patch deployment catalog --type=json \
+  -p='[{"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/port","value":8080}]'
+sleep 25
+kubectl get pods -l app=catalog
+kubectl rollout status deployment/catalog --timeout=30s
+Expected output:
+deployment.apps/catalog patched
+NAME                       READY   STATUS    RESTARTS   AGE
+catalog-aaaaaaaaaa-11111   1/1     Running   0          5m
+catalog-aaaaaaaaaa-22222   1/1     Running   0          5m
+catalog-bbbbbbbbbb-33333   0/1     Running   0          25s
+Waiting for deployment "catalog" rollout to finish: 1 old replicas are pending termination...
+error: timed out waiting for the condition
+Find the reason in the events of the not-ready pod:
+NOTREADY=$(kubectl get pods -l app=catalog -o jsonpath='{range .items[*]}{.metadata.name} {.status.containerStatuses[0].ready}{"\n"}{end}' | awk '$2=="false"{print $1}' | head -n1)
+kubectl describe pod "$NOTREADY" | grep -E 'Readiness probe failed' | tail -n 1
+Expected output:
+Warning  Unhealthy  ...  Readiness probe failed: Get "http://10.244.x.x:8080/": dial tcp 10.244.x.x:8080: connect: connection refused
+The container is Running but never Ready. Traffic is therefore never sent to it, and the rollout pauses, which protects users. Roll back:
+kubectl rollout undo deployment/catalog
+kubectl rollout status deployment/catalog
+kubectl get pods -l app=catalog
+Expected output:
+deployment.apps/catalog rolled back
+deployment "catalog" successfully rolled out
+catalog-aaaaaaaaaa-11111   1/1     Running   0   7m
+catalog-aaaaaaaaaa-22222   1/1     Running   0   7m
+Verification
+kubectl get deploy catalog -o jsonpath='ready={.status.readyReplicas} envFrom={.spec.template.spec.containers[0].envFrom[0].configMapRef.name} probePort={.spec.template.spec.containers[0].readinessProbe.httpGet.port}{"\n"}'
+kubectl get pod -l app=catalog -o jsonpath='{.items[0].status.qosClass}{"\n"}'
+kubectl exec deploy/frontend -- cat /etc/bookshop/API_USER; echo
+Expected output:
+ready=2 envFrom=catalog-config probePort=http
+Burstable
+storefront
+Task 5: Services, DNS, NodePort and Ingress
+Goal: Give the workloads stable network identities. Verify service discovery and load-balancing internals, publish the shop through an Ingress controller, and fix a Service that silently routes nowhere.
+Estimated time: 25 minutes.
+Step 5.1: Create ClusterIP Services
+cat <<'EOF' > ~/k8s-lab/manifests/services.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: bookshop
+spec:
+  selector:
+    app: frontend
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalog
+  namespace: bookshop
+spec:
+  selector:
+    app: catalog
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+EOF
+kubectl apply -f ~/k8s-lab/manifests/services.yaml
+kubectl get svc
+kubectl get endpointslices -l kubernetes.io/service-name=catalog
+Expected output:
+NAME       TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)   AGE
+catalog    ClusterIP   10.96.x.x      <none>        80/TCP    2s
+frontend   ClusterIP   10.96.y.y      <none>        80/TCP    2s
+NAME            ADDRESSTYPE   PORTS   ENDPOINTS                 AGE
+catalog-xxxxx   IPv4          5678    10.244.1.5,10.244.2.6     2s
+Step 5.2: Test DNS-based service discovery from inside the cluster
+kubectl run net-test --image=busybox:1.36 --rm -i --restart=Never -- sh -c '
+  nslookup catalog.bookshop.svc.cluster.local;
+  echo "--- short name:"; wget -qO- http://catalog;
+  echo "--- frontend:"; wget -qO- http://frontend | grep version'
+Expected output (key lines):
+Server:     10.96.0.10
+Name:   catalog.bookshop.svc.cluster.local
+Address: 10.96.x.x
+--- short name:
+catalog-api: 3 books in stock
+--- frontend:
+<p>version: 2.0</p>
+pod "net-test" deleted
+The short name catalog works because the pod's /etc/resolv.conf has the search domain bookshop.svc.cluster.local, and CoreDNS (at 10.96.0.10) answers.
+See how kube-proxy implements the Service virtual IP with iptables on a node:
+docker exec bookshop-worker iptables -t nat -L KUBE-SERVICES -n | grep 'bookshop/'
+Expected output:
+KUBE-SVC-xxxxxxxxxxxxxxxx  tcp  --  0.0.0.0/0  10.96.x.x  /* bookshop/catalog:http cluster IP */ tcp dpt:80
+KUBE-SVC-yyyyyyyyyyyyyyyy  tcp  --  0.0.0.0/0  10.96.y.y  /* bookshop/frontend:http cluster IP */ tcp dpt:80
+Step 5.3: Expose the frontend with a NodePort
+cat <<'EOF' > ~/k8s-lab/manifests/frontend-nodeport.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend-np
+  namespace: bookshop
+spec:
+  type: NodePort
+  selector:
+    app: frontend
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+    nodePort: 30080
+EOF
+kubectl apply -f ~/k8s-lab/manifests/frontend-nodeport.yaml
+NODE_IP=$(kubectl get node bookshop-worker -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+echo "Worker IP: $NODE_IP"
+curl -s "http://$NODE_IP:30080/" | grep version
+Expected output:
+service/frontend-np created
+Worker IP: 172.18.0.x
+<p>version: 2.0</p>
+The kind node IPs are on a Docker bridge network, so they are reachable from the lab server.
+Step 5.4: Incident (a Service with no endpoints)
+A teammate created an internal alias Service for the catalog. Requests to it fail.
+cat <<'EOF' > ~/k8s-lab/manifests/catalog-internal.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalog-internal
+  namespace: bookshop
+spec:
+  selector:
+    app: catalogue
+  ports:
+  - name: http
+    port: 80
+    targetPort: 5678
+EOF
+kubectl apply -f ~/k8s-lab/manifests/catalog-internal.yaml
+kubectl run curl-test --image=curlimages/curl:8.8.0 --rm -i --restart=Never -- \
+  curl -sS -m 5 http://catalog-internal
+Expected output:
+curl: (7) Failed to connect to catalog-internal port 80 after 3 ms: Couldn't connect to server
+pod "curl-test" deleted
+pod bookshop/curl-test terminated (Error)
+DNS resolved and the Service exists, but the connection is refused. Find the cause yourself. Hint: compare what the Service selects with what the pods are labelled.
+kubectl get endpointslices -l kubernetes.io/service-name=catalog-internal
+kubectl get svc catalog-internal -o jsonpath='{.spec.selector}{"\n"}'
+kubectl get pods -l app=catalog --show-labels
+Expected output:
+NAME                     ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+catalog-internal-xxxxx   IPv4          <unset>   <unset>     1m
+{"app":"catalogue"}
+... app=catalog,pod-template-hash=...,tier=api
+The selector says catalogue, but the pods are labelled catalog. No pod matches, so there are no endpoints, and kube-proxy rejects the connection. Fix it:
+kubectl patch svc catalog-internal -p '{"spec":{"selector":{"app":"catalog"}}}'
+sed -i 's/app: catalogue/app: catalog/' ~/k8s-lab/manifests/catalog-internal.yaml
+kubectl get endpointslices -l kubernetes.io/service-name=catalog-internal
+kubectl run curl-test --image=curlimages/curl:8.8.0 --rm -i --restart=Never -- curl -sS -m 5 http://catalog-internal
+Expected output:
+service/catalog-internal patched
+catalog-internal-xxxxx   IPv4   5678   10.244.1.5,10.244.2.6   2m
+catalog-api: 3 books in stock
+pod "curl-test" deleted
+The sed keeps your manifest file in sync with the live object. Drift between Git or files and the cluster is a common real-world problem.
+Step 5.5: Install the ingress-nginx controller
+kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.10.1/deploy/static/provider/kind/deploy.yaml
+kubectl wait -n ingress-nginx --for=condition=Ready pod \
+  -l app.kubernetes.io/component=controller --timeout=180s
+kubectl get pods -n ingress-nginx -o wide
+kubectl get ingressclass
+Expected output (key lines):
+pod/ingress-nginx-controller-xxxxxxxxxx-xxxxx condition met
+ingress-nginx-controller-xxxxxxxxxx-xxxxx   1/1   Running     ...   bookshop-control-plane
+ingress-nginx-admission-create-xxxxx        0/1   Completed   ...
+ingress-nginx-admission-patch-xxxxx         0/1   Completed   ...
+NAME    CONTROLLER             PARAMETERS   AGE
+nginx   k8s.io/ingress-nginx   <none>       40s
+Step 5.6: Your turn (write the Ingress)
+Specification: create an Ingress named bookshop in namespace bookshop with these properties:
+• It uses ingress class nginx and matches host bookshop.local.
+• Path /api (pathType Prefix) routes to Service catalog port 80.
+• Path / (pathType Prefix) routes to Service frontend port 80.
+Starter:
+cat <<'EOF' > ~/k8s-lab/manifests/ingress.yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bookshop
+  namespace: bookshop
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: bookshop.local
+    http:
+      paths:
+      # TODO 1: path /api (Prefix) -> service catalog, port number 80
+      # TODO 2: path /    (Prefix) -> service frontend, port number 80
+EOF
+Complete the TODOs, then apply and test the Ingress from the lab server (host port 8080 maps to the controller):
+kubectl apply -f ~/k8s-lab/manifests/ingress.yaml
+sleep 5
+curl -s -H 'Host: bookshop.local' http://localhost:8080/ | grep version
+curl -s -H 'Host: bookshop.local' http://localhost:8080/api/books
+curl -s -H 'Host: bookshop.local' http://localhost:8080/banner/banner.txt
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: unknown.local' http://localhost:8080/
+Expected result:
+ingress.networking.k8s.io/bookshop created
+<p>version: 2.0</p>
+catalog-api: 3 books in stock
+Summer sale: 20% off all DevOps books
+404
+curl --resolve bookshop.local:8080:127.0.0.1 http://bookshop.local:8080/ is an equivalent way to send the right Host header.
+Reference solution (check only after attempting):
+      paths:
+      - path: /api
+        pathType: Prefix
+        backend:
+          service:
+            name: catalog
+            port:
+              number: 80
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: frontend
+            port:
+              number: 80
+Verification
+for s in frontend catalog catalog-internal; do
+  printf '%-17s %s\n' "$s" "$(kubectl get endpointslices -l kubernetes.io/service-name=$s -o jsonpath='{.items[*].endpoints[*].addresses[*]}')"
+done
+kubectl get ingress bookshop
+curl -s -H 'Host: bookshop.local' http://localhost:8080/api
+Expected output:
+frontend          10.244.x.x 10.244.x.x 10.244.x.x
+catalog           10.244.x.x 10.244.x.x
+catalog-internal  10.244.x.x 10.244.x.x
+NAME       CLASS   HOSTS            ADDRESS     PORTS   AGE
+bookshop   nginx   bookshop.local   localhost   80      2m
+catalog-api: 3 books in stock
+Task 6: Stateful Workloads, Persistent Storage and Scheduling
+Goal: Run a Redis cache as a StatefulSet with per-replica persistent volumes, on a node dedicated to caching. Fix the resulting Pending pod, and prove that data survives pod deletion.
+Estimated time: 25 minutes.
+Step 6.1: Inspect the storage class
+kubectl get storageclass
+Expected output:
+NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  40m
+WaitForFirstConsumer means a PVC is only bound once a pod using it has been scheduled to a node. This is important when the pod cannot be scheduled.
+Step 6.2: Dedicate a node to caching
+kubectl label node bookshop-worker2 workload=cache
+kubectl taint node bookshop-worker2 dedicated=cache:NoSchedule
+kubectl describe node bookshop-worker2 | grep -A1 -E '^Taints'
+kubectl get nodes -L workload
+Expected output:
+node/bookshop-worker2 labeled
+node/bookshop-worker2 tainted
+Taints:             dedicated=cache:NoSchedule
+Unschedulable:      false
+NAME                     STATUS   ROLES           AGE   VERSION   WORKLOAD
+bookshop-control-plane   Ready    control-plane   45m   v1.30.0
+bookshop-worker          Ready    <none>          45m   v1.30.0
+bookshop-worker2         Ready    <none>          45m   v1.30.0   cache
+NoSchedule does not evict pods that are already running on bookshop-worker2. It only blocks new pods that do not tolerate it.
+Step 6.3: Deploy Redis (first attempt)
+cat <<'EOF' > ~/k8s-lab/manifests/redis.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: bookshop
+  labels:
+    app: redis
+spec:
+  clusterIP: None
+  selector:
+    app: redis
+  ports:
+  - name: redis
+    port: 6379
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  namespace: bookshop
+spec:
+  serviceName: redis
+  replicas: 2
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      nodeSelector:
+        workload: cache
+      # TODO (Step 6.5): add a toleration for the dedicated=cache:NoSchedule taint here
+      containers:
+      - name: redis
+        image: redis:7.2-alpine
+        args: ["--appendonly", "yes"]
+        ports:
+        - name: redis
+          containerPort: 6379
+        readinessProbe:
+          exec:
+            command: ["redis-cli", "ping"]
+          periodSeconds: 5
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 250m
+            memory: 128Mi
+        volumeMounts:
+        - name: data
+          mountPath: /data
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: standard
+      resources:
+        requests:
+          storage: 1Gi
+EOF
+kubectl apply -f ~/k8s-lab/manifests/redis.yaml
+sleep 10
+kubectl get pods -l app=redis
+kubectl get pvc
+Expected output:
+service/redis created
+statefulset.apps/redis created
+NAME      READY   STATUS    RESTARTS   AGE
+redis-0   0/1     Pending   0          10s
+NAME           STATUS    VOLUME   CAPACITY   ACCESS MODES   STORAGECLASS   AGE
+data-redis-0   Pending                                      standard       10s
+Only redis-0 exists. StatefulSets with the default OrderedReady policy create redis-1 only after redis-0 is Running and Ready.
+Step 6.4: Diagnose the Pending pod
+Before reading on, use kubectl describe to work out why the scheduler rejected each of the three nodes.
+kubectl describe pod redis-0 | sed -n '/Events:/,$p'
+kubectl describe pvc data-redis-0 | grep -A3 Events
+Expected output (key lines; the order of reasons may vary):
+Warning  FailedScheduling  ...  0/3 nodes are available: 1 node(s) didn't match Pod's node affinity/selector,
+  1 node(s) had untolerated taint {dedicated: cache}, 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }.
+  preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+...
+Normal  WaitForFirstConsumer  ...  waiting for first consumer to be created before binding
+The interpretation is:
+• bookshop-worker lacks the label, so it fails the nodeSelector.
+• bookshop-control-plane has the control-plane taint.
+• bookshop-worker2 matches the label but has a taint the pod does not tolerate.
+The PVC stays Pending because its pod has not been scheduled.
+Step 6.5: Your turn (add the toleration and recover the StatefulSet)
+Specification: edit ~/k8s-lab/manifests/redis.yaml and replace the TODO comment with a toleration. It must have key: dedicated, operator: Equal, value: cache and effect: NoSchedule, at the same indentation as nodeSelector. Then re-apply the file.
+nano ~/k8s-lab/manifests/redis.yaml
+kubectl apply -f ~/k8s-lab/manifests/redis.yaml
+sleep 10
+kubectl get pods -l app=redis
+You will notice that redis-0 is still Pending. This is a known StatefulSet behaviour. With OrderedReady, the controller waits for the existing broken pod to become Ready before it applies a template update, and that never happens. The documented recovery is to delete the stuck pod so that it is recreated from the fixed template:
+kubectl delete pod redis-0
+kubectl rollout status statefulset/redis --timeout=180s
+kubectl get pods -l app=redis -o wide
+kubectl get pvc
+Expected result:
+pod "redis-0" deleted
+Waiting for 2 pods to be ready...
+partitioned roll out complete: 2 new pods have been updated...
+NAME      READY   STATUS    RESTARTS   AGE   IP           NODE
+redis-0   1/1     Running   0          40s   10.244.x.x   bookshop-worker2
+redis-1   1/1     Running   0          25s   10.244.x.x   bookshop-worker2
+NAME           STATUS   VOLUME          CAPACITY   ACCESS MODES   STORAGECLASS
+data-redis-0   Bound    pvc-xxxxxxxx    1Gi        RWO            standard
+data-redis-1   Bound    pvc-yyyyyyyy    1Gi        RWO            standard
+Reference solution (check only after attempting):
+      nodeSelector:
+        workload: cache
+      tolerations:
+      - key: dedicated
+        operator: Equal
+        value: cache
+        effect: NoSchedule
+Step 6.6: Stable identity and persistent data
+Each StatefulSet pod gets a stable DNS name through the headless Service:
+kubectl run dns-redis --image=busybox:1.36 --rm -i --restart=Never -- \
+  nslookup redis-0.redis.bookshop.svc.cluster.local | grep -A1 'Name:'
+Expected output:
+Name:   redis-0.redis.bookshop.svc.cluster.local
+Address: 10.244.x.x
+Write data, delete the pod, and read the data back:
+kubectl exec redis-0 -- redis-cli SET bestseller "The Phoenix Project"
+kubectl exec redis-0 -- redis-cli GET bestseller
+OLD_UID=$(kubectl get pod redis-0 -o jsonpath='{.metadata.uid}')
+kubectl delete pod redis-0
+sleep 5
+kubectl rollout status statefulset/redis --timeout=120s
+NEW_UID=$(kubectl get pod redis-0 -o jsonpath='{.metadata.uid}')
+echo "same pod object? $([ "$OLD_UID" = "$NEW_UID" ] && echo yes || echo no)"
+kubectl exec redis-0 -- redis-cli GET bestseller
+Expected output:
+OK
+The Phoenix Project
+pod "redis-0" deleted
+...
+same pod object? no
+The Phoenix Project
+The pod object is new, but it has the same name and re-attached the same PVC data-redis-0. See where the data physically lives on the node:
+kubectl get pv -o custom-columns=PV:.metadata.name,CLAIM:.spec.claimRef.name,PATH:.spec.hostPath.path,NODE:.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]
+docker exec bookshop-worker2 ls /var/local-path-provisioner/
+Expected output:
+PV             CLAIM          PATH                                                       NODE
+pvc-xxxxxxxx   data-redis-0   /var/local-path-provisioner/pvc-xxxxxxxx_bookshop_data-redis-0   bookshop-worker2
+pvc-yyyyyyyy   data-redis-1   /var/local-path-provisioner/pvc-yyyyyyyy_bookshop_data-redis-1   bookshop-worker2
+pvc-xxxxxxxx_bookshop_data-redis-0
+pvc-yyyyyyyy_bookshop_data-redis-1
+Verification
+kubectl get sts redis -o jsonpath='ready={.status.readyReplicas}{"\n"}'
+kubectl get pods -l app=redis -o jsonpath='{range .items[*]}{.metadata.name}={.spec.nodeName}{"\n"}{end}'
+kubectl get pvc --no-headers | awk '{print $1, $2}'
+kubectl exec redis-1 -- redis-cli PING
+Expected output:
+ready=2
+redis-0=bookshop-worker2
+redis-1=bookshop-worker2
+data-redis-0 Bound
+data-redis-1 Bound
+PONG
+Task 7: Security (RBAC, ServiceAccounts and Pod Security Standards)
+Goal: Give an inventory automation bot read-only access to the API and prove it through the API itself. Then enforce the restricted Pod Security Standard and harden the storefront to meet it.
+Estimated time: 25 minutes.
+Step 7.1: Your turn (create a least-privilege Role)
+Specification: in namespace bookshop, the Role inventory-reader must have exactly these permissions:
+• get, list, watch on pods and services (core API group "").
+• get, list on deployments (API group apps).
+• Nothing else. In particular, no access to secrets and no write verbs.
+Starter:
+cat <<'EOF' > ~/k8s-lab/manifests/rbac.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: inventory-bot
+  namespace: bookshop
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: inventory-reader
+  namespace: bookshop
+rules:
+# TODO 1: rule for apiGroups [""], resources pods and services, verbs get/list/watch
+# TODO 2: rule for apiGroups ["apps"], resource deployments, verbs get/list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: inventory-bot-reader
+  namespace: bookshop
+subjects:
+- kind: ServiceAccount
+  name: inventory-bot
+  namespace: bookshop
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: inventory-reader
+EOF
+Complete the TODOs, apply the manifest and test the permissions with impersonation:
+kubectl apply -f ~/k8s-lab/manifests/rbac.yaml
+SA=system:serviceaccount:bookshop:inventory-bot
+for check in "list pods" "watch services" "get deployments.apps" "delete pods" "get secrets" "create deployments.apps"; do
+  printf '%-25s %s\n' "$check" "$(kubectl auth can-i $check -n bookshop --as=$SA)"
+done
+printf '%-25s %s\n' "list pods (default ns)" "$(kubectl auth can-i list pods -n default --as=$SA)"
+Expected result:
+serviceaccount/inventory-bot created
+role.rbac.authorization.k8s.io/inventory-reader created
+rolebinding.rbac.authorization.k8s.io/inventory-bot-reader created
+list pods                 yes
+watch services            yes
+get deployments.apps      yes
+delete pods               no
+get secrets               no
+create deployments.apps   no
+list pods (default ns)    no
+Reference solution (check only after attempting):
+rules:
+- apiGroups: [""]
+  resources: ["pods", "services"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list"]
+Step 7.2: Call the API as the ServiceAccount from inside a pod
+cat <<'EOF' > ~/k8s-lab/manifests/api-client.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api-client
+  namespace: bookshop
+spec:
+  serviceAccountName: inventory-bot
+  containers:
+  - name: curl
+    image: curlimages/curl:8.8.0
+    command: ["sleep", "3600"]
+EOF
+kubectl apply -f ~/k8s-lab/manifests/api-client.yaml
+kubectl wait --for=condition=Ready pod/api-client --timeout=90s
+kubectl exec api-client -- sh -c '
+  SA_DIR=/var/run/secrets/kubernetes.io/serviceaccount
+  curl -s --cacert $SA_DIR/ca.crt -H "Authorization: Bearer $(cat $SA_DIR/token)" \
+    https://kubernetes.default.svc/apis/apps/v1/namespaces/bookshop/deployments' \
+  | jq -r '.items[].metadata.name'
+kubectl exec api-client -- sh -c '
+  SA_DIR=/var/run/secrets/kubernetes.io/serviceaccount
+  curl -s -o /dev/null -w "secrets: HTTP %{http_code}\n" --cacert $SA_DIR/ca.crt \
+    -H "Authorization: Bearer $(cat $SA_DIR/token)" \
+    https://kubernetes.default.svc/api/v1/namespaces/bookshop/secrets'
+Expected output:
+pod/api-client condition met
+catalog
+frontend
+secrets: HTTP 403
+The token is a short-lived, projected ServiceAccount token that the kubelet mounts automatically. Workloads that never talk to the API should set automountServiceAccountToken: false.
+Step 7.3: Audit the namespace against Pod Security Standards
+A server-side dry run of the label shows which running pods would violate restricted, without changing anything:
+kubectl label --dry-run=server --overwrite ns bookshop pod-security.kubernetes.io/enforce=restricted
+Expected output (key lines):
+Warning: existing pods in namespace "bookshop" violate the new PodSecurity enforce level "restricted:latest"
+Warning: frontend-xxxxxxxxxx-xxxxx (and 2 other pods): allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
+Warning: redis-0 (and 1 other pod): allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
+...
+namespace/bookshop labeled (server dry run)
+Step 7.4: Create a restricted namespace and see enforcement
+cat <<'EOF' > ~/k8s-lab/manifests/ns-secure.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: bookshop-secure
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+EOF
+kubectl apply -f ~/k8s-lab/manifests/ns-secure.yaml
+kubectl -n bookshop-secure run naive-nginx --image=nginx:1.27-alpine
+Expected output:
+namespace/bookshop-secure created
+Error from server (Forbidden): pods "naive-nginx" is forbidden: violates PodSecurity "restricted:latest": allowPrivilegeEscalation != false (container "naive-nginx" must set securityContext.allowPrivilegeEscalation=false), unrestricted capabilities (container "naive-nginx" must set securityContext.capabilities.drop=["ALL"]), runAsNonRoot != true (pod or container "naive-nginx" must set securityContext.runAsNonRoot=true), seccompProfile (pod or container "naive-nginx" must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")
+Step 7.5: Your turn (harden the storefront)
+Specification: create Deployment frontend-secure in namespace bookshop-secure (1 replica, image bookshop/frontend:2.0, port 8080) that is admitted under restricted and meets the following:
+Level	Settings
+Pod securityContext	runAsNonRoot: true, runAsUser: 101, runAsGroup: 101, seccompProfile.type: RuntimeDefault
+Container securityContext	allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities.drop: ["ALL"]
+Writable scratch	emptyDir volume tmp mounted at /tmp (nginx-unprivileged writes its PID and temp files there)
+Health	readiness probe HTTP GET /healthz on 8080
+Starter:
+cat <<'EOF' > ~/k8s-lab/manifests/frontend-secure.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend-secure
+  namespace: bookshop-secure
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: frontend-secure
+  template:
+    metadata:
+      labels:
+        app: frontend-secure
+    spec:
+      automountServiceAccountToken: false
+      # TODO 1: pod-level securityContext (runAsNonRoot, runAsUser, runAsGroup, seccompProfile)
+      containers:
+      - name: web
+        image: bookshop/frontend:2.0
+        ports:
+        - containerPort: 8080
+        # TODO 2: container-level securityContext (allowPrivilegeEscalation, readOnlyRootFilesystem, capabilities)
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+        resources:
+          requests:
+            cpu: 25m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 64Mi
+        # TODO 3: mount volume "tmp" at /tmp
+      # TODO 4: declare volume "tmp" as emptyDir
+EOF
+Complete the TODOs, then apply and test:
+kubectl apply -f ~/k8s-lab/manifests/frontend-secure.yaml
+kubectl -n bookshop-secure rollout status deployment/frontend-secure --timeout=90s
+kubectl -n bookshop-secure exec deploy/frontend-secure -- id
+kubectl -n bookshop-secure exec deploy/frontend-secure -- touch /usr/share/nginx/html/hacked
+kubectl -n bookshop-secure exec deploy/frontend-secure -- wget -qO- http://localhost:8080/ | grep version
+Expected result:
+deployment.apps/frontend-secure created
+deployment "frontend-secure" successfully rolled out
+uid=101(nginx) gid=101(nginx) groups=101(nginx)
+touch: /usr/share/nginx/html/hacked: Read-only file system
+command terminated with exit code 1
+<p>version: 2.0</p>
+If you applied an incomplete manifest, the Deployment object is accepted (you see a Warning: would violate PodSecurity message), but no pods appear. PSA checks pods, and the ReplicaSet controller is refused. Find the reason with kubectl -n bookshop-secure describe rs -l app=frontend-secure | grep -A2 FailedCreate.
+Reference solution (check only after attempting):
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: web
+        image: bookshop/frontend:2.0
+        ports:
+        - containerPort: 8080
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+        resources:
+          requests:
+            cpu: 25m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 64Mi
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: tmp
+        emptyDir: {}
+Verification
+kubectl auth can-i list pods -n bookshop --as=system:serviceaccount:bookshop:inventory-bot
+kubectl auth can-i get secrets -n bookshop --as=system:serviceaccount:bookshop:inventory-bot
+kubectl get ns bookshop-secure -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}{"\n"}'
+kubectl -n bookshop-secure get deploy frontend-secure -o jsonpath='ready={.status.readyReplicas}{"\n"}'
+kubectl -n bookshop-secure run psa-probe --image=nginx:1.27-alpine --dry-run=server >/dev/null 2>&1 && echo "root pod ALLOWED (bad)" || echo "root pod denied (good)"
+Expected output:
+yes
+no
+restricted
+ready=1
+root pod denied (good)
+Task 8: Observability and Autoscaling
+Goal: Add the resource metrics pipeline, autoscale the catalog under synthetic load, and install Prometheus with kube-state-metrics. Use PromQL over HTTP to observe what the cluster did.
+Estimated time: 30 minutes.
+Step 8.1: Install metrics-server
+In kind, kubelets use self-signed serving certificates, so metrics-server must be told to skip kubelet TLS verification. This flag is for lab use only.
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.1/components.yaml
+kubectl -n kube-system patch deployment metrics-server --type=json \
+  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+kubectl -n kube-system rollout status deployment/metrics-server --timeout=180s
+kubectl get apiservice v1beta1.metrics.k8s.io
+Expected output:
+deployment "metrics-server" successfully rolled out
+NAME                     SERVICE                      AVAILABLE   AGE
+v1beta1.metrics.k8s.io   kube-system/metrics-server   True        60s
+metrics-server extends the Kubernetes API through API aggregation. Wait about 60 seconds for the first scrape, then run:
+sleep 60
+kubectl top nodes
+kubectl top pods -n bookshop --sort-by=memory | head -n 6
+kubectl get --raw /apis/metrics.k8s.io/v1beta1/namespaces/bookshop/pods | jq -r '.items[] | "\(.metadata.name) \(.containers[0].usage.cpu)"' | head -n 3
+Expected output (values differ):
+NAME                     CPU(cores)   CPU%   MEMORY(bytes)   MEMORY%
+bookshop-control-plane   200m         10%    700Mi           ...
+bookshop-worker          60m          3%     450Mi           ...
+bookshop-worker2         40m          2%     300Mi           ...
+NAME          CPU(cores)   MEMORY(bytes)
+redis-0       3m           3Mi
+...
+Step 8.2: Install Prometheus with Helm (pinned chart)
+cat <<'EOF' > ~/k8s-lab/manifests/prometheus-values.yaml
+alertmanager:
+  enabled: false
+prometheus-pushgateway:
+  enabled: false
+prometheus-node-exporter:
+  enabled: false
+kube-state-metrics:
+  enabled: true
+server:
+  retention: 6h
+  persistentVolume:
+    enabled: false
+  global:
+    scrape_interval: 30s
+    evaluation_interval: 30s
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 768Mi
+EOF
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+helm install prom prometheus-community/prometheus --version 25.27.0 \
+  -n monitoring --create-namespace \
+  -f ~/k8s-lab/manifests/prometheus-values.yaml --wait --timeout 6m
+helm list -n monitoring
+kubectl get pods -n monitoring
+Expected output (key lines):
+NAME   NAMESPACE    REVISION   ...   STATUS     CHART               APP VERSION
+prom   monitoring   1          ...   deployed   prometheus-25.27.0  v2.x.x
+NAME                                      READY   STATUS
+prom-kube-state-metrics-xxxxxxxxx-xxxxx   1/1     Running
+prom-prometheus-server-xxxxxxxxx-xxxxx    2/2     Running
+Open a port-forward to the Prometheus HTTP API and define a small query helper:
+kubectl -n monitoring port-forward svc/prom-prometheus-server 9090:80 >/tmp/pf-prom.log 2>&1 &
+echo $! > /tmp/pf-prom.pid
+sleep 3
+promq() { curl -s -G http://localhost:9090/api/v1/query --data-urlencode "query=$1"; }
+sleep 45
+promq 'count by (job) (up)' | jq -r '.data.result[] | "\(.metric.job) \(.value[1])"'
+Expected output (key lines):
+kubernetes-apiservers 1
+kubernetes-nodes 3
+kubernetes-nodes-cadvisor 3
+kubernetes-service-endpoints 2
+prometheus 1
+promq 'kube_deployment_status_replicas_available{namespace="bookshop"}' \
+  | jq -r '.data.result[] | "\(.metric.deployment) \(.value[1])"'
+Expected output:
+catalog 2
+frontend 3
+Step 8.3: Your turn (write the HorizontalPodAutoscaler)
+Specification: create an autoscaling/v2 HPA named catalog in bookshop with these settings:
+• It targets Deployment catalog (apiVersion: apps/v1).
+• minReplicas: 2, maxReplicas: 5.
+• It scales on resource metric cpu, target type Utilization, averageUtilization: 50.
+• It keeps the provided behavior block (a short scale-down window for the lab).
+Starter:
+cat <<'EOF' > ~/k8s-lab/manifests/hpa.yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: catalog
+  namespace: bookshop
+spec:
+  scaleTargetRef:
+    # TODO 1: apiVersion, kind and name of the target
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+  # TODO 2: one Resource metric for cpu with Utilization target 50
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 30
+EOF
+Complete the TODOs, then apply and inspect the HPA:
+kubectl apply -f ~/k8s-lab/manifests/hpa.yaml
+sleep 30
+kubectl get hpa catalog
+Expected result (shortly after creation the target may show <unknown>, then a low value):
+horizontalpodautoscaler.autoscaling/catalog created
+NAME      REFERENCE            TARGETS       MINPODS   MAXPODS   REPLICAS   AGE
+catalog   Deployment/catalog   cpu: 10%/50%  2         5         2          30s
+Utilization is measured relative to the CPU request (10m). This is why every container that is autoscaled must declare requests.
+Reference solution (check only after attempting):
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: catalog
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 50
+Step 8.4: Generate load and watch the autoscaler react
+cat <<'EOF' > ~/k8s-lab/manifests/loadgen.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loadgen
+  namespace: bookshop
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: loadgen
+  template:
+    metadata:
+      labels:
+        app: loadgen
+    spec:
+      containers:
+      - name: load
+        image: busybox:1.36
+        command: ["sh", "-c", "while true; do wget -q -O- http://catalog >/dev/null; done"]
+        resources:
+          requests:
+            cpu: 50m
+            memory: 16Mi
+          limits:
+            cpu: 300m
+            memory: 32Mi
+EOF
+kubectl apply -f ~/k8s-lab/manifests/loadgen.yaml
+for i in $(seq 1 12); do
+  echo "$(date +%T) $(kubectl get hpa catalog --no-headers | awk '{print $3, $4, "replicas="$(NF-1)}')"
+  sleep 15
+done
+kubectl describe hpa catalog | sed -n '/Events:/,$p'
+Expected output (exact numbers vary):
+10:01:00 cpu: 12%/50% replicas=2
+10:01:15 cpu: 420%/50% replicas=2
+10:01:30 cpu: 380%/50% replicas=4
+10:01:45 cpu: 190%/50% replicas=5
+...
+Normal  SuccessfulRescale  ...  New size: 4; reason: cpu resource utilization (percentage of request) above target
+Normal  SuccessfulRescale  ...  New size: 5; reason: cpu resource utilization (percentage of request) above target
+Ask Prometheus what happened. kube-state-metrics exposes the HPA state, and cAdvisor exposes container CPU:
+promq 'kube_horizontalpodautoscaler_status_current_replicas{namespace="bookshop"}' \
+  | jq -r '.data.result[] | "hpa \(.metric.horizontalpodautoscaler) current=\(.value[1])"'
+promq 'sum by (pod) (rate(container_cpu_usage_seconds_total{namespace="bookshop",container="api"}[2m]))' \
+  | jq -r '.data.result[] | "\(.metric.pod) \(.value[1] | tonumber * 1000 | floor)m"'
+Expected output:
+hpa catalog current=5
+catalog-xxxxxxxxxx-aaaaa 48m
+catalog-xxxxxxxxxx-bbbbb 45m
+...
+All new catalog replicas land on bookshop-worker. Why? The other two nodes are tainted. Confirm this with kubectl get pods -l app=catalog -o wide.
+Step 8.5: Stop the load, then use logs and events
+kubectl scale deployment/loadgen --replicas=0
+sleep 90
+kubectl get hpa catalog
+kubectl logs -l app=frontend --prefix --tail=2
+kubectl get events -n bookshop --sort-by=.lastTimestamp | tail -n 6
+Expected output (key lines):
+catalog   Deployment/catalog   cpu: 10%/50%   2   5   2   6m
+[pod/frontend-xxxxxxxxxx-aaaaa/web] 10.244.x.x - - [...] "GET /healthz HTTP/1.1" 200 3 "-" "kube-probe/1.30" "-"
+...
+... Normal  SuccessfulRescale  horizontalpodautoscaler/catalog  New size: 2; reason: All metrics below target
+The access log lines from kube-probe/1.30 show the kubelet executing the readiness and liveness probes from Task 4.
+Verification
+kubectl top nodes --no-headers | wc -l
+kubectl get hpa catalog -o jsonpath='min={.spec.minReplicas} max={.spec.maxReplicas} target={.spec.metrics[0].resource.target.averageUtilization}{"\n"}'
+kubectl get --raw '/api/v1/namespaces/monitoring/services/prom-prometheus-server:80/proxy/api/v1/query?query=up' | jq -r .status
+kubectl get deploy loadgen -o jsonpath='loadgen replicas={.spec.replicas}{"\n"}'
+Expected output:
+3
+min=2 max=5 target=50
+success
+loadgen replicas=0
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your session predates usermod -aG docker	Log out of SSH and back in; verify with id -nG | grep docker
+kind create cluster hangs or fails with too many open files	inotify limits too low	Re-run Setup Step 2; kind delete cluster --name bookshop and recreate
+kubectl says The connection to the server localhost:8080 was refused or talks to nginx	kubeconfig missing (for example a new shell as another user), so kubectl falls back to localhost:8080	kind export kubeconfig --name bookshop; check kubectl config current-context
+Pod shows ErrImagePull for bookshop/frontend:x	Image not loaded into kind nodes, tag typo, or :latest tag (forces pulls)	kind load docker-image bookshop/frontend:<tag> --name bookshop; use explicit tags
+CreateContainerConfigError	Referenced ConfigMap or Secret (or key) does not exist	kubectl describe pod; create the missing object; check names and namespace
+Pod Running but 0/1 READY, Service has no endpoints	Readiness probe failing (wrong port or path)	kubectl describe pod (look for Readiness probe failed); fix the probe; kubectl rollout undo
+CrashLoopBackOff / OOMKilled	App crashes or exceeds its memory limit	kubectl logs <pod> --previous; kubectl describe pod shows Last State: OOMKilled; raise the limit
+curl to a Service gives Couldn't connect to server	Selector matches no pods (empty EndpointSlice)	kubectl get endpointslices -l kubernetes.io/service-name=<svc>; align selector and pod labels
+failed calling webhook "validate.nginx.ingress.kubernetes.io" when applying the Ingress	Controller or admission webhook not ready yet	kubectl wait -n ingress-nginx --for=condition=Ready pod -l app.kubernetes.io/component=controller; re-apply
+Ingress curl returns 404	Wrong Host header, wrong ingressClassName, or path mismatch	Use -H 'Host: bookshop.local'; kubectl describe ingress bookshop
+Pod Pending with untolerated taint / didn't match node selector	Scheduling constraints unsatisfiable	Add toleration or label; for a stuck StatefulSet pod also kubectl delete pod <name> after fixing
+PVC Pending with WaitForFirstConsumer	Its pod is not scheduled yet	Fix the pod scheduling problem first; the PVC binds automatically
+pods "..." is forbidden: violates PodSecurity "restricted:latest"	Missing securityContext fields	Add runAsNonRoot, seccompProfile: RuntimeDefault, allowPrivilegeEscalation: false, capabilities.drop: [ALL]
+nginx in hardened pod fails: open() "/tmp/nginx.pid" failed (30: Read-only file system)	readOnlyRootFilesystem without a writable /tmp	Mount an emptyDir at /tmp
+API call from pod returns HTTP 403	RBAC does not grant the verb or resource	kubectl auth can-i --list --as=system:serviceaccount:bookshop:inventory-bot -n bookshop
+kubectl top says Metrics API not available	metrics-server not ready or missing --kubelet-insecure-tls	Check kubectl -n kube-system logs deploy/metrics-server; re-apply the patch; wait 60s
+HPA TARGETS stays <unknown>	No CPU request on the container, or metrics not yet collected	Ensure resources.requests.cpu is set; wait 1 to 2 minutes
+helm install fails: chart version not found	Chart version removed or mistyped	helm search repo prometheus-community/prometheus --versions | head; pick a nearby 25.x version
+port-forward fails with address already in use	An earlier port-forward is still running	pkill -f "kubectl.*port-forward" and retry
+Everything is slow, pods evicted, kubectl times out	Server memory exhausted	free -m; scale loadgen to 0; helm uninstall prom -n monitoring when not needed
+After a server reboot, cluster is unreachable	kind node containers stopped	docker start bookshop-control-plane bookshop-worker bookshop-worker2; wait 60s
+Challenge Extension
+Package the catalog as a Helm chart and practise release management.
+Configuration and release management (Helm, GitOps) are part of the Cloud Native Application Delivery domain. In this challenge you author your own chart instead of only consuming one.
+Requirements:
+1. Run helm create catalog-chart in ~/k8s-lab/challenge. Adapt the chart so that it deploys hashicorp/http-echo:0.2.3 with these properties:
+• The message is configurable through a new value message (default catalog-api: chart edition).
+• The container listens on 5678, and the Service exposes port 80 with targetPort: http.
+• The readiness and liveness probes use path / on port http.
+• Requests and limits match Task 4.
+2. Install the chart as release catalog into a new namespace catalog-helm. Run helm lint before installing.
+3. Make the bundled test templates/tests/test-connection.yaml pass with helm test catalog -n catalog-helm.
+4. Upgrade the release with --set message="catalog-api: upgraded" and confirm the new response. Then roll back to revision 1 and confirm the original response returns.
+5. Explain in two sentences how a GitOps controller such as Argo CD or Flux would replace step 4.
+Hints:
+• In values.yaml, set image.repository, image.tag (otherwise the tag defaults to the chart appVersion) and service.port: 80.
+• In templates/deployment.yaml, add args: using {{ .Values.message | quote }}. Inside the args you can write - "-text={{ .Values.message }}". Change containerPort to 5678.
+• Use helm template catalog ./catalog-chart | less to inspect the rendered YAML before installing.
+Acceptance commands:
+cd ~/k8s-lab/challenge
+helm lint ./catalog-chart
+helm install catalog ./catalog-chart -n catalog-helm --create-namespace --wait
+helm test catalog -n catalog-helm
+kubectl -n catalog-helm run t --image=curlimages/curl:8.8.0 --rm -i --restart=Never -- curl -s http://catalog-catalog-chart
+helm upgrade catalog ./catalog-chart -n catalog-helm --set message="catalog-api: upgraded" --wait
+helm history catalog -n catalog-helm
+helm rollback catalog 1 -n catalog-helm --wait
+kubectl -n catalog-helm run t --image=curlimages/curl:8.8.0 --rm -i --restart=Never -- curl -s http://catalog-catalog-chart
+Expected key results:
+1 chart(s) linted, 0 chart(s) failed
+Phase:          Succeeded
+catalog-api: chart edition
+REVISION  STATUS      DESCRIPTION
+1         superseded  Install complete
+2         deployed    Upgrade complete
+Rollback was a success! Happy Helming!
+catalog-api: chart edition
+Validation Checklist
+Create and run the final validation script. It checks the end state of every task.
+cat <<'EOF' > ~/k8s-lab/validate.sh
+#!/usr/bin/env bash
+# Final validation for the Bookshop Kubernetes lab
+set -u
+NS=bookshop
+SA=system:serviceaccount:bookshop:inventory-bot
+PASS=0
+FAIL=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    printf '  PASS  %s\n' "$desc"; PASS=$((PASS+1))
+  else
+    printf '  FAIL  %s\n' "$desc"; FAIL=$((FAIL+1))
+  fi
+}
+# ---------- Task 1 ----------
+t1_nodes()   { [ "$(kubectl get nodes --no-headers | grep -c ' Ready ')" -eq 3 ]; }
+t1_version() { kubectl get nodes -o jsonpath='{.items[*].status.nodeInfo.kubeletVersion}' | grep -q 'v1.30'; }
+t1_static()  { docker exec bookshop-control-plane test -f /etc/kubernetes/manifests/kube-scheduler.yaml; }
+# ---------- Task 2 ----------
+t2_images()  { docker exec bookshop-worker crictl images | grep -q 'bookshop/frontend.*2\.0'; }
+t2_pod()     { [ "$(kubectl -n default get pod fe-pod -o jsonpath='{.status.phase}')" = "Running" ]; }
+t2_init()    { kubectl -n default exec fe-init -c web -- wget -qO- http://localhost:8080/extra/info.txt | grep -q 'init-container'; }
+# ---------- Task 3 ----------
+t3_ready()   { [ "$(kubectl -n $NS get deploy frontend -o jsonpath='{.status.readyReplicas}')" = "3" ]; }
+t3_image()   { [ "$(kubectl -n $NS get deploy frontend -o jsonpath='{.spec.template.spec.containers[0].image}')" = "bookshop/frontend:2.0" ]; }
+t3_history() { [ "$(kubectl -n $NS rollout history deploy/frontend | grep -cE '^[0-9]+')" -ge 3 ]; }
+# ---------- Task 4 ----------
+t4_cm()      { kubectl -n $NS get configmap catalog-config frontend-content; }
+t4_secret()  { kubectl -n $NS exec deploy/frontend -c web -- cat /etc/bookshop/API_KEY | grep -q '^bk-'; }
+t4_catalog() { [ "$(kubectl -n $NS get deploy catalog -o jsonpath='{.status.readyReplicas}')" -ge 2 ]; }
+t4_envfrom() { kubectl -n $NS get deploy catalog -o jsonpath='{.spec.template.spec.containers[0].envFrom[0].configMapRef.name}' | grep -qx 'catalog-config'; }
+t4_probe()   { kubectl -n $NS get deploy catalog -o jsonpath='{.spec.template.spec.containers[0].readinessProbe.httpGet.port}' | grep -qxE 'http|5678'; }
+# ---------- Task 5 ----------
+t5_ep() {
+  local s
+  for s in frontend catalog catalog-internal; do
+    kubectl -n $NS get endpointslices -l kubernetes.io/service-name=$s \
+      -o jsonpath='{.items[*].endpoints[*].addresses[*]}' | grep -q '[0-9]' || return 1
+  done
+}
+t5_np()      { local ip; ip=$(kubectl get node bookshop-worker -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}'); curl -s -m 5 "http://$ip:30080/" | grep -q 'version: 2.0'; }
+t5_ing_fe()  { curl -s -m 5 -H 'Host: bookshop.local' http://localhost:8080/ | grep -q 'version: 2.0'; }
+t5_ing_api() { curl -s -m 5 -H 'Host: bookshop.local' http://localhost:8080/api | grep -q 'catalog-api'; }
+# ---------- Task 6 ----------
+t6_taint()   { kubectl get node bookshop-worker2 -o jsonpath='{.spec.taints[*].key}' | grep -q 'dedicated'; }
+t6_sts()     { [ "$(kubectl -n $NS get sts redis -o jsonpath='{.status.readyReplicas}')" = "2" ]; }
+t6_pvc()     { [ "$(kubectl -n $NS get pvc --no-headers | grep -cE '^data-redis-[01] +Bound')" -eq 2 ]; }
+t6_node()    { [ "$(kubectl -n $NS get pods -l app=redis -o jsonpath='{.items[*].spec.nodeName}' | tr ' ' '\n' | sort -u)" = "bookshop-worker2" ]; }
+t6_data()    { kubectl -n $NS exec redis-0 -- redis-cli GET bestseller | grep -q 'Phoenix'; }
+# ---------- Task 7 ----------
+t7_allow()   { kubectl auth can-i list pods -n $NS --as=$SA && kubectl auth can-i list deployments.apps -n $NS --as=$SA; }
+t7_deny()    { ! kubectl auth can-i get secrets -n $NS --as=$SA && ! kubectl auth can-i delete pods -n $NS --as=$SA; }
+t7_psa()     { kubectl get ns bookshop-secure -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}' | grep -qx 'restricted'; }
+t7_reject()  { ! kubectl -n bookshop-secure run psa-probe --image=nginx:1.27-alpine --dry-run=server; }
+t7_secure()  { [ "$(kubectl -n bookshop-secure get deploy frontend-secure -o jsonpath='{.status.readyReplicas}')" -ge 1 ]; }
+# ---------- Task 8 ----------
+t8_top()     { kubectl top nodes; }
+t8_hpa()     { [ "$(kubectl -n $NS get hpa catalog -o jsonpath='{.spec.maxReplicas}')" = "5" ]; }
+t8_hpacpu()  { kubectl -n $NS get hpa catalog -o jsonpath='{.spec.metrics[0].resource.target.averageUtilization}' | grep -qx '50'; }
+t8_prom()    { kubectl get --raw '/api/v1/namespaces/monitoring/services/prom-prometheus-server:80/proxy/api/v1/query?query=up' | grep -q '"status":"success"'; }
+t8_ksm()     { kubectl get --raw '/api/v1/namespaces/monitoring/services/prom-prometheus-server:80/proxy/api/v1/query?query=kube_deployment_created' | grep -q '"deployment":"catalog"'; }
+echo "Task 1 - Cluster and architecture";      check "3 nodes Ready" t1_nodes; check "kubelet v1.30" t1_version; check "static pod manifests" t1_static
+echo "Task 2 - Images and Pods";               check "frontend image loaded in node" t2_images; check "fe-pod Running" t2_pod; check "fe-init serves init-generated file" t2_init
+echo "Task 3 - Deployments and rollouts";      check "frontend 3/3 ready" t3_ready; check "frontend image is 2.0" t3_image; check "rollout history >= 3 revisions" t3_history
+echo "Task 4 - Config, secrets, probes";       check "ConfigMaps exist" t4_cm; check "Secret mounted and readable" t4_secret; check "catalog >= 2 ready" t4_catalog; check "catalog uses envFrom" t4_envfrom; check "catalog readiness on correct port" t4_probe
+echo "Task 5 - Networking";                    check "EndpointSlices populated (incl. fixed alias)" t5_ep; check "NodePort 30080 serves frontend" t5_np; check "Ingress / -> frontend" t5_ing_fe; check "Ingress /api -> catalog" t5_ing_api
+echo "Task 6 - Storage and scheduling";        check "worker2 tainted" t6_taint; check "redis 2/2 ready" t6_sts; check "2 PVCs Bound" t6_pvc; check "redis pods on worker2" t6_node; check "data persisted" t6_data
+echo "Task 7 - Security";                      check "RBAC allows reads" t7_allow; check "RBAC denies secrets/delete" t7_deny; check "namespace enforces restricted" t7_psa; check "root pod rejected" t7_reject; check "hardened frontend ready" t7_secure
+echo "Task 8 - Observability and autoscaling"; check "metrics API works" t8_top; check "HPA max 5" t8_hpa; check "HPA cpu target 50%" t8_hpacpu; check "Prometheus answers queries" t8_prom; check "kube-state-metrics scraped" t8_ksm
+echo
+echo "Result: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/k8s-lab/validate.sh
+~/k8s-lab/validate.sh
+Expected output:
+Task 1 - Cluster and architecture
+  PASS  3 nodes Ready
+  PASS  kubelet v1.30
+  PASS  static pod manifests
+Task 2 - Images and Pods
+  PASS  frontend image loaded in node
+  PASS  fe-pod Running
+  PASS  fe-init serves init-generated file
+...
+Task 8 - Observability and autoscaling
+  PASS  metrics API works
+  PASS  HPA max 5
+  PASS  HPA cpu target 50%
+  PASS  Prometheus answers queries
+  PASS  kube-state-metrics scraped
+Result: 32 passed, 0 failed
+Any FAIL line points you to the task to revisit. Each task's Verification step shows how to inspect it.
+Cleanup
+Stop background port-forwards, remove the cluster, and free disk space:
+pkill -f "kubectl.*port-forward" || true
+pkill -f "kubectl proxy" || true
+helm uninstall prom -n monitoring 2>/dev/null || true
+kind delete cluster --name bookshop
+docker rmi bookshop/frontend:1.0 bookshop/frontend:2.0
+docker image prune -f
+docker images | grep -E 'kindest|bookshop' || echo "images removed (kindest/node may remain; remove with: docker rmi kindest/node:v1.30.0)"
+Expected output:
+Deleting cluster "bookshop" ...
+Deleted nodes: ["bookshop-worker" "bookshop-control-plane" "bookshop-worker2"]
+Untagged: bookshop/frontend:1.0
+Untagged: bookshop/frontend:2.0
+...
+Optionally remove the tools and lab files:
+sudo rm -f /usr/local/bin/kind /usr/local/bin/kubectl /usr/local/bin/helm
+rm -rf ~/k8s-lab ~/.kube/config
+Summary and Key Takeaways
+• Architecture.
+• The control plane consists of the API server, etcd, the scheduler and the controller manager. In kubeadm-style clusters these run as static pods.
+• Every node runs the kubelet, kube-proxy and a CRI runtime (containerd).
+• Everything goes through the API server. kubectl is one REST client, and so is curl with a ServiceAccount token.
+• Declarative reconciliation. You declare the desired state, and controllers continuously converge the actual state toward it. You saw this when a deleted pod was replaced, a Deployment scaled, and the HPA resized a workload.
+• Containers and images.
+• Images are built once and run everywhere.
+• Explicit tags (not :latest) make deployments reproducible and pull behaviour predictable.
+• Nodes run images through containerd, separately from your local Docker image store.
+• Safe delivery.
+• Rolling updates with maxUnavailable: 0 and readiness probes stop bad releases from reaching users.
+• kubectl rollout history and rollout undo give an instant escape hatch.
+• kubectl describe and events are the first diagnostic tools.
+• Configuration.
+• ConfigMaps and Secrets decouple configuration from images.
+• Secrets are only base64-encoded, so protect them with RBAC.
+• Volume-mounted config updates live; environment variables do not.
+• Networking.
+• Services provide stable virtual IPs and DNS names backed by EndpointSlices that a label selector populates. A wrong selector means no endpoints.
+• NodePort and Ingress publish workloads. Ingress adds host and path routing at layer 7.
+• State and scheduling.
+• StatefulSets give stable names and per-replica PVCs, and the data outlives the pods.
+• nodeSelector attracts pods to nodes, and taints repel them unless the pod has a matching toleration.
+• Pending pods and WaitForFirstConsumer PVCs are diagnosed from scheduler events.
+• Security.
+• Least-privilege RBAC is verified with kubectl auth can-i.
+• Pod Security Admission enforces the restricted standard at namespace level.
+• Non-root, read-only, capability-free containers are achievable for ordinary web workloads.
+• Observability and elasticity.
+• metrics-server feeds kubectl top and the HPA.
+• CPU-based autoscaling depends on resource requests.
+• Prometheus with kube-state-metrics and cAdvisor turns cluster state into queryable time series, accessible over a plain HTTP API.
+
+
