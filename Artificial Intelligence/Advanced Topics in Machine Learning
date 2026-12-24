@@ -1,0 +1,1506 @@
+Advanced Topics in Machine Learning: From Imbalanced Data to a Monitored Fraud-Detection Service
+Overview
+Scenario. You are an ML engineer at a payments company. The risk team needs a fraud-detection model for card transactions. Fraud is rare (about 3% of transactions). Missing a fraud costs far more than a false alarm. The model must be explainable to auditors, served behind an HTTP API, and monitored for data drift once it is in production.
+You will build the full workflow on a single Ubuntu server, using only open-source tools from the terminal:
+1. A reproducible synthetic transaction dataset and a local MLflow tracking server with a model registry.
+2. A baseline model, plus a demonstration of why accuracy is misleading on imbalanced data.
+3. Imbalanced-learning techniques (class weighting and SMOTE inside cross-validation), a deliberate data-leakage trap, and a cost-sensitive decision threshold.
+4. Bagging, boosting and stacking ensembles compared with stratified cross-validation.
+5. Bayesian hyperparameter optimisation with Optuna, including pruning, and registration of the champion model.
+6. Global and local explanations (permutation importance and exact TreeSHAP contributions from XGBoost), and probability calibration.
+7. A containerised FastAPI inference service built from the registered champion.
+8. Drift monitoring (PSI and the Kolmogorov-Smirnov test) and an automated retrain decision.
+Tooling (all open source): Python 3.10, scikit-learn, imbalanced-learn, XGBoost (CPU build), Optuna, MLflow, FastAPI/Uvicorn, Docker, curl and jq.
+Estimated time: 2.5 to 3 hours. This includes about 20 minutes of package installation and image builds.
+Learning Objectives
+By the end of this lab you will be able to:
+• Choose metrics for imbalanced classification (PR-AUC, recall, precision, expected cost) and explain why accuracy fails.
+• Apply class weighting and SMOTE correctly inside a cross-validation pipeline, and detect resampling leakage.
+• Select a decision threshold that minimises business cost, using out-of-fold predictions.
+• Build and compare bagging (Random Forest), boosting (HistGradientBoosting, XGBoost) and stacking ensembles.
+• Run Bayesian hyperparameter optimisation with Optuna (TPE sampler and median pruning) using persistent storage.
+• Track experiments and register, alias and load models with MLflow, through both the Python API and the REST API.
+• Explain models globally and locally, and verify the additivity property of SHAP values.
+• Measure and improve probability calibration (Brier score, reliability, isotonic calibration).
+• Package a model as a validated REST service in Docker and check that training and serving give the same predictions.
+• Detect covariate and concept drift with PSI and KS tests, and turn the results into an operational decision.
+Prerequisites
+• Comfortable with bash, editing files and reading Python tracebacks.
+• Working knowledge of supervised learning: train/test splits, cross-validation, logistic regression, decision trees.
+• Basic understanding of HTTP and JSON.
+• A server matching the lab environment: Ubuntu 22.04, sudo, internet access, about 4 to 8 GB RAM and 30 GB disk.
+Lab Environment Setup
+Step 1: Install system packages and Docker
+sudo apt-get update
+sudo apt-get install -y python3-venv python3-pip git curl jq libgomp1 docker.io
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+libgomp1 is the OpenMP runtime. XGBoost and scikit-learn's histogram gradient boosting need it.
+Step 2: Reload your group membership
+Group changes only apply to new login sessions. Log out and reconnect:
+exit
+Reconnect with SSH, then confirm that Docker works without sudo:
+docker --version
+docker run --rm hello-world | grep "Hello from Docker"
+Expected output (the version may be newer):
+Docker version 24.0.7, build 24.0.7-0ubuntu2~22.04.1
+Hello from Docker!
+Step 3: Create the project folder and Python virtual environment
+mkdir -p ~/ml-lab/{src,data,models,reports,serving}
+cd ~/ml-lab
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip==24.2 wheel
+Step 4: Install pinned Python packages
+xgboost-cpu is the official CPU-only XGBoost build. It avoids a large CUDA/NCCL download that the plain xgboost wheel pulls in on Linux.
+cat <<'EOF' > ~/ml-lab/requirements.txt
+numpy==1.26.4
+pandas==2.2.2
+scipy==1.13.1
+scikit-learn==1.5.1
+imbalanced-learn==0.12.3
+xgboost-cpu==2.1.1
+optuna==3.6.1
+mlflow==2.15.1
+joblib==1.4.2
+EOF
+pip install -r ~/ml-lab/requirements.txt
+Step 5: Create the environment file
+Source this file in every new SSH session. It also defines mlq, a small helper that queries MLflow runs through the REST API.
+cat <<'EOF' > ~/ml-lab/env.sh
+# Usage: source ~/ml-lab/env.sh   (run this in every new SSH session)
+export LAB="$HOME/ml-lab"
+export MLFLOW_TRACKING_URI="http://127.0.0.1:5000"
+export GIT_PYTHON_REFRESH=quiet
+source "$LAB/.venv/bin/activate"
+# Query runs of the "fraud-detection" experiment via the MLflow REST API.
+# Usage: mlq "<mlflow filter string>"     e.g.  mlq "tags.task = 'baseline'"
+mlq() {
+  local exp_id
+  exp_id=$(curl -s "$MLFLOW_TRACKING_URI/api/2.0/mlflow/experiments/get-by-name?experiment_name=fraud-detection" \
+           | jq -r '.experiment.experiment_id')
+  jq -n --arg id "$exp_id" --arg f "$1" '{experiment_ids: [$id], filter: $f, max_results: 200}' \
+    | curl -s -X POST "$MLFLOW_TRACKING_URI/api/2.0/mlflow/runs/search" \
+           -H 'Content-Type: application/json' -d @-
+}
+EOF
+source ~/ml-lab/env.sh
+Step 6: Verify the installation
+python - <<'EOF'
+import numpy, pandas, sklearn, imblearn, xgboost, optuna, mlflow
+for m in (numpy, pandas, sklearn, imblearn, xgboost, optuna, mlflow):
+    print(m.__name__, m.__version__)
+EOF
+Expected output:
+numpy 1.26.4
+pandas 2.2.2
+sklearn 1.5.1
+imblearn 0.12.3
+xgboost 2.1.1
+optuna 3.6.1
+mlflow 2.15.1
+
+Task 1: Reproducible Data and an Experiment Tracking Server
+You will create a deterministic transaction simulator, shared project code and an MLflow server backed by SQLite. SQLite is required because the model registry needs a database backend.
+Step 1: Create the transaction simulator
+The simulator embeds known fraud patterns:
+• Risky merchant categories.
+• Night-time web transactions (an interaction effect).
+• An unusual amount relative to the 30-day average (a non-linear effect).
+• Distance from home, transaction velocity and account age.
+The intercept is solved numerically so the fraud rate hits a target exactly. A drift=True mode simulates the production changes you will detect in Task 8.
+cat <<'EOF' > ~/ml-lab/src/fraudsim.py
+"""Deterministic synthetic card-transaction generator used throughout the lab."""
+import numpy as np
+import pandas as pd
+CATEGORIES = ["grocery", "electronics", "travel", "fuel", "online_gaming", "restaurant"]
+CHANNELS = ["pos", "web", "mobile"]
+def _sigmoid(z):
+    return 1.0 / (1.0 + np.exp(-z))
+def _intercept_for_rate(score, target_rate):
+    """Bisection search for the intercept that yields the requested mean fraud probability."""
+    lo, hi = -30.0, 30.0
+    for _ in range(80):
+        mid = (lo + hi) / 2.0
+        if _sigmoid(score + mid).mean() > target_rate:
+            hi = mid
+        else:
+            lo = mid
+    return (lo + hi) / 2.0
+def generate(n=30000, seed=42, drift=False, target_rate=None):
+    rng = np.random.default_rng(seed)
+    if target_rate is None:
+        target_rate = 0.045 if drift else 0.03
+    channel_p = [0.30, 0.25, 0.45] if drift else [0.50, 0.30, 0.20]   # covariate drift
+    ratio_mu = 0.6 if drift else 0.0                                  # amounts inflate
+    txn_lambda = 4.0 if drift else 3.0
+avg_amount_30d = rng.lognormal(mean=3.5, sigma=0.6, size=n)
+    amount = avg_amount_30d * rng.lognormal(mean=ratio_mu, sigma=0.7, size=n)
+    hour = rng.integers(0, 24, size=n)
+    merchant = rng.choice(CATEGORIES, size=n, p=[0.30, 0.12, 0.08, 0.20, 0.05, 0.25])
+    channel = rng.choice(CHANNELS, size=n, p=channel_p)
+    account_age_days = rng.integers(1, 3650, size=n)
+    txn_count_24h = rng.poisson(txn_lambda, size=n)
+    distance = rng.exponential(15.0, size=n)
+night = (hour <= 5).astype(float)
+    web = (channel == "web").astype(float)
+    risky = np.isin(merchant, ["electronics", "online_gaming"]).astype(float)
+    log_ratio = np.log(amount / avg_amount_30d)
+score = (1.1 * risky + 0.8 * web + 0.9 * night + 0.7 * night * web
+             + 1.2 * np.clip(log_ratio, 0, None)
+             + 0.03 * np.minimum(distance, 100.0)
+             + 0.20 * (txn_count_24h - 3)
+             - 0.0004 * account_age_days)
+    if drift:  # concept drift: fraudsters move to mobile and fuel stations
+        score += 1.0 * (channel == "mobile") + 0.9 * (merchant == "fuel") - 0.5 * risky
+b = _intercept_for_rate(score, target_rate)
+    is_fraud = (rng.random(n) < _sigmoid(score + b)).astype(int)
+# Realistic data-quality issues: values missing at random
+    merchant = merchant.astype(object)
+    merchant[rng.random(n) < 0.02] = np.nan
+    distance = np.where(rng.random(n) < 0.03, np.nan, distance)
+return pd.DataFrame({
+        "transaction_id": [f"T{seed:03d}-{i:06d}" for i in range(n)],
+        "amount": np.round(amount, 2),
+        "hour": hour,
+        "merchant_category": merchant,
+        "channel": channel,
+        "account_age_days": account_age_days,
+        "txn_count_24h": txn_count_24h,
+        "distance_from_home_km": np.round(distance, 2),
+        "avg_amount_30d": np.round(avg_amount_30d, 2),
+        "is_fraud": is_fraud,
+    })
+EOF
+Step 2: Create the shared configuration module
+Every later script imports from this module. Note the pipeline step names prep and model. Tasks 6 and 7 rely on them.
+cat <<'EOF' > ~/ml-lab/src/common.py
+"""Shared configuration and helpers for the fraud-detection lab."""
+import os
+from pathlib import Path
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.metrics import (accuracy_score, average_precision_score, f1_score,
+                             precision_score, recall_score, roc_auc_score)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+LAB = Path(os.environ.get("LAB", str(Path.home() / "ml-lab")))
+DATA = LAB / "data"
+MODELS = LAB / "models"
+REPORTS = LAB / "reports"
+SEED = 42
+EXPERIMENT = "fraud-detection"
+MODEL_NAME = "fraud-detector"
+NUM_FEATURES = ["amount", "hour", "account_age_days", "txn_count_24h",
+                "distance_from_home_km", "avg_amount_30d"]
+CAT_FEATURES = ["merchant_category", "channel"]
+FEATURES = NUM_FEATURES + CAT_FEATURES
+TARGET = "is_fraud"
+def load_split(name):
+    df = pd.read_csv(DATA / f"{name}.csv")
+    return df[FEATURES], df[TARGET].astype(int)
+def build_preprocessor(scale=True):
+    num_steps = [("impute", SimpleImputer(strategy="median"))]
+    if scale:
+        num_steps.append(("scale", StandardScaler()))
+    cat_steps = [("impute", SimpleImputer(strategy="most_frequent")),
+                 ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False))]
+    return ColumnTransformer([
+        ("num", Pipeline(num_steps), NUM_FEATURES),
+        ("cat", Pipeline(cat_steps), CAT_FEATURES),
+    ])
+def make_pipeline(model, scale=True):
+    return Pipeline([("prep", build_preprocessor(scale=scale)), ("model", model)])
+def eval_metrics(y_true, proba, threshold=0.5):
+    pred = (proba >= threshold).astype(int)
+    return {
+        "accuracy": float(accuracy_score(y_true, pred)),
+        "roc_auc": float(roc_auc_score(y_true, proba)),
+        "pr_auc": float(average_precision_score(y_true, proba)),
+        "precision": float(precision_score(y_true, pred, zero_division=0)),
+        "recall": float(recall_score(y_true, pred, zero_division=0)),
+        "f1": float(f1_score(y_true, pred, zero_division=0)),
+    }
+def init_mlflow():
+    import mlflow
+    mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000"))
+    mlflow.set_experiment(EXPERIMENT)
+    return mlflow
+EOF
+Step 3: Create and run the MLflow server start script
+The server stores run metadata and the model registry in SQLite. It stores artifacts in a local folder and proxies them through HTTP.
+cat <<'EOF' > ~/ml-lab/start_mlflow.sh
+#!/usr/bin/env bash
+set -euo pipefail
+LAB="$HOME/ml-lab"
+source "$LAB/.venv/bin/activate"
+if curl -fs http://127.0.0.1:5000/health >/dev/null 2>&1; then
+  echo "MLflow server already running"; exit 0
+fi
+mkdir -p "$LAB/mlartifacts"
+nohup mlflow server \
+  --backend-store-uri "sqlite:///$LAB/mlflow.db" \
+  --artifacts-destination "$LAB/mlartifacts" \
+  --host 127.0.0.1 --port 5000 --workers 1 \
+  > "$LAB/mlflow-server.out" 2>&1 &
+for i in $(seq 1 60); do
+  if curl -fs http://127.0.0.1:5000/health >/dev/null 2>&1; then
+    echo "MLflow server is up"; exit 0
+  fi
+  sleep 1
+done
+echo "MLflow did not start; inspect $LAB/mlflow-server.out"; exit 1
+EOF
+chmod +x ~/ml-lab/start_mlflow.sh
+~/ml-lab/start_mlflow.sh
+Expected output:
+MLflow server is up
+The first start can take 10 to 20 seconds while the database schema is created.
+Step 4: Generate the data and log a dataset profile run
+This script creates a stratified 80/20 split and records a dataset profile in MLflow, so every model can be traced back to its data.
+cat <<'EOF' > ~/ml-lab/src/make_data.py
+import json
+from sklearn.model_selection import train_test_split
+from common import DATA, FEATURES, REPORTS, SEED, TARGET, init_mlflow
+from fraudsim import generate
+DATA.mkdir(parents=True, exist_ok=True)
+REPORTS.mkdir(parents=True, exist_ok=True)
+df = generate(n=30000, seed=SEED)
+train, test = train_test_split(df, test_size=0.2, stratify=df[TARGET], random_state=SEED)
+train.to_csv(DATA / "train.csv", index=False)
+test.to_csv(DATA / "test.csv", index=False)
+profile = {
+    "rows": len(df), "train_rows": len(train), "test_rows": len(test),
+    "fraud_rate": float(df[TARGET].mean()),
+    "missing": {c: int(v) for c, v in df[FEATURES].isna().sum().items()},
+}
+(REPORTS / "data_profile.json").write_text(json.dumps(profile, indent=2))
+print(f"rows={len(df)} fraud_rate={df[TARGET].mean():.4f}")
+print(f"train={len(train)} test={len(test)}")
+print(f"train_fraud={int(train[TARGET].sum())} test_fraud={int(test[TARGET].sum())}")
+print("missing values per column:")
+print(df[FEATURES].isna().sum().to_string())
+mlflow = init_mlflow()
+with mlflow.start_run(run_name="dataset_v1"):
+    mlflow.set_tag("task", "data")
+    mlflow.log_params({"generator_seed": SEED, "rows": len(df), "test_size": 0.2})
+    mlflow.log_metric("fraud_rate", profile["fraud_rate"])
+    mlflow.log_artifact(str(REPORTS / "data_profile.json"))
+EOF
+cd ~/ml-lab && python src/make_data.py
+Expected output (exact missing counts may differ slightly; the fraud rate is close to 0.030):
+rows=30000 fraud_rate=0.03xx
+train=24000 test=6000
+train_fraud=7xx test_fraud=1xx
+missing values per column:
+amount                     0
+hour                       0
+account_age_days           0
+txn_count_24h              0
+distance_from_home_km    9xx
+avg_amount_30d             0
+merchant_category        6xx
+channel                    0
+View run dataset_v1 at: http://127.0.0.1:5000/#/experiments/1/runs/...
+View experiment at: http://127.0.0.1:5000/#/experiments/1
+The "View run" URLs are printed by MLflow. You cannot open them in a browser here; use the REST API instead.
+Verification
+cd ~/ml-lab
+curl -s http://127.0.0.1:5000/health; echo
+wc -l data/train.csv data/test.csv
+mlq "tags.task = 'data'" | jq -r '.runs[0].data.metrics[] | "\(.key)=\(.value)"'
+Expected output:
+OK
+  24001 data/train.csv
+   6001 data/test.csv
+  30002 total
+fraud_rate=0.03...
+
+Task 2: Baseline Models and Why Accuracy Lies
+A model that never predicts fraud is about 97% accurate. You will prove this, then train a logistic regression baseline and log both models to MLflow.
+Step 1: Create the baseline script
+cat <<'EOF' > ~/ml-lab/src/baseline.py
+from sklearn.dummy import DummyClassifier
+from sklearn.linear_model import LogisticRegression
+from common import eval_metrics, init_mlflow, load_split, make_pipeline
+X_train, y_train = load_split("train")
+X_test, y_test = load_split("test")
+mlflow = init_mlflow()
+models = {
+    "dummy_majority": make_pipeline(DummyClassifier(strategy="most_frequent")),
+    "logreg_baseline": make_pipeline(LogisticRegression(max_iter=1000)),
+}
+header = f"{'model':<18}{'accuracy':>9}{'roc_auc':>9}{'pr_auc':>8}{'precision':>10}{'recall':>8}"
+rows = []
+for name, pipe in models.items():
+    with mlflow.start_run(run_name=name):
+        mlflow.set_tag("task", "baseline")
+        pipe.fit(X_train, y_train)
+        proba = pipe.predict_proba(X_test)[:, 1]
+        m = eval_metrics(y_test, proba, threshold=0.5)
+        mlflow.log_param("estimator", type(pipe.named_steps["model"]).__name__)
+        mlflow.log_metrics({f"test_{k}": v for k, v in m.items()})
+        rows.append(f"{name:<18}{m['accuracy']:>9.4f}{m['roc_auc']:>9.4f}{m['pr_auc']:>8.4f}"
+                    f"{m['precision']:>10.4f}{m['recall']:>8.4f}")
+print(header)
+print("\n".join(rows))
+EOF
+cd ~/ml-lab && python src/baseline.py 2>&1 | grep -v "View "
+Expected output (logistic regression values are approximate):
+model              accuracy  roc_auc  pr_auc precision  recall
+dummy_majority       0.97xx   0.5000  0.03xx    0.0000  0.0000
+logreg_baseline      0.97xx   0.7x-0.8x 0.1x-0.3x 0.xxxx  0.0x-0.1x
+Step 2: Interpret the numbers
+• Accuracy: the dummy model and logistic regression have almost the same accuracy, yet only one of them has any skill. Accuracy is dominated by the 97% negatives.
+• PR-AUC (average precision): a random ranker scores roughly the positive rate (about 0.03). Use this baseline when reading PR-AUC on imbalanced data.
+• Recall at threshold 0.5: it is tiny. With 3% prevalence, few transactions ever reach a 0.5 probability. The default threshold is a business decision you have not made yet. Task 3 addresses it.
+Verification
+mlq "tags.task = 'baseline'" | jq -r '.runs[] | [.info.run_name, (.data.metrics[] | select(.key=="test_pr_auc") | .value)] | @tsv'
+Expected output: two rows, with the logistic regression PR-AUC several times higher than the dummy's.
+logreg_baseline	0.2...
+dummy_majority	0.03...
+
+Task 3: Imbalanced Learning, Leakage and Cost-Sensitive Thresholds
+You will compare three strategies with 5-fold stratified cross-validation:
+• No rebalancing.
+• Class weighting.
+• SMOTE placed inside an imbalanced-learn pipeline, so synthetic samples are only ever created from the training fold.
+You will also run a deliberately leaky version to see how badly incorrect resampling inflates scores. Then you will choose the decision threshold that minimises business cost.
+Step 1: Create the imbalance comparison script
+cat <<'EOF' > ~/ml-lab/src/imbalance.py
+import numpy as np
+from imblearn.over_sampling import SMOTE
+from imblearn.pipeline import Pipeline as ImbPipeline
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import make_scorer, precision_score, recall_score
+from sklearn.model_selection import StratifiedKFold, cross_validate
+from common import SEED, build_preprocessor, init_mlflow, load_split, make_pipeline
+SCORING = {
+    "pr_auc": "average_precision",
+    "roc_auc": "roc_auc",
+    "precision": make_scorer(precision_score, zero_division=0),
+    "recall": make_scorer(recall_score, zero_division=0),
+}
+skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+X, y = load_split("train")
+candidates = {
+    "lr_plain": make_pipeline(LogisticRegression(max_iter=1000)),
+    "lr_balanced": make_pipeline(LogisticRegression(max_iter=1000, class_weight="balanced")),
+    # Correct: SMOTE is a pipeline step, so it only sees the training fold.
+    "lr_smote": ImbPipeline([("prep", build_preprocessor()),
+                             ("smote", SMOTE(random_state=SEED)),
+                             ("model", LogisticRegression(max_iter=1000))]),
+}
+results = {}
+for name, est in candidates.items():
+    cv = cross_validate(est, X, y, cv=skf, scoring=SCORING, n_jobs=1)
+    results[name] = {k: float(np.mean(cv[f"test_{k}"])) for k in SCORING}
+# WRONG ON PURPOSE: preprocess + oversample the whole training set, then cross-validate.
+Xp = build_preprocessor().fit_transform(X)
+Xs, ys = SMOTE(random_state=SEED).fit_resample(Xp, y)
+cv = cross_validate(LogisticRegression(max_iter=1000), Xs, ys, cv=skf, scoring=SCORING)
+results["lr_smote_LEAKY"] = {k: float(np.mean(cv[f"test_{k}"])) for k in SCORING}
+mlflow = init_mlflow()
+print(f"{'strategy':<16}{'cv_pr_auc':>10}{'cv_roc_auc':>11}{'cv_precision':>13}{'cv_recall':>10}")
+for name, r in results.items():
+    print(f"{name:<16}{r['pr_auc']:>10.4f}{r['roc_auc']:>11.4f}{r['precision']:>13.4f}{r['recall']:>10.4f}")
+    with mlflow.start_run(run_name=name):
+        mlflow.set_tag("task", "imbalance")
+        mlflow.set_tag("leaky", str(name.endswith("LEAKY")))
+        mlflow.log_metrics({f"cv_{k}": v for k, v in r.items()})
+EOF
+cd ~/ml-lab && python src/imbalance.py 2>&1 | grep -v "View "
+Expected output (approximate; check the pattern rather than the digits):
+strategy         cv_pr_auc cv_roc_auc cv_precision cv_recall
+lr_plain            0.2xxx     0.8xxx       0.4xxx    0.0xxx
+lr_balanced         0.2xxx     0.8xxx       0.0xxx    0.6xxx
+lr_smote            0.2xxx     0.8xxx       0.0xxx    0.6xxx
+lr_smote_LEAKY      0.7xxx+    0.8xxx       0.7xxx    0.7xxx
+What to observe:
+1. Rebalancing barely changes ranking quality. PR-AUC and ROC-AUC are almost identical across the three honest strategies. Rebalancing mainly shifts the predicted probabilities, which changes precision and recall at a fixed 0.5 threshold.
+2. The leaky run looks spectacular but is invalid, for two reasons.
+• Validation folds contain synthetic positives that were interpolated from training points.
+• The validation prevalence is now 50%, not 3%. A reviewer who saw only this number would deploy a model that disappoints in production.
+Step 2: Implement the cost functions (student code)
+The fraud team's cost model:
+• A missed fraud (false negative) costs 200.
+• A false alarm (false positive) costs 5.
+Create the starter file below, then replace each TODO with working code. You will reuse this module in Task 5.
+cat <<'EOF' > ~/ml-lab/src/costs.py
+"""Business cost model for fraud decisions."""
+import numpy as np
+COST_FN = 200.0   # missed fraud
+COST_FP = 5.0     # unnecessary manual review / customer friction
+def expected_cost(y_true, y_prob, threshold, cost_fn=COST_FN, cost_fp=COST_FP):
+    """Total cost of flagging transactions whose probability is >= threshold.
+Spec:
+      - predicted positive  <=>  y_prob >= threshold
+      - cost = cost_fn * (#false negatives) + cost_fp * (#false positives)
+      - return a Python float (total cost, not average)
+    """
+    y_true = np.asarray(y_true)
+    y_prob = np.asarray(y_prob)
+    # TODO 1: compute the boolean prediction vector
+    # TODO 2: count false negatives and false positives
+    # TODO 3: return the total cost as float
+    raise NotImplementedError("TODO: implement expected_cost")
+def best_threshold(y_true, y_prob, cost_fn=COST_FN, cost_fp=COST_FP, grid=None):
+    """Return (threshold, cost) minimising expected_cost over the grid.
+Spec:
+      - default grid: np.linspace(0.01, 0.99, 99)
+      - on ties, return the FIRST (smallest) threshold that reaches the minimum
+      - return (float threshold, float cost)
+    """
+    if grid is None:
+        grid = np.linspace(0.01, 0.99, 99)
+    # TODO 4: evaluate expected_cost for every threshold in grid
+    # TODO 5: pick the minimum (first on ties) and return (threshold, cost)
+    raise NotImplementedError("TODO: implement best_threshold")
+EOF
+Test your implementation against this hand-calculated example:
+cd ~/ml-lab && python - <<'EOF'
+import sys; sys.path.insert(0, "src")
+import numpy as np
+from costs import expected_cost, best_threshold
+y = np.array([1, 0, 1, 0]); p = np.array([0.9, 0.6, 0.2, 0.1])
+print("cost@0.5 =", expected_cost(y, p, 0.5))
+t, c = best_threshold(y, p)
+print("best =", round(t, 2), c)
+EOF
+Expected output:
+cost@0.5 = 205.0
+best = 0.11 5.0
+At 0.5, one fraud is missed (200) and one false alarm is raised (5). Any threshold in (0.1, 0.2] catches both frauds at the price of a single false alarm.
+Reference implementation (compare only after attempting it yourself):
+def expected_cost(y_true, y_prob, threshold, cost_fn=COST_FN, cost_fp=COST_FP):
+    y_true = np.asarray(y_true)
+    y_prob = np.asarray(y_prob)
+    pred = y_prob >= threshold
+    fn = np.sum((y_true == 1) & ~pred)
+    fp = np.sum((y_true == 0) & pred)
+    return float(cost_fn * fn + cost_fp * fp)
+def best_threshold(y_true, y_prob, cost_fn=COST_FN, cost_fp=COST_FP, grid=None):
+    if grid is None:
+        grid = np.linspace(0.01, 0.99, 99)
+    costs = [expected_cost(y_true, y_prob, t, cost_fn, cost_fp) for t in grid]
+    i = int(np.argmin(costs))
+    return float(grid[i]), float(costs[i])
+Step 3: Tune the threshold on out-of-fold predictions
+The threshold must be chosen on data the model was not trained on, but without touching the test set. Out-of-fold (OOF) predictions from cross-validation are the standard answer.
+cat <<'EOF' > ~/ml-lab/src/threshold.py
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from common import SEED, init_mlflow, load_split, make_pipeline
+from costs import COST_FN, COST_FP, best_threshold, expected_cost
+X, y = load_split("train")
+skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+pipe = make_pipeline(LogisticRegression(max_iter=1000, class_weight="balanced"))
+oof = cross_val_predict(pipe, X, y, cv=skf, method="predict_proba")[:, 1]
+c05 = expected_cost(y.values, oof, 0.5)
+t, c = best_threshold(y.values, oof)
+print(f"Out-of-fold predictions : {len(oof)} rows")
+print(f"Cost at threshold 0.50  : {c05:,.0f}")
+print(f"Best threshold          : {t:.2f}")
+print(f"Cost at best threshold  : {c:,.0f}  (saving {100*(c05-c)/c05:.1f}%)")
+print(f"Bayes threshold for calibrated probs would be {COST_FP/(COST_FP+COST_FN):.3f}")
+mlflow = init_mlflow()
+with mlflow.start_run(run_name="lr_balanced_cost_threshold"):
+    mlflow.set_tag("task", "threshold")
+    mlflow.log_params({"cost_fn": COST_FN, "cost_fp": COST_FP})
+    mlflow.log_metrics({"oof_cost_at_0_5": c05, "oof_best_cost": c, "best_threshold": t})
+EOF
+cd ~/ml-lab && python src/threshold.py 2>&1 | grep -v "View "
+Expected output (digits vary; the best cost is always less than or equal to the cost at 0.5):
+Out-of-fold predictions : 24000 rows
+Cost at threshold 0.50  : xx,xxx
+Best threshold          : 0.xx
+Cost at best threshold  : xx,xxx  (saving xx.x%)
+Bayes threshold for calibrated probs would be 0.024
+Discussion point: for well-calibrated probabilities, theory says to flag when p > C_FP / (C_FP + C_FN) = 0.024. Your empirical threshold is much higher because class_weight="balanced" inflates the probabilities. You will measure calibration in Task 6.
+Verification
+mlq "tags.task = 'imbalance'" | jq -r '.runs[] | [.info.run_name, (.data.metrics[] | select(.key=="cv_pr_auc") | .value)] | @tsv'
+mlq "tags.task = 'threshold'" | jq -r '.runs[0].data.metrics[] | "\(.key)=\(.value)"'
+Expected output: four imbalance runs, where lr_smote_LEAKY has by far the highest cv_pr_auc, followed by the three threshold metrics.
+
+Task 4: Ensemble Methods: Bagging, Boosting and Stacking
+Logistic regression cannot represent the interaction "night AND web" or a ratio of two features. Tree ensembles can. You will compare five models with 3-fold stratified CV on the training set, then confirm the results on the held-out test set.
+Step 1: Create the ensemble comparison script
+cat <<'EOF' > ~/ml-lab/src/ensembles.py
+import time
+from sklearn.ensemble import (HistGradientBoostingClassifier, RandomForestClassifier,
+                              StackingClassifier)
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_score
+from xgboost import XGBClassifier
+from common import SEED, eval_metrics, init_mlflow, load_split, make_pipeline
+X, y = load_split("train")
+X_test, y_test = load_split("test")
+skf = StratifiedKFold(n_splits=3, shuffle=True, random_state=SEED)
+def lr():
+    return make_pipeline(LogisticRegression(max_iter=1000, class_weight="balanced"))
+def rf():   # bagging + random feature subsets
+    return make_pipeline(RandomForestClassifier(
+        n_estimators=150, min_samples_leaf=5, max_features="sqrt",
+        class_weight="balanced_subsample", n_jobs=-1, random_state=SEED), scale=False)
+def hgb():  # gradient boosting, histogram based (LightGBM-style) in scikit-learn
+    return make_pipeline(HistGradientBoostingClassifier(
+        max_iter=300, learning_rate=0.08, random_state=SEED), scale=False)
+def xgbm():  # regularised gradient boosting
+    return make_pipeline(XGBClassifier(
+        n_estimators=300, max_depth=4, learning_rate=0.08, subsample=0.8,
+        colsample_bytree=0.8, tree_method="hist", eval_metric="aucpr",
+        n_jobs=2, random_state=SEED), scale=False)
+candidates = {
+    "logreg_balanced": lr(),
+    "random_forest": rf(),
+    "hist_gradient_boosting": hgb(),
+    "xgboost": xgbm(),
+    # Stacking: base-model OOF probabilities -> logistic-regression meta-learner
+    "stacking_lr_rf_xgb": StackingClassifier(
+        estimators=[("lr", lr()), ("rf", rf()), ("xgb", xgbm())],
+        final_estimator=LogisticRegression(max_iter=1000),
+        stack_method="predict_proba", cv=3, n_jobs=1),
+}
+mlflow = init_mlflow()
+board = []
+for name, est in candidates.items():
+    t0 = time.time()
+    cv = cross_val_score(est, X, y, cv=skf, scoring="average_precision", n_jobs=1)
+    est.fit(X, y)
+    m = eval_metrics(y_test, est.predict_proba(X_test)[:, 1])
+    secs = time.time() - t0
+    with mlflow.start_run(run_name=name):
+        mlflow.set_tag("task", "ensembles")
+        mlflow.log_metrics({"cv_pr_auc_mean": float(cv.mean()), "cv_pr_auc_std": float(cv.std()),
+                            "test_pr_auc": m["pr_auc"], "test_roc_auc": m["roc_auc"],
+                            "train_seconds": secs})
+    board.append((name, cv.mean(), cv.std(), m["pr_auc"], m["roc_auc"], secs))
+    print(f"done: {name:<24} ({secs:.0f}s)", flush=True)
+print(f"\n{'model':<24}{'cv_pr_auc':>16}{'test_pr_auc':>13}{'test_roc_auc':>14}")
+for name, mu, sd, ap, auc, _ in sorted(board, key=lambda r: -r[1]):
+    print(f"{name:<24}{mu:>9.4f}+/-{sd:.3f}{ap:>13.4f}{auc:>14.4f}")
+EOF
+cd ~/ml-lab && python src/ensembles.py 2>&1 | grep -v "View "
+This takes roughly 4 to 8 minutes on 2 vCPUs. Stacking is the slowest because it trains every base model several times.
+Expected output (approximate; the tree ensembles should clearly beat logistic regression):
+done: logreg_balanced          (2s)
+done: random_forest            (3xs)
+done: hist_gradient_boosting   (1xs)
+done: xgboost                  (1xs)
+done: stacking_lr_rf_xgb       (1xxs)
+model                          cv_pr_auc  test_pr_auc  test_roc_auc
+stacking_lr_rf_xgb        0.4xxx+/-0.0xx       0.4xxx        0.8xxx
+xgboost                   0.4xxx+/-0.0xx       0.4xxx        0.8xxx
+hist_gradient_boosting    0.4xxx+/-0.0xx       0.4xxx        0.8xxx
+random_forest             0.3xxx+/-0.0xx       0.3xxx        0.8xxx
+logreg_balanced           0.2xxx+/-0.0xx       0.2xxx        0.8xxx
+Step 2: Analyse the results
+Answer these in your notes:
+1. Is the gap between the boosting models and stacking larger than the CV standard deviation? If not, the extra complexity and 5 to 10 times longer training of stacking is not justified.
+2. Why does Random Forest usually trail boosting here? Consider bias versus variance: bagging reduces variance, while boosting reduces bias.
+3. The PR-AUC differences between models are much larger than the ROC-AUC differences. Why is ROC-AUC less sensitive on imbalanced data?
+For the rest of the lab you will tune XGBoost. It is near the top, fast, and has exact TreeSHAP built in.
+Verification
+mlq "tags.task = 'ensembles'" | jq -r '.runs[] | [.info.run_name, (.data.metrics[] | select(.key=="cv_pr_auc_mean") | .value)] | @tsv' | sort -t$'\t' -k2 -nr
+Expected output: five runs sorted by CV PR-AUC, with logreg_balanced at the bottom.
+
+Task 5: Bayesian Hyperparameter Optimisation and Model Registry
+You will tune XGBoost with Optuna's TPE sampler, which is a form of Bayesian optimisation. The MedianPruner stops unpromising trials after their second CV fold. The study is stored in SQLite, so it can be resumed or inspected later.
+After tuning, you will:
+• Choose a cost-optimal threshold on out-of-fold predictions.
+• Log everything to MLflow.
+• Register the model and give it the alias champion.
+Step 1: Create the tuning script
+cat <<'EOF' > ~/ml-lab/src/tune.py
+import sys
+import time
+import numpy as np
+import optuna
+from mlflow.tracking import MlflowClient
+from optuna.trial import TrialState
+from sklearn.metrics import average_precision_score
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from xgboost import XGBClassifier
+from common import LAB, MODEL_NAME, SEED, eval_metrics, init_mlflow, load_split, make_pipeline
+from costs import COST_FN, COST_FP, best_threshold, expected_cost
+N_TRIALS = int(sys.argv[1]) if len(sys.argv) > 1 else 30
+X, y = load_split("train")
+X_test, y_test = load_split("test")
+skf = StratifiedKFold(n_splits=3, shuffle=True, random_state=SEED)
+folds = list(skf.split(X, y))
+def build(params):
+    return make_pipeline(XGBClassifier(**params, tree_method="hist", eval_metric="aucpr",
+                                       n_jobs=2, random_state=SEED), scale=False)
+def objective(trial):
+    params = {
+        "n_estimators": trial.suggest_int("n_estimators", 100, 500, step=50),
+        "max_depth": trial.suggest_int("max_depth", 2, 8),
+        "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
+        "subsample": trial.suggest_float("subsample", 0.6, 1.0),
+        "colsample_bytree": trial.suggest_float("colsample_bytree", 0.5, 1.0),
+        "min_child_weight": trial.suggest_int("min_child_weight", 1, 20),
+        "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 10.0, log=True),
+        "scale_pos_weight": trial.suggest_float("scale_pos_weight", 1.0, 30.0, log=True),
+    }
+    scores = []
+    for step, (tr, va) in enumerate(folds):
+        pipe = build(params)
+        pipe.fit(X.iloc[tr], y.iloc[tr])
+        scores.append(average_precision_score(y.iloc[va], pipe.predict_proba(X.iloc[va])[:, 1]))
+        trial.report(float(np.mean(scores)), step)
+        if trial.should_prune():
+            raise optuna.TrialPruned()
+    return float(np.mean(scores))
+optuna.logging.set_verbosity(optuna.logging.WARNING)
+study = optuna.create_study(
+    study_name="xgb-fraud", storage=f"sqlite:///{LAB / 'optuna.db'}", direction="maximize",
+    sampler=optuna.samplers.TPESampler(seed=SEED),
+    pruner=optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=1),
+    load_if_exists=True)
+t0 = time.time()
+study.optimize(objective, n_trials=N_TRIALS)
+done = len(study.get_trials(states=(TrialState.COMPLETE,)))
+pruned = len(study.get_trials(states=(TrialState.PRUNED,)))
+print(f"Finished {N_TRIALS} trials in {time.time()-t0:.0f}s "
+      f"(study total: complete={done} pruned={pruned})")
+print(f"Best CV PR-AUC : {study.best_value:.4f}")
+print(f"Best params    : {study.best_params}")
+best = study.best_params
+oof = cross_val_predict(build(best), X, y, cv=skf, method="predict_proba")[:, 1]
+thr, oof_cost = best_threshold(y.values, oof, COST_FN, COST_FP)
+pipe = build(best)
+pipe.fit(X, y)
+proba = pipe.predict_proba(X_test)[:, 1]
+m = eval_metrics(y_test, proba, threshold=thr)
+test_cost = expected_cost(y_test.values, proba, thr)
+test_cost_05 = expected_cost(y_test.values, proba, 0.5)
+print(f"Cost-optimal threshold (OOF) : {thr:.2f}")
+print(f"Test PR-AUC={m['pr_auc']:.4f} ROC-AUC={m['roc_auc']:.4f} "
+      f"precision={m['precision']:.3f} recall={m['recall']:.3f}")
+print(f"Test cost at 0.50={test_cost_05:,.0f}  at {thr:.2f}={test_cost:,.0f}")
+mlflow = init_mlflow()
+with mlflow.start_run(run_name="xgb_optuna_best") as run:
+    mlflow.set_tag("task", "tuning")
+    mlflow.log_params(best)
+    mlflow.log_param("study_trials_total", len(study.trials))
+    mlflow.log_metric("cv_pr_auc", study.best_value)
+    mlflow.log_metrics({f"test_{k}": v for k, v in m.items()})
+    mlflow.log_metrics({"decision_threshold": thr, "test_cost": test_cost,
+                        "test_cost_at_0_5": test_cost_05})
+    mlflow.sklearn.log_model(pipe, artifact_path="model", registered_model_name=MODEL_NAME,
+                             input_example=X.dropna().head(5))
+    run_id = run.info.run_id
+client = MlflowClient()
+version = max(int(v.version) for v in client.search_model_versions(f"name='{MODEL_NAME}'")
+              if v.run_id == run_id)
+client.set_registered_model_alias(MODEL_NAME, "champion", str(version))
+print(f"Registered {MODEL_NAME} version {version} with alias 'champion'")
+EOF
+cd ~/ml-lab && python src/tune.py 30 2>&1 | grep -v "View "
+The run takes roughly 5 to 12 minutes. Expected output (values vary):
+Finished 30 trials in 4xxs (study total: complete=2x pruned=x)
+Best CV PR-AUC : 0.4xxx
+Best params    : {'n_estimators': ..., 'max_depth': ..., 'learning_rate': ..., ..., 'scale_pos_weight': ...}
+Cost-optimal threshold (OOF) : 0.xx
+Test PR-AUC=0.4xxx ROC-AUC=0.8xxx precision=0.xxx recall=0.xxx
+Test cost at 0.50=xx,xxx  at 0.xx=xx,xxx
+Successfully registered model 'fraud-detector'.
+Created version '1' of model 'fraud-detector'.
+Registered fraud-detector version 1 with alias 'champion'
+MLflow may print a hint that integer columns cannot represent missing values. This is expected: the model handles NaNs through the imputers, and the API validates inputs separately.
+The best CV PR-AUC should be equal to or slightly above the untuned XGBoost from Task 4. Gains from tuning are often modest when the defaults are already reasonable. That is itself a useful finding.
+Step 2: Inspect the study
+Look at how much each hyperparameter mattered, and at the effect of pruning:
+cd ~/ml-lab && python - <<'EOF'
+import optuna
+from optuna.trial import TrialState
+s = optuna.load_study(study_name="xgb-fraud", storage="sqlite:///optuna.db")
+print("trials:", len(s.trials), "| pruned:", len(s.get_trials(states=(TrialState.PRUNED,))))
+imp = optuna.importance.get_param_importances(s)
+for k, v in imp.items():
+    print(f"{k:<18}{v:.3f}")
+EOF
+Expected output (the order varies; learning_rate, max_depth or min_child_weight are commonly near the top):
+trials: 30 | pruned: x
+learning_rate     0.xxx
+max_depth         0.xxx
+...
+Re-running tune.py adds more trials to the same study because load_if_exists=True. It also creates a new model version and moves the champion alias to it. Delete optuna.db if you want a fresh study.
+Verification
+Query the registry through the REST API:
+curl -s "http://127.0.0.1:5000/api/2.0/mlflow/registered-models/alias?name=fraud-detector&alias=champion" \
+  | jq '{name: .model_version.name, version: .model_version.version, aliases: .model_version.aliases, run_id: .model_version.run_id}'
+mlq "tags.task = 'tuning'" | jq -r '.runs[0].data.metrics[] | select(.key|test("decision_threshold|test_pr_auc|cv_pr_auc")) | "\(.key)=\(.value)"'
+Expected output:
+{
+  "name": "fraud-detector",
+  "version": "1",
+  "aliases": [
+    "champion"
+  ],
+  "run_id": "..."
+}
+cv_pr_auc=0.4...
+decision_threshold=0....
+test_pr_auc=0.4...
+
+Task 6: Explainability and Probability Calibration
+Auditors ask two questions:
+• Which features drive the model? (global explanation)
+• Why was this particular transaction flagged? (local explanation)
+The operations team asks a third: can a predicted "0.30" be read as a 30% chance? That is calibration.
+XGBoost computes exact TreeSHAP contributions natively with pred_contribs=True, so no extra library is needed.
+Step 1: Implement contribution aggregation (student code)
+One-hot encoding splits merchant_category into six columns. Auditors need explanations at the level of the original features. Because SHAP values are additive, you can sum a feature's one-hot contributions within each row.
+cat <<'EOF' > ~/ml-lab/src/explain_utils.py
+"""Helpers to express SHAP contributions in terms of the original (raw) features."""
+import numpy as np
+import pandas as pd
+def raw_feature_name(transformed_name, cat_features):
+    """Map a ColumnTransformer output name back to its raw feature.
+Spec:
+      'num__amount'                          -> 'amount'
+      'cat__merchant_category_online_gaming' -> 'merchant_category'
+      'cat__channel_web'                     -> 'channel'
+      - split on the first '__' into prefix and rest
+      - for prefix 'cat', return the categorical feature that `rest` starts with
+        followed by '_' (check longer names first to be safe)
+      - otherwise return `rest`
+    """
+    # TODO 1
+    raise NotImplementedError("TODO: implement raw_feature_name")
+def aggregate_contributions(contribs, names, cat_features):
+    """Global importance per raw feature.
+Spec:
+      contribs: array of shape (n_rows, n_transformed) WITHOUT the bias column
+      names:    list of n_transformed transformed feature names
+      Steps:
+        1. for every row, SUM the contributions of all columns belonging to the same raw feature
+        2. take the absolute value of each per-row sum
+        3. average over rows
+      Return a pandas Series indexed by raw feature name, sorted descending.
+    """
+    # TODO 2
+    raise NotImplementedError("TODO: implement aggregate_contributions")
+EOF
+Test your implementation:
+cd ~/ml-lab && python - <<'EOF'
+import sys; sys.path.insert(0, "src")
+import numpy as np
+from explain_utils import raw_feature_name, aggregate_contributions
+cats = ["merchant_category", "channel"]
+print(raw_feature_name("num__amount", cats), raw_feature_name("cat__merchant_category_online_gaming", cats))
+s = aggregate_contributions(np.array([[1.0, -0.5, 0.2], [-1.0, 0.5, 0.0]]),
+                            ["num__amount", "cat__channel_web", "cat__channel_pos"], cats)
+print(s.round(3).to_dict())
+EOF
+Expected output:
+amount merchant_category
+{'amount': 1.0, 'channel': 0.4}
+For channel, the per-row sums are -0.3 and 0.5. Their absolute values average to 0.4.
+Reference implementation (compare only after attempting it yourself):
+def raw_feature_name(transformed_name, cat_features):
+    prefix, _, rest = transformed_name.partition("__")
+    if prefix == "cat":
+        for cat in sorted(cat_features, key=len, reverse=True):
+            if rest.startswith(cat + "_"):
+                return cat
+    return rest
+def aggregate_contributions(contribs, names, cat_features):
+    raw = [raw_feature_name(n, cat_features) for n in names]
+    df = pd.DataFrame(contribs, columns=names)
+    per_row = df.T.groupby(raw).sum().T
+    return per_row.abs().mean().sort_values(ascending=False)
+Step 2: Create the explanation and calibration script
+cat <<'EOF' > ~/ml-lab/src/explain.py
+import json
+import numpy as np
+import pandas as pd
+import xgboost as xgb
+from sklearn.base import clone
+from sklearn.calibration import CalibratedClassifierCV, calibration_curve
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import average_precision_score, brier_score_loss
+from common import CAT_FEATURES, MODEL_NAME, REPORTS, SEED, init_mlflow, load_split
+from explain_utils import aggregate_contributions
+mlflow = init_mlflow()
+pipe = mlflow.sklearn.load_model(f"models:/{MODEL_NAME}@champion")
+X_train, y_train = load_split("train")
+X_test, y_test = load_split("test")
+REPORTS.mkdir(exist_ok=True)
+# 1. Model-agnostic global importance: drop in PR-AUC when a raw feature is shuffled
+pi = permutation_importance(pipe, X_test, y_test, scoring="average_precision",
+                            n_repeats=5, random_state=SEED)
+perm = pd.Series(pi.importances_mean, index=X_test.columns).sort_values(ascending=False)
+# 2. Exact TreeSHAP contributions from XGBoost (log-odds space)
+prep = pipe.named_steps["prep"]
+booster = pipe.named_steps["model"].get_booster()
+Xt = prep.transform(X_test)
+names = list(prep.get_feature_names_out())
+dm = xgb.DMatrix(Xt)
+contribs = booster.predict(dm, pred_contribs=True)      # last column = bias
+margin = booster.predict(dm, output_margin=True)
+additive_ok = bool(np.allclose(contribs.sum(axis=1), margin, atol=1e-3))
+shap_global = aggregate_contributions(contribs[:, :-1], names, CAT_FEATURES)
+print("Global importance (permutation, drop in PR-AUC) vs mean |SHAP| (log-odds):")
+print(f"{'feature':<24}{'perm_imp':>10}{'mean|shap|':>12}")
+for f in shap_global.index:
+    print(f"{f:<24}{perm[f]:>10.4f}{shap_global[f]:>12.4f}")
+print(f"SHAP additivity check (sum of contributions == margin): {additive_ok}")
+# 3. Local explanation for the highest-risk test transaction
+proba = pipe.predict_proba(X_test)[:, 1]
+i = int(np.argmax(proba))
+local = pd.Series(contribs[i, :-1], index=names)
+top = local.reindex(local.abs().sort_values(ascending=False).index).head(6)
+print(f"\nHighest-risk test transaction (row {i}), p={proba[i]:.3f}:")
+print(X_test.iloc[i].to_string())
+print(f"bias (expected log-odds) = {contribs[i, -1]:+.3f}")
+for n, v in top.items():
+    print(f"  {n:<40}{v:+.3f}")
+# 4. Calibration
+brier_raw = brier_score_loss(y_test, proba)
+cal = CalibratedClassifierCV(estimator=clone(pipe), method="isotonic", cv=3)
+cal.fit(X_train, y_train)
+proba_cal = cal.predict_proba(X_test)[:, 1]
+brier_cal = brier_score_loss(y_test, proba_cal)
+frac_raw, mean_raw = calibration_curve(y_test, proba, n_bins=5, strategy="quantile")
+frac_cal, mean_cal = calibration_curve(y_test, proba_cal, n_bins=5, strategy="quantile")
+print("\nReliability (quantile bins): mean predicted -> observed fraud rate")
+print("  raw       :", " ".join(f"{p:.3f}->{o:.3f}" for p, o in zip(mean_raw, frac_raw)))
+print("  isotonic  :", " ".join(f"{p:.3f}->{o:.3f}" for p, o in zip(mean_cal, frac_cal)))
+print(f"Observed fraud rate={y_test.mean():.4f}  mean p raw={proba.mean():.4f}  "
+      f"mean p calibrated={proba_cal.mean():.4f}")
+print(f"Brier raw={brier_raw:.5f}  calibrated={brier_cal:.5f}")
+print(f"PR-AUC raw={average_precision_score(y_test, proba):.4f}  "
+      f"calibrated={average_precision_score(y_test, proba_cal):.4f}")
+report = {
+    "permutation_importance": perm.round(5).to_dict(),
+    "shap_global": shap_global.round(5).to_dict(),
+    "additivity_check": additive_ok,
+    "brier_raw": float(brier_raw), "brier_calibrated": float(brier_cal),
+    "mean_pred_raw": float(proba.mean()), "mean_pred_calibrated": float(proba_cal.mean()),
+    "observed_rate": float(y_test.mean()),
+}
+(REPORTS / "explain_report.json").write_text(json.dumps(report, indent=2))
+with mlflow.start_run(run_name="champion_explain_calibration"):
+    mlflow.set_tag("task", "explain")
+    mlflow.log_metrics({"brier_raw": brier_raw, "brier_calibrated": brier_cal,
+                        "additivity_ok": float(additive_ok)})
+    mlflow.log_artifact(str(REPORTS / "explain_report.json"))
+EOF
+cd ~/ml-lab && python src/explain.py 2>&1 | grep -v -e "View " -e "Downloading artifacts"
+Expected output (values vary; the structure and the True check must match):
+Global importance (permutation, drop in PR-AUC) vs mean |SHAP| (log-odds):
+feature                   perm_imp  mean|shap|
+amount                      0.1xxx      0.xxxx
+distance_from_home_km       0.0xxx      0.xxxx
+...
+channel                     0.0xxx      0.xxxx
+SHAP additivity check (sum of contributions == margin): True
+Highest-risk test transaction (row ...), p=0.9xx:
+amount                   ...
+...
+bias (expected log-odds) = -x.xxx
+  num__amount                             +x.xxx
+  num__distance_from_home_km              +x.xxx
+  ...
+Reliability (quantile bins): mean predicted -> observed fraud rate
+  raw       : 0.0xx->0.0xx ... 0.xxx->0.xxx
+  isotonic  : 0.0xx->0.0xx ... 0.xxx->0.xxx
+Observed fraud rate=0.03xx  mean p raw=0.0xxx  mean p calibrated=0.03xx
+Brier raw=0.0xxxx  calibrated=0.0xxxx
+PR-AUC raw=0.4xxx  calibrated=0.4xxx
+Step 3: Interpret the results
+• Agreement between methods: both importance methods should rank amount, distance_from_home_km, merchant_category and the velocity feature near the top. These match the patterns built into the simulator.
+• Two very different methods:
+• Permutation importance measures the loss in PR-AUC when a feature is shuffled, so it is a performance measure.
+• SHAP measures each feature's contribution to individual predictions, so it describes model behaviour.
+• Local explanation: the bias plus all contributions equals the log-odds of this exact prediction. That is the property the additivity check verified, and it makes these explanations auditable.
+• Calibration: if Optuna picked a large scale_pos_weight, the raw mean probability is far above the observed fraud rate. In that case isotonic calibration lowers the Brier score substantially. The calibrated mean should be close to the observed rate.
+• Ranking is preserved: PR-AUC barely changes after calibration, because calibration changes probabilities, not the order of transactions. This is why we tuned the decision threshold on the same uncalibrated model we deploy. Threshold and probabilities must come from the same model.
+Verification
+cd ~/ml-lab
+jq '{additivity_check, brier_raw, brier_calibrated, observed_rate, mean_pred_calibrated}' reports/explain_report.json
+mlq "tags.task = 'explain'" | jq -r '.runs[0].data.metrics[] | "\(.key)=\(.value)"'
+Expected output: "additivity_check": true, and mean_pred_calibrated close to observed_rate.
+
+Task 7: Containerised Model Serving
+You will export the champion from the registry and build a FastAPI service with strict input validation. You will then run it in Docker and prove that the API returns the same probabilities as the training environment.
+Step 1: Export the champion from the registry
+cat <<'EOF' > ~/ml-lab/src/export_champion.py
+import json
+from datetime import datetime, timezone
+import joblib
+from mlflow.tracking import MlflowClient
+from common import FEATURES, MODEL_NAME, MODELS, init_mlflow
+mlflow = init_mlflow()
+client = MlflowClient()
+mv = client.get_model_version_by_alias(MODEL_NAME, "champion")
+run = client.get_run(mv.run_id)
+model = mlflow.sklearn.load_model(f"models:/{MODEL_NAME}@champion")
+MODELS.mkdir(exist_ok=True)
+joblib.dump(model, MODELS / "fraud_model.joblib")
+meta = {
+    "model_name": MODEL_NAME,
+    "model_version": mv.version,
+    "run_id": mv.run_id,
+    "threshold": run.data.metrics["decision_threshold"],
+    "test_pr_auc": run.data.metrics["test_pr_auc"],
+    "features": FEATURES,
+    "exported_at": datetime.now(timezone.utc).isoformat(),
+}
+(MODELS / "model_meta.json").write_text(json.dumps(meta, indent=2))
+print(json.dumps(meta, indent=2))
+EOF
+cd ~/ml-lab && python src/export_champion.py 2>&1 | grep -v "Downloading artifacts"
+Expected output:
+{
+  "model_name": "fraud-detector",
+  "model_version": "1",
+  "run_id": "...",
+  "threshold": 0.xx,
+  "test_pr_auc": 0.4...,
+  "features": [ "amount", "hour", ... ],
+  "exported_at": "..."
+}
+Step 2: Create the API
+The API includes:
+• Pydantic validation, which rejects impossible values and NaN.
+• Explicit handling of missing optional fields, using the same NaN semantics as training.
+• A health endpoint and a metadata endpoint.
+cat <<'EOF' > ~/ml-lab/serving/app.py
+import json
+import os
+from pathlib import Path
+from typing import Annotated, List, Literal, Optional
+import joblib
+import numpy as np
+import pandas as pd
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
+NUM_FEATURES = ["amount", "hour", "account_age_days", "txn_count_24h",
+                "distance_from_home_km", "avg_amount_30d"]
+CAT_FEATURES = ["merchant_category", "channel"]
+FEATURES = NUM_FEATURES + CAT_FEATURES
+MODEL_DIR = Path(os.environ.get("MODEL_DIR", "/app/model"))
+model = joblib.load(MODEL_DIR / "fraud_model.joblib")
+meta = json.loads((MODEL_DIR / "model_meta.json").read_text())
+THRESHOLD = float(os.environ.get("DECISION_THRESHOLD", meta["threshold"]))
+app = FastAPI(title="fraud-detector", version=str(meta["model_version"]))
+class Transaction(BaseModel):
+    amount: float = Field(gt=0, allow_inf_nan=False)
+    hour: int = Field(ge=0, le=23)
+    merchant_category: Optional[str] = None
+    channel: Literal["pos", "web", "mobile"]
+    account_age_days: int = Field(ge=0)
+    txn_count_24h: int = Field(ge=0)
+    distance_from_home_km: Optional[Annotated[float, Field(ge=0, allow_inf_nan=False)]] = None
+    avg_amount_30d: float = Field(gt=0, allow_inf_nan=False)
+class Batch(BaseModel):
+    transactions: List[Transaction] = Field(min_length=1, max_length=1000)
+@app.get("/health")
+def health():
+    return {"status": "ok", "model_name": meta["model_name"],
+            "model_version": meta["model_version"]}
+@app.get("/metadata")
+def metadata():
+    return {**meta, "active_threshold": THRESHOLD}
+@app.post("/predict")
+def predict(batch: Batch):
+    df = pd.DataFrame([t.model_dump() for t in batch.transactions])[FEATURES]
+    df[NUM_FEATURES] = df[NUM_FEATURES].astype(float)                       # None -> NaN
+    df[CAT_FEATURES] = df[CAT_FEATURES].where(df[CAT_FEATURES].notna(), np.nan)
+    proba = model.predict_proba(df)[:, 1]
+    return {
+        "model_version": meta["model_version"],
+        "threshold": THRESHOLD,
+        "predictions": [{"fraud_probability": float(p), "is_fraud": bool(p >= THRESHOLD)}
+                        for p in proba],
+    }
+EOF
+Step 3: Create the image definition
+The container must use the same library versions as training, otherwise the pickled pipeline may fail to load or behave differently. The slim base image lacks the OpenMP runtime that XGBoost needs, so libgomp1 is installed explicitly.
+cat <<'EOF' > ~/ml-lab/serving/requirements.txt
+numpy==1.26.4
+pandas==2.2.2
+scipy==1.13.1
+scikit-learn==1.5.1
+xgboost-cpu==2.1.1
+joblib==1.4.2
+fastapi==0.112.0
+pydantic==2.8.2
+uvicorn==0.30.5
+EOF
+cat <<'EOF' > ~/ml-lab/serving/Dockerfile
+FROM python:3.10-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libgomp1 curl \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY serving/requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY serving/app.py .
+COPY models/fraud_model.joblib models/model_meta.json /app/model/
+RUN useradd --create-home appuser
+USER appuser
+EXPOSE 8000
+HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \
+  CMD curl -fs http://127.0.0.1:8000/health || exit 1
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+EOF
+cat <<'EOF' > ~/ml-lab/.dockerignore
+.venv
+mlartifacts
+mlruns
+data
+reports
+*.db
+*.out
+EOF
+Without .dockerignore, Docker would send the virtual environment (more than 1 GB) as build context on every build.
+Step 4: Build and run the container
+cd ~/ml-lab
+docker build -t fraud-api:1.0 -f serving/Dockerfile .
+docker run -d --name fraud-api -p 127.0.0.1:8000:8000 --memory 1g --restart unless-stopped fraud-api:1.0
+for i in $(seq 1 30); do
+  s=$(docker inspect -f '{{.State.Health.Status}}' fraud-api); echo "health: $s"
+  [ "$s" = "healthy" ] && break; sleep 3
+done
+Expected output (the final lines):
+...
+ => naming to docker.io/library/fraud-api:1.0
+<container id>
+health: starting
+...
+health: healthy
+If the status becomes unhealthy or the container exits, run docker logs fraud-api. See the Troubleshooting section, especially libgomp and version mismatches.
+Step 5: Exercise the API with curl
+cat <<'EOF' > ~/ml-lab/serving/sample.json
+{"transactions": [
+  {"amount": 42.5, "hour": 14, "merchant_category": "grocery", "channel": "pos",
+   "account_age_days": 2100, "txn_count_24h": 2, "distance_from_home_km": 3.2, "avg_amount_30d": 38.0},
+  {"amount": 890.0, "hour": 3, "merchant_category": "electronics", "channel": "web",
+   "account_age_days": 12, "txn_count_24h": 9, "distance_from_home_km": 420.0, "avg_amount_30d": 35.0}
+]}
+EOF
+curl -s http://127.0.0.1:8000/health | jq
+curl -s -X POST http://127.0.0.1:8000/predict -H 'Content-Type: application/json' \
+     -d @$HOME/ml-lab/serving/sample.json | jq
+Expected output (probabilities vary; the first transaction is low risk and the second is very high risk):
+{
+  "status": "ok",
+  "model_name": "fraud-detector",
+  "model_version": "1"
+}
+{
+  "model_version": "1",
+  "threshold": 0.xx,
+  "predictions": [
+    { "fraud_probability": 0.00x, "is_fraud": false },
+    { "fraud_probability": 0.9xx, "is_fraud": true }
+  ]
+}
+Step 6: Troubleshoot invalid payloads
+Production callers send bad data, and the API must reject it with a clear 422 rather than crash or silently mis-score.
+# Out-of-range hour
+curl -s -X POST http://127.0.0.1:8000/predict -H 'Content-Type: application/json' \
+  -d '{"transactions":[{"amount":10,"hour":27,"channel":"pos","account_age_days":5,"txn_count_24h":1,"avg_amount_30d":10}]}' \
+  | jq -c '.detail[] | {loc, msg}'
+# NaN is valid for Python's JSON parser but must not reach the model
+curl -s -X POST http://127.0.0.1:8000/predict -H 'Content-Type: application/json' \
+  -d '{"transactions":[{"amount":10,"hour":3,"channel":"pos","account_age_days":5,"txn_count_24h":1,"avg_amount_30d":10,"distance_from_home_km":NaN}]}' \
+  | jq -c '.detail[] | {loc, msg}'
+# Missing optional fields are fine and are imputed exactly as in training
+curl -s -X POST http://127.0.0.1:8000/predict -H 'Content-Type: application/json' \
+  -d '{"transactions":[{"amount":10,"hour":3,"merchant_category":null,"channel":"web","account_age_days":5,"txn_count_24h":1,"avg_amount_30d":10}]}' \
+  | jq -c '.predictions'
+Expected output:
+{"loc":["body","transactions",0,"hour"],"msg":"Input should be less than or equal to 23"}
+{"loc":["body","transactions",0,"distance_from_home_km"],"msg":"Input should be a finite number"}
+[{"fraud_probability":0.0xx,"is_fraud":...}]
+The NaN case explains why the monitoring client in Task 8 converts NaN to JSON null before calling the API.
+Step 7: Prove training/serving parity
+cat <<'EOF' > ~/ml-lab/src/compare_api.py
+import json
+import urllib.request
+import joblib
+import numpy as np
+from common import MODELS, load_split
+X_test, _ = load_split("test")
+sample = X_test.head(20)
+local = joblib.load(MODELS / "fraud_model.joblib").predict_proba(sample)[:, 1]
+records = sample.astype(object).where(sample.notna(), None).to_dict(orient="records")
+body = json.dumps({"transactions": records}, default=lambda o: o.item()).encode()
+req = urllib.request.Request("http://127.0.0.1:8000/predict", data=body,
+                             headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=30) as r:
+    remote = np.array([p["fraud_probability"] for p in json.loads(r.read())["predictions"]])
+diff = float(np.abs(local - remote).max())
+print(f"rows compared: {len(sample)}")
+print(f"max |local - api| = {diff:.2e}")
+print("MATCH" if diff < 1e-6 else "MISMATCH")
+EOF
+cd ~/ml-lab && python src/compare_api.py
+Expected output:
+rows compared: 20
+max |local - api| = 0.00e+00
+MATCH
+A difference of exactly zero, or something like 1e-08, is fine.
+Verification
+docker ps --filter name=fraud-api --format '{{.Names}} {{.Status}}'
+curl -s http://127.0.0.1:8000/metadata | jq '{model_version, active_threshold, test_pr_auc}'
+Expected output:
+fraud-api Up x minutes (healthy)
+{
+  "model_version": "1",
+  "active_threshold": 0.xx,
+  "test_pr_auc": 0.4...
+}
+
+Task 8: Drift Monitoring and the Retrain Decision
+Weeks after deployment, two new batches arrive with delayed fraud labels:
+• control: same process as training.
+• drift: amounts are inflated, mobile usage has grown, and fraudsters have moved to mobile and fuel stations.
+You will measure covariate drift with the Population Stability Index (PSI) and the KS test. You will measure performance on the labelled batch through the live API, then make an automated decision.
+Step 1: Implement PSI (student code)
+cat <<'EOF' > ~/ml-lab/src/drift_utils.py
+"""Population Stability Index (PSI) for numeric and categorical features.
+PSI = sum_i (cur_i - ref_i) * ln(cur_i / ref_i), over bins i, using proportions.
+Rule of thumb: < 0.10 stable, 0.10-0.25 moderate shift, >= 0.25 significant shift.
+"""
+import numpy as np
+import pandas as pd
+EPS = 1e-4
+def _psi_from_props(ref_p, cur_p):
+    """TODO 1: clip both proportion vectors to at least EPS, then return the PSI as float."""
+    raise NotImplementedError
+def psi_numeric(ref, cur, bins=10):
+    """Spec:
+      - convert both to float arrays and drop NaNs
+      - edges = unique quantiles of `ref` at np.linspace(0, 1, bins + 1)
+      - inner = edges[1:-1]; bin index = np.digitize(x, inner)  (k = len(inner) + 1 bins)
+      - proportions = np.bincount(index, minlength=k) / len(x)  for ref and cur
+      - return _psi_from_props(ref_props, cur_props)
+    """
+    # TODO 2
+    raise NotImplementedError
+def psi_categorical(ref, cur):
+    """Spec:
+      - treat missing values as the category '__MISSING__'
+      - categories = sorted union of categories seen in ref and cur
+      - proportions per category (0 if absent) for ref and cur
+      - return _psi_from_props(ref_props, cur_props)
+    """
+    # TODO 3
+    raise NotImplementedError
+EOF
+Test your implementation:
+cd ~/ml-lab && python - <<'EOF'
+import sys; sys.path.insert(0, "src")
+import numpy as np
+from drift_utils import psi_numeric, psi_categorical
+rng = np.random.default_rng(0)
+a = rng.normal(size=10000)
+print("identical  :", round(psi_numeric(a, a), 6))
+print("shift +1sd :", round(psi_numeric(a, a + 1.0), 3) > 0.25)
+print("categorical:", round(psi_categorical(["a"]*50 + ["b"]*50, ["a"]*80 + ["b"]*20), 3))
+print("with NaN   :", round(psi_categorical(np.array(["a", np.nan, "a", "b"], dtype=object),
+                                            np.array(["a", "a", "a", "b"], dtype=object)), 3) > 0)
+EOF
+Expected output:
+identical  : 0.0
+shift +1sd : True
+categorical: 0.416
+with NaN   : True
+Reference implementation (compare only after attempting it yourself):
+def _psi_from_props(ref_p, cur_p):
+    ref_p = np.clip(np.asarray(ref_p, dtype=float), EPS, None)
+    cur_p = np.clip(np.asarray(cur_p, dtype=float), EPS, None)
+    return float(np.sum((cur_p - ref_p) * np.log(cur_p / ref_p)))
+def psi_numeric(ref, cur, bins=10):
+    ref = np.asarray(ref, dtype=float); cur = np.asarray(cur, dtype=float)
+    ref = ref[~np.isnan(ref)]; cur = cur[~np.isnan(cur)]
+    edges = np.unique(np.quantile(ref, np.linspace(0, 1, bins + 1)))
+    inner = edges[1:-1]
+    k = len(inner) + 1
+    ref_p = np.bincount(np.digitize(ref, inner), minlength=k) / len(ref)
+    cur_p = np.bincount(np.digitize(cur, inner), minlength=k) / len(cur)
+    return _psi_from_props(ref_p, cur_p)
+def psi_categorical(ref, cur):
+    r = pd.Series(ref, dtype=object).fillna("__MISSING__").astype(str)
+    c = pd.Series(cur, dtype=object).fillna("__MISSING__").astype(str)
+    cats = sorted(set(r) | set(c))
+    ref_p = r.value_counts(normalize=True).reindex(cats, fill_value=0).values
+    cur_p = c.value_counts(normalize=True).reindex(cats, fill_value=0).values
+    return _psi_from_props(ref_p, cur_p)
+Step 2: Create the monitoring job
+cat <<'EOF' > ~/ml-lab/src/monitor.py
+import json
+import sys
+import urllib.request
+import numpy as np
+import pandas as pd
+from scipy.stats import ks_2samp
+from sklearn.metrics import average_precision_score, precision_score, recall_score
+from common import (CAT_FEATURES, DATA, FEATURES, MODELS, NUM_FEATURES, REPORTS, TARGET,
+                    init_mlflow)
+from drift_utils import psi_categorical, psi_numeric
+from fraudsim import generate
+API = "http://127.0.0.1:8000/predict"
+BATCHES = {"control": {"seed": 8, "drift": False}, "drift": {"seed": 7, "drift": True}}
+PSI_ALERT = 0.25        # significant population shift
+AP_DROP_ALERT = 0.15    # absolute PR-AUC drop versus the champion's test score
+name = sys.argv[1] if len(sys.argv) > 1 else "control"
+path = DATA / f"batch_{name}.csv"
+if not path.exists():
+    generate(n=5000, **BATCHES[name]).to_csv(path, index=False)
+batch = pd.read_csv(path)
+ref = pd.read_csv(DATA / "train.csv")
+meta = json.loads((MODELS / "model_meta.json").read_text())
+drift = {}
+for col in NUM_FEATURES:
+    drift[col] = {"psi": psi_numeric(ref[col].values, batch[col].values),
+                  "ks_pvalue": float(ks_2samp(ref[col].dropna(), batch[col].dropna()).pvalue)}
+for col in CAT_FEATURES:
+    drift[col] = {"psi": psi_categorical(ref[col].values, batch[col].values), "ks_pvalue": None}
+def score(df, chunk=500):
+    records = df[FEATURES].astype(object).where(df[FEATURES].notna(), None).to_dict("records")
+    probs, flags = [], []
+    for i in range(0, len(records), chunk):
+        body = json.dumps({"transactions": records[i:i + chunk]},
+                          default=lambda o: o.item()).encode()
+        req = urllib.request.Request(API, data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            out = json.loads(r.read())["predictions"]
+        probs += [p["fraud_probability"] for p in out]
+        flags += [int(p["is_fraud"]) for p in out]
+    return np.array(probs), np.array(flags)
+probs, flags = score(batch)
+y = batch[TARGET].values
+ap = float(average_precision_score(y, probs))
+ap_drop = float(meta["test_pr_auc"] - ap)
+recall = float(recall_score(y, flags, zero_division=0))
+precision = float(precision_score(y, flags, zero_division=0))
+reasons = [f"PSI({c})={d['psi']:.3f} >= {PSI_ALERT}" for c, d in drift.items() if d["psi"] >= PSI_ALERT]
+if ap_drop >= AP_DROP_ALERT:
+    reasons.append(f"PR-AUC drop {ap_drop:.3f} >= {AP_DROP_ALERT}")
+decision = "RETRAIN" if reasons else "OK"
+print(f"Batch: {name} ({len(batch)} rows, fraud rate {y.mean():.4f})")
+print(f"{'feature':<24}{'psi':>8}{'ks_pvalue':>12}")
+for c, d in drift.items():
+    ks = "-" if d["ks_pvalue"] is None else f"{d['ks_pvalue']:.4f}"
+    print(f"{c:<24}{d['psi']:>8.3f}{ks:>12}")
+print(f"Model on batch: pr_auc={ap:.4f} (reference {meta['test_pr_auc']:.4f}, drop {ap_drop:+.4f}) "
+      f"recall={recall:.3f} precision={precision:.3f}")
+print(f"Decision: {decision}")
+for r in reasons:
+    print(f"  reason: {r}")
+REPORTS.mkdir(exist_ok=True)
+report = {"batch": name, "rows": len(batch), "fraud_rate": float(y.mean()), "drift": drift,
+          "pr_auc": ap, "reference_pr_auc": meta["test_pr_auc"], "pr_auc_drop": ap_drop,
+          "recall": recall, "precision": precision, "decision": decision, "reasons": reasons,
+          "model_version": meta["model_version"]}
+(REPORTS / f"drift_{name}.json").write_text(json.dumps(report, indent=2))
+mlflow = init_mlflow()
+with mlflow.start_run(run_name=f"monitor_{name}"):
+    mlflow.set_tags({"task": "monitoring", "decision": decision, "batch": name})
+    mlflow.log_metrics({f"psi_{c}": d["psi"] for c, d in drift.items()})
+    mlflow.log_metrics({"batch_pr_auc": ap, "pr_auc_drop": ap_drop,
+                        "batch_recall": recall, "batch_precision": precision})
+    mlflow.log_artifact(str(REPORTS / f"drift_{name}.json"))
+EOF
+cd ~/ml-lab
+python src/monitor.py control 2>&1 | grep -v "View "
+python src/monitor.py drift 2>&1 | grep -v "View "
+Expected output for control (all PSI values are tiny):
+Batch: control (5000 rows, fraud rate 0.0xxx)
+feature                      psi   ks_pvalue
+amount                     0.00x      0.xxxx
+hour                       0.00x      0.xxxx
+account_age_days           0.00x      0.xxxx
+txn_count_24h              0.00x      0.xxxx
+distance_from_home_km      0.00x      0.xxxx
+avg_amount_30d             0.00x      0.xxxx
+merchant_category          0.00x           -
+channel                    0.00x           -
+Model on batch: pr_auc=0.4xxx (reference 0.4xxx, drop +0.0xxx) recall=0.xxx precision=0.xxx
+Decision: OK
+Expected output for drift (amount, txn_count_24h and channel shift strongly):
+Batch: drift (5000 rows, fraud rate 0.04xx)
+feature                      psi   ks_pvalue
+amount                     0.3xx+     0.0000
+hour                       0.00x      0.xxxx
+account_age_days           0.00x      0.xxxx
+txn_count_24h              0.xxx      0.0000
+distance_from_home_km      0.00x      0.xxxx
+avg_amount_30d             0.00x      0.xxxx
+merchant_category          0.00x           -
+channel                    0.3xx           -
+Model on batch: pr_auc=0.xxxx (reference 0.4xxx, drop +0.xxxx) recall=0.xxx precision=0.xxx
+Decision: RETRAIN
+  reason: PSI(amount)=0.3xx >= 0.25
+  reason: PSI(channel)=0.3xx >= 0.25
+  ...
+Step 3: Interpret the results
+• KS versus PSI: with 24,000 reference rows, the KS test flags even trivial shifts as statistically significant. In the control batch, one of six p-values can fall below 0.05 by chance alone (multiple testing). PSI is an effect-size measure, which is why the decision rule uses it.
+• Covariate drift versus concept drift:
+• PSI only sees changes in the inputs (covariate drift).
+• The new fraud pattern (mobile and fuel stations) is concept drift. It changes P(fraud | x) and is only visible through labelled performance.
+• Look at precision on the drift batch. Inflated amounts push many legitimate transactions over the threshold.
+• Both signals are needed, which is why the job checks performance as well as PSI.
+• What retraining means here: retraining means a new training run, a new registry version and the champion/challenger process in the Challenge Extension. It does not mean editing the running container.
+Verification
+cd ~/ml-lab
+jq -r '"\(.batch): \(.decision)  max_psi=\([.drift[].psi] | max | . * 1000 | round / 1000)  pr_auc_drop=\(.pr_auc_drop * 1000 | round / 1000)"' \
+   reports/drift_control.json reports/drift_drift.json
+mlq "tags.task = 'monitoring'" | jq -r '.runs[] | [.info.run_name, (.data.tags[] | select(.key=="decision") | .value)] | @tsv'
+Expected output:
+control: OK  max_psi=0.00x  pr_auc_drop=0.0xx
+drift: RETRAIN  max_psi=0.3xx  pr_auc_drop=0.xxx
+monitor_drift	RETRAIN
+monitor_control	OK
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your session predates usermod -aG docker	Log out and reconnect, then groups must list docker. As a temporary workaround, use sudo docker ...
+ConnectionRefusedError / MlflowException: API request to http://127.0.0.1:5000 failed	MLflow server is not running (for example after a reboot)	~/ml-lab/start_mlflow.sh. If it fails, read ~/ml-lab/mlflow-server.out
+mlq prints nothing, or jq errors with null	Environment not sourced, or the experiment does not exist yet	source ~/ml-lab/env.sh. Run Task 1 Step 4 so the fraud-detection experiment exists
+NotImplementedError: TODO: ...	Student module not completed	Finish the TODOs in costs.py, explain_utils.py or drift_utils.py and rerun its test snippet
+ModuleNotFoundError: No module named 'common'	Code run from a REPL or other folder without src on the path	Run scripts as python src/<script>.py from ~/ml-lab, or add sys.path.insert(0, "src")
+pip downloads nvidia-nccl-cu12 (hundreds of MB)	Plain xgboost was installed instead of xgboost-cpu	pip uninstall -y xgboost nvidia-nccl-cu12 && pip install xgboost-cpu==2.1.1. If xgboost-cpu is unavailable on your mirror, xgboost==2.1.1 also works but is larger
+XGBoostError: ... libgomp.so.1: cannot open shared object file	OpenMP runtime missing on the host or in the image	Host: sudo apt-get install -y libgomp1. Image: keep the libgomp1 line in the Dockerfile and rebuild
+ValueError: Input X contains NaN when using SMOTE	SMOTE placed before the imputer	SMOTE must come after the prep step in the imblearn pipeline
+Leaky SMOTE scores look "great"	Resampling done before splitting	Expected in Task 3. Never resample outside the CV training fold
+optuna.exceptions.DuplicatedStudyError	Study created without load_if_exists=True in your own code	Keep load_if_exists=True, or rm ~/ml-lab/optuna.db for a fresh study
+Tuning is killed or the machine becomes unresponsive	Memory or CPU pressure	Run fewer trials (python src/tune.py 15), close other workloads, and keep n_jobs=2
+RESOURCE_DOES_NOT_EXIST for alias champion	tune.py did not finish	Rerun python src/tune.py 30 and check for the "Registered ... alias 'champion'" line
+Docker build is very slow at "transferring context"	.dockerignore missing, so the virtual environment is sent	Create ~/ml-lab/.dockerignore as in Task 7 Step 3
+Container restarts; docker logs fraud-api shows InconsistentVersionWarning, AttributeError: Can't get attribute or unpickling errors	Library versions differ between training and serving	Pin identical versions in serving/requirements.txt, rebuild with --no-cache
+Bind for 127.0.0.1:8000 failed: port is already allocated	Old container or another process on the port	docker rm -f fraud-api, or find the process with sudo ss -ltnp | grep 8000
+/predict returns HTTP 422	Payload failed validation (range, NaN, wrong channel)	Read .detail[].msg in the response. Send null instead of NaN for missing optional fields
+monitor.py raises URLError: Connection refused	API container not running	docker start fraud-api and wait for healthy
+Challenge Extension
+Champion/challenger retraining with gated promotion. The drift report says RETRAIN. Implement src/retrain.py that does the following:
+1. Splits data/batch_drift.csv 50/50 (stratified, random_state=42) into drift_train and drift_holdout.
+2. Trains a challenger with the best Optuna parameters, retrieved from optuna.load_study(...).best_params, on train.csv plus drift_train. Recompute a cost-optimal threshold on out-of-fold predictions of this combined set.
+3. Evaluates champion and challenger on drift_holdout and also on the original test.csv, reporting PR-AUC and expected cost for each.
+4. Logs the challenger to MLflow with task=retrain, registers it as a new version of fraud-detector, and gives it the alias challenger.
+5. Moves the champion alias to the challenger only if both conditions hold:
+• Its holdout expected cost is at least 5% lower than the champion's.
+• Its PR-AUC on test.csv has not dropped by more than 0.02 (no catastrophic forgetting). Otherwise it leaves the alias untouched and prints why.
+6. If promoted, re-exports with export_champion.py, builds fraud-api:1.1, replaces the running container without downtime longer than a few seconds, and re-runs python src/monitor.py drift.
+The challenge is complete when:
+• curl -s "http://127.0.0.1:5000/api/2.0/mlflow/registered-models/alias?name=fraud-detector&alias=challenger" | jq -r .model_version.version returns a version greater than 1.
+• curl -s http://127.0.0.1:8000/health | jq -r .model_version matches whichever version holds champion.
+• You can state, with numbers, why the promotion did or did not happen.
+Validation Checklist
+Create and run the final validation script. Every line should read PASS.
+cat <<'EOF' > ~/ml-lab/validate.sh
+#!/usr/bin/env bash
+# Final validation for the Advanced Topics in Machine Learning lab
+source "$HOME/ml-lab/env.sh"
+cd "$LAB" || exit 1
+PASS=0; FAIL=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "PASS  $desc"; PASS=$((PASS+1))
+  else echo "FAIL  $desc"; FAIL=$((FAIL+1)); fi
+}
+runs_ge() { local n; n=$(mlq "tags.task = '$1'" | jq '.runs | length'); [ "${n:-0}" -ge "$2" ]; }
+pyok() { python -c "$1"; }
+container_healthy() { [ "$(docker inspect -f '{{.State.Health.Status}}' fraud-api 2>/dev/null)" = "healthy" ]; }
+api_predicts() {
+  curl -fs -X POST http://127.0.0.1:8000/predict -H 'Content-Type: application/json' \
+       -d @serving/sample.json | jq -e '.predictions | length == 2'
+}
+api_rejects_bad() {
+  [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8000/predict \
+       -H 'Content-Type: application/json' \
+       -d '{"transactions":[{"amount":10,"hour":27,"channel":"pos","account_age_days":1,"txn_count_24h":1,"avg_amount_30d":10}]}')" = "422" ]
+}
+check "T1 data split is 24000/6000" pyok "import pandas as pd; assert len(pd.read_csv('data/train.csv'))==24000 and len(pd.read_csv('data/test.csv'))==6000"
+check "T1 MLflow server healthy" bash -c "curl -fs http://127.0.0.1:5000/health | grep -q OK"
+check "T1 dataset run logged" runs_ge data 1
+check "T2 baseline runs (>=2)" runs_ge baseline 2
+check "T3 imbalance runs (>=4)" runs_ge imbalance 4
+check "T3 costs.py implemented" pyok "import sys; sys.path.insert(0,'src'); import numpy as np; from costs import expected_cost, best_threshold; y=np.array([1,0,1,0]); p=np.array([.9,.6,.2,.1]); assert expected_cost(y,p,0.5)==205; t,c=best_threshold(y,p); assert round(t,2)==0.11 and c==5"
+check "T3 threshold run logged" runs_ge threshold 1
+check "T4 ensemble runs (>=5)" runs_ge ensembles 5
+check "T5 Optuna study has >=20 trials" pyok "import optuna; s=optuna.load_study(study_name='xgb-fraud', storage='sqlite:///optuna.db'); assert len(s.trials)>=20"
+check "T5 tuning run logged" runs_ge tuning 1
+check "T5 champion alias registered" bash -c "curl -fs 'http://127.0.0.1:5000/api/2.0/mlflow/registered-models/alias?name=fraud-detector&alias=champion' | jq -e '.model_version.version'"
+check "T6 explain_utils implemented" pyok "import sys; sys.path.insert(0,'src'); import numpy as np; from explain_utils import aggregate_contributions as a; s=a(np.array([[1.0,-0.5,0.2],[-1.0,0.5,0.0]]),['num__amount','cat__channel_web','cat__channel_pos'],['merchant_category','channel']); assert s.round(3).to_dict()=={'amount':1.0,'channel':0.4}"
+check "T6 SHAP additivity verified" jq -e '.additivity_check == true' reports/explain_report.json
+check "T7 model + metadata exported" test -s models/fraud_model.joblib -a -s models/model_meta.json
+check "T7 container healthy" container_healthy
+check "T7 /predict returns 2 predictions" api_predicts
+check "T7 invalid input rejected with 422" api_rejects_bad
+check "T7 training/serving parity" bash -c "python src/compare_api.py | grep -qx MATCH"
+check "T8 drift_utils implemented" pyok "import sys; sys.path.insert(0,'src'); from drift_utils import psi_categorical as p; assert abs(p(['a']*50+['b']*50, ['a']*80+['b']*20)-0.416)<0.001"
+check "T8 control batch decision OK" jq -e '.decision == "OK"' reports/drift_control.json
+check "T8 drift batch decision RETRAIN" jq -e '.decision == "RETRAIN"' reports/drift_drift.json
+check "T8 monitoring runs (>=2)" runs_ge monitoring 2
+echo "--------------------------------"
+echo "PASSED: $PASS   FAILED: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/ml-lab/validate.sh
+~/ml-lab/validate.sh
+Expected output:
+PASS  T1 data split is 24000/6000
+PASS  T1 MLflow server healthy
+PASS  T1 dataset run logged
+PASS  T2 baseline runs (>=2)
+PASS  T3 imbalance runs (>=4)
+PASS  T3 costs.py implemented
+PASS  T3 threshold run logged
+PASS  T4 ensemble runs (>=5)
+PASS  T5 Optuna study has >=20 trials
+PASS  T5 tuning run logged
+PASS  T5 champion alias registered
+PASS  T6 explain_utils implemented
+PASS  T6 SHAP additivity verified
+PASS  T7 model + metadata exported
+PASS  T7 container healthy
+PASS  T7 /predict returns 2 predictions
+PASS  T7 invalid input rejected with 422
+PASS  T7 training/serving parity
+PASS  T8 drift_utils implemented
+PASS  T8 control batch decision OK
+PASS  T8 drift batch decision RETRAIN
+PASS  T8 monitoring runs (>=2)
+--------------------------------
+PASSED: 22   FAILED: 0
+Cleanup
+Step 1: Stop the service and the tracking server
+docker rm -f fraud-api
+docker rmi fraud-api:1.0
+pkill -f "mlflow server" || true
+pkill -f "mlflow.server:app" || true
+Step 2: Optionally free disk space and remove the project
+This removes the base image, build cache and the whole project, including runs, the registry and data.
+docker rmi python:3.10-slim hello-world 2>/dev/null || true
+docker builder prune -f
+deactivate 2>/dev/null || true
+rm -rf ~/ml-lab
+Step 3: Verify that nothing is left running
+docker ps -a --filter name=fraud-api --format '{{.Names}}'
+curl -s -m 2 http://127.0.0.1:5000/health || echo "MLflow stopped"
+Expected output:
+MLflow stopped
+Summary and Key Takeaways
+• Metrics follow the problem. On 3% prevalence, accuracy rewards doing nothing. PR-AUC measures ranking quality. Expected cost at a chosen threshold measures business value.
+• Rebalancing shifts probabilities, not ranking. Class weights and SMOTE barely change PR-AUC. Their real effect is on the operating point. Resampling outside the CV training fold produces dramatically inflated, invalid scores.
+• Thresholds are business decisions. Choose them on out-of-fold predictions, using an explicit cost model, never on the test set and never by defaulting to 0.5.
+• Ensembles capture structure linear models miss. Boosting typically leads on tabular data. Stacking can add a little more, but its cost must be justified by gains larger than the CV variance.
+• Bayesian optimisation with pruning spends compute where it matters. Persistent studies make tuning resumable and auditable. Parameter importances show which knobs actually matter.
+• Explanations must be verifiable. Permutation importance and TreeSHAP answer different questions. SHAP additivity lets you reconcile every individual decision exactly. Calibration changes probabilities but not ranking, so threshold and model must stay paired.
+• MLOps closes the loop:
+• Experiment tracking and a registry with aliases make every deployed model traceable to its data, parameters and metrics.
+• Pinned containers and parity tests keep training and serving behaviour identical.
+• Strict input validation stops bad data at the boundary.
+• Monitoring needs both input and outcome signals. PSI detects covariate drift as an effect size. KS tests over-alert on large samples. Concept drift only shows up in labelled performance. Combined, they turn monitoring into an operational retrain decision.
+
+ 
