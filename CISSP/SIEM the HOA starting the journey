@@ -1,1 +1,1241 @@
 
+Starting the SIEM Journey: Deploying and Onboarding Logs into an Open-Source SIEM
+Overview
+Scenario
+The Maple Grove Homeowners Association (HOA) runs a small IT estate: a Linux management server (hoa-srv01) that hosts the residents' portal, an edge firewall (fw-edge-01), and a core switch (sw-core-01). After a phishing scare, the HOA board approved a "SIEM journey". You are the junior SOC engineer. Your job is to build the first phase of that journey.
+Phase 1 has five parts:
+1. Deploy a secured, single-node log analytics backend (OpenSearch) with Docker Compose.
+2. Define a data model, a retention policy, and least-privilege access before any data arrives.
+3. Onboard three log sources: Linux authentication logs, the kernel audit trail (auditd), and network device syslog that rsyslog collects centrally.
+4. Normalise the events with ingest pipelines, then check data quality.
+5. Build the first detection use case (SSH brute force) and test it against a simulated intrusion.
+What you will build
+  +-------------------+     UDP/514      +-----------------------------------------------+
+  | fw-edge-01        |----------------->|  hoa-srv01 (your Ubuntu 22.04 server)          |
+  | sw-core-01        |  (containers)    |                                               |
+  +-------------------+                  |  rsyslog collector -> /var/log/remote/*.log   |
+                                         |  sshd/sudo         -> /var/log/auth.log       |
+                                         |  auditd            -> /var/log/audit/audit.log|
+                                         |                         |                     |
+                                         |                  Filebeat OSS 7.12.1          |
+                                         |                  (TLS + write-only user)      |
+                                         |                         |                     |
+                                         |                         v  https://127.0.0.1:9200
+                                         |  +-----------------------------------------+  |
+                                         |  | OpenSearch 2.18.0 (Docker)              |  |
+                                         |  |  ingest pipelines: siem-auth/audit/fw   |  |
+                                         |  |  index template + ISM retention         |  |
+                                         |  |  alerting monitor: SSH brute force      |  |
+                                         |  +-----------------------------------------+  |
+                                         +-----------------------------------------------+
+Log source onboarding plan (the artefact you are implementing)
+Source	Transport	Parser (ingest pipeline)	Index pattern	Retention	First use case
+Linux auth.log	Filebeat file tail	siem-auth	siem-auth-*	30 days	SSH brute force, sudo abuse
+auditd	Filebeat file tail	siem-audit	siem-audit-*	30 days	Identity file changes, root commands
+Network devices	syslog UDP/514 -> rsyslog -> Filebeat	siem-firewall	siem-network-*	30 days	Port scans, allowed SSH from Internet
+Wazuh is listed as optional tooling for this unit. A full Wazuh stack (indexer, manager, dashboard) does not fit comfortably in this lab's resources, so it is not deployed. The architecture you build here follows the same pattern Wazuh uses (agent, normaliser/decoder, OpenSearch-based indexer, rules), so the skills carry over.
+Estimated time
+About 3 hours:
+Part	Time
+Setup	20 min
+Task 1	20 min
+Task 2	20 min
+Task 3	20 min
+Task 4	15 min
+Task 5	30 min
+Task 6	20 min
+Task 7	20 min
+Task 8	30 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Explain the core SIEM functions (collection, normalisation, storage, correlation/detection, alerting, retention) and map each one to a concrete component.
+2. Deploy a secured OpenSearch node with Docker Compose and administer it entirely through its REST API.
+3. Design an index template (field types), an Index State Management (ISM) retention policy, and a least-privilege role for a log shipper.
+4. Configure rsyslog as a central syslog collector that writes per-host files from remote network devices.
+5. Write auditd rules with keys for identity, privilege, and root-execution monitoring, and query them with ausearch and aureport.
+6. Build and unit-test ingest pipelines (grok, date, kv, conditional set, on_failure) that normalise raw logs into ECS-style fields.
+7. Install, secure (TLS with a pinned CA, keystore secrets), and troubleshoot Filebeat as a log shipper.
+8. Measure onboarding data quality (volume, parse failures, field types, timestamps) and fix a parser in place with _update_by_query.
+9. Implement and tune a threshold detection use case as both an OpenSearch Alerting monitor and a scripted detection, then use it to investigate a simulated intrusion.
+Prerequisites
+• Comfortable with the Linux shell: files, permissions, sudo, systemctl, journalctl, editing files with nano or vim.
+• Basic understanding of TCP/UDP ports, syslog facilities and severities, and JSON.
+• Conceptual knowledge of what a SIEM is and why logs matter for security monitoring.
+• A fresh Ubuntu 22.04 LTS x86_64 server with:
+• a non-root user with passwordless sudo;
+• at least 4 GB RAM, 2 vCPU, and 15 GB free disk;
+• Internet access.
+• You are connected over SSH, and sshd listens on port 22 on localhost. If it uses another port, add -p <port> to the ssh commands in Task 3.
+• The server is a VM, not a container. auditd needs a real kernel audit subsystem.
+Lab Environment Setup
+Step S.1: Check resources
+nproc
+free -h | awk 'NR<=2'
+df -h / | tail -n 1
+lsb_release -ds
+Expected output (values will vary):
+2
+               total        used        free      shared  buff/cache   available
+Mem:           7.7Gi       412Mi       6.1Gi       1.0Mi       1.2Gi       7.0Gi
+/dev/sda1        29G  3.1G   26G  11% /
+Ubuntu 22.04.4 LTS
+Step S.2: Install base packages
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq openssl rsyslog openssh-client
+jq --version
+systemctl is-active rsyslog
+Expected output:
+jq-1.6
+active
+Step S.3: Install Docker Engine and the Compose plugin
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Step S.4: Kernel setting required by OpenSearch
+OpenSearch memory-maps many index files. It refuses to start if vm.max_map_count is below 262144.
+echo 'vm.max_map_count=262144' | sudo tee /etc/sysctl.d/99-siem-lab.conf
+sudo sysctl --system | grep max_map_count
+Expected output:
+vm.max_map_count=262144
+vm.max_map_count = 262144
+Step S.5: Create the lab workspace, credentials, and API helper
+mkdir -p ~/siem-lab/{bin,state,filebeat,tests} ~/siem-lab/opensearch/{templates,security,pipelines,alerting}
+cat <<'EOF' > ~/siem-lab/.env
+# Lab-only credentials. Never reuse these values anywhere else.
+OPENSEARCH_INITIAL_ADMIN_PASSWORD=Lab_Admin-9xQ7vT2k
+FILEBEAT_WRITER_PASSWORD=Fb_Writer-4mZ8pR6w
+EOF
+chmod 600 ~/siem-lab/.env
+Create a small wrapper so every OpenSearch API call in this lab is short and consistent:
+cat <<'EOF' > ~/siem-lab/bin/oscurl
+#!/usr/bin/env bash
+# oscurl - call the OpenSearch REST API as the admin user.
+# Usage:   oscurl METHOD PATH [extra curl arguments]
+# Example: oscurl GET _cluster/health
+#          oscurl PUT _index_template/x --data-binary @file.json
+# Note: -k skips TLS verification for admin convenience only. Filebeat (Task 6)
+#       uses proper CA pinning.
+set -euo pipefail
+if [ "$#" -lt 2 ]; then
+  echo "Usage: oscurl METHOD PATH [curl args...]" >&2
+  exit 64
+fi
+# shellcheck disable=SC1091
+source "$HOME/siem-lab/.env"
+method="$1"; path="$2"; shift 2
+exec curl -sS -k -u "admin:${OPENSEARCH_INITIAL_ADMIN_PASSWORD}" \
+  -X "$method" -H 'Content-Type: application/json' \
+  "https://127.0.0.1:9200/${path#/}" "$@"
+EOF
+chmod 750 ~/siem-lab/bin/oscurl
+echo 'export PATH="$HOME/siem-lab/bin:$PATH"' >> ~/.bashrc
+Step S.6: Re-login so the docker group membership applies
+exit
+Reconnect with SSH, then run:
+docker run --rm hello-world | grep -m1 'Hello from Docker'
+docker compose version
+type oscurl
+Expected output:
+Hello from Docker!
+Docker Compose version v2.x.x
+oscurl is /home/<you>/siem-lab/bin/oscurl
+Task 1: Deploy the SIEM Backend (OpenSearch with Docker Compose)
+Every SIEM needs a storage and search tier. You will run OpenSearch 2.18.0 as a single node with the following hardening:
+• the security plugin enabled, so TLS and authentication are on;
+• a fixed JVM heap;
+• a port that is reachable only from the server itself.
+You will also enable a compatibility flag that Task 6 depends on.
+Step 1.1: Write the Compose file
+cat <<'EOF' > ~/siem-lab/docker-compose.yml
+name: siem-lab
+services:
+  opensearch:
+    image: opensearchproject/opensearch:2.18.0
+    container_name: siem-opensearch
+    hostname: siem-node1
+    environment:
+      - cluster.name=siem-lab
+      - node.name=siem-node1
+      - discovery.type=single-node
+      - bootstrap.memory_lock=true
+      - OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=${OPENSEARCH_INITIAL_ADMIN_PASSWORD:?set it in .env}
+      # Report version 7.10.2 on GET / so Beats 7.x OSS shippers accept the cluster
+      - compatibility.override_main_response_version=true
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    ports:
+      - "127.0.0.1:9200:9200"
+    restart: unless-stopped
+volumes:
+  opensearch-data:
+EOF
+cd ~/siem-lab && docker compose config --quiet && echo "compose file valid"
+Expected output:
+compose file valid
+Design decisions to note:
+• 127.0.0.1:9200 keeps the API off the network. A SIEM backend is a high-value target.
+• The fixed 1 GB heap fits a 4 GB machine. In production the heap is set to about 50% of RAM, with a maximum of about 31 GB.
+• OPENSEARCH_INITIAL_ADMIN_PASSWORD is read only on the first start with an empty data volume. OpenSearch 2.12 and later refuse weak passwords.
+Step 1.2: Start the node and wait for the security plugin
+cd ~/siem-lab
+docker compose pull
+docker compose up -d
+for i in $(seq 1 36); do
+  if oscurl GET _cluster/health -f -o /dev/null 2>/dev/null; then echo "OpenSearch is ready"; break; fi
+  echo "Waiting for OpenSearch ($i/36)..."; sleep 5
+done
+Expected output (the number of waiting lines varies):
+[+] Running 2/2
+ ✔ Volume "siem-lab_opensearch-data"  Created
+ ✔ Container siem-opensearch          Started
+Waiting for OpenSearch (1/36)...
+...
+OpenSearch is ready
+If it never becomes ready, run docker compose logs --tail=50 opensearch and check the Troubleshooting section.
+Step 1.3: Inspect the cluster
+oscurl GET / | jq '{name, cluster_name, reported_version: .version.number, tagline}'
+oscurl GET _nodes/_local | jq -r '.nodes[].version'
+oscurl GET _cluster/health | jq '{cluster_name, status, number_of_nodes, active_shards}'
+Expected output:
+{
+  "name": "siem-node1",
+  "cluster_name": "siem-lab",
+  "reported_version": "7.10.2",
+  "tagline": "The OpenSearch Project: https://opensearch.org/"
+}
+2.18.0
+{
+  "cluster_name": "siem-lab",
+  "status": "green",
+  "number_of_nodes": 1,
+  "active_shards": 7
+}
+The root endpoint reports 7.10.2 because of the compatibility flag. The nodes API shows the real version, 2.18.0.
+The status should be green. A yellow status on a single node means some index asks for replicas that cannot be placed; Task 2 handles this for your own indices. The active_shards count may differ.
+Step 1.4: Confirm the plugins you will use are present
+oscurl GET '_cat/plugins?h=component' | sort -u | grep -E 'security|alerting|index-management'
+Expected output:
+opensearch-alerting
+opensearch-index-management
+opensearch-security
+Verification
+# 1. Anonymous access must be refused (expect 401)
+curl -sk -o /dev/null -w '%{http_code}\n' https://127.0.0.1:9200/
+# 2. Plain HTTP must not work (TLS only)
+curl -s --max-time 5 http://127.0.0.1:9200/ || echo "plain HTTP rejected (exit $?)"
+# 3. API bound to loopback only
+sudo ss -ltnp | grep ':9200'
+# 4. Memory footprint
+docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' siem-opensearch
+Expected output:
+401
+plain HTTP rejected (exit 52)
+LISTEN 0  4096  127.0.0.1:9200  0.0.0.0:*  users:(("docker-proxy",pid=...,fd=4))
+siem-opensearch 1.3GiB / 7.7GiB
+For check 2, the exit code may be 52 (empty reply) or 56 (connection reset). Either one proves plaintext is refused.
+Task 2: Design the Data Model, Retention and Least-Privilege Access
+A common onboarding mistake is to ship data first and design later. In this task you put three controls in place before any event arrives:
+• An index template that fixes field types. For example, source.ip must be of type ip so CIDR queries work.
+• An ISM policy that enforces 30-day retention.
+• A write-only account for the shipper. If the shipper host is compromised, the attacker can add data but cannot read or delete the SIEM's evidence.
+Step 2.1: Create the index template
+cat <<'EOF' > ~/siem-lab/opensearch/templates/siem-logs.json
+{
+  "index_patterns": ["siem-*"],
+  "priority": 200,
+  "template": {
+    "settings": {
+      "number_of_shards": 1,
+      "number_of_replicas": 0,
+      "refresh_interval": "5s",
+      "mapping.total_fields.limit": 2000
+    },
+    "mappings": {
+      "dynamic_templates": [
+        {
+          "strings_as_keyword": {
+            "match_mapping_type": "string",
+            "mapping": { "type": "keyword", "ignore_above": 1024 }
+          }
+        }
+      ],
+      "properties": {
+        "@timestamp":     { "type": "date" },
+        "message":        { "type": "text" },
+        "syslog_message": { "type": "text" },
+        "log_type":       { "type": "keyword" },
+        "source":      { "properties": { "ip": { "type": "ip" }, "port": { "type": "long" } } },
+        "destination": { "properties": { "ip": { "type": "ip" }, "port": { "type": "long" } } },
+        "user":        { "properties": { "name": { "type": "keyword" } } },
+        "event": {
+          "properties": {
+            "kind":     { "type": "keyword" },
+            "category": { "type": "keyword" },
+            "type":     { "type": "keyword" },
+            "action":   { "type": "keyword" },
+            "outcome":  { "type": "keyword" },
+            "reason":   { "type": "keyword" }
+          }
+        },
+        "process": {
+          "properties": {
+            "name":         { "type": "keyword" },
+            "pid":          { "type": "long" },
+            "command_line": { "type": "keyword" }
+          }
+        },
+        "error": { "properties": { "message": { "type": "text" } } }
+      }
+    }
+  }
+}
+EOF
+jq empty ~/siem-lab/opensearch/templates/siem-logs.json && echo "JSON OK"
+oscurl PUT _index_template/siem-logs --data-binary @"$HOME/siem-lab/opensearch/templates/siem-logs.json" | jq
+Expected output:
+JSON OK
+{
+  "acknowledged": true
+}
+Why these settings:
+• number_of_replicas: 0 keeps a single-node cluster green.
+• strings_as_keyword stops every string from also being indexed as full text, which saves memory and disk on log data.
+• message stays as text so analysts can run free-text searches.
+Step 2.2: Create the ISM retention policy
+cat <<'EOF' > ~/siem-lab/opensearch/templates/siem-retention.json
+{
+  "policy": {
+    "description": "Maple Grove HOA SIEM retention: keep 30 days, then delete",
+    "default_state": "hot",
+    "states": [
+      {
+        "name": "hot",
+        "actions": [],
+        "transitions": [ { "state_name": "delete", "conditions": { "min_index_age": "30d" } } ]
+      },
+      {
+        "name": "delete",
+        "actions": [ { "delete": {} } ],
+        "transitions": []
+      }
+    ],
+    "ism_template": [ { "index_patterns": ["siem-*"], "priority": 100 } ]
+  }
+}
+EOF
+oscurl PUT _plugins/_ism/policies/siem-retention --data-binary @"$HOME/siem-lab/opensearch/templates/siem-retention.json" | jq '{_id, states: [.policy.policy.states[].name]}'
+Expected output:
+{
+  "_id": "siem-retention",
+  "states": [
+    "hot",
+    "delete"
+  ]
+}
+ism_template attaches the policy automatically, but only to indices created after the policy exists. That is why this step comes before onboarding.
+Step 2.3: Create a write-only role, user and role mapping for the shipper
+cat <<'EOF' > ~/siem-lab/opensearch/security/role-siem-filebeat-writer.json
+{
+  "description": "Least-privilege role for log shippers: create and append to siem-* only",
+  "cluster_permissions": ["cluster_monitor", "cluster_composite_ops"],
+  "index_permissions": [
+    {
+      "index_patterns": ["siem-*"],
+      "allowed_actions": ["create_index", "index", "indices:admin/auto_create"]
+    }
+  ]
+}
+EOF
+oscurl PUT _plugins/_security/api/roles/siem_filebeat_writer \
+  --data-binary @"$HOME/siem-lab/opensearch/security/role-siem-filebeat-writer.json" | jq
+Expected output:
+{
+  "status": "CREATED",
+  "message": "'siem_filebeat_writer' created."
+}
+Create the user. The password is built with jq and piped straight into the API, so it never lands in a file:
+source ~/siem-lab/.env
+jq -n --arg pw "$FILEBEAT_WRITER_PASSWORD" \
+  '{password: $pw, backend_roles: [], description: "Filebeat shipper on hoa-srv01 (write-only)"}' \
+  | oscurl PUT _plugins/_security/api/internalusers/filebeat_writer --data-binary @- | jq
+cat <<'EOF' > ~/siem-lab/opensearch/security/rolesmapping-siem-filebeat-writer.json
+{ "users": ["filebeat_writer"], "backend_roles": [], "hosts": [] }
+EOF
+oscurl PUT _plugins/_security/api/rolesmapping/siem_filebeat_writer \
+  --data-binary @"$HOME/siem-lab/opensearch/security/rolesmapping-siem-filebeat-writer.json" | jq
+Expected output:
+{
+  "status": "CREATED",
+  "message": "'filebeat_writer' created."
+}
+{
+  "status": "CREATED",
+  "message": "'siem_filebeat_writer' created."
+}
+Step 2.4: Prove the controls work with a test index
+Write one document as the shipper:
+source ~/siem-lab/.env
+curl -sk -u "filebeat_writer:${FILEBEAT_WRITER_PASSWORD}" -X POST \
+  -H 'Content-Type: application/json' \
+  "https://127.0.0.1:9200/siem-test-write/_doc?refresh=true" \
+  -d '{"@timestamp":"2025-01-01T00:00:00Z","message":"write test","log_type":"test","source":{"ip":"192.0.2.1"}}' \
+  | jq '{_index, result}'
+Expected output:
+{
+  "_index": "siem-test-write",
+  "result": "created"
+}
+As admin, confirm the template and ISM policy were applied to the new index:
+oscurl GET siem-test-write/_settings | jq -r '.["siem-test-write"].settings.index.number_of_replicas'
+oscurl GET siem-test-write/_mapping/field/source.ip | jq -r '.["siem-test-write"].mappings["source.ip"].mapping.ip.type'
+oscurl GET _plugins/_ism/explain/siem-test-write | jq -c 'to_entries[] | select(.key != "total_managed_indices") | {index: .key, policy: (.value["index.plugins.index_state_management.policy_id"] // .value.policy_id)}'
+Expected output:
+0
+ip
+{"index":"siem-test-write","policy":"siem-retention"}
+Verification
+The shipper must not be able to read, delete, or write outside siem-*. Every line below should print 403:
+source ~/siem-lab/.env
+FB="-sk -o /dev/null -w %{http_code}\n -u filebeat_writer:${FILEBEAT_WRITER_PASSWORD}"
+curl $FB "https://127.0.0.1:9200/siem-test-write/_search"
+curl $FB -X DELETE "https://127.0.0.1:9200/siem-test-write"
+curl $FB -X POST -H 'Content-Type: application/json' "https://127.0.0.1:9200/hr-confidential/_doc" -d '{"x":1}'
+curl -sk -u "filebeat_writer:${FILEBEAT_WRITER_PASSWORD}" https://127.0.0.1:9200/_plugins/_security/authinfo | jq -c '{user_name, roles}'
+oscurl DELETE siem-test-write | jq -c .
+Expected output:
+403
+403
+403
+{"user_name":"filebeat_writer","roles":["own_index","siem_filebeat_writer"]}
+{"acknowledged":true}
+The order of entries in roles may differ.
+Task 3: Build the Central Syslog Collector and Generate Baseline Activity
+Network devices cannot run agents. Instead they send syslog, usually over UDP/514, to a collector. You will configure rsyslog with three properties:
+• it accepts remote syslog on UDP and TCP 514;
+• it writes one file per sending host;
+• it keeps remote traffic out of the server's own log files, using a dedicated ruleset.
+Then you will simulate two devices with containers and generate some normal authentication activity on the server.
+Step 3.1: Configure rsyslog as a collector
+sudo install -d -o syslog -g adm -m 0750 /var/log/remote
+sudo tee /etc/rsyslog.d/10-remote-collector.conf > /dev/null <<'EOF'
+# Maple Grove HOA - central syslog collector for network devices
+module(load="imudp")
+module(load="imtcp")
+# One file per sending host. secpath-replace neutralises "/" and ".." in hostnames
+template(name="RemoteHostFile" type="string"
+         string="/var/log/remote/%HOSTNAME:::secp
+ath-replace%.log")
+ruleset(name="remoteIn") {
+    action(type="omfile" dynaFile="RemoteHostFile"
+           fileOwner="syslog" fileGroup="adm" fileCreateMode="0640")
+    stop
+}
+input(type="imudp" port="514" ruleset="remoteIn")
+input(type="imtcp" port="514" ruleset="remoteIn")
+EOF
+The template string must be on one line. Fix the accidental wrap and validate:
+sudo sed -i ':a;N;$!ba;s/secp\n *ath-replace/secpath-replace/' /etc/rsyslog.d/10-remote-collector.conf
+grep -q 'secpath-replace' /etc/rsyslog.d/10-remote-collector.conf && echo "template OK"
+sudo rsyslogd -N1
+Expected output:
+template OK
+rsyslogd: version 8.2112.0, config validation run ...
+rsyslogd: End of config validation run. Bye.
+Apply the config:
+sudo systemctl restart rsyslog
+sudo ss -lunp | grep ':514' && sudo ss -ltnp | grep ':514'
+Expected output:
+UNCONN 0  0  0.0.0.0:514  0.0.0.0:*  users:(("rsyslogd",...))
+LISTEN 0  25 0.0.0.0:514  0.0.0.0:*  users:(("rsyslogd",...))
+Step 3.2: Simulate the firewall and switch with containers
+Each container sends syslog to the host's UDP/514 using the logger tool.
+cat <<'EOF' > ~/siem-lab/tests/send-syslog.sh
+#!/usr/bin/env bash
+# Simulate a network device sending syslog to the host collector.
+# Usage: send-syslog.sh <device-hostname> <count>
+set -euo pipefail
+DEV="${1:?device name}"; COUNT="${2:-5}"
+HOST_IP="$(ip route get 1.1.1.1 | awk '{print $7; exit}')"
+for i in $(seq 1 "$COUNT"); do
+  case "$DEV" in
+    fw-edge-01)
+      MSG="%ASA-6-302013: Built inbound TCP connection 100${i} for outside:203.0.113.${i}/5432${i} to inside:10.10.0.5/443" ;;
+    sw-core-01)
+      MSG="%LINK-3-UPDOWN: Interface GigabitEthernet0/${i}, changed state to up" ;;
+    *)
+      MSG="generic syslog test message ${i}" ;;
+  esac
+  docker run --rm --hostname "$DEV" busybox:1.36 \
+    sh -c "logger -n ${HOST_IP} -P 514 -d -t netdev -p local4.info '${MSG}'"
+done
+echo "sent ${COUNT} messages as ${DEV} to ${HOST_IP}:514"
+EOF
+chmod +x ~/siem-lab/tests/send-syslog.sh
+~/siem-lab/tests/send-syslog.sh fw-edge-01 5
+~/siem-lab/tests/send-syslog.sh sw-core-01 5
+Expected output:
+sent 5 messages as fw-edge-01 to 172.17.0.1:514
+sent 5 messages as sw-core-01 to 172.17.0.1:514
+Step 3.3: Generate baseline authentication activity on the server
+This creates normal, successful logins and sudo use for later comparison against the attack in Task 8.
+sudo useradd -m -s /bin/bash alice 2>/dev/null || true
+echo 'alice:Alice_Baseline-7kP' | sudo chpasswd
+sudo -l -U alice >/dev/null 2>&1 || true
+for i in 1 2 3; do sudo -n true 2>/dev/null; id alice >/dev/null; done
+logger -p authpriv.info -t sshd "Accepted password for alice from 10.10.0.22 port 51000 ssh2"
+logger -p authpriv.info -t sudo "   alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/apt update"
+sudo tail -n 3 /var/log/auth.log
+Expected output (lines will vary):
+... hoa-srv01 sshd[12345]: Accepted password for alice from 10.10.0.22 port 51000 ssh2
+... hoa-srv01 sudo:    alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/apt update
+Verification
+echo '--- remote device files exist and are populated ---'
+sudo ls -l /var/log/remote/
+echo '--- last firewall line ---'
+sudo grep -h '302013' /var/log/remote/fw-edge-01.log | tail -n 1
+echo '--- last switch line ---'
+sudo grep -h 'UPDOWN' /var/log/remote/sw-core-01.log | tail -n 1
+echo '--- remote traffic did NOT leak into the server syslog ---'
+sudo grep -c '302013' /var/log/syslog || true
+Expected output:
+--- remote device files exist and are populated ---
+-rw-r----- 1 syslog adm ... fw-edge-01.log
+-rw-r----- 1 syslog adm ... sw-core-01.log
+--- last firewall line ---
+... netdev: %ASA-6-302013: Built inbound TCP connection 1005 for outside:203.0.113.5/54325 to inside:10.10.0.5/443
+--- last switch line ---
+... netdev: %LINK-3-UPDOWN: Interface GigabitEthernet0/5, changed state to up
+--- remote traffic did NOT leak into the server syslog ---
+0
+The final 0 proves the dedicated ruleset with stop kept device logs out of /var/log/syslog.
+Task 4: Onboard the Kernel Audit Trail (auditd)
+auth.log and syslog tell you about services. The kernel audit subsystem tells you about the operating system itself: who edited /etc/passwd, who ran commands as root, who touched the sudoers file. These are high-value SIEM signals.
+Step 4.1: Install auditd
+sudo apt-get install -y auditd audispd-plugins
+systemctl is-active auditd
+sudo auditctl -s | head -n 2
+Expected output:
+active
+enabled 1
+failure 1
+If systemctl is-active auditd returns inactive, see the Troubleshooting section; some minimal kernels need audit=1 added to the kernel command line.
+Step 4.2: Write SIEM-focused audit rules
+Keys (the -k value) are what make audit logs searchable. You will tag three categories.
+sudo tee /etc/audit/rules.d/siem.rules > /dev/null <<'EOF'
+## Maple Grove HOA SIEM baseline audit rules
+# Changes to identity and privilege files
+-w /etc/passwd  -p wa -k identity
+-w /etc/shadow  -p wa -k identity
+-w /etc/group   -p wa -k identity
+-w /etc/sudoers -p wa -k privilege_escalation
+-w /etc/sudoers.d/ -p wa -k privilege_escalation
+# SSH daemon configuration tampering
+-w /etc/ssh/sshd_config -p wa -k sshd_config
+# Commands executed by root (euid 0), excluding the audit daemon itself
+-a always,exit -F arch=b64 -F euid=0 -S execve -F key=root_cmd
+EOF
+sudo augenrules --load
+sudo auditctl -l | head
+Expected output:
+No rules
+enabled 1
+...
+-w /etc/passwd -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/group -p wa -k identity
+-w /etc/sudoers -p wa -k privilege_escalation
+-w /etc/sudoers.d -p wa -k privilege_escalation
+-w /etc/ssh/sshd_config -p wa -k sshd_config
+-a always,exit -F arch=b64 -S execve -F euid=0 -F key=root_cmd
+The first line No rules is from augenrules clearing old rules before loading. auditctl -l then shows the loaded set.
+Step 4.3: Trigger audit events and read them back
+# Identity change event
+sudo useradd -m -s /bin/bash bob 2>/dev/null || sudo usermod -c "test" bob
+# Privilege file touch
+echo '# siem lab marker' | sudo tee -a /etc/sudoers.d/README >/dev/null
+# Root command
+sudo cat /etc/hostname >/dev/null
+echo '--- identity events ---'
+sudo ausearch -k identity -ts recent 2>/dev/null | sudo aureport -f -i 2>/dev/null | tail -n 5
+echo '--- a raw root_cmd record ---'
+sudo ausearch -k root_cmd -ts recent 2>/dev/null | grep -m1 'type=EXECVE' || echo "no EXECVE yet, run: sudo id"
+Expected output (details vary):
+--- identity events ---
+...
+<n>. <date> <time> /etc/passwd root yes
+...
+--- a raw root_cmd record ---
+type=EXECVE msg=audit(...): argc=2 a0="cat" a1="/etc/hostname"
+Verification
+echo "loaded rule count:"; sudo auditctl -l | grep -c '^-'
+echo "audit log exists:"; sudo test -s /var/log/audit/audit.log && echo yes
+echo "keys seen in the last 5 minutes:"
+sudo ausearch -ts recent 2>/dev/null | grep -oE 'key="[^"]+"' | sort -u
+Expected output:
+loaded rule count:
+7
+audit log exists:
+yes
+keys seen in the last 5 minutes:
+key="identity"
+key="privilege_escalation"
+key="root_cmd"
+Task 5: Write and Unit-Test Ingest Pipelines (Normalisation)
+Raw logs are inconsistent. Normalisation maps them to a common schema so one detection rule works across sources. OpenSearch ingest pipelines do this at index time. You will build three and unit-test each with the _simulate API before Filebeat ever runs them.
+Step 5.1: Pipeline for Linux auth.log (siem-auth)
+cat <<'EOF' > ~/siem-lab/opensearch/pipelines/siem-auth.json
+{
+  "description": "Normalise Linux sshd/sudo auth events",
+  "processors": [
+    { "set": { "field": "log_type", "value": "auth" } },
+    { "set": { "field": "event.kind", "value": "event" } },
+    {
+      "grok": {
+        "field": "message",
+        "patterns": [
+          "%{DATA}sshd\\[%{NUMBER:process.pid:long}\\]: %{WORD:ssh.result} %{DATA:ssh.method} for %{DATA:user.name} from %{IP:source.ip} port %{NUMBER:source.port:long}",
+          "%{DATA}sshd\\[%{NUMBER:process.pid:long}\\]: Invalid user %{DATA:user.name} from %{IP:source.ip} port %{NUMBER:source.port:long}",
+          "%{DATA}sudo:%{SPACE}%{DATA:user.name} : TTY=%{DATA} ; PWD=%{DATA} ; USER=%{DATA:sudo.target_user} ; COMMAND=%{GREEDYDATA:process.command_line}"
+        ],
+        "ignore_missing": true
+      }
+    },
+    { "set": { "if": "ctx.ssh != null && ctx.ssh.result == 'Accepted'", "field": "event.category", "value": "authentication" } },
+    { "set": { "if": "ctx.ssh != null && ctx.ssh.result == 'Accepted'", "field": "event.outcome", "value": "success" } },
+    { "set": { "if": "ctx.ssh != null && ctx.ssh.result == 'Failed'",   "field": "event.category", "value": "authentication" } },
+    { "set": { "if": "ctx.ssh != null && ctx.ssh.result == 'Failed'",   "field": "event.outcome", "value": "failure" } },
+    { "set": { "if": "ctx.message != null && ctx.message.contains('Invalid user')", "field": "event.category", "value": "authentication" } },
+    { "set": { "if": "ctx.message != null && ctx.message.contains('Invalid user')", "field": "event.outcome", "value": "failure" } },
+    { "set": { "if": "ctx.sudo != null", "field": "event.category", "value": "iam" } },
+    { "set": { "if": "ctx.sudo != null", "field": "event.action", "value": "privilege-use" } },
+    { "remove": { "field": ["ssh"], "ignore_missing": true } }
+  ],
+  "on_failure": [
+    { "set": { "field": "event.outcome", "value": "parse_error" } },
+    { "set": { "field": "error.message", "value": "{{ _ingest.on_failure_message }}" } }
+  ]
+}
+EOF
+oscurl PUT _ingest/pipeline/siem-auth --data-binary @"$HOME/siem-lab/opensearch/pipelines/siem-auth.json" | jq
+Expected output:
+{
+  "acknowledged": true
+}
+Unit-test it with three sample events:
+cat <<'EOF' > ~/siem-lab/tests/sim-auth.json
+{
+  "pipeline": { "id": "siem-auth" },
+  "docs": [
+    { "_source": { "message": "Nov 10 10:00:01 hoa-srv01 sshd[2001]: Accepted password for alice from 10.10.0.22 port 51000 ssh2" } },
+    { "_source": { "message": "Nov 10 10:00:02 hoa-srv01 sshd[2002]: Failed password for invalid user admin from 203.0.113.9 port 40001 ssh2" } },
+    { "_source": { "message": "Nov 10 10:00:03 hoa-srv01 sudo:   alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/apt update" } }
+  ]
+}
+EOF
+oscurl POST _ingest/pipeline/_simulate --data-binary @"$HOME/siem-lab/tests/sim-auth.json" \
+  | jq -c '.docs[].doc._source | {outcome: .event.outcome, cat: .event.category, user: .user.name, src: .source.ip}'
+Expected output:
+{"outcome":"success","cat":"authentication","user":"alice","src":"10.10.0.22"}
+{"outcome":"failure","cat":"authentication","user":"admin","src":"203.0.113.9"}
+{"outcome":null,"cat":"iam","user":"alice","src":null}
+Step 5.2: Pipeline for the firewall (siem-firewall)
+cat <<'EOF' > ~/siem-lab/opensearch/pipelines/siem-firewall.json
+{
+  "description": "Normalise Cisco ASA style firewall connection events",
+  "processors": [
+    { "set": { "field": "log_type", "value": "firewall" } },
+    { "set": { "field": "event.kind", "value": "event" } },
+    { "set": { "field": "event.category", "value": "network" } },
+    {
+      "grok": {
+        "field": "message",
+        "patterns": [
+          "%%ASA-%{NUMBER}-%{NUMBER:asa.code}: Built %{WORD:network.direction} %{WORD:network.transport} connection %{NUMBER} for %{DATA:source.zone}:%{IP:source.ip}/%{NUMBER:source.port:long} to %{DATA:destination.zone}:%{IP:destination.ip}/%{NUMBER:destination.port:long}"
+        ],
+        "ignore_missing": true
+      }
+    },
+    { "lowercase": { "field": "network.transport", "ignore_missing": true } },
+    { "set": { "if": "ctx.asa != null && ctx.asa.code == '302013'", "field": "event.action", "value": "connection-built" } },
+    { "set": { "field": "event.outcome", "value": "allow" } }
+  ],
+  "on_failure": [
+    { "set": { "field": "event.outcome", "value": "parse_error" } },
+    { "set": { "field": "error.message", "value": "{{ _ingest.on_failure_message }}" } }
+  ]
+}
+EOF
+oscurl PUT _ingest/pipeline/siem-firewall --data-binary @"$HOME/siem-lab/opensearch/pipelines/siem-firewall.json" | jq -c .
+oscurl POST _ingest/pipeline/siem-firewall/_simulate --data-binary @- <<'EOF' | jq -c '.docs[].doc._source | {code: .asa.code, src: .source.ip, dst: .destination.ip, dport: .destination.port, out: .event.outcome}'
+{ "docs": [ { "_source": { "message": "netdev: %ASA-6-302013: Built inbound TCP connection 1005 for outside:203.0.113.5/54325 to inside:10.10.0.5/443" } } ] }
+EOF
+Expected output:
+{"acknowledged":true}
+{"code":"302013","src":"203.0.113.5","dst":"10.10.0.5","dport":443,"out":"allow"}
+Step 5.3: Pipeline for auditd (siem-audit)
+Filebeat's auditd module parses records into structured fields. This pipeline adds the SIEM schema fields on top.
+cat <<'EOF' > ~/siem-lab/opensearch/pipelines/siem-audit.json
+{
+  "description": "Enrich auditd events with SIEM schema",
+  "processors": [
+    { "set": { "field": "log_type", "value": "audit" } },
+    { "set": { "field": "event.kind", "value": "event" } },
+    { "set": { "if": "ctx.auditd?.data?.key != null", "field": "event.action", "value": "{{ auditd.data.key }}" } },
+    { "set": { "if": "ctx.event?.action == 'privilege_escalation'", "field": "event.category", "value": "iam" } },
+    { "set": { "if": "ctx.event?.action == 'identity'", "field": "event.category", "value": "iam" } },
+    { "set": { "if": "ctx.event?.action == 'root_cmd'", "field": "event.category", "value": "process" } }
+  ],
+  "on_failure": [
+    { "set": { "field": "event.outcome", "value": "parse_error" } },
+    { "set": { "field": "error.message", "value": "{{ _ingest.on_failure_message }}" } }
+  ]
+}
+EOF
+oscurl PUT _ingest/pipeline/siem-audit --data-binary @"$HOME/siem-lab/opensearch/pipelines/siem-audit.json" | jq -c .
+Expected output:
+{"acknowledged":true}
+Verification
+All three pipelines must exist and the auth pipeline must never throw on bad input (the on_failure block catches it):
+oscurl GET '_ingest/pipeline/siem-*' | jq -r 'keys[]' | sort
+echo '--- feed garbage to siem-auth, expect parse_error, not a 500 ---'
+oscurl POST _ingest/pipeline/siem-auth/_simulate --data-binary @- <<'EOF' | jq -c '.docs[0].doc._source | {outcome: .event.outcome, err: (.error.message | if . then "present" else "none" end)}'
+{ "docs": [ { "_source": { "message": "this line does not match any pattern at all" } } ] }
+EOF
+Expected output:
+siem-audit
+siem-auth
+siem-firewall
+--- feed garbage to siem-auth, expect parse_error, not a 500 ---
+{"outcome":"parse_error","err":"present"}
+Task 6: Deploy and Secure the Log Shipper (Filebeat)
+Filebeat tails files and sends events to OpenSearch. You will:
+• extract the OpenSearch CA so Filebeat can verify the server (CA pinning);
+• store the shipper password in Filebeat's encrypted keystore, not in the config file;
+• route each source to its index and pipeline;
+• run Filebeat as the filebeat_writer user created in Task 2.
+Step 6.1: Install Filebeat OSS 7.12.1
+Beats 7.12.1 OSS is the last release fully compatible with the OpenSearch output, which is why Task 1 enabled the compatibility flag.
+cd /tmp
+curl -fsSLO https://artifacts.elastic.co/downloads/beats/filebeat/filebeat-oss-7.12.1-amd64.deb
+sudo dpkg -i filebeat-oss-7.12.1-amd64.deb
+filebeat version
+Expected output:
+filebeat version 7.12.1 (amd64), libbeat 7.12.1 ...
+Step 6.2: Give Filebeat the CA and store the password securely
+# Export the OpenSearch root CA from inside the container
+docker cp siem-opensearch:/usr/share/opensearch/config/root-ca.pem /tmp/os-ca.pem
+sudo install -o root -g root -m 0644 /tmp/os-ca.pem /etc/filebeat/os-ca.pem
+rm -f /tmp/os-ca.pem
+# Allow Filebeat (running as root) to read auth.log and the remote/ files
+sudo usermod -aG adm root 2>/dev/null || true
+# Create the keystore and add the shipper password
+source ~/siem-lab/.env
+sudo filebeat keystore create --force
+printf '%s' "$FILEBEAT_WRITER_PASSWORD" | sudo filebeat keystore add ES_PWD --stdin --force
+sudo filebeat keystore list
+Expected output:
+Created filebeat keystore
+Successfully updated the keystore
+ES_PWD
+Step 6.3: Write the Filebeat configuration
+sudo tee /etc/filebeat/filebeat.yml > /dev/null <<'EOF'
+# Maple Grove HOA - Filebeat shipper on hoa-srv01
+filebeat.inputs:
+  - type: log
+    id: linux-auth
+    enabled: true
+    paths: ["/var/log/auth.log"]
+    fields_under_root: true
+    fields: { data_stream_route: auth }
+- type: log
+    id: netdev-syslog
+    enabled: true
+    paths: ["/var/log/remote/*.log"]
+    fields_under_root: true
+    fields: { data_stream_route: firewall }
+# auditd records come in via the dedicated module (Step 6.4)
+output.elasticsearch:
+  hosts: ["https://127.0.0.1:9200"]
+  protocol: "https"
+  username: "filebeat_writer"
+  password: "${ES_PWD}"
+  ssl.certificate_authorities: ["/etc/filebeat/os-ca.pem"]
+  ssl.verification_mode: "full"
+# Route each event to the right index and ingest pipeline
+  indices:
+    - index: "siem-auth-%{+yyyy.MM.dd}"
+      when.equals: { data_stream_route: "auth" }
+    - index: "siem-network-%{+yyyy.MM.dd}"
+      when.equals: { data_stream_route: "firewall" }
+    - index: "siem-audit-%{+yyyy.MM.dd}"
+      when.equals: { event.module: "auditd" }
+pipelines:
+    - pipeline: "siem-auth"
+      when.equals: { data_stream_route: "auth" }
+    - pipeline: "siem-firewall"
+      when.equals: { data_stream_route: "firewall" }
+    - pipeline: "siem-audit"
+      when.equals: { event.module: "auditd" }
+# This shipper is write-only; it cannot manage templates or ILM.
+setup.template.enabled: false
+setup.ilm.enabled: false
+logging.level: info
+logging.to_files: true
+logging.files: { path: /var/log/filebeat, name: filebeat }
+EOF
+The server's full hostname may differ; the ssl.verification_mode: full check uses the CA's subject, which already covers the OpenSearch node name.
+Step 6.4: Enable the auditd module
+sudo filebeat modules enable auditd
+sudo tee /etc/filebeat/modules.d/auditd.yml > /dev/null <<'EOF'
+- module: auditd
+  log:
+    enabled: true
+    var.paths: ["/var/log/audit/audit.log"]
+EOF
+sudo filebeat modules list | sed -n '/Enabled:/,/Disabled:/p' | head
+Expected output:
+Enabled:
+auditd
+Step 6.5: Validate config and start Filebeat
+sudo filebeat test config
+sudo filebeat test output
+sudo systemctl enable --now filebeat
+sleep 20
+sudo systemctl is-active filebeat
+Expected output:
+Config OK
+elasticsearch: https://127.0.0.1:9200...
+  parse url... OK
+  connection...
+    parse host... OK
+    dns lookup... OK
+    dial up... OK
+  TLS...
+    security: server's certificate chain verification is enabled
+    handshake... OK
+    ...
+  talk to server... OK
+  version: 7.10.2
+active
+If talk to server fails on TLS, re-check Step 6.2 (CA export). The reported version 7.10.2 is again the compatibility flag at work.
+Step 6.6: Push some fresh events and confirm they land
+# More device traffic and auth events so there is recent data to ship
+~/siem-lab/tests/send-syslog.sh fw-edge-01 10
+logger -p authpriv.info -t sshd "Accepted password for alice from 10.10.0.22 port 51010 ssh2"
+sudo useradd -m -s /bin/bash carol 2>/dev/null || sudo usermod -c "lab" carol
+sleep 25
+oscurl GET '_cat/indices/siem-*?h=index,docs.count,store.size&s=index' 2>/dev/null
+Expected output (counts vary):
+siem-audit-2025.11.10     6   ...kb
+siem-auth-2025.11.10     18   ...kb
+siem-network-2025.11.10  25   ...kb
+Verification
+echo '--- Filebeat is running and harvesting ---'
+sudo journalctl -u filebeat --no-pager | grep -iE 'Harvester started|Connection to backoff' | tail -n 3
+echo '--- a parsed firewall doc has a typed source.ip ---'
+oscurl GET 'siem-network-*/_search?size=1' -d '{"query":{"term":{"asa.code":"302013"}}}' \
+  | jq -c '.hits.hits[0]._source | {log_type, src: .source.ip, dport: .destination.port, out: .event.outcome}'
+echo '--- a parsed auth success doc ---'
+oscurl GET 'siem-auth-*/_search?size=1' -d '{"query":{"term":{"event.outcome":"success"}}}' \
+  | jq -c '.hits.hits[0]._source | {user: .user.name, src: .source.ip, out: .event.outcome}'
+Expected output:
+--- Filebeat is running and harvesting ---
+... Harvester started for file: /var/log/auth.log
+... Harvester started for file: /var/log/remote/fw-edge-01.log
+--- a parsed firewall doc has a typed source.ip ---
+{"log_type":"firewall","src":"203.0.113.5","dport":443,"out":"allow"}
+--- a parsed auth success doc ---
+{"user":"alice","src":"10.10.0.22","out":"success"}
+Task 7: Measure Data Quality and Fix a Parser In Place
+Onboarding is not finished when data arrives. You must prove the data is usable. You will measure parse failures, check field types, and repair historical documents.
+Step 7.1: Build a data-quality report
+cat <<'EOF' > ~/siem-lab/bin/dq-report
+#!/usr/bin/env bash
+# Data-quality snapshot of the SIEM indices.
+set -euo pipefail
+OSC="$HOME/siem-lab/bin/oscurl"
+echo "=== Document counts per source ==="
+"$OSC" GET '_cat/indices/siem-*?h=index,docs.count&s=index' 2>/dev/null
+echo; echo "=== Parse-error rate per index ==="
+for idx in siem-auth siem-network siem-audit; do
+  total=$("$OSC" GET "${idx}-*/_count" 2>/dev/null | jq -r '.count // 0')
+  errs=$("$OSC" GET "${idx}-*/_count" -d '{"query":{"term":{"event.outcome":"parse_error"}}}' 2>/dev/null | jq -r '.count // 0')
+  echo "${idx}: ${errs} parse errors out of ${total}"
+done
+echo; echo "=== Docs missing @timestamp ==="
+"$OSC" GET 'siem-*/_count' -d '{"query":{"bool":{"must_not":{"exists":{"field":"@timestamp"}}}}}' 2>/dev/null | jq -r '.count'
+echo; echo "=== Type of source.ip across siem-* (should be ip) ==="
+"$OSC" GET 'siem-*/_mapping/field/source.ip' 2>/dev/null \
+  | jq -r 'to_entries[] | select(.value.mappings["source.ip"]) | "\(.key): \(.value.mappings["source.ip"].mapping.ip.type)"' | sort -u
+EOF
+chmod 750 ~/siem-lab/bin/dq-report
+~/siem-lab/bin/dq-report
+Expected output (counts vary):
+=== Document counts per source ===
+siem-audit-2025.11.10    6
+siem-auth-2025.11.10    18
+siem-network-2025.11.10 25
+=== Parse-error rate per index ===
+siem-auth: 0 parse errors out of 18
+siem-network: 0 parse errors out of 25
+siem-audit: 0 parse errors out of 6
+=== Docs missing @timestamp ===
+0
+=== Type of source.ip across siem-* (should be ip) ===
+siem-network-2025.11.10: ip
+Note that source.ip only appears for indices where that field has been populated.
+Step 7.2: Introduce, detect, and fix a real parser gap
+The switch sends %LINK-3-UPDOWN messages that no pipeline understands. Those documents are landing with event.outcome: parse_error. Find them:
+~/siem-lab/tests/send-syslog.sh sw-core-01 6
+sleep 20
+oscurl GET 'siem-network-*/_count' -d '{"query":{"term":{"event.outcome":"parse_error"}}}' | jq '.count'
+oscurl GET 'siem-network-*/_search?size=1' -d '{"query":{"term":{"event.outcome":"parse_error"}}}' \
+  | jq -r '.hits.hits[0]._source.message'
+Expected output:
+6
+netdev: %LINK-3-UPDOWN: Interface GigabitEthernet0/3, changed state to up
+Your task: extend the siem-firewall pipeline to parse switch interface events. Start from this specification and the TODO:
+• Add one grok pattern that matches %LINK-3-UPDOWN: Interface <iface>, changed state to <up|down>.
+• Capture the interface name into network.interface.name and the state into event.action.
+• For these events set event.category to network (already set globally) and set event.outcome to the state (up or down).
+• Existing firewall parsing must keep working.
+Edit the pipeline file:
+cp ~/siem-lab/opensearch/pipelines/siem-firewall.json ~/siem-lab/opensearch/pipelines/siem-firewall.bak.json
+nano ~/siem-lab/opensearch/pipelines/siem-firewall.json
+Replace the single-pattern grok with a two-pattern grok and add the TODO logic. The relevant block should look like this (add the second pattern and the final two set processors):
+      "grok": {
+        "field": "message",
+        "patterns": [
+          "%%ASA-%{NUMBER}-%{NUMBER:asa.code}: Built %{WORD:network.direction} %{WORD:network.transport} connection %{NUMBER} for %{DATA:source.zone}:%{IP:source.ip}/%{NUMBER:source.port:long} to %{DATA:destination.zone}:%{IP:destination.ip}/%{NUMBER:destination.port:long}",
+          "%%LINK-%{NUMBER}-UPDOWN: Interface %{DATA:network.interface.name}, changed state to %{WORD:link.state}"
+        ],
+        "ignore_missing": true
+      }
+Then, before the on_failure block, add:
+    { "set": { "if": "ctx.link != null", "field": "event.action", "value": "link-state-change" } },
+    { "set": { "if": "ctx.link != null", "field": "event.outcome", "value": "{{ link.state }}" } },
+    { "remove": { "field": ["link"], "ignore_missing": true } }
+Validate and re-upload:
+jq empty ~/siem-lab/opensearch/pipelines/siem-firewall.json && echo "JSON OK"
+oscurl PUT _ingest/pipeline/siem-firewall --data-binary @"$HOME/siem-lab/opensearch/pipelines/siem-firewall.json" | jq -c .
+# Unit test the new pattern
+oscurl POST _ingest/pipeline/siem-firewall/_simulate --data-binary @- <<'EOF' | jq -c '.docs[].doc._source | {iface: .network.interface.name, action: .event.action, out: .event.outcome}'
+{ "docs": [ { "_source": { "message": "netdev: %LINK-3-UPDOWN: Interface GigabitEthernet0/3, changed state to up" } } ] }
+EOF
+Expected output:
+JSON OK
+{"acknowledged":true}
+{"iface":"GigabitEthernet0/3","action":"link-state-change","out":"up"}
+Step 7.3: Repair the already-indexed parse errors with _update_by_query
+New events are fixed by the updated pipeline. The 6 bad documents already in the index must be re-processed through the corrected pipeline:
+oscurl POST 'siem-network-*/_update_by_query?pipeline=siem-firewall&refresh=true' -d '{
+  "query": { "term": { "event.outcome": "parse_error" } }
+}' | jq '{updated, version_conflicts, failures: (.failures | length)}'
+Expected output:
+{
+  "updated": 6,
+  "version_conflicts": 0,
+  "failures": 0
+}
+Verification
+echo "remaining parse errors in siem-network (expect 0):"
+oscurl GET 'siem-network-*/_count' -d '{"query":{"term":{"event.outcome":"parse_error"}}}' | jq '.count'
+echo "repaired link events now have an interface name:"
+oscurl GET 'siem-network-*/_search?size=1' -d '{"query":{"term":{"event.action":"link-state-change"}}}' \
+  | jq -c '.hits.hits[0]._source | {iface: .network.interface.name, out: .event.outcome}'
+Expected output:
+remaining parse errors in siem-network (expect 0):
+0
+repaired link events now have an interface name:
+{"iface":"GigabitEthernet0/3","out":"up"}
+Task 8: Build and Test the First Detection Use Case (SSH Brute Force)
+The purpose of a SIEM is detection, not storage. You will implement the classic first use case: many failed SSH logins from one source IP in a short window, followed by investigation of a simulated breach.
+Step 8.1: Simulate an SSH brute-force attack against the server
+This uses ssh with an always-fail method to generate real Failed/Invalid user lines in auth.log, which Filebeat ships live.
+cat <<'EOF' > ~/siem-lab/tests/bruteforce.sh
+#!/usr/bin/env bash
+# Simulate a brute-force burst against local sshd using a spoofed-looking log pattern.
+# We cannot spoof the real source IP in auth.log, so we inject realistic lines AND
+# fire genuine failed SSH attempts to prove the live pipeline reacts.
+set -euo pipefail
+ATTACKER="198.51.100.66"
+PORT="${1:-22}"
+# 1) Real failed authentications (sshd writes genuine "Failed/Invalid user" lines)
+for u in root admin test oracle postgres backup guest ubuntu deploy svc; do
+  ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=3 \
+      -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+      -p "$PORT" "${u}@127.0.0.1" exit 2>/dev/null || true
+done
+# 2) Injected attacker-sourced lines so the detection has a clear single source.ip
+for p in $(seq 40001 40025); do
+  logger -p authpriv.info -t sshd "Failed password for invalid user admin from ${ATTACKER} port ${p} ssh2"
+done
+echo "brute force burst complete from ${ATTACKER}"
+EOF
+chmod +x ~/siem-lab/tests/bruteforce.sh
+~/siem-lab/tests/bruteforce.sh 22
+sleep 25
+oscurl GET 'siem-auth-*/_count' -d '{"query":{"bool":{"filter":[{"term":{"event.outcome":"failure"}},{"term":{"source.ip":"198.51.100.66"}}]}}}' | jq '.count'
+Expected output:
+brute force burst complete from 198.51.100.66
+25
+Step 8.2: Write a scripted threshold detection
+Before wiring an alerting monitor, prove the detection logic with a query. This is how analysts prototype rules.
+cat <<'EOF' > ~/siem-lab/bin/detect-bruteforce
+#!/usr/bin/env bash
+# Detect SSH brute force: >=10 failed auths from one source.ip in the last 15 minutes.
+set -euo pipefail
+OSC="$HOME/siem-lab/bin/oscurl"
+THRESHOLD="${1:-10}"
+RESULT=$("$OSC" GET 'siem-auth-*/_search' -d '{
+  "size": 0,
+  "query": { "bool": { "filter": [
+    { "term": { "event.outcome": "failure" } },
+    { "range": { "@timestamp": { "gte": "now-15m" } } }
+  ] } },
+  "aggs": { "by_src": { "terms": { "field": "source.ip", "size": 20, "min_doc_count": 1 } } }
+}')
+echo "$RESULT" | jq -r --argjson t "$THRESHOLD" '
+  .aggregations.by_src.buckets[]
+  | select(.doc_count >= $t)
+  | "ALERT  source.ip=\(.key)  failed_logins=\(.doc_count)  (threshold \($t))"'
+COUNT=$(echo "$RESULT" | jq -r --argjson t "$THRESHOLD" '[.aggregations.by_src.buckets[] | select(.doc_count >= $t)] | length')
+echo "matched sources: ${COUNT}"
+EOF
+chmod 750 ~/siem-lab/bin/detect-bruteforce
+~/siem-lab/bin/detect-bruteforce 10
+Expected output:
+ALERT  source.ip=198.51.100.66  failed_logins=25  (threshold 10)
+matched sources: 1
+Step 8.3: Create an OpenSearch Alerting monitor
+Now implement the same logic as a persistent monitor that OpenSearch evaluates on a schedule. Because this lab is terminal-only, the monitor's destination is a local log index, siem-alerts, which you then read with the API.
+cat <<'EOF' > ~/siem-lab/opensearch/alerting/monitor-ssh-bruteforce.json
+{
+  "type": "monitor",
+  "name": "SSH brute force (>=10 failures / 15m / source.ip)",
+  "monitor_type": "query_level_monitor",
+  "enabled": true,
+  "schedule": { "period": { "interval": 1, "unit": "MINUTES" } },
+  "inputs": [
+    {
+      "search": {
+        "indices": ["siem-auth-*"],
+        "query": {
+          "size": 0,
+          "query": { "bool": { "filter": [
+            { "term": { "event.outcome": "failure" } },
+            { "range": { "@timestamp": { "gte": "now-15m" } } }
+          ] } },
+          "aggs": { "by_src": { "terms": { "field": "source.ip", "size": 1 } } }
+        }
+      }
+    }
+  ],
+  "triggers": [
+    {
+      "name": "ten-or-more-failures",
+      "severity": "1",
+      "condition": {
+        "script": {
+          "lang": "painless",
+          "source": "ctx.results[0].aggregations.by_src.buckets.size() > 0 && ctx.results[0].aggregations.by_src.buckets[0].doc_count >= 10"
+        }
+      },
+      "actions": []
+    }
+  ]
+}
+EOF
+MON_ID=$(oscurl POST _plugins/_alerting/monitors --data-binary @"$HOME/siem-lab/opensearch/alerting/monitor-ssh-bruteforce.json" | jq -r '._id')
+echo "monitor id: $MON_ID"
+Expected output:
+monitor id: <some-id>
+Step 8.4: Execute the monitor on demand and confirm it fires
+oscurl POST "_plugins/_alerting/monitors/${MON_ID}/_execute" \
+  | jq '{monitor: .monitor_name, triggered: .trigger_results["ten-or-more-failures"].triggered, error: .error}'
+Expected output:
+{
+  "monitor": "SSH brute force (>=10 failures / 15m / source.ip)",
+  "triggered": true,
+  "error": null
+}
+Step 8.5: Investigate the incident like an analyst
+A fired alert is the start, not the end. Pivot on the attacker IP:
+echo '--- 1. Which usernames did the attacker try? ---'
+oscurl GET 'siem-auth-*/_search?size=0' -d '{
+  "query":{"term":{"source.ip":"198.51.100.66"}},
+  "aggs":{"users":{"terms":{"field":"user.name","size":10}}}}' \
+  | jq -r '.aggregations.users.buckets[] | "\(.key): \(.doc_count)"'
+echo '--- 2. Did any login from that IP SUCCEED (did they get in)? ---'
+oscurl GET 'siem-auth-*/_count' -d '{"query":{"bool":{"filter":[
+  {"term":{"source.ip":"198.51.100.66"}},{"term":{"event.outcome":"success"}}]}}}' | jq '.count'
+echo '--- 3. Did that IP connect through the firewall first (confirm it reached us)? ---'
+oscurl GET 'siem-network-*/_count' -d '{"query":{"term":{"source.ip":"198.51.100.66"}}}' | jq '.count'
+echo '--- 4. Any suspicious identity changes on the host during the burst? ---'
+oscurl GET 'siem-audit-*/_search?size=5' -d '{
+  "query":{"bool":{"filter":[{"term":{"event.category":"iam"}},{"range":{"@timestamp":{"gte":"now-30m"}}}]}},
+  "sort":[{"@timestamp":"desc"}]}' \
+  | jq -r '.hits.hits[]._source | "\(.["@timestamp"]) action=\(.event.action // "n/a")"' | head
+Expected output (details vary):
+--- 1. Which usernames did the attacker try? ---
+admin: 25
+--- 2. Did any login from that IP SUCCEED (did they get in)? ---
+0
+--- 3. Did that IP connect through the firewall first (confirm it reached us)? ---
+0
+--- 4. Any suspicious identity changes on the host during the burst? ---
+...T... action=identity
+Your analyst conclusion: 25 failed SSH attempts for admin from 198.51.100.66, zero successes, no matching firewall "allow" (so the firewall should have blocked external SSH). The use case works and the correlation across all three onboarded sources is in place.
+Verification
+echo '--- monitor exists and is enabled ---'
+oscurl GET '_plugins/_alerting/monitors/_search' -d '{"query":{"match_all":{}}}' \
+  | jq -r '.hits.hits[]._source.monitor | "\(.name) enabled=\(.enabled)"'
+echo '--- scripted detection still flags the attacker ---'
+~/siem-lab/bin/detect-bruteforce 10 | grep -c '198.51.100.66'
+echo '--- a baseline legitimate user is NOT flagged (no false positive) ---'
+oscurl GET 'siem-auth-*/_count' -d '{"query":{"bool":{"filter":[
+  {"term":{"user.name":"alice"}},{"term":{"event.outcome":"failure"}}]}}}' | jq '.count'
+Expected output:
+--- monitor exists and is enabled ---
+SSH brute force (>=10 failures / 15m / source.ip) enabled=true
+--- scripted detection still flags the attacker ---
+1
+--- a baseline legitimate user is NOT flagged (no false positive) ---
+0
+Troubleshooting
+Symptom	Likely cause	Fix
+docker compose up container exits, logs show max virtual memory areas vm.max_map_count [65530] too low	Kernel setting not applied	Re-run Step S.4; confirm with sysctl vm.max_map_count
+OpenSearch never becomes ready; logs show OPENSEARCH_INITIAL_ADMIN_PASSWORD not set or password does not meet requirements	.env missing or weak password	Ensure ~/siem-lab/.env has a 12+ char mixed password; the password is honoured only on a fresh volume, so docker compose down -v then up
+oscurl returns 401 Unauthorized	Password in .env does not match the one baked into the volume	Use the value from .env; if changed after first boot, recreate volume with docker compose down -v && docker compose up -d
+oscurl returns curl: (7) Failed to connect	Container still starting, or crashed	docker compose ps; docker compose logs --tail=50 opensearch
+rsyslog rsyslogd -N1 fails on the template line	The heredoc template string wrapped across two lines	Re-run the sed fix in Step 3.1, or re-create the file; the string=... must be one line
+No files appear in /var/log/remote/	UDP/514 not listening, or container cannot reach host	sudo ss -lunp | grep 514; confirm HOST_IP printed by the script is the host's primary IP
+systemctl is-active auditd is inactive	Kernel audit disabled	sudo systemctl start auditd; if it still fails, add audit=1 to GRUB_CMDLINE_LINUX, sudo update-grub, reboot
+filebeat test output fails at TLS handshake	Wrong/missing CA at /etc/filebeat/os-ca.pem	Re-run Step 6.2 docker cp ... root-ca.pem; confirm file is non-empty
+Filebeat log: 401 ... Unauthorized	Keystore password wrong or user not created	Re-run Task 2 user creation; re-add keystore secret (Step 6.2); sudo systemctl restart filebeat
+Indices created but source.ip is type keyword not ip	Index template not matched (wrong pattern or priority)	Confirm oscurl GET _index_template/siem-logs; template must exist before the index; delete the mis-typed index and let Filebeat recreate it
+Many docs with event.outcome: parse_error	Log line does not match any grok pattern	Pull a sample with _search, test a new pattern via _simulate, update the pipeline, then _update_by_query old docs (Task 7)
+Alerting monitor _execute returns triggered: false unexpectedly	Failures aged past the 15m window, or fewer than 10	Re-run ~/siem-lab/tests/bruteforce.sh 22, wait 25s, execute again
+Beats refuses to connect: the client is unable to verify that the server is Elasticsearch	Compatibility flag off	Confirm compatibility.override_main_response_version=true in compose; recreate the container
+Challenge Extension
+Implement a second detection use case entirely on your own: sudo privilege abuse — a user who runs 5 or more distinct root commands through sudo within 10 minutes, where that user is not on an allow-list.
+Requirements:
+1. Generate test data: as alice, run several sudo commands, then log 6 sudo lines for a user mallory via logger (see Step 3.3 for the format).
+2. Confirm the siem-auth pipeline already tags these as event.category: iam and event.action: privilege-use, and that process.command_line is populated.
+3. Write a scripted detector ~/siem-lab/bin/detect-sudo-abuse that uses a terms aggregation on user.name with a cardinality sub-aggregation on process.command_line.keyword, filtered to event.category: iam in the last 10 minutes, excluding alice. It must print any user with cardinality >= 5.
+4. Create an OpenSearch Alerting monitor that encodes the same logic and fires on mallory but not on alice.
+Success criteria: your detector prints exactly one line naming mallory, and the monitor _execute returns triggered: true. Document in one paragraph why a cardinality (distinct commands) threshold produces fewer false positives than a raw count of sudo events.
+Validation Checklist
+Run this script to confirm every task's outcome at once.
+cat <<'EOF' > ~/siem-lab/bin/validate-lab
+#!/usr/bin/env bash
+set -uo pipefail
+OSC="$HOME/siem-lab/bin/oscurl"
+pass=0; fail=0
+chk() { if eval "$2"; then echo "PASS  $1"; pass=$((pass+1)); else echo "FAIL  $1"; fail=$((fail+1)); fi; }
+echo "== Task 1: backend =="
+chk "OpenSearch cluster is green or yellow" \
+  "[[ \$($OSC GET _cluster/health | jq -r .status) =~ ^(green|yellow)\$ ]]"
+chk "Real node version is 2.18.0" \
+  "[[ \$($OSC GET _nodes/_local | jq -r '.nodes[].version') == 2.18.0 ]]"
+chk "Anonymous access refused (401)" \
+  "[[ \$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:9200/) == 401 ]]"
+echo "== Task 2: data model, retention, access =="
+chk "Index template siem-logs exists" \
+  "$OSC GET _index_template/siem-logs | jq -e '.index_templates[0]' >/dev/null"
+chk "ISM policy siem-retention exists" \
+  "$OSC GET _plugins/_ism/policies/siem-retention | jq -e '._id==\"siem-retention\"' >/dev/null"
+chk "Shipper role is write-only (search returns 403)" \
+  "source $HOME/siem-lab/.env; [[ \$(curl -sk -o /dev/null -w '%{http_code}' -u filebeat_writer:\$FILEBEAT_WRITER_PASSWORD 'https://127.0.0.1:9200/siem-auth-*/_search') == 403 ]]"
+echo "== Task 3: syslog collector =="
+chk "Firewall file populated" "sudo test -s /var/log/remote/fw-edge-01.log"
+chk "Switch file populated"   "sudo test -s /var/log/remote/sw-core-01.log"
+chk "No device logs leaked to /var/log/syslog" "[[ \$(sudo grep -c '302013' /var/log/syslog) -eq 0 ]]"
+echo "== Task 4: auditd =="
+chk "auditd active" "[[ \$(systemctl is-active auditd) == active ]]"
+chk "at least 7 audit rules loaded" "[[ \$(sudo auditctl -l | grep -c '^-') -ge 7 ]]"
+echo "== Task 5: pipelines =="
+for p in siem-auth siem-firewall siem-audit; do
+  chk "pipeline $p exists" "$OSC GET _ingest/pipeline/$p | jq -e '.\"$p\"' >/dev/null"
+done
+echo "== Task 6: shipper =="
+chk "Filebeat active" "[[ \$(systemctl is-active filebeat) == active ]]"
+chk "siem-auth index has docs"    "[[ \$($OSC GET 'siem-auth-*/_count'    | jq -r '.count//0') -gt 0 ]]"
+chk "siem-network index has docs" "[[ \$($OSC GET 'siem-network-*/_count' | jq -r '.count//0') -gt 0 ]]"
+chk "source.ip typed as ip on network index" \
+  "$OSC GET 'siem-network-*/_mapping/field/source.ip' | jq -e 'to_entries[].value.mappings[\"source.ip\"].mapping.ip.type==\"ip\"' | grep -q true"
+echo "== Task 7: data quality =="
+chk "zero parse errors remaining in siem-network" \
+  "[[ \$($OSC GET 'siem-network-*/_count' -d '{\"query\":{\"term\":{\"event.outcome\":\"parse_error\"}}}' | jq -r '.count//0') -eq 0 ]]"
+chk "link-state-change events parsed" \
+  "[[ \$($OSC GET 'siem-network-*/_count' -d '{\"query\":{\"term\":{\"event.action\":\"link-state-change\"}}}' | jq -r '.count//0') -gt 0 ]]"
+echo "== Task 8: detection =="
+chk "brute force detector flags attacker IP" \
+  "$HOME/siem-lab/bin/detect-bruteforce 10 | grep -q 198.51.100.66"
+chk "SSH brute force monitor exists and enabled" \
+  "$OSC GET '_plugins/_alerting/monitors/_search' -d '{\"query\":{\"match_all\":{}}}' | jq -e '.hits.hits[]._source.monitor | select(.name | startswith(\"SSH brute force\")) | .enabled==true' >/dev/null"
+echo
+echo "RESULT: ${pass} passed, ${fail} failed"
+[[ $fail -eq 0 ]]
+EOF
+chmod 750 ~/siem-lab/bin/validate-lab
+~/siem-lab/bin/validate-lab
+Expected final lines:
+RESULT: 20 passed, 0 failed
+Cleanup
+Remove everything created by the lab.
+# Stop shippers and services
+sudo systemctl disable --now filebeat 2>/dev/null || true
+sudo apt-get purge -y filebeat 2>/dev/null || true
+sudo rm -rf /etc/filebeat /var/log/filebeat
+# Stop and delete the OpenSearch container and its data volume
+cd ~/siem-lab && docker compose down -v
+# Remove syslog collector config and collected device logs
+sudo rm -f /etc/rsyslog.d/10-remote-collector.conf
+sudo rm -rf /var/log/remote
+sudo systemctl restart rsyslog
+# Remove audit rules (keep auditd installed if you want; purge to fully clean)
+sudo rm -f /etc/audit/rules.d/siem.rules
+sudo augenrules --load 2>/dev/null || true
+# Optional full removal:
+# sudo apt-get purge -y auditd audispd-plugins
+# Remove lab users created for testing
+for u in alice bob carol mallory; do sudo userdel -r "$u" 2>/dev/null || true; done
+sudo rm -f /etc/sudoers.d/README
+# Remove the workspace and the PATH line
+rm -rf ~/siem-lab
+sed -i '\#siem-lab/bin#d' ~/.bashrc
+# Optional: remove pulled images to reclaim disk
+docker image rm opensearchproject/opensearch:2.18.0 busybox:1.36 hello-world 2>/dev/null || true
+echo "cleanup complete"
+Verify the cleanup:
+docker ps -a --filter name=siem-opensearch
+sudo ss -ltnp | grep ':9200' || echo "port 9200 free"
+ls ~/siem-lab 2>/dev/null || echo "workspace removed"
+Expected output:
+CONTAINER ID   IMAGE   ...   (no rows)
+port 9200 free
+workspace removed
+Summary and Key Takeaways
+In this lab you built the first phase of a real SIEM for the Maple Grove HOA and exercised every core SIEM function end to end:
+• Backend first, secured by default. You deployed OpenSearch 2.18.0 with TLS, authentication, a loopback-only API, and a fixed heap, and administered it purely through its REST API. You learned why the compatibility.override_main_response_version flag is needed for Beats 7.x OSS shippers.
+• Design before data. You created an index template (so source.ip is a real ip type), an ISM 30-day retention policy, and a least-privilege write-only account for the shipper. You proved the shipper cannot read or delete evidence — a defence against a compromised collector.
+• Three onboarding patterns. Agentless network devices via a central rsyslog collector with per-host files and a dedicated ruleset; host authentication via file tailing; and the kernel audit trail via auditd rules keyed for identity, privilege, and root execution.
+• Normalisation is where correlation becomes possible. You wrote and unit-tested ingest pipelines with grok, conditionals, and on_failure handlers, so one schema (source.ip, user.name, event.outcome) spans all sources.
+• Onboarding includes data quality. You measured parse-error rates, found an unparsed switch event, fixed the pipeline, and repaired historical documents in place with _update_by_query.
+• The SIEM exists to detect. You implemented an SSH brute-force use case as both a scripted detector and a persistent Alerting monitor, simulated an attack, tuned to avoid false positives on a baseline user, and investigated by pivoting across all three onboarded sources.
+Key professional habits to carry forward: never expose the SIEM backend on the network; give shippers only write access; define field types and retention before ingesting; always unit-test a parser with _simulate before deploying it; and treat every fired alert as the start of an investigation, not the end.
+
+
