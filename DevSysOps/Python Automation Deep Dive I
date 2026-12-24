@@ -1,0 +1,1735 @@
+
+Building a Python CLI Automation Toolkit for Log Parsing, API Calls, Remote SSH Tasks and Docker Management
+Overview
+Scenario. You are a junior DevSysOps engineer at a small hosting company. The operations team handles the same chores every day by hand: reading web access logs to see whether 5xx errors are rising, calling internal HTTP APIs to confirm services respond, logging in to servers over SSH to collect facts and copy reports, and restarting containers that have stopped. Your team lead wants these chores built into one tested, version-controlled Python command-line tool called opstool that cron or systemd can run unattended.
+What you will build. You will build an installable Python package that provides an opstool command with these subcommands:
+Subcommand group	What it does	Main libraries
+opstool logs	Parses access logs, prints summaries and renders HTML reports	re, pathlib, collections, Jinja2
+opstool api	Checks HTTP endpoints with timeouts and retries, posts JSON, uses bearer tokens	requests, urllib3.Retry
+opstool remote	Runs remote commands, gathers host facts and uploads files over SSH	paramiko, fabric
+opstool docker	Lists, deploys and self-heals containers and summarises container logs	docker SDK, subprocess
+opstool config	Shows the loaded YAML configuration	PyYAML
+All the "remote" infrastructure runs locally in containers:
+• an httpbin container acts as the HTTP API,
+• an OpenSSH container acts as the remote server,
+• an nginx container is the managed workload.
+You will also write a stand-alone argparse version of the log parser, a pytest suite, and a scheduled job that runs under cron and then under a systemd timer.
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Structure a Python automation project with venv, pyproject.toml, an editable install, pinned dependencies and git.
+2. Build command-line interfaces with both argparse and click. This includes subcommand groups, options, environment variables and meaningful exit codes.
+3. Use pathlib, logging (console and rotating file handlers), PyYAML configuration and Jinja2 templating in operational tooling.
+4. Make robust REST calls with requests. This covers sessions, timeouts, retry with backoff, error classification and secrets passed through environment variables.
+5. Automate SSH tasks with paramiko (strict host-key checking, exit codes) and fabric (fact gathering, file upload).
+6. Manage containers with the Docker SDK for Python and call external tools safely with subprocess.
+7. Test CLI tools with pytest and click.testing.CliRunner, keeping unit tests separate from integration tests.
+8. Schedule automation with cron and systemd timers, and troubleshoot the environment differences between interactive and scheduled runs.
+Prerequisites
+• You are comfortable with the Linux shell, file permissions, sudo and a terminal editor (nano or vim).
+• You know basic Python: functions, dicts, exceptions, imports and modules.
+• You understand basic HTTP (methods, status codes), SSH keys and Docker concepts (images, containers, ports).
+• You have an Ubuntu 22.04 server with sudo rights and Internet access.
+Lab Environment Setup
+Step 1: Install system packages
+sudo apt-get update
+sudo apt-get install -y python3-venv python3-pip python3-dev git curl jq \
+    openssh-client docker.io cron
+Step 2: Enable Docker and allow your user to use it
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+Group membership only takes effect in a new login session. Disconnect and reconnect your SSH session:
+exit
+Reconnect, then confirm the change:
+id -nG | tr ' ' '\n' | grep -x docker
+docker run --rm hello-world | grep "Hello from Docker"
+python3 --version
+Expected output:
+docker
+Hello from Docker!
+Python 3.10.12
+Your Python patch version may differ slightly (3.10.x). Any 3.10 release is fine.
+Step 3: Pull the container images used in the lab
+docker pull kennethreitz/httpbin:latest
+docker pull nginx:1.25-alpine
+docker pull lscr.io/linuxserver/openssh-server:latest
+Step 4: Start the local HTTP API (httpbin)
+docker run -d --name httpbin --restart unless-stopped \
+  -p 127.0.0.1:8080:80 kennethreitz/httpbin:latest
+sleep 5
+curl -s http://127.0.0.1:8080/get | jq '.url'
+Expected output:
+"http://127.0.0.1:8080/get"
+Step 5: Confirm cron is running
+systemctl is-active cron
+Expected output:
+active
+
+Task 1: Project Scaffold, Virtual Environment, Configuration and Logging
+You will create the project skeleton, an isolated virtual environment, pinned dependencies, a YAML configuration loader and a reusable logging setup.
+Step 1.1: Create the directory layout and git repository
+mkdir -p ~/opstool/{src/opstool/templates,tests,scripts,bin,data,logs,reports}
+cd ~/opstool
+git init -b main
+git config user.name  "Ops Student"
+git config user.email "student@example.local"
+Step 1.2: Create a .gitignore
+cat <<'EOF' > .gitignore
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+logs/
+reports/
+data/
+EOF
+Step 1.3: Write pyproject.toml with pinned dependencies
+Two pins deserve an explanation:
+• cryptography is pinned because newer releases print deprecation warnings when paramiko 3.4 imports it.
+• urllib3 is pinned so that the retry behaviour you see matches the expected output in this guide.
+cat <<'EOF' > pyproject.toml
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "opstool"
+version = "0.1.0"
+description = "DevSysOps automation toolkit: logs, APIs, SSH and Docker"
+requires-python = ">=3.10"
+dependencies = [
+    "click==8.1.7",
+    "requests==2.32.3",
+    "urllib3==2.2.2",
+    "paramiko==3.4.0",
+    "cryptography==42.0.8",
+    "fabric==3.2.2",
+    "PyYAML==6.0.1",
+    "Jinja2==3.1.4",
+    "docker==7.1.0",
+]
+[project.optional-dependencies]
+dev = ["pytest==8.2.2"]
+[project.scripts]
+opstool = "opstool.cli:cli"
+[tool.setuptools.packages.find]
+where = ["src"]
+[tool.setuptools.package-data]
+opstool = ["templates/*.j2"]
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = ["integration: requires the local httpbin container"]
+EOF
+Step 1.4: Create the package modules
+Create the package marker with the version number:
+cat <<'EOF' > src/opstool/__init__.py
+"""opstool - DevSysOps automation toolkit."""
+__version__ = "0.1.0"
+EOF
+Create the logging setup module:
+cat <<'EOF' > src/opstool/logsetup.py
+"""Central logging configuration: human-readable stderr plus a rotating file."""
+import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+FMT = "%(asctime)s %(levelname)-8s %(name)s: %(message)s"
+def setup_logging(level: str = "INFO", logfile: str | None = None) -> None:
+    root = logging.getLogger()
+    root.setLevel(level.upper())
+    root.handlers.clear()
+console = logging.StreamHandler()          # stderr, keeps stdout clean for data
+    console.setFormatter(logging.Formatter(FMT))
+    root.addHandler(console)
+if logfile:
+        path = Path(logfile).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = RotatingFileHandler(path, maxBytes=1_000_000, backupCount=3)
+        fh.setFormatter(logging.Formatter(FMT))
+        root.addHandler(fh)
+# Third-party libraries are chatty at INFO/DEBUG; keep them at WARNING.
+    for noisy in ("urllib3", "paramiko", "docker", "invoke", "fabric"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+EOF
+Create the configuration loader:
+cat <<'EOF' > src/opstool/config.py
+"""Load and validate the YAML configuration file."""
+import os
+from pathlib import Path
+import yaml
+REQUIRED_SECTIONS = ("logging", "logs", "api", "ssh", "docker")
+class ConfigError(Exception):
+    """Raised when the configuration file is missing or invalid."""
+def load_config(path: str | os.PathLike | None = None) -> dict:
+    cfg_path = Path(path or os.environ.get("OPSTOOL_CONFIG", "config.yaml")).expanduser()
+    if not cfg_path.is_file():
+        raise ConfigError(f"config file not found: {cfg_path}")
+    try:
+        with cfg_path.open(encoding="utf-8") as fh:
+            data = yaml.safe_load(fh) or {}
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"invalid YAML in {cfg_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"{cfg_path}: top level must be a mapping")
+    missing = [s for s in REQUIRED_SECTIONS if s not in data]
+    if missing:
+        raise ConfigError(f"{cfg_path}: missing section(s): {', '.join(missing)}")
+    return data
+EOF
+Step 1.5: Create the configuration file
+cat <<'EOF' > config.yaml
+logging:
+  level: INFO
+  file: logs/opstool.log
+logs:
+  default_file: data/access.log
+  top: 3
+  report_dir: reports
+  alert_threshold: 5.0      # percent of 5xx responses that triggers an ALERT
+api:
+  base_url: http://127.0.0.1:8080
+  timeout: 2                # seconds, per request attempt
+  retries: 3
+  backoff: 0.3
+ssh:
+  hosts:
+    - name: target1
+      host: 127.0.0.1
+      port: 2222
+      user: ops
+      key: ~/.ssh/opstool_ed25519
+docker:
+  label: opstool.managed=true
+EOF
+Step 1.6: Create the virtual environment and install the project in editable mode
+The pip shipped on Ubuntu 22.04 is too old for editable installs that use pyproject.toml, so upgrade the build tooling first.
+cd ~/opstool
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip==24.0 setuptools==69.5.1 wheel==0.43.0
+pip install -e ".[dev]"
+pip freeze --exclude-editable > requirements.lock
+Expected output (last line of the install):
+Successfully installed ... click-8.1.7 ... docker-7.1.0 fabric-3.2.2 ... paramiko-3.4.0 ... requests-2.32.3 ...
+The opstool command now exists, but it will fail until you create cli.py in Task 3. That is expected.
+Step 1.7: Commit
+git add -A
+git commit -m "Task 1: project scaffold, config loader, logging setup"
+Verification
+cd ~/opstool && source .venv/bin/activate
+which python
+python -c "from opstool.config import load_config; print(sorted(load_config()))"
+python -c "from opstool.config import load_config; load_config('nope.yaml')" 2>&1 | tail -1
+python -c "from opstool.logsetup import setup_logging; import logging; setup_logging('INFO','logs/opstool.log'); logging.getLogger('opstool').info('logging works')"
+tail -1 logs/opstool.log
+pip show paramiko | grep ^Version
+git log --oneline | wc -l
+Expected output:
+/home/<you>/opstool/.venv/bin/python
+['api', 'docker', 'logging', 'logs', 'ssh']
+opstool.config.ConfigError: config file not found: nope.yaml
+2024-..-.. ..:..:..,... INFO     opstool: logging works
+2024-..-.. ..:..:..,... INFO     opstool: logging works
+Version: 3.4.0
+1
+
+Task 2: Log Parser Library with an argparse Front End
+You will generate a deterministic access log, then implement a parser library that works with plain lines from any source (a file, an SSH command or container logs). You will drive it first with a classic argparse CLI.
+Step 2.1: Create the sample log generator
+The generator is deterministic, so everyone gets identical numbers. It writes 1000 log lines in "combined" format and inserts three corrupted lines, which simulate damage during log rotation.
+cat <<'EOF' > scripts/gen_logs.py
+#!/usr/bin/env python3
+"""Generate a deterministic combined-format access log with 3 corrupted lines."""
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+IPS = ["10.0.0.5"] * 4 + ["10.0.0.7"] * 3 + ["192.168.1.20"] * 2 + ["203.0.113.9"]
+STATUSES = [200] * 6 + [301, 404, 500, 503]
+PATHS = ["/", "/login", "/api/orders", "/api/users", "/static/app.js", "/health", "/admin"]
+METHODS = ["GET", "GET", "POST"]
+def main(out: str) -> None:
+    base = datetime(2024, 5, 1, 8, 0, 0, tzinfo=timezone.utc)
+    lines = []
+    for i in range(1000):
+        if i in (100, 500, 900):
+            lines.append("### corrupted line written during log rotation ###")
+        ts = (base + timedelta(seconds=i)).strftime("%d/%b/%Y:%H:%M:%S %z")
+        lines.append(
+            f'{IPS[i % 10]} - - [{ts}] "{METHODS[i % 3]} {PATHS[i % 7]} HTTP/1.1" '
+            f'{STATUSES[i % 10]} {100 + i % 900} "-" "opstool-sim/1.0"'
+        )
+    path = Path(out)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"wrote {len(lines)} lines to {path}")
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "data/access.log")
+EOF
+python scripts/gen_logs.py
+head -2 data/access.log
+Expected output:
+wrote 1003 lines to data/access.log
+10.0.0.5 - - [01/May/2024:08:00:00 +0000] "GET / HTTP/1.1" 200 100 "-" "opstool-sim/1.0"
+10.0.0.5 - - [01/May/2024:08:00:01 +0000] "GET /login HTTP/1.1" 200 101 "-" "opstool-sim/1.0"
+Step 2.2: Create the parser module (starter with TODOs)
+cat <<'EOF' > src/opstool/logparser.py
+"""Parse web access logs (combined / nginx format) and summarise them.
+The library functions accept *lines*, not files, so the same code can parse
+local files, output fetched over SSH, or `docker logs` output.
+"""
+import argparse
+import json
+import logging
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+from typing import Iterable
+log = logging.getLogger(__name__)
+LINE_RE = re.compile(
+    r'^(?P<ip>\S+) \S+ \S+ \[(?P<ts>[^\]]+)\] '
+    r'"(?P<method>[A-Z]+) (?P<path>\S+) [^"]*" '
+    r'(?P<status>\d{3}) (?P<size>\d+|-)'
+)
+def parse_line(line: str) -> dict | None:
+    """Parse one log line.
+Return a dict with keys ip, ts, method, path (str), status (int), size (int)
+    or None if the line does not match LINE_RE.  A size of "-" counts as 0.
+    """
+    # TODO 1: match LINE_RE against the line; return None when there is no match
+    # TODO 2: build and return the dict, converting status and size to int
+    raise NotImplementedError
+def summarize(lines: Iterable[str], top: int = 3) -> dict:
+    """Summarise an iterable of log lines.
+Blank lines are ignored entirely. Every other line counts towards
+    total_lines; lines that parse_line() rejects count as malformed and are
+    logged at DEBUG level with their 1-based line number.
+    """
+    # TODO 3: iterate with enumerate(lines, 1), skip blank lines, count totals
+    # TODO 4: use collections.Counter for status codes, IPs, paths, and IPs of 5xx responses
+    # TODO 5: return a dict with exactly these keys:
+    #   total_lines, parsed, malformed, total_bytes,
+    #   status_counts   -> {"200": 600, ...} string keys, sorted ascending
+    #   error_rate_5xx  -> percentage of parsed lines with status >= 500, rounded to 2 dp (0.0 if nothing parsed)
+    #   top_ips, top_paths, top_5xx_ips -> Counter.most_common(top)
+    raise NotImplementedError
+def format_text(summary: dict, source: str) -> str:
+    out = [
+        f"File:            {source}",
+        f"Lines:           {summary['total_lines']} (parsed {summary['parsed']}, malformed {summary['malformed']})",
+        f"Bytes served:    {summary['total_bytes']}",
+        f"5xx error rate:  {summary['error_rate_5xx']}%",
+        "Status codes:",
+    ]
+    out += [f"  {code}: {count}" for code, count in summary["status_counts"].items()]
+    out.append("Top IPs:")
+    out += [f"  {ip:<15} {count}" for ip, count in summary["top_ips"]]
+    out.append("Top paths:")
+    out += [f"  {p:<15} {count}" for p, count in summary["top_paths"]]
+    out.append("Top 5xx IPs:")
+    out += [f"  {ip:<15} {count}" for ip, count in summary["top_5xx_ips"]]
+    return "\n".join(out)
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="logparse", description="Summarise a combined-format access log."
+    )
+    parser.add_argument("logfile", type=Path, help="path to the access log")
+    parser.add_argument("--top", type=int, default=3, help="entries in top-N lists (default: 3)")
+    parser.add_argument("--format", choices=["text", "json"], default="text")
+    parser.add_argument("-v", "--verbose", action="store_true", help="show malformed lines")
+    args = parser.parse_args(argv)
+logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.WARNING,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+    if not args.logfile.is_file():
+        parser.error(f"no such file: {args.logfile}")   # exits with status 2
+    if args.top < 1:
+        parser.error("--top must be >= 1")
+summary = summarize(args.logfile.read_text(encoding="utf-8").splitlines(), args.top)
+    if args.format == "json":
+        print(json.dumps(summary, indent=2))
+    else:
+        print(format_text(summary, str(args.logfile)))
+    return 0
+if __name__ == "__main__":
+    sys.exit(main())
+EOF
+Step 2.3: Implement the TODOs
+Open src/opstool/logparser.py in your editor and replace the two raise NotImplementedError bodies.
+Your implementation must meet this specification:
+• parse_line returns None for non-matching lines. Otherwise it returns a dict whose status and size are integers, and a size of - becomes 0.
+• summarize returns exactly the keys listed in TODO 5.
+• Malformed lines are logged with log.debug("line %d malformed: %.60s", lineno, line).
+• Use Counter.most_common(top) for the top-N lists. For ties it keeps first-seen order, which the expected output relies on.
+If you are stuck after a genuine attempt, compare your code with this reference implementation:
+def parse_line(line: str) -> dict | None:
+    m = LINE_RE.match(line)
+    if not m:
+        return None
+    d = m.groupdict()
+    return {
+        "ip": d["ip"],
+        "ts": d["ts"],
+        "method": d["method"],
+        "path": d["path"],
+        "status": int(d["status"]),
+        "size": 0 if d["size"] == "-" else int(d["size"]),
+    }
+def summarize(lines: Iterable[str], top: int = 3) -> dict:
+    total = parsed = total_bytes = 0
+    statuses, ips, paths, err_ips = Counter(), Counter(), Counter(), Counter()
+    for lineno, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line:
+            continue
+        total += 1
+        rec = parse_line(line)
+        if rec is None:
+            log.debug("line %d malformed: %.60s", lineno, line)
+            continue
+        parsed += 1
+        total_bytes += rec["size"]
+        statuses[rec["status"]] += 1
+        ips[rec["ip"]] += 1
+        paths[rec["path"]] += 1
+        if rec["status"] >= 500:
+            err_ips[rec["ip"]] += 1
+    errors_5xx = sum(c for s, c in statuses.items() if s >= 500)
+    return {
+        "total_lines": total,
+        "parsed": parsed,
+        "malformed": total - parsed,
+        "total_bytes": total_bytes,
+        "status_counts": {str(k): statuses[k] for k in sorted(statuses)},
+        "error_rate_5xx": round(errors_5xx / parsed * 100, 2) if parsed else 0.0,
+        "top_ips": ips.most_common(top),
+        "top_paths": paths.most_common(top),
+        "top_5xx_ips": err_ips.most_common(top),
+    }
+Step 2.4: Run the argparse CLI
+python -m opstool.logparser data/access.log
+Expected output:
+File:            data/access.log
+Lines:           1003 (parsed 1000, malformed 3)
+Bytes served:    509500
+5xx error rate:  20.0%
+Status codes:
+  200: 600
+  301: 100
+  404: 100
+  500: 100
+  503: 100
+Top IPs:
+  10.0.0.5        400
+  10.0.0.7        300
+  192.168.1.20    200
+Top paths:
+  /               143
+  /login          143
+  /api/orders     143
+Top 5xx IPs:
+  192.168.1.20    100
+  203.0.113.9     100
+Now run it with --verbose to see the malformed lines, then exercise the argparse error handling:
+python -m opstool.logparser data/access.log --verbose 2>&1 >/dev/null
+python -m opstool.logparser missing.log; echo "exit=$?"
+python -m opstool.logparser data/access.log --format xml; echo "exit=$?"
+Expected output:
+DEBUG opstool.logparser: line 101 malformed: ### corrupted line written during log rotation ###
+DEBUG opstool.logparser: line 502 malformed: ### corrupted line written during log rotation ###
+DEBUG opstool.logparser: line 903 malformed: ### corrupted line written during log rotation ###
+usage: logparse [-h] [--top TOP] [--format {text,json}] [-v] logfile
+logparse: error: no such file: missing.log
+exit=2
+usage: logparse [-h] [--top TOP] [--format {text,json}] [-v] logfile
+logparse: error: argument --format: invalid choice: 'xml' (choose from 'text', 'json')
+exit=2
+Step 2.5: Commit
+git add -A && git commit -m "Task 2: log parser library and argparse CLI"
+Verification
+python -m opstool.logparser data/access.log --format json \
+  | jq -c '{parsed, malformed, total_bytes, error_rate_5xx, top: .top_ips[0]}'
+Expected output:
+{"parsed":1000,"malformed":3,"total_bytes":509500,"error_rate_5xx":20,"top":["10.0.0.5",400]}
+jq prints 20.0 as 20. That is normal.
+
+Task 3: A click-Based CLI with Configuration and Jinja2 HTML Reports
+argparse is fine for one script. A toolkit with many commands is easier to maintain with click, which gives you nested command groups, a shared context object, environment-variable support and testing helpers. In this task you will wrap the same parser library in click and render reports with Jinja2.
+Step 3.1: Create the report renderer
+cat <<'EOF' > src/opstool/report.py
+"""Render summaries into HTML reports with Jinja2."""
+from datetime import datetime, timezone
+from pathlib import Path
+from jinja2 import Environment, FileSystemLoader, StrictUndefined
+TEMPLATE_DIR = Path(__file__).parent / "templates"
+def render_report(summary: dict, source, threshold: float,
+                  template: str = "report.html.j2") -> str:
+    env = Environment(
+        loader=FileSystemLoader(TEMPLATE_DIR),
+        autoescape=True,            # escape HTML in log-derived data (paths, IPs)
+        undefined=StrictUndefined,  # typos in the template raise errors instead of printing ""
+        trim_blocks=True,
+        lstrip_blocks=True,
+    )
+    return env.get_template(template).render(
+        summary=summary,
+        source=str(source),
+        threshold=threshold,
+        generated=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+    )
+EOF
+Step 3.2: Create the HTML template (starter with TODOs)
+cat <<'EOF' > src/opstool/templates/report.html.j2
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>opstool log report - {{ source }}</title></head>
+<body>
+<h1>Access log report</h1>
+<p>Source: {{ source }} | Generated: {{ generated }}</p>
+<p>Lines: {{ summary.total_lines }} (parsed {{ summary.parsed }}, malformed {{ summary.malformed }})</p>
+{# TODO A: if summary.error_rate_5xx > threshold render
+     <p class="alert">ALERT: 5xx error rate X% exceeds Y%</p>
+   otherwise render
+     <p class="ok">OK: 5xx error rate X%</p> #}
+<h2>Status codes</h2>
+<table>
+<tr><th>Status</th><th>Count</th></tr>
+{# TODO B: one <tr><td>CODE</td><td>COUNT</td></tr> row per entry in summary.status_counts #}
+</table>
+<h2>Top client IPs</h2>
+<ol>
+{# TODO C: one <li>IP (COUNT requests)</li> per entry in summary.top_ips #}
+</ol>
+</body>
+</html>
+EOF
+Replace the three TODO comments so that:
+• A uses {% if %}...{% else %}...{% endif %} and produces exactly one alert or ok paragraph.
+• B loops over summary.status_counts.items().
+• C loops over summary.top_ips. Each entry is a two-item pair, so unpack it as {% for ip, count in ... %}.
+If you are stuck, here is the reference solution for the three blocks:
+{% if summary.error_rate_5xx > threshold %}
+<p class="alert">ALERT: 5xx error rate {{ summary.error_rate_5xx }}% exceeds {{ threshold }}%</p>
+{% else %}
+<p class="ok">OK: 5xx error rate {{ summary.error_rate_5xx }}%</p>
+{% endif %}
+{% for code, count in summary.status_counts.items() %}
+<tr><td>{{ code }}</td><td>{{ count }}</td></tr>
+{% endfor %}
+{% for ip, count in summary.top_ips %}
+<li>{{ ip }} ({{ count }} requests)</li>
+{% endfor %}
+Step 3.3: Create the click CLI
+cat <<'EOF' > src/opstool/cli.py
+"""opstool command-line entry point (click)."""
+import json
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+import click
+import yaml
+from opstool import __version__, logparser, report
+from opstool.config import ConfigError, load_config
+from opstool.logsetup import setup_logging
+log = logging.getLogger("opstool")
+@click.group()
+@click.option("--config", "config_path", envvar="OPSTOOL_CONFIG", default="config.yaml",
+              show_default=True, type=click.Path(dir_okay=False),
+              help="YAML config file (env: OPSTOOL_CONFIG).")
+@click.option("--log-level", type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR"],
+              case_sensitive=False), default=None, help="Override logging.level from config.")
+@click.version_option(__version__, prog_name="opstool")
+@click.pass_context
+def cli(ctx, config_path, log_level):
+    """opstool - DevSysOps automation toolkit."""
+    try:
+        cfg = load_config(config_path)
+    except ConfigError as exc:
+        raise click.ClickException(str(exc))
+    setup_logging(log_level or cfg["logging"].get("level", "INFO"), cfg["logging"].get("file"))
+    ctx.obj = cfg
+# ---------------------------------------------------------------- config
+@cli.group("config")
+def config_group():
+    """Inspect configuration."""
+@config_group.command("show")
+@click.pass_obj
+def config_show(cfg):
+    """Print the effective configuration as YAML."""
+    click.echo(yaml.safe_dump(cfg, sort_keys=False), nl=False)
+# ---------------------------------------------------------------- logs
+def _resolve_logfile(cfg, logfile):
+    path = Path(logfile) if logfile else Path(cfg["logs"]["default_file"])
+    if not path.is_file():
+        raise click.ClickException(f"log file not found: {path}")
+    return path
+def _summarize_file(cfg, path, top=None):
+    summary = logparser.summarize(path.read_text(encoding="utf-8").splitlines(),
+                                  top or cfg["logs"]["top"])
+    log.info("parsed %d/%d lines from %s", summary["parsed"], summary["total_lines"], path)
+    return summary
+@cli.group("logs")
+def logs_group():
+    """Parse and report on access logs."""
+@logs_group.command("summary")
+@click.argument("logfile", required=False, type=click.Path(dir_okay=False))
+@click.option("--top", type=click.IntRange(min=1), default=None, help="Top-N size.")
+@click.option("--format", "fmt", type=click.Choice(["text", "json"]), default="text",
+              show_default=True)
+@click.option("--fail-on-error-rate", type=float, default=None, metavar="PCT",
+              help="Exit with status 3 if the 5xx rate is above PCT.")
+@click.pass_context
+def logs_summary(ctx, logfile, top, fmt, fail_on_error_rate):
+    """Summarise LOGFILE (default: logs.default_file)."""
+    cfg = ctx.obj
+    path = _resolve_logfile(cfg, logfile)
+    summary = _summarize_file(cfg, path, top)
+    if fmt == "json":
+        click.echo(json.dumps(summary, indent=2))
+    else:
+        click.echo(logparser.format_text(summary, str(path)))
+    if fail_on_error_rate is not None and summary["error_rate_5xx"] > fail_on_error_rate:
+        log.error("5xx rate %.2f%% exceeds %.2f%%", summary["error_rate_5xx"], fail_on_error_rate)
+        ctx.exit(3)
+@logs_group.command("report")
+@click.argument("logfile", required=False, type=click.Path(dir_okay=False))
+@click.option("--output", "-o", type=click.Path(dir_okay=False, path_type=Path), default=None,
+              help="Output HTML file (default: <report_dir>/report-<timestamp>.html).")
+@click.pass_obj
+def logs_report(cfg, logfile, output):
+    """Render an HTML report for LOGFILE and print its path."""
+    path = _resolve_logfile(cfg, logfile)
+    summary = _summarize_file(cfg, path)
+    html = report.render_report(summary, path, cfg["logs"]["alert_threshold"])
+    if output is None:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        output = Path(cfg["logs"]["report_dir"]) / f"report-{stamp}.html"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(html, encoding="utf-8")
+    log.info("report written to %s", output)
+    click.echo(str(output))
+EOF
+Three design points are worth noticing:
+• Data goes to stdout and diagnostics go to stderr (through logging). This lets you pipe opstool ... --format json | jq without log lines corrupting the JSON.
+• Errors raise click.ClickException, which prints Error: ... and exits with status 1. The policy-violation case exits with status 3, so schedulers and CI can tell an operational failure apart from a broken tool.
+• --config falls back to the OPSTOOL_CONFIG environment variable, which is handy under cron.
+Step 3.4: Exercise the CLI
+opstool --version
+opstool --help
+opstool config show | head -4
+opstool logs summary --top 2 2>/dev/null | sed -n '1,4p'
+Expected output:
+opstool, version 0.1.0
+Usage: opstool [OPTIONS] COMMAND [ARGS]...
+opstool - DevSysOps automation toolkit.
+Options:
+  --config FILE                   YAML config file (env: OPSTOOL_CONFIG).
+  ...
+Commands:
+  config  Inspect configuration.
+  logs    Parse and report on access logs.
+logging:
+  level: INFO
+  file: logs/opstool.log
+logs:
+File:            data/access.log
+Lines:           1003 (parsed 1000, malformed 3)
+Bytes served:    509500
+5xx error rate:  20.0%
+Now test the exit codes and the configuration error path:
+opstool logs summary --fail-on-error-rate 5 >/dev/null; echo "exit=$?"
+opstool logs summary --fail-on-error-rate 25 >/dev/null; echo "exit=$?"
+opstool --config /tmp/none.yaml logs summary; echo "exit=$?"
+OPSTOOL_CONFIG=/tmp/none.yaml opstool logs summary; echo "exit=$?"
+Expected output (log lines on stderr shortened):
+... INFO     opstool: parsed 1000/1003 lines from data/access.log
+... ERROR    opstool: 5xx rate 20.00% exceeds 5.00%
+exit=3
+... INFO     opstool: parsed 1000/1003 lines from data/access.log
+exit=0
+Error: config file not found: /tmp/none.yaml
+exit=1
+Error: config file not found: /tmp/none.yaml
+exit=1
+Step 3.5: Render the HTML report
+REPORT=$(opstool logs report 2>/dev/null)
+echo "$REPORT"
+grep -E 'class="(alert|ok)"' "$REPORT"
+grep -c '<tr><td>' "$REPORT"
+grep '<li>' "$REPORT"
+Expected output:
+reports/report-20240501T101500Z.html
+<p class="alert">ALERT: 5xx error rate 20.0% exceeds 5.0%</p>
+5
+<li>10.0.0.5 (400 requests)</li>
+<li>10.0.0.7 (300 requests)</li>
+<li>192.168.1.20 (200 requests)</li>
+Your timestamp will differ.
+Step 3.6: Commit
+git add -A && git commit -m "Task 3: click CLI, config command, Jinja2 HTML report"
+Verification
+opstool logs summary --format json 2>/dev/null | jq -e '.error_rate_5xx == 20 and .parsed == 1000'
+opstool logs report -o /tmp/t3.html 2>/dev/null && grep -q 'class="alert"' /tmp/t3.html && echo REPORT_OK
+tail -2 logs/opstool.log
+Expected output:
+true
+REPORT_OK
+... INFO     opstool: parsed 1000/1003 lines from data/access.log
+... INFO     opstool: report written to /tmp/t3.html
+
+Task 4: REST API Automation with requests (Timeouts, Retries, Tokens)
+Calls from automation to APIs must never hang forever, and they should survive brief failures. In this task you will build a requests.Session with a retry policy and a classified endpoint checker. You will run it against httpbin, which can return any status code, deliberately slow responses and bearer-token checks.
+Step 4.1: Explore httpbin with curl
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/status/503
+curl -s -o /dev/null -w '%{http_code} %{time_total}s\n' http://127.0.0.1:8080/delay/3
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/bearer
+curl -s -H 'Authorization: Bearer s3cr3t-demo' http://127.0.0.1:8080/bearer
+Expected output:
+503
+200 3.01...s
+401
+{
+  "authenticated": true,
+  "token": "s3cr3t-demo"
+}
+Step 4.2: Create the API module (starter with one TODO)
+cat <<'EOF' > src/opstool/api.py
+"""HTTP API automation: health checks, JSON posting, token auth."""
+import logging
+import os
+import socket
+import time
+from pathlib import Path
+import click
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+from opstool import __version__, logparser
+log = logging.getLogger(__name__)
+def build_session(retries: int, backoff: float) -> requests.Session:
+    """Session that retries connection errors, read timeouts and 429/5xx responses.
+Only idempotent methods (GET/HEAD) are retried automatically: retrying a POST
+    could create duplicate records on a real API.
+    """
+    retry = Retry(
+        total=retries, connect=retries, read=retries, status=retries,
+        backoff_factor=backoff,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset({"GET", "HEAD"}),
+        raise_on_status=False,   # hand the last response back instead of raising RetryError
+    )
+    session = requests.Session()
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    session.headers["User-Agent"] = f"opstool/{__version__}"
+    return session
+def check_endpoint(session: requests.Session, base_url: str, path: str, timeout: float) -> dict:
+    """GET base_url+path and classify the outcome.
+Always returns a dict with keys:
+      path (str), ok (bool), status (int or None), elapsed (float seconds, 2 dp),
+      error (None, "HTTP <code>", or the exception class name e.g. "ConnectionError").
+    It must never raise for network/HTTP problems.
+    """
+    url = base_url.rstrip("/") + path
+    start = time.monotonic()
+    # TODO: call session.get(url, timeout=timeout) and call raise_for_status()
+    #   - success                     -> ok=True,  status=<code>, error=None
+    #   - requests.HTTPError          -> ok=False, status=<code>, error=f"HTTP {code}"
+    #   - other requests.RequestException -> ok=False, status=None, error=type(exc).__name__
+    #   Measure elapsed with time.monotonic() in every case.
+    raise NotImplementedError
+@click.group("api")
+def api_group():
+    """Call and check HTTP APIs."""
+@api_group.command("check")
+@click.option("--path", "paths", multiple=True, default=("/get",), show_default=True,
+              help="Endpoint path; repeat for several.")
+@click.pass_context
+def api_check(ctx, paths):
+    """Check one or more endpoints; exit 1 if any fail."""
+    a = ctx.obj["api"]
+    session = build_session(a["retries"], a["backoff"])
+    results = [check_endpoint(session, a["base_url"], p, a["timeout"]) for p in paths]
+    click.echo(f"{'PATH':<20} {'RESULT':<7} {'STATUS':<7} {'ELAPSED':<8} ERROR")
+    for r in results:
+        click.echo(f"{r['path']:<20} {'OK' if r['ok'] else 'FAIL':<7} "
+                   f"{str(r['status'] or '-'):<7} {r['elapsed']:<8.2f} {r['error'] or '-'}")
+    failed = [r["path"] for r in results if not r["ok"]]
+    if failed:
+        log.warning("%d endpoint(s) failed: %s", len(failed), ", ".join(failed))
+        ctx.exit(1)
+@api_group.command("post-summary")
+@click.argument("logfile", required=False, type=click.Path(dir_okay=False))
+@click.pass_obj
+def api_post_summary(cfg, logfile):
+    """POST a log summary as JSON to <base_url>/post."""
+    a = cfg["api"]
+    path = Path(logfile or cfg["logs"]["default_file"])
+    if not path.is_file():
+        raise click.ClickException(f"log file not found: {path}")
+    summary = logparser.summarize(path.read_text(encoding="utf-8").splitlines(), cfg["logs"]["top"])
+    session = build_session(a["retries"], a["backoff"])
+    try:
+        resp = session.post(a["base_url"].rstrip("/") + "/post",
+                            json={"host": socket.gethostname(), "summary": summary},
+                            timeout=a["timeout"])
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        raise click.ClickException(f"POST failed: {exc}")
+    echoed = resp.json()["json"]["summary"]
+    click.echo(f"POST /post -> {resp.status_code}; server received "
+               f"parsed={echoed['parsed']} error_rate_5xx={echoed['error_rate_5xx']}")
+@api_group.command("whoami")
+@click.pass_obj
+def api_whoami(cfg):
+    """Authenticate with a bearer token from $OPSTOOL_API_TOKEN."""
+    token = os.environ.get("OPSTOOL_API_TOKEN")
+    if not token:
+        raise click.ClickException("OPSTOOL_API_TOKEN is not set")
+    a = cfg["api"]
+    session = build_session(a["retries"], a["backoff"])
+    resp = session.get(a["base_url"].rstrip("/") + "/bearer",
+                       headers={"Authorization": f"Bearer {token}"}, timeout=a["timeout"])
+    if resp.status_code == 401:
+        raise click.ClickException("token rejected (HTTP 401)")
+    resp.raise_for_status()
+    # Never echo secrets in full: show only the last 4 characters.
+    click.echo(f"authenticated={resp.json()['authenticated']} token=***{token[-4:]}")
+EOF
+Implement the TODO in check_endpoint according to its docstring.
+If you are stuck, here is the reference implementation (replace the TODO block and the raise NotImplementedError line):
+    try:
+        resp = session.get(url, timeout=timeout)
+        elapsed = round(time.monotonic() - start, 2)
+        resp.raise_for_status()
+        return {"path": path, "ok": True, "status": resp.status_code,
+                "elapsed": elapsed, "error": None}
+    except requests.HTTPError as exc:
+        code = exc.response.status_code
+        return {"path": path, "ok": False, "status": code,
+                "elapsed": round(time.monotonic() - start, 2), "error": f"HTTP {code}"}
+    except requests.RequestException as exc:
+        log.debug("request to %s failed: %s", url, exc)
+        return {"path": path, "ok": False, "status": None,
+                "elapsed": round(time.monotonic() - start, 2), "error": type(exc).__name__}
+Step 4.3: Register the command group
+cat <<'EOF' >> src/opstool/cli.py
+# ---------------------------------------------------------------- api (Task 4)
+from opstool.api import api_group  # noqa: E402
+cli.add_command(api_group)
+EOF
+Step 4.4: Run checks and observe retry behaviour
+opstool api check --path /get --path /status/503 --path /delay/5; echo "exit=$?"
+Expected output (the elapsed times are approximate):
+PATH                 RESULT  STATUS  ELAPSED  ERROR
+/get                 OK      200     0.01     -
+/status/503          FAIL    503     1.85     HTTP 503
+/delay/5             FAIL    -       9.85     ConnectionError
+... WARNING  opstool.api: 2 endpoint(s) failed: /status/503, /delay/5
+exit=1
+Analyse the timings yourself:
+• /status/503 took roughly 1.8 s. There were 4 attempts with backoff sleeps of 0 s, 0.6 s and 1.2 s (backoff_factor * 2**(n-1), with no sleep before the first retry).
+• /delay/5 took roughly 10 s. That is 4 attempts multiplied by the 2 s read timeout, plus the backoff sleeps.
+• requests reports an exhausted read-timeout retry as ConnectionError wrapping a "Read timed out" reason. Run with --log-level DEBUG to see the message.
+Now prove the retries actually happen. Set retries to 0 using a temporary config:
+sed 's/retries: 3/retries: 0/' config.yaml > /tmp/noretry.yaml
+opstool --config /tmp/noretry.yaml api check --path /status/503 --path /delay/5
+Expected output:
+PATH                 RESULT  STATUS  ELAPSED  ERROR
+/status/503          FAIL    503     0.00     HTTP 503
+/delay/5             FAIL    -       2.00     ConnectionError
+...
+Step 4.5: POST JSON and use a token from the environment
+opstool api post-summary 2>/dev/null
+opstool api whoami; echo "exit=$?"
+OPSTOOL_API_TOKEN=s3cr3t-demo opstool api whoami
+Expected output:
+POST /post -> 200; server received parsed=1000 error_rate_5xx=20.0
+Error: OPSTOOL_API_TOKEN is not set
+exit=1
+authenticated=True token=***demo
+Step 4.6: Troubleshooting drill (API is down)
+Stop httpbin and observe how the tool fails, then bring it back:
+docker stop httpbin
+opstool api check --path /get; echo "exit=$?"
+docker start httpbin && sleep 3
+opstool api check --path /get 2>/dev/null | tail -1
+Expected output:
+PATH                 RESULT  STATUS  ELAPSED  ERROR
+/get                 FAIL    -       1.8x     ConnectionError
+... WARNING  opstool.api: 1 endpoint(s) failed: /get
+exit=1
+/get                 OK      200     0.01     -
+The tool fails fast and with a clear classification. It neither hangs nor dumps a traceback.
+Step 4.7: Commit
+git add -A && git commit -m "Task 4: requests session with retries, API check/post/whoami"
+Verification
+opstool api check --path /get --path /status/200 2>/dev/null; echo "exit=$?"
+opstool api check --path /status/500 >/dev/null 2>&1; echo "exit=$?"
+opstool api post-summary 2>/dev/null | grep -o 'parsed=1000'
+Expected output:
+PATH                 RESULT  STATUS  ELAPSED  ERROR
+/get                 OK      200     0.01     -
+/status/200          OK      200     0.00     -
+exit=0
+exit=1
+parsed=1000
+
+Task 5: Remote SSH Automation with paramiko and fabric
+You will start a disposable SSH server in a container and automate it two ways:
+• paramiko gives low-level control: strict host-key policy, raw exit codes and separate stdout and stderr.
+• fabric is a higher-level layer: convenient run() and put() calls for fact gathering and file deployment.
+Step 5.1: Create a dedicated SSH key and start the target server
+ssh-keygen -t ed25519 -f ~/.ssh/opstool_ed25519 -N "" -C "opstool-lab" -q
+docker run -d --name ssh-target --hostname target1 \
+  -e PUID="$(id -u)" -e PGID="$(id -g)" -e TZ=Etc/UTC \
+  -e USER_NAME=ops -e PASSWORD_ACCESS=false \
+  -e PUBLIC_KEY="$(cat ~/.ssh/opstool_ed25519.pub)" \
+  -p 127.0.0.1:2222:2222 \
+  lscr.io/linuxserver/openssh-server:latest
+until ssh-keyscan -p 2222 127.0.0.1 >/dev/null 2>&1; do echo "waiting for sshd..."; sleep 2; done
+echo "sshd is up"
+Expected output:
+waiting for sshd...
+sshd is up
+The ssh-keyscan output goes to /dev/null here. You are only checking that sshd is reachable. You are not yet trusting its key.
+Step 5.2: Create the remote module
+cat <<'EOF' > src/opstool/remote.py
+"""Remote SSH automation with paramiko (low level) and fabric (high level)."""
+import json
+import logging
+import shlex
+from pathlib import Path
+import click
+import paramiko
+from fabric import Connection
+log = logging.getLogger(__name__)
+def find_host(cfg: dict, name: str) -> dict:
+    for h in cfg["ssh"]["hosts"]:
+        if h["name"] == name:
+            return h
+    known = ", ".join(h["name"] for h in cfg["ssh"]["hosts"]) or "(none)"
+    raise click.ClickException(f"unknown host '{name}'; known hosts: {known}")
+# ------------------------------------------------------------- paramiko
+def run_paramiko(h: dict, command: str, timeout: int = 10) -> tuple[int, str, str]:
+    """Run one command; return (exit_code, stdout, stderr). Unknown host keys are rejected."""
+    client = paramiko.SSHClient()
+    client.load_system_host_keys()                       # ~/.ssh/known_hosts
+    client.set_missing_host_key_policy(paramiko.RejectPolicy())
+    try:
+        client.connect(
+            hostname=h["host"], port=h.get("port", 22), username=h["user"],
+            key_filename=str(Path(h["key"]).expanduser()),
+            look_for_keys=False, allow_agent=False, timeout=timeout,
+        )
+        log.info("running on %s@%s:%s: %s", h["user"], h["host"], h.get("port", 22), command)
+        _stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
+        out = stdout.read().decode(errors="replace")
+        err = stderr.read().decode(errors="replace")
+        rc = stdout.channel.recv_exit_status()
+        return rc, out, err
+    finally:
+        client.close()
+# --------------------------------------------------------------- fabric
+def connection(h: dict) -> Connection:
+    return Connection(
+        host=h["host"], user=h["user"], port=h.get("port", 22), connect_timeout=10,
+        connect_kwargs={"key_filename": str(Path(h["key"]).expanduser()),
+                        "look_for_keys": False, "allow_agent": False},
+    )
+FACT_COMMANDS = {
+    "hostname": "hostname",
+    "kernel": "uname -r",
+    "os": ". /etc/os-release && echo \"$PRETTY_NAME\"",
+    "disk_root_pct": "df -P / | awk 'NR==2 {print $5}'",
+    "load_1m": "cut -d' ' -f1 /proc/loadavg",
+}
+def gather_facts(c: Connection) -> dict:
+    facts = {}
+    for key, cmd in FACT_COMMANDS.items():
+        r = c.run(cmd, hide=True, warn=True)       # warn=True: no exception on non-zero exit
+        facts[key] = r.stdout.strip() if r.ok else f"ERROR rc={r.exited}"
+    return facts
+@click.group("remote")
+def remote_group():
+    """Run tasks on remote hosts over SSH."""
+@remote_group.command("run")
+@click.argument("name")
+@click.argument("command")
+@click.pass_context
+def remote_run(ctx, name, command):
+    """Run COMMAND on host NAME (paramiko); exit with the remote exit code."""
+    h = find_host(ctx.obj, name)
+    try:
+        rc, out, err = run_paramiko(h, command)
+    except paramiko.AuthenticationException as exc:
+        raise click.ClickException(f"authentication failed for {h['user']}@{h['host']}:{h['port']}: {exc}")
+    except paramiko.SSHException as exc:
+        raise click.ClickException(f"SSH error: {exc}")
+    except OSError as exc:
+        raise click.ClickException(f"cannot connect to {h['host']}:{h['port']}: {exc}")
+    click.echo(out, nl=False)
+    if err:
+        click.echo(err, err=True, nl=False)
+    if rc:
+        log.warning("remote command exited with %d", rc)
+        ctx.exit(rc)
+@remote_group.command("facts")
+@click.option("--host", "names", multiple=True, help="Limit to host NAME (repeatable).")
+@click.pass_obj
+def remote_facts(cfg, names):
+    """Gather facts from hosts (fabric) and print JSON."""
+    hosts = [find_host(cfg, n) for n in names] if names else cfg["ssh"]["hosts"]
+    result = {}
+    for h in hosts:
+        try:
+            with connection(h) as c:
+                result[h["name"]] = gather_facts(c)
+        except Exception as exc:  # report per-host failure and continue with the rest
+            log.error("facts failed for %s: %s", h["name"], exc)
+            result[h["name"]] = {"error": str(exc)}
+    click.echo(json.dumps(result, indent=2))
+@remote_group.command("push-report")
+@click.argument("report", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--host", "name", default=None, help="Single host NAME (default: all).")
+@click.pass_obj
+def remote_push_report(cfg, report, name):
+    """Upload REPORT to ~/reports/ on the host(s) using SFTP (fabric)."""
+    hosts = [find_host(cfg, name)] if name else cfg["ssh"]["hosts"]
+    for h in hosts:
+        with connection(h) as c:
+            c.run("mkdir -p reports", hide=True)
+            c.put(str(report), remote=f"reports/{report.name}")
+            r = c.run(f"ls -l reports/{shlex.quote(report.name)}", hide=True)
+            click.echo(f"{h['name']}: {r.stdout.strip()}")
+EOF
+cat <<'EOF' >> src/opstool/cli.py
+# ---------------------------------------------------------------- remote (Task 5)
+from opstool.remote import remote_group  # noqa: E402
+cli.add_command(remote_group)
+EOF
+Step 5.3: Troubleshooting drill (unknown host key)
+Run a command before the host key is trusted:
+opstool remote run target1 hostname; echo "exit=$?"
+Expected output:
+Error: SSH error: Server '[127.0.0.1]:2222' not found in known_hosts
+exit=1
+This failure is the secure behaviour. RejectPolicy refuses to talk to a server whose identity you have not verified, which protects you from man-in-the-middle attacks. AutoAddPolicy would silently trust anything.
+Trust the key explicitly. In production you would compare the fingerprint against one obtained through a trusted channel. Here, compare it with the key inside the container:
+ssh-keyscan -p 2222 -t ed25519 127.0.0.1 2>/dev/null | ssh-keygen -lf -
+docker exec ssh-target sh -c 'ssh-keygen -lf /config/ssh_host_keys/ssh_host_ed25519_key.pub'
+ssh-keyscan -p 2222 127.0.0.1 2>/dev/null >> ~/.ssh/known_hosts
+Expected output: both fingerprint lines show the same SHA256:... value.
+If the second command reports that the file is missing, list the keys with docker exec ssh-target ls /config/ssh_host_keys/.
+Step 5.4: Run remote commands with paramiko
+opstool remote run target1 hostname 2>/dev/null
+opstool remote run target1 'id -un; uname -s' 2>/dev/null
+opstool remote run target1 'ls /nonexistent'; echo "exit=$?"
+Expected output:
+target1
+ops
+Linux
+... INFO     opstool.remote: running on ops@127.0.0.1:2222: ls /nonexistent
+ls: /nonexistent: No such file or directory
+... WARNING  opstool.remote: remote command exited with 1
+exit=1
+The remote exit code propagates to your local shell. This is essential for scripting. The exact ls message and exit code come from BusyBox in the Alpine-based container.
+Step 5.5: Gather facts and deploy a report with fabric
+opstool remote facts 2>/dev/null
+opstool logs report -o reports/latest.html 2>/dev/null
+opstool remote push-report reports/latest.html 2>/dev/null
+opstool remote run target1 'grep -c "<tr><td>" reports/latest.html' 2>/dev/null
+Expected output (values vary):
+{
+  "target1": {
+    "hostname": "target1",
+    "kernel": "5.15.0-...-generic",
+    "os": "Alpine Linux v3.xx",
+    "disk_root_pct": "23%",
+    "load_1m": "0.15"
+  }
+}
+reports/latest.html
+target1: -rw-r--r--    1 ops      ops           1043 May  1 10:30 reports/latest.html
+5
+The kernel shown is the host's kernel, because containers share it. That is a useful reminder of what a container is.
+Step 5.6: Troubleshooting drill (authentication failure)
+Point the configuration at a key the server does not know:
+ssh-keygen -t ed25519 -f /tmp/wrong_key -N "" -q
+sed 's#~/.ssh/opstool_ed25519#/tmp/wrong_key#' config.yaml > /tmp/badkey.yaml
+opstool --config /tmp/badkey.yaml remote run target1 hostname; echo "exit=$?"
+Expected output:
+... INFO ...
+Error: authentication failed for ops@127.0.0.1:2222: Authentication failed.
+exit=1
+Step 5.7: Commit
+git add -A && git commit -m "Task 5: paramiko remote run, fabric facts and report push"
+Verification
+[ "$(opstool remote run target1 hostname 2>/dev/null)" = "target1" ] && echo PARAMIKO_OK
+opstool remote facts 2>/dev/null | jq -r '.target1.hostname'
+opstool remote run target1 'test -f reports/latest.html' 2>/dev/null && echo UPLOAD_OK
+Expected output:
+PARAMIKO_OK
+target1
+UPLOAD_OK
+
+Task 6: Docker Management with the Python SDK and subprocess
+You will manage containers programmatically:
+• deploy a labelled nginx workload with a health check,
+• list the managed containers,
+• summarise the container's access logs with the parser from Task 2,
+• implement a self-healing command,
+• compare the SDK with calling the docker CLI through subprocess.
+Step 6.1: Create the Docker module (starter with one TODO)
+cat <<'EOF' > src/opstool/dockerctl.py
+"""Docker management through the Docker Engine API (docker SDK) and the CLI (subprocess)."""
+import json
+import logging
+import subprocess
+import click
+import docker
+from docker.errors import APIError, DockerException, NotFound
+from opstool import logparser
+log = logging.getLogger(__name__)
+WEB_NAME = "opstool-web"
+WEB_IMAGE = "nginx:1.25-alpine"
+SECOND = 1_000_000_000  # Docker healthcheck durations are in nanoseconds
+def get_client() -> docker.DockerClient:
+    try:
+        client = docker.from_env(timeout=30)
+        client.ping()
+        return client
+    except DockerException as exc:
+        raise click.ClickException(
+            f"cannot reach the Docker daemon: {exc}. "
+            "Is Docker running and is your user in the 'docker' group?")
+def managed_filter(cfg: dict) -> dict:
+    return {"label": cfg["docker"]["label"]}
+def health_of(container) -> str:
+    return container.attrs.get("State", {}).get("Health", {}).get("Status", "none")
+@click.group("docker")
+def docker_group():
+    """Manage containers through the Docker Engine API."""
+@docker_group.command("info")
+def docker_info():
+    """Compare the Engine version via the SDK and via the docker CLI (subprocess)."""
+    client = get_client()
+    sdk_version = client.version()["Version"]
+    try:
+        proc = subprocess.run(
+            ["docker", "version", "--format", "{{.Server.Version}}"],   # list form: no shell
+            capture_output=True, text=True, check=True, timeout=15,
+        )
+        cli_version = proc.stdout.strip()
+    except FileNotFoundError:
+        cli_version = "docker CLI not installed"
+    except subprocess.CalledProcessError as exc:
+        cli_version = f"error (rc={exc.returncode}): {exc.stderr.strip()}"
+    except subprocess.TimeoutExpired:
+        cli_version = "timed out"
+    click.echo(f"Engine version (SDK): {sdk_version}")
+    click.echo(f"Engine version (CLI): {cli_version}")
+    click.echo(f"Containers running:   {client.info()['ContainersRunning']}")
+@docker_group.command("ps")
+@click.option("--all", "show_all", is_flag=True, help="Include stopped containers.")
+@click.option("--managed", is_flag=True, help="Only containers carrying the opstool label.")
+@click.pass_obj
+def docker_ps(cfg, show_all, managed):
+    """List containers with status and health."""
+    client = get_client()
+    containers = client.containers.list(all=show_all,
+                                        filters=managed_filter(cfg) if managed else None)
+    click.echo(f"{'NAME':<20} {'IMAGE':<34} {'STATUS':<10} HEALTH")
+    for c in containers:
+        click.echo(f"{c.name:<20} {c.attrs['Config']['Image']:<34} {c.status:<10} {health_of(c)}")
+@docker_group.command("deploy-web")
+@click.option("--port", default=8081, show_default=True, help="Host port on 127.0.0.1.")
+@click.pass_obj
+def deploy_web(cfg, port):
+    """Idempotently deploy the managed nginx container."""
+    client = get_client()
+    key, _, value = cfg["docker"]["label"].partition("=")
+    try:
+        c = client.containers.get(WEB_NAME)
+        if c.status != "running":
+            log.info("starting existing container %s (was %s)", WEB_NAME, c.status)
+            c.start()
+        click.echo(f"{WEB_NAME} already exists (status was {c.status})")
+        return
+    except NotFound:
+        pass
+    log.info("pulling %s", WEB_IMAGE)
+    client.images.pull(WEB_IMAGE)
+    c = client.containers.run(
+        WEB_IMAGE, name=WEB_NAME, detach=True,
+        labels={key: value},
+        ports={"80/tcp": ("127.0.0.1", port)},
+        healthcheck={
+            "test": ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"],
+            "interval": 5 * SECOND, "timeout": 3 * SECOND, "retries": 3,
+        },
+    )
+    click.echo(f"started {c.name} ({c.short_id}) on http://127.0.0.1:{port}/")
+@docker_group.command("logs-summary")
+@click.argument("name")
+@click.option("--tail", default=1000, show_default=True)
+@click.option("--format", "fmt", type=click.Choice(["text", "json"]), default="text")
+@click.pass_obj
+def logs_summary(cfg, name, tail, fmt):
+    """Parse the access log (stdout) of container NAME."""
+    client = get_client()
+    try:
+        c = client.containers.get(name)
+    except NotFound:
+        raise click.ClickException(f"no such container: {name}")
+    raw = c.logs(stdout=True, stderr=False, tail=tail).decode("utf-8", errors="replace")
+    summary = logparser.summarize(raw.splitlines(), cfg["logs"]["top"])
+    if fmt == "json":
+        click.echo(json.dumps(summary, indent=2))
+    else:
+        click.echo(logparser.format_text(summary, f"container:{name}"))
+@docker_group.command("restart-unhealthy")
+@click.option("--dry-run", is_flag=True, help="Only report what would be restarted.")
+@click.pass_obj
+def restart_unhealthy(cfg, dry_run):
+    """Self-heal managed containers that are stopped or unhealthy."""
+    client = get_client()
+    # TODO: implement the specification below
+    raise NotImplementedError
+EOF
+cat <<'EOF' >> src/opstool/cli.py
+# ---------------------------------------------------------------- docker (Task 6)
+from opstool.dockerctl import docker_group  # noqa: E402
+cli.add_command(docker_group)
+EOF
+Specification for restart-unhealthy:
+9. List all managed containers, including stopped ones: client.containers.list(all=True, filters=managed_filter(cfg)).
+10. For each container, call c.reload() and read c.status and health_of(c).
+11. If it is running and its health is not unhealthy, print OK <name> (status=..., health=...).
+12. Otherwise:
+• With --dry-run, print WOULD RESTART <name> (...).
+• Without it, call c.restart(timeout=10) if the container is running but unhealthy, or c.start() if it is stopped or created. Then print RESTARTED <name> (status=<old status>, health=<old health>).
+• Catch APIError, log it with log.error and continue with the next container.
+13. Finish with checked N container(s), restarted M.
+If you are stuck, here is the reference implementation (replace the TODO and the raise line):
+    checked = restarted = 0
+    for c in client.containers.list(all=True, filters=managed_filter(cfg)):
+        checked += 1
+        c.reload()
+        status, health = c.status, health_of(c)
+        if status == "running" and health != "unhealthy":
+            click.echo(f"OK          {c.name} (status={status}, health={health})")
+            continue
+        if dry_run:
+            click.echo(f"WOULD RESTART {c.name} (status={status}, health={health})")
+            continue
+        try:
+            if status == "running":
+                c.restart(timeout=10)
+            else:
+                c.start()
+            restarted += 1
+            click.echo(f"RESTARTED   {c.name} (status={status}, health={health})")
+        except APIError as exc:
+            log.error("failed to restart %s: %s", c.name, exc)
+    click.echo(f"checked {checked} container(s), restarted {restarted}")
+Step 6.2: Inspect the engine, then deploy the workload
+opstool docker info 2>/dev/null
+opstool docker deploy-web
+sleep 8
+opstool docker ps --managed 2>/dev/null
+opstool docker deploy-web 2>/dev/null
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8081/
+Expected output (your version numbers may differ):
+Engine version (SDK): 24.0.7
+Engine version (CLI): 24.0.7
+Containers running:   2
+... INFO     opstool.dockerctl: pulling nginx:1.25-alpine
+started opstool-web (3f2a1b9c0d4e) on http://127.0.0.1:8081/
+NAME                 IMAGE                              STATUS     HEALTH
+opstool-web          nginx:1.25-alpine                  running    healthy
+opstool-web already exists (status was running)
+200
+The second deploy-web call changes nothing. Idempotence is essential for automation that runs repeatedly.
+Step 6.3: Generate traffic and parse the container's logs
+for i in $(seq 1 20); do curl -s -o /dev/null http://127.0.0.1:8081/; done
+for i in $(seq 1 5);  do curl -s -o /dev/null http://127.0.0.1:8081/missing; done
+opstool docker logs-summary opstool-web 2>/dev/null
+Expected output (the counts other than 404 vary):
+File:            container:opstool-web
+Lines:           4x (parsed 3x, malformed 8)
+Bytes served:    ...
+5xx error rate:  0.0%
+Status codes:
+  200: 2x
+  404: 5
+Top IPs:
+  172.17.0.1      25
+  127.0.0.1       x
+Top paths:
+  /               2x
+  /missing        5
+...
+Interpret the output:
+• The 404 count is exactly 5.
+• 127.0.0.1 entries are the container's own health-check requests (wget every 5 s).
+• 172.17.0.1 is the Docker bridge gateway, which is how your curl traffic appears inside the container.
+• The malformed lines are the nginx entrypoint banner messages printed to stdout at start-up.
+The same parser now works on files, SSH output and container logs, because it accepts plain lines from any source.
+Step 6.4: Test self-healing
+docker stop opstool-web >/dev/null
+opstool docker ps --managed --all 2>/dev/null
+opstool docker restart-unhealthy --dry-run 2>/dev/null
+opstool docker restart-unhealthy 2>/dev/null
+opstool docker restart-unhealthy 2>/dev/null
+Expected output:
+NAME                 IMAGE                              STATUS     HEALTH
+opstool-web          nginx:1.25-alpine                  exited     unhealthy
+WOULD RESTART opstool-web (status=exited, health=unhealthy)
+checked 1 container(s), restarted 0
+RESTARTED   opstool-web (status=exited, health=unhealthy)
+checked 1 container(s), restarted 1
+OK          opstool-web (status=running, health=starting)
+checked 1 container(s), restarted 0
+The health value reported for a stopped container can be unhealthy, healthy or starting depending on timing. The exited status is what triggers the restart.
+Step 6.5: Troubleshooting drill (no Docker access)
+Point the SDK at a socket that does not exist, which simulates a missing daemon or wrong permissions:
+DOCKER_HOST=unix:///tmp/nonexistent.sock opstool docker ps; echo "exit=$?"
+Expected output:
+Error: cannot reach the Docker daemon: Error while fetching server API version: ... No such file or directory ... Is Docker running and is your user in the 'docker' group?
+exit=1
+Step 6.6: Commit
+git add -A && git commit -m "Task 6: docker SDK management, logs-summary, self-healing"
+Verification
+opstool docker ps --managed 2>/dev/null | grep -E 'opstool-web +nginx:1.25-alpine +running'
+opstool docker logs-summary opstool-web --format json 2>/dev/null | jq '.status_counts["404"]'
+docker inspect -f '{{index .Config.Labels "opstool.managed"}}' opstool-web
+Expected output:
+opstool-web          nginx:1.25-alpine                  running    healthy
+5
+true
+The 404 count stays at 5 unless you sent more requests. After the restart in Step 6.4, the earlier log lines remain, because docker logs keeps output across container restarts.
+
+Task 7: Automated Tests with pytest and click's CliRunner
+You will add a test suite that has:
+• fast unit tests for the parser,
+• CLI tests that use temporary configuration files,
+• integration tests against httpbin, which are skipped automatically when httpbin is not running.
+Step 7.1: Shared fixtures
+cat <<'EOF' > tests/conftest.py
+import subprocess
+import sys
+from pathlib import Path
+import pytest
+import yaml
+ROOT = Path(__file__).resolve().parents[1]
+@pytest.fixture
+def sample_log(tmp_path):
+    out = tmp_path / "access.log"
+    subprocess.run([sys.executable, str(ROOT / "scripts" / "gen_logs.py"), str(out)],
+                   check=True, capture_output=True)
+    return out
+@pytest.fixture
+def cfg_file(tmp_path, sample_log):
+    cfg = {
+        "logging": {"level": "WARNING", "file": str(tmp_path / "opstool.log")},
+        "logs": {"default_file": str(sample_log), "top": 3,
+                 "report_dir": str(tmp_path / "reports"), "alert_threshold": 5.0},
+        "api": {"base_url": "http://127.0.0.1:8080", "timeout": 2, "retries": 0, "backoff": 0},
+        "ssh": {"hosts": []},
+        "docker": {"label": "opstool.managed=true"},
+    }
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return path
+EOF
+Step 7.2: Parser unit tests (with two TODO tests for you)
+cat <<'EOF' > tests/test_logparser.py
+import pytest
+from opstool.logparser import parse_line, summarize
+GOOD = '10.1.2.3 - - [01/May/2024:08:00:00 +0000] "GET /health HTTP/1.1" 200 512 "-" "curl/7.81.0"'
+def test_parse_good_line():
+    rec = parse_line(GOOD)
+    assert rec["ip"] == "10.1.2.3"
+    assert rec["method"] == "GET"
+    assert rec["path"] == "/health"
+    assert rec["status"] == 200
+    assert rec["size"] == 512
+@pytest.mark.parametrize("line", [
+    "",
+    "garbage",
+    "### corrupted line ###",
+    '10.1.2.3 - - [x] "GET / HTTP/1.1" abc 1',
+])
+def test_parse_bad_lines_return_none(line):
+    assert parse_line(line) is None
+def test_summary_of_generated_log(sample_log):
+    s = summarize(sample_log.read_text().splitlines(), top=3)
+    assert (s["total_lines"], s["parsed"], s["malformed"]) == (1003, 1000, 3)
+    assert s["total_bytes"] == 509500
+    assert s["status_counts"] == {"200": 600, "301": 100, "404": 100, "500": 100, "503": 100}
+    assert s["error_rate_5xx"] == 20.0
+    assert s["top_ips"][0] == ("10.0.0.5", 400)
+    assert s["top_5xx_ips"] == [("192.168.1.20", 100), ("203.0.113.9", 100)]
+def test_size_dash_counts_as_zero():
+    # TODO: build a valid line whose size field is "-" (copy GOOD and replace 512),
+    #       assert parse_line returns size == 0, and that summarize([...])["total_bytes"] == 0
+    pytest.fail("TODO: implement test_size_dash_counts_as_zero")
+def test_summarize_empty_input():
+    # TODO: summarize([]) and summarize(["", "   "]) must both give parsed == 0,
+    #       total_lines == 0 and error_rate_5xx == 0.0 (no ZeroDivisionError)
+    pytest.fail("TODO: implement test_summarize_empty_input")
+EOF
+If you are stuck, here is the reference solution for the two TODO tests:
+def test_size_dash_counts_as_zero():
+    line = GOOD.replace(" 512 ", " - ")
+    assert parse_line(line)["size"] == 0
+    assert summarize([line])["total_bytes"] == 0
+def test_summarize_empty_input():
+    for lines in ([], ["", "   "]):
+        s = summarize(lines)
+        assert s["parsed"] == 0 and s["total_lines"] == 0
+        assert s["error_rate_5xx"] == 0.0
+Step 7.3: CLI tests and integration tests
+cat <<'EOF' > tests/test_cli.py
+import json
+from pathlib import Path
+from click.testing import CliRunner
+from opstool.cli import cli
+def run(*args):
+    return CliRunner(mix_stderr=False).invoke(cli, list(args))
+def test_summary_json(cfg_file):
+    result = run("--config", str(cfg_file), "logs", "summary", "--format", "json")
+    assert result.exit_code == 0, result.stderr
+    assert json.loads(result.stdout)["parsed"] == 1000
+def test_fail_on_error_rate_exit_code(cfg_file):
+    result = run("--config", str(cfg_file), "logs", "summary", "--fail-on-error-rate", "5")
+    assert result.exit_code == 3
+def test_missing_config_is_clean_error(tmp_path):
+    result = run("--config", str(tmp_path / "nope.yaml"), "logs", "summary")
+    assert result.exit_code == 1
+    assert "config file not found" in result.stderr
+def test_report_written(cfg_file):
+    result = run("--config", str(cfg_file), "logs", "report")
+    assert result.exit_code == 0, result.stderr
+    report = Path(result.stdout.strip())
+    assert report.is_file()
+    assert 'class="alert"' in report.read_text()
+EOF
+cat <<'EOF' > tests/test_api.py
+import pytest
+import requests
+from opstool.api import build_session, check_endpoint
+BASE = "http://127.0.0.1:8080"
+def _httpbin_up() -> bool:
+    try:
+        return requests.get(BASE + "/get", timeout=1).ok
+    except requests.RequestException:
+        return False
+pytestmark = [pytest.mark.integration,
+              pytest.mark.skipif(not _httpbin_up(), reason="httpbin container not running")]
+def test_get_ok():
+    r = check_endpoint(build_session(1, 0.1), BASE, "/get", 2)
+    assert r["ok"] and r["status"] == 200 and r["error"] is None
+def test_503_is_classified_after_retries():
+    r = check_endpoint(build_session(2, 0.1), BASE, "/status/503", 2)
+    assert not r["ok"] and r["status"] == 503 and r["error"] == "HTTP 503"
+def test_post_echoes_json():
+    resp = build_session(0, 0).post(BASE + "/post", json={"a": 1}, timeout=2)
+    assert resp.json()["json"] == {"a": 1}
+EOF
+Step 7.4: Run the tests
+Run the suite before you implement the two TODO tests:
+python -m pytest -q
+Expected output (abridged):
+.....FF.......
+...
+FAILED tests/test_logparser.py::test_size_dash_counts_as_zero - Failed: TODO: implement test_size_dash_counts_as_zero
+FAILED tests/test_logparser.py::test_summarize_empty_input - Failed: TODO: implement test_summarize_empty_input
+2 failed, 13 passed in 2.5s
+Implement the two tests, then run the suite again. Also run only the unit tests, then run with httpbin stopped to see the automatic skip:
+python -m pytest -q
+python -m pytest -q -m "not integration"
+docker stop httpbin >/dev/null && python -m pytest -q; docker start httpbin >/dev/null
+Expected output:
+...............                                                          [100%]
+15 passed in 2.6s
+............                                                             [100%]
+12 passed, 3 deselected in 1.1s
+............sss                                                          [100%]
+SKIPPED [3] tests/test_api.py: httpbin container not running
+12 passed, 3 skipped in 1.2s
+Step 7.5: Commit
+git add -A && git commit -m "Task 7: pytest suite (unit, CLI, integration)"
+Verification
+sleep 3; python -m pytest -q 2>&1 | tail -1
+grep -c "^def test_" tests/test_*.py
+Expected output:
+15 passed in 2.6s
+tests/test_api.py:3
+tests/test_cli.py:4
+tests/test_logparser.py:5
+The logparser file contains 5 test functions. The parametrised test expands to 4 test cases at run time, so the suite runs 15 tests in total.
+
+Task 8: Scheduling with cron and systemd Timers
+Automation pays off when it runs unattended. You will wrap a full health run in a shell script, schedule it with cron, diagnose a typical environment problem, and then migrate it to a systemd timer, which adds logging to the journal, catch-up after downtime and dependency ordering.
+Step 8.1: Create the wrapper script
+cat <<'EOF' > bin/opstool-healthcheck.sh
+#!/usr/bin/env bash
+# Unattended opstool health run: HTML report, container self-heal, API check.
+set -euo pipefail
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$PROJECT_DIR"                       # config.yaml uses relative paths
+OPSTOOL="$PROJECT_DIR/.venv/bin/opstool"  # absolute path: cron has a minimal PATH
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+echo "[$STAMP] run started (user=$(id -un))"
+"$OPSTOOL" logs report --output "reports/report-$STAMP.html"
+"$OPSTOOL" docker restart-unhealthy
+"$OPSTOOL" api check --path /get || echo "[$STAMP] api check failed (non-fatal)"
+echo "[$STAMP] run finished"
+EOF
+chmod +x bin/opstool-healthcheck.sh
+./bin/opstool-healthcheck.sh 2>/dev/null
+Expected output:
+[20240501T110000Z] run started (user=<you>)
+reports/report-20240501T110000Z.html
+OK          opstool-web (status=running, health=healthy)
+checked 1 container(s), restarted 0
+PATH                 RESULT  STATUS  ELAPSED  ERROR
+/get                 OK      200     0.01     -
+[20240501T110000Z] run finished
+Step 8.2: Troubleshooting drill (cron's minimal environment)
+A frequent beginner mistake is calling opstool by name from cron. Simulate cron's environment with env -i:
+env -i HOME="$HOME" PATH=/usr/bin:/bin bash -c 'cd ~/opstool && opstool --version'; echo "exit=$?"
+env -i HOME="$HOME" PATH=/usr/bin:/bin bash -c '~/opstool/bin/opstool-healthcheck.sh >/dev/null 2>&1'; echo "exit=$?"
+Expected output:
+bash: line 1: opstool: command not found
+exit=127
+exit=0
+The venv is not active under cron, so opstool is not on PATH. The wrapper avoids this by using the absolute venv path and changing into the project directory.
+Step 8.3: Schedule with cron (every minute, for testing)
+( crontab -l 2>/dev/null | grep -v opstool-healthcheck; \
+  echo "* * * * * $HOME/opstool/bin/opstool-healthcheck.sh >> $HOME/opstool/logs/cron.log 2>&1" ) | crontab -
+crontab -l
+echo "waiting 75 s for cron to fire..."; sleep 75
+grep -E 'run (started|finished)' logs/cron.log | tail -2
+Expected output:
+* * * * * /home/<you>/opstool/bin/opstool-healthcheck.sh >> /home/<you>/opstool/logs/cron.log 2>&1
+waiting 75 s for cron to fire...
+[20240501T110200Z] run started (user=<you>)
+[20240501T110200Z] run finished
+The cron job can use Docker because cron initialises your supplementary groups, including docker.
+Step 8.4: Migrate to a systemd timer
+Remove the cron entry first so the job does not run twice:
+crontab -l | grep -v opstool-healthcheck | crontab -
+crontab -l 2>/dev/null | grep -c opstool-healthcheck
+Expected output:
+0
+Create the service and timer units. The heredocs are deliberately unquoted so that $USER and $HOME expand to your real values:
+sudo tee /etc/systemd/system/opstool-health.service >/dev/null <<EOF
+[Unit]
+Description=opstool health run (log report, container self-heal, API check)
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+[Service]
+Type=oneshot
+User=$USER
+WorkingDirectory=$HOME/opstool
+ExecStart=$HOME/opstool/bin/opstool-healthcheck.sh
+Nice=10
+EOF
+sudo tee /etc/systemd/system/opstool-health.timer >/dev/null <<'EOF'
+[Unit]
+Description=Run opstool health every 5 minutes
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+RandomizedDelaySec=20
+Unit=opstool-health.service
+[Install]
+WantedBy=timers.target
+EOF
+sudo systemd-analyze verify /etc/systemd/system/opstool-health.service /etc/systemd/system/opstool-health.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now opstool-health.timer
+systemctl list-timers opstool-health.timer --no-pager
+Expected output:
+NEXT                        LEFT     LAST PASSED UNIT                 ACTIVATES
+Wed 2024-05-01 11:05:07 UTC 2min 1s  n/a  n/a    opstool-health.timer opstool-health.service
+1 timers listed.
+systemd-analyze verify prints nothing when the units are valid.
+Step 8.5: Trigger a run immediately and read the journal
+sudo systemctl start opstool-health.service
+systemctl status opstool-health.service --no-pager | sed -n '1,4p'
+sudo journalctl -u opstool-health.service -n 15 --no-pager
+Expected output (key lines):
+○ opstool-health.service - opstool health run (log report, container self-heal, API check)
+     Loaded: loaded (/etc/systemd/system/opstool-health.service; static)
+     Active: inactive (dead) since ...; ... ago
+...
+... opstool-healthcheck.sh[...]: [20240501T110330Z] run started (user=<you>)
+... opstool-healthcheck.sh[...]: ... INFO     opstool: report written to reports/report-20240501T110330Z.html
+... opstool-healthcheck.sh[...]: checked 1 container(s), restarted 0
+... opstool-healthcheck.sh[...]: [20240501T110330Z] run finished
+... systemd[1]: opstool-health.service: Deactivated successfully.
+
+inactive (dead) with a successful deactivation is the correct final state for a Type=oneshot job.
+Compare the two schedulers:
+	cron	systemd timer
+Output	You must redirect it yourself	Captured in the journal automatically
+Missed runs while powered off	Skipped	Run at boot with Persistent=true
+Dependencies	None	Can wait for docker.service
+Manual trigger	Not available	systemctl start <service>
+Step 8.6: Self-healing under the scheduler
+docker stop opstool-web >/dev/null
+sudo systemctl start opstool-health.service
+sudo journalctl -u opstool-health.service -n 10 --no-pager | grep RESTARTED
+opstool docker ps --managed 2>/dev/null | tail -1
+Expected output:
+... RESTARTED   opstool-web (status=exited, health=...)
+opstool-web          nginx:1.25-alpine                  running    starting
+Step 8.7: Commit
+git add -A && git commit -m "Task 8: scheduled health run (cron, systemd timer)"
+git log --oneline
+Expected output:
+xxxxxxx Task 8: scheduled health run (cron, systemd timer)
+xxxxxxx Task 7: pytest suite (unit, CLI, integration)
+xxxxxxx Task 6: docker SDK management, logs-summary, self-healing
+xxxxxxx Task 5: paramiko remote run, fabric facts and report push
+xxxxxxx Task 4: requests session with retries, API check/post/whoami
+xxxxxxx Task 3: click CLI, config command, Jinja2 HTML report
+xxxxxxx Task 2: log parser library and argparse CLI
+xxxxxxx Task 1: project scaffold, config loader, logging setup
+Verification
+systemctl is-enabled opstool-health.timer
+systemctl is-active opstool-health.timer
+sudo journalctl -u opstool-health.service --no-pager | grep -c "run finished"
+ls reports/ | wc -l
+Expected output:
+enabled
+active
+2
+6
+The counts are at least these values. They grow every time the timer fires.
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your user is not in the docker group in the current session	sudo usermod -aG docker $USER, then log out and back in. Check with id -nG.
+pip install -e . fails with editable mode currently requires a setuptools-based build or No module named setuptools	The pip/setuptools versions on Ubuntu 22.04 are too old	Inside the venv, run pip install --upgrade pip==24.0 setuptools==69.5.1 wheel.
+opstool: command not found	venv not activated, or running under cron	source ~/opstool/.venv/bin/activate, or call ~/opstool/.venv/bin/opstool.
+Error: config file not found: config.yaml	Running from a directory other than ~/opstool	cd ~/opstool, or export OPSTOOL_CONFIG=~/opstool/config.yaml (relative paths inside the file are still resolved from the current directory).
+NotImplementedError from opstool	A TODO in Task 2, 4 or 6 is not implemented yet	Implement it, or compare with the reference solution in that task.
+jinja2.exceptions.UndefinedError: 'dict object' has no attribute ...	Typo in the template (StrictUndefined catches it)	Check the variable names: summary.status_counts, summary.top_ips, threshold.
+api check reports ConnectionError for every path	httpbin container is stopped	docker start httpbin, then curl -s 127.0.0.1:8080/get.
+/delay/N checks take much longer than expected	Read timeouts are retried retries times	This is intended. Lower api.retries, or use a higher timeout for slow endpoints.
+SSH error: Server '[127.0.0.1]:2222' not found in known_hosts	Host key not trusted (RejectPolicy)	Verify the fingerprint, then ssh-keyscan -p 2222 127.0.0.1 >> ~/.ssh/known_hosts.
+BadHostKeyException / Host key for server ... does not match after recreating ssh-target	The new container generated a new host key	ssh-keygen -R "[127.0.0.1]:2222", then rescan.
+authentication failed for ops@127.0.0.1:2222	Wrong key path, or container started without PUBLIC_KEY	Check ssh.hosts[].key. Recreate the container with -e PUBLIC_KEY="$(cat ~/.ssh/opstool_ed25519.pub)".
+cannot connect to 127.0.0.1:2222: ... Connection refused or Error reading SSH protocol banner	sshd still starting, or container stopped	docker ps, docker logs ssh-target, and wait with the ssh-keyscan loop.
+CryptographyDeprecationWarning: TripleDES has been moved	cryptography newer than the pin	pip install cryptography==42.0.8.
+docker logs-summary shows parsed 0	Container logs nothing to stdout, or wrong container	Generate traffic with curl. Confirm with docker logs opstool-web.
+Conflict. The container name "/opstool-web" is already in use	Container created outside deploy-web with the same name	docker rm -f opstool-web, then rerun deploy-web.
+pytest shows 3 skipped	httpbin is not running	docker start httpbin.
+pytest: TypeError: CliRunner.__init__() got an unexpected keyword argument 'mix_stderr'	click 8.2+ installed instead of the pinned 8.1.7	pip install click==8.1.7.
+systemd service fails with status=203/EXEC	Script not executable, or wrong path	chmod +x bin/opstool-healthcheck.sh and check ExecStart.
+systemd service fails with status=200/CHDIR	WorkingDirectory does not exist	Check the path in the unit file, then sudo systemctl daemon-reload.
+Cron job never writes to logs/cron.log	cron not running, or bad crontab line	systemctl status cron, crontab -l, grep CRON /var/log/syslog.
+Challenge Extension
+Parallel multi-host fact collection with a fleet health gate.
+14. Start a second SSH container named ssh-target2:
+• hostname target2,
+• host port 127.0.0.1:2223,
+• the same public key.
+Add its host key to known_hosts, and add a target2 entry to ssh.hosts in config.yaml.
+15. Add an opstool remote fleet command that uses fabric.ThreadingGroup (or concurrent.futures.ThreadPoolExecutor with paramiko) to gather facts from all hosts in parallel. It must:
+• print one JSON object keyed by host name,
+• accept --max-disk PCT and exit with status 4 if any host's root filesystem usage exceeds PCT,
+• report unreachable hosts with {"error": "..."}, without aborting the other hosts.
+16. Prove the parallelism. Add --simulate-latency N (it runs sleep N remotely before gathering), then show that time opstool remote fleet --simulate-latency 3 takes about 3 s for two hosts, not 6 s.
+17. Stop ssh-target2 and show that the command still returns facts for target1, an error object for target2, and a non-zero exit code.
+18. Add a pytest that runs fleet through CliRunner against a configuration containing one unreachable host (for example port 2299) and asserts the error-object behaviour. Mark it integration.
+Success criteria:
+• opstool remote fleet | jq 'keys' prints ["target1","target2"].
+• The timing difference is demonstrated.
+• opstool remote fleet --max-disk 1; echo $? prints 4.
+Validation Checklist
+Create and run a validation script that checks every task:
+cat <<'EOF' > ~/opstool/validate.sh
+#!/usr/bin/env bash
+# Final validation for the opstool lab.
+cd "$HOME/opstool" || { echo "project directory missing"; exit 1; }
+source .venv/bin/activate
+PASS=0; FAIL=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "PASS  $desc"; PASS=$((PASS+1))
+  else echo "FAIL  $desc"; FAIL=$((FAIL+1)); fi
+}
+check "T1 venv uses Python 3.10"         python -c 'import sys; assert sys.version_info[:2] == (3, 10)'
+check "T1 config loads"                  python -c 'from opstool.config import load_config; load_config()'
+check "T1 git history (>=8 commits)"     bash -c '[ "$(git rev-list --count HEAD)" -ge 8 ]'
+check "T2 argparse parser output"        bash -c 'python -m opstool.logparser data/access.log --format json | jq -e ".parsed == 1000 and .malformed == 3 and .total_bytes == 509500"'
+check "T2 argparse error exit code 2"    bash -c 'python -m opstool.logparser /nope.log; [ $? -eq 2 ]'
+check "T3 click summary JSON"            bash -c 'opstool logs summary --format json 2>/dev/null | jq -e ".error_rate_5xx == 20"'
+check "T3 policy exit code 3"            bash -c 'opstool logs summary --fail-on-error-rate 5; [ $? -eq 3 ]'
+check "T3 HTML report with ALERT"        bash -c 'opstool logs report -o /tmp/validate.html && grep -q "class=\"alert\"" /tmp/validate.html'
+check "T4 API check /get"                opstool api check --path /get
+check "T4 API failure exit code 1"       bash -c 'opstool api check --path /status/500; [ $? -eq 1 ]'
+check "T4 POST summary"                  bash -c 'opstool api post-summary 2>/dev/null | grep -q "parsed=1000"'
+check "T4 bearer token auth"             bash -c 'OPSTOOL_API_TOKEN=abcd1234 opstool api whoami 2>/dev/null | grep -q "authenticated=True"'
+check "T5 paramiko remote run"           bash -c '[ "$(opstool remote run target1 hostname 2>/dev/null)" = "target1" ]'
+check "T5 remote exit code propagates"   bash -c 'opstool remote run target1 "exit 7"; [ $? -eq 7 ]'
+check "T5 fabric facts"                  bash -c 'opstool remote facts 2>/dev/null | jq -e ".target1.hostname == \"target1\""'
+check "T5 report uploaded"               opstool remote run target1 'test -f reports/latest.html'
+check "T6 managed nginx running"         bash -c 'opstool docker ps --managed 2>/dev/null | grep -Eq "opstool-web +nginx:1.25-alpine +running"'
+check "T6 nginx answers HTTP"            curl -fsS http://127.0.0.1:8081/
+check "T6 container logs parsed"         bash -c 'opstool docker logs-summary opstool-web --format json 2>/dev/null | jq -e ".parsed > 0"'
+check "T6 restart-unhealthy works"       bash -c 'opstool docker restart-unhealthy 2>/dev/null | grep -q "checked 1 container"'
+check "T7 pytest suite green"            python -m pytest -q
+check "T8 timer enabled and active"      bash -c 'systemctl is-enabled --quiet opstool-health.timer && systemctl is-active --quiet opstool-health.timer'
+check "T8 scheduled run succeeded"       bash -c 'sudo journalctl -u opstool-health.service --no-pager | grep -q "run finished"'
+check "T8 no duplicate cron entry"       bash -c '! crontab -l 2>/dev/null | grep -q opstool-healthcheck'
+echo
+echo "Passed: $PASS  Failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/opstool/validate.sh
+~/opstool/validate.sh
+Expected output:
+PASS  T1 venv uses Python 3.10
+PASS  T1 config loads
+PASS  T1 git history (>=8 commits)
+PASS  T2 argparse parser output
+...
+PASS  T8 no duplicate cron entry
+Passed: 24  Failed: 0
+Cleanup
+Stop the scheduler first, so no job runs while you tear down its dependencies:
+sudo systemctl disable --now opstool-health.timer
+sudo rm -f /etc/systemd/system/opstool-health.service /etc/systemd/system/opstool-health.timer
+sudo systemctl daemon-reload
+crontab -l 2>/dev/null | grep -v opstool-healthcheck | crontab -
+Remove the containers, plus ssh-target2 if you did the challenge:
+docker rm -f opstool-web ssh-target httpbin ssh-target2 2>/dev/null
+docker image rm nginx:1.25-alpine kennethreitz/httpbin:latest lscr.io/linuxserver/openssh-server:latest 2>/dev/null
+Remove the SSH trust and the lab keys:
+ssh-keygen -R "[127.0.0.1]:2222" 2>/dev/null
+ssh-keygen -R "[127.0.0.1]:2223" 2>/dev/null
+rm -f ~/.ssh/opstool_ed25519 ~/.ssh/opstool_ed25519.pub /tmp/wrong_key /tmp/wrong_key.pub
+rm -f /tmp/noretry.yaml /tmp/badkey.yaml /tmp/t3.html /tmp/validate.html
+Keep the project for your portfolio, or remove it:
+# rm -rf ~/opstool
+Summary and Key Takeaways
+• Structure first. A src/ layout, pyproject.toml with a console-script entry point, an editable install in a venv, pinned dependencies and a git commit per milestone make automation reproducible and reviewable.
+• Separate library from interface. The parser accepts plain lines, so one function served an argparse script, a click command, container logs and the test suite. Keep business logic in importable functions and keep the CLI thin.
+• Design CLIs for machines too. Data goes to stdout and diagnostics to stderr through logging. Use exit codes that mean something: 1 for tool or operational errors, 2 for usage errors, 3 for policy violations, and the remote exit code passed straight through. Errors raised as ClickException give clean messages instead of tracebacks.
+• Network calls need timeouts and bounded retries. Use requests.Session with urllib3.Retry, retry only idempotent methods, classify failures, and read secrets from environment variables without ever printing them in full.
+• SSH security is not optional. Use RejectPolicy together with deliberate host-key verification, dedicated keys and allow_agent=False. Use paramiko for precise control and fabric for high-level tasks such as fact gathering and SFTP deployment.
+• Prefer the Docker SDK over parsing CLI output. Write idempotent deploys, use labels to scope automation to the containers it owns, and treat health checks as self-healing signals. When you must call a CLI, use subprocess.run with a list argument, check=True, capture_output and a timeout.
+• Test at several levels. Write fast unit tests, CLI tests through CliRunner with temporary configs, and integration tests that skip automatically when their dependency is not running.
+• Scheduled runs live in a different environment. Use absolute paths and an explicit working directory under cron. Prefer systemd timers for journal logging, persistence across downtime, dependency ordering and on-demand triggering.
+
+ 
+
