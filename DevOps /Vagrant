@@ -1,0 +1,1378 @@
+Vagrant: Reproducible Multi-Machine Environments with Custom Boxes, Provisioning and Troubleshooting
+Overview
+Scenario. You have joined the platform team at a small software company. Developers keep reporting "works on my machine" problems because everyone builds their test environment by hand. Your lead has asked you to standardise local environments with Vagrant. You will build:
+• An internal versioned base box called devops/ubuntu2204 with a metadata catalog, as a private box registry would provide.
+• A single-node web server provisioned with shell and file provisioners. It uses a synced folder and a forwarded port.
+• A three-node cluster: an nginx load balancer and two application nodes on a private network. You will first provision it with shell scripts, then move the app tier to Ansible.
+• A data-driven "fleet" Vagrantfile that reads a YAML inventory. It uses triggers, autostart control and box version pinning across two box releases.
+• A set of deliberately broken environments that you diagnose and repair.
+Why the Docker provider? The lab server is itself a virtual machine with no nested virtualisation, so VirtualBox and libvirt cannot run. Vagrant's built-in Docker provider is used instead. The Vagrantfile language and the box, provisioning, networking, multi-machine and trigger concepts are the same as with any hypervisor provider. Only the "machine" underneath is a container.
+The main differences from a hypervisor provider are:
+• There is no suspend and no snapshot.
+• Containers share the host kernel.
+• Some settings, such as ports and volumes, can only change when the container is recreated.
+Estimated time: 2.5 to 3 hours.
+Part	Time
+Environment setup	15 min
+Task 1: First machine and lifecycle	20 min
+Task 2: Custom versioned box	20 min
+Task 3: Provisioned web server	25 min
+Task 4: Multi-machine cluster	25 min
+Task 5: Ansible provisioner	25 min
+Task 6: Data-driven fleet, triggers, box updates	20 min
+Task 7: Troubleshooting drills	20 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Install a pinned version of Vagrant and configure a provider through environment variables.
+2. Write Vagrantfiles that use provider-specific blocks, hostnames, SSH settings and synced folders.
+3. Manage the machine lifecycle with these commands:
+• up, status, ssh, ssh-config
+• halt, provision, destroy
+• global-status, validate
+4. Create a custom base box, publish it through a versioned metadata catalog, and use the box commands:
+• vagrant box add / list / outdated / update / prune / remove
+5. Provision machines with shell (inline and path, with args and env), file and ansible provisioners. Use named provisioners, run: "always" and --provision-with.
+6. Configure forwarded ports and private networks. Build multi-machine environments with loops, primary and autostart.
+7. Drive a Vagrantfile from external YAML data and attach before/after triggers.
+8. Diagnose common Vagrant failures, including:
+• invalid configuration
+• port collisions
+• provisioner errors
+• boot timeouts
+• state drift
+Use vagrant validate, VAGRANT_LOG, and direct inspection of the underlying provider.
+Prerequisites
+• You are comfortable with the Linux shell, editing files and basic networking (ports, IP subnets).
+• You know what a VM, a container and SSH key authentication are.
+• You have basic familiarity with Ruby syntax (blocks, hashes) and YAML.
+• You have an Ubuntu 22.04 server reached over SSH, with a sudo-capable non-root user and Internet access.
+Lab Environment Setup
+Step 1: Install base packages and Docker Engine
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl wget gpg lsb-release jq \
+  python3-venv python3-pip libarchive-tools docker.io
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+libarchive-tools provides bsdtar, which Vagrant uses to unpack box files.
+Step 2: Install a pinned Vagrant version from the HashiCorp apt repository
+wget -qO- https://apt.releases.hashicorp.com/gpg | \
+  sudo gpg --dearmor --yes -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | \
+  sudo tee /etc/apt/sources.list.d/hashicorp.list
+sudo apt-get update
+apt-cache madison vagrant | head -5
+sudo apt-get install -y vagrant=2.4.1-1
+sudo apt-mark hold vagrant
+If 2.4.1-1 is not in the madison list, install the closest 2.4.x version shown. The lab only relies on 2.4 behaviour.
+Step 3: Configure Vagrant defaults for this lab
+cat <<'EOF' >> ~/.bashrc
+# Vagrant lab settings
+export VAGRANT_DEFAULT_PROVIDER=docker
+export VAGRANT_CHECKPOINT_DISABLE=1
+EOF
+VAGRANT_DEFAULT_PROVIDER makes every vagrant up use the Docker provider. VAGRANT_CHECKPOINT_DISABLE turns off the online version check, which avoids noise in the output.
+Step 4: Log out and back in
+Run exit, then reconnect over SSH. This is required so that your new docker group membership and the .bashrc settings take effect.
+Step 5: Create the lab workspace and a Python virtual environment for Ansible
+mkdir -p ~/vagrant-lab/{image,boxes,first,web,cluster,fleet,troubleshoot}
+python3 -m venv ~/vagrant-lab/.venv
+source ~/vagrant-lab/.venv/bin/activate
+pip install --upgrade pip
+pip install "ansible-core==2.15.12"
+deactivate
+Verification
+id -nG | tr ' ' '\n' | grep -x docker
+docker run --rm hello-world | grep "Hello from Docker"
+vagrant --version
+echo "$VAGRANT_DEFAULT_PROVIDER"
+~/vagrant-lab/.venv/bin/ansible --version | head -1
+which bsdtar
+docker
+Hello from Docker!
+Vagrant 2.4.1
+docker
+ansible [core 2.15.12]
+/usr/bin/bsdtar
+
+Task 1: Build a Vagrant-Ready Base Image and Run Your First Machine
+A Vagrant-ready machine has a few conventions. It needs:
+• an SSH server
+• a vagrant user with passwordless sudo
+• a known SSH key
+You will build a container image that follows these conventions, then manage it with Vagrant.
+Step 1: Generate the lab SSH key pair
+cd ~/vagrant-lab/image
+ssh-keygen -t ed25519 -N "" -C "vagrant-lab" -f vagrant_lab_key
+ls -l vagrant_lab_key*
+-rw------- 1 <you> <you> 411 ... vagrant_lab_key
+-rw-r--r-- 1 <you> <you>  93 ... vagrant_lab_key.pub
+Step 2: Create the Dockerfile
+Create the Dockerfile and a .dockerignore so that the private key never enters the image build context.
+cat <<'EOF' > ~/vagrant-lab/image/Dockerfile
+FROM ubuntu:22.04
+ARG BOX_VERSION=dev
+ARG EXTRA_PACKAGES=""
+ARG DEBIAN_FRONTEND=noninteractive
+# SSH server, sudo and python3 (needed later by Ansible), plus diagnostics tools
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      openssh-server openssh-client sudo python3 curl ca-certificates \
+      iproute2 iputils-ping procps less ${EXTRA_PACKAGES} \
+ && rm -rf /var/lib/apt/lists/*
+# Vagrant conventions: user "vagrant", passwordless sudo, SSH key auth
+RUN useradd -m -s /bin/bash vagrant \
+ && echo 'vagrant:vagrant' | chpasswd \
+ && echo 'vagrant ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/vagrant \
+ && chmod 0440 /etc/sudoers.d/vagrant \
+ && mkdir -p /home/vagrant/.ssh /run/sshd \
+ && ssh-keygen -A
+COPY vagrant_lab_key.pub /home/vagrant/.ssh/authorized_keys
+RUN chown -R vagrant:vagrant /home/vagrant/.ssh \
+ && chmod 0700 /home/vagrant/.ssh \
+ && chmod 0600 /home/vagrant/.ssh/authorized_keys \
+ && echo "devops/ubuntu2204 ${BOX_VERSION}" > /etc/box-release
+EXPOSE 22
+CMD ["/usr/sbin/sshd", "-D", "-e"]
+EOF
+cat <<'EOF' > ~/vagrant-lab/image/.dockerignore
+vagrant_lab_key
+EOF
+Step 3: Build the image
+cd ~/vagrant-lab/image
+docker build -t devops-lab/vagrant-ubuntu:1.0.0 --build-arg BOX_VERSION=1.0.0 .
+docker image ls devops-lab/vagrant-ubuntu
+REPOSITORY                  TAG     IMAGE ID       CREATED          SIZE
+devops-lab/vagrant-ubuntu   1.0.0   <id>           <n> seconds ago  ~200MB
+Step 4: Write a minimal Vagrantfile that uses the image directly
+No box is involved yet.
+cat <<'EOF' > ~/vagrant-lab/first/Vagrantfile
+Vagrant.configure("2") do |config|
+  config.vm.hostname = "first"
+# Use our own key instead of the Vagrant insecure key
+  config.ssh.private_key_path = File.expand_path("~/vagrant-lab/image/vagrant_lab_key")
+  config.ssh.insert_key       = false
+config.vm.provider "docker" do |d|
+    d.image   = "devops-lab/vagrant-ubuntu:1.0.0"
+    d.has_ssh = true          # Vagrant waits for SSH and enables 'vagrant ssh'
+    d.name    = "lab-first"   # predictable container name
+  end
+end
+EOF
+Step 5: Bring the machine up and inspect it
+cd ~/vagrant-lab/first
+vagrant up
+Key lines (paths and timings differ):
+==> default: Creating the container...
+    default:   Name: lab-first
+    default:  Image: devops-lab/vagrant-ubuntu:1.0.0
+    default: Volume: /home/<you>/vagrant-lab/first:/vagrant
+    default:   Port: 127.0.0.1:2222:22
+==> default: Waiting for machine to boot. This may take a few minutes...
+    default: SSH address: 127.0.0.1:2222
+    default: SSH username: vagrant
+    default: SSH auth method: private key
+==> default: Machine booted and ready!
+Now check the machine's status, run commands inside it, and look at the container that backs it:
+vagrant status
+vagrant ssh -c "hostname; whoami; sudo -n true && echo sudo-ok; cat /etc/box-release; ls /vagrant"
+docker ps --filter name=lab-first --format '{{.Names}} | {{.Status}} | {{.Ports}}'
+Current machine states:
+default                   running (docker)
+...
+first
+vagrant
+sudo-ok
+devops/ubuntu2204 1.0.0
+Vagrantfile
+lab-first | Up About a minute | 127.0.0.1:2222->22/tcp
+Notes on what you see:
+• The project directory is synced to /vagrant by default.
+• With the Docker provider this is a bind mount.
+• .vagrant/ in the project directory stores the machine ID and state.
+Step 6: Use plain OpenSSH with Vagrant's connection details
+vagrant ssh-config | tee ssh.cfg
+ssh -F ssh.cfg default 'uname -r; uptime'
+Host default
+  HostName 127.0.0.1
+  User vagrant
+  Port 2222
+  UserKnownHostsFile /dev/null
+  StrictHostKeyChecking no
+  ...
+  IdentityFile /home/<you>/vagrant-lab/image/vagrant_lab_key
+...
+5.15.0-xx-generic
+ ... up ...
+The kernel version is the host's kernel, which confirms that containers share it.
+Step 7: Exercise the lifecycle
+vagrant halt
+vagrant status | grep default
+docker ps -a --filter name=lab-first --format '{{.Names}} {{.Status}}'
+vagrant up
+vagrant global-status
+vagrant destroy -f
+vagrant status | grep default
+default                   stopped (docker)
+lab-first Exited (0) 2 seconds ago
+...
+id       name    provider state   directory
+-------------------------------------------------------------------------
+abc1234  default docker   running /home/<you>/vagrant-lab/first
+...
+==> default: Deleting the container...
+default                   not created (docker)
+Verification
+cd ~/vagrant-lab/first
+vagrant status --machine-readable | awk -F, '$3=="state"{print $2, $4}'
+docker ps -a --filter name=lab-first -q | wc -l
+docker image inspect devops-lab/vagrant-ubuntu:1.0.0 --format '{{.Config.Cmd}}'
+default not_created
+0
+[/usr/sbin/sshd -D -e]
+
+Task 2: Package a Custom Box and Publish It Through a Versioned Catalog
+Hard-coding image names and key paths in every project does not scale. A box packages these defaults. A metadata catalog adds versioning, so teams can pin, update and prune versions. This is the same mechanism that public box registries use.
+A Docker-provider box is a tar archive that contains:
+• metadata.json, which identifies the provider
+• an embedded Vagrantfile, which is merged into every project that uses the box
+• optionally a private key, which is how vagrant package ships keys too
+Step 1: Create a publishing script
+The script builds the image, assembles the box and regenerates the catalog.
+cat <<'EOF' > ~/vagrant-lab/boxes/publish-box.sh
+#!/usr/bin/env bash
+# Usage: publish-box.sh VERSION [EXTRA_PACKAGES...]
+set -euo pipefail
+VERSION="${1:?usage: publish-box.sh VERSION [extra apt packages]}"
+shift
+EXTRA="${*:-}"
+LAB="$HOME/vagrant-lab"
+BOXDIR="$LAB/boxes"
+IMAGE="devops-lab/vagrant-ubuntu:${VERSION}"
+BUILD="$BOXDIR/build-${VERSION}"
+BOXFILE="$BOXDIR/devops-ubuntu2204-docker-${VERSION}.box"
+echo ">> Building image ${IMAGE} (extra packages: ${EXTRA:-none})"
+docker build -q -t "$IMAGE" \
+  --build-arg BOX_VERSION="$VERSION" \
+  --build-arg EXTRA_PACKAGES="$EXTRA" \
+  "$LAB/image"
+echo ">> Assembling box contents in ${BUILD}"
+rm -rf "$BUILD"
+mkdir -p "$BUILD"
+cp "$LAB/image/vagrant_lab_key" "$BUILD/vagrant_private_key"
+chmod 600 "$BUILD/vagrant_private_key"
+cat > "$BUILD/metadata.json" <<JSON
+{"provider": "docker"}
+JSON
+cat > "$BUILD/Vagrantfile" <<RUBY
+Vagrant.configure("2") do |config|
+  config.ssh.private_key_path = File.expand_path("../vagrant_private_key", __FILE__)
+  config.ssh.insert_key       = false
+  config.vm.provider "docker" do |d|
+    d.image   = "${IMAGE}"
+    d.has_ssh = true
+  end
+end
+RUBY
+tar -C "$BUILD" -czf "$BOXFILE" metadata.json Vagrantfile vagrant_private_key
+echo ">> Box written: ${BOXFILE}"
+echo ">> Regenerating catalog.json"
+python3 - "$BOXDIR" <<'PY'
+import hashlib, json, pathlib, re, sys
+boxdir = pathlib.Path(sys.argv[1])
+versions = []
+for box in boxdir.glob("devops-ubuntu2204-docker-*.box"):
+    ver = re.search(r"docker-(.+)\.box$", box.name).group(1)
+    sha = hashlib.sha256(box.read_bytes()).hexdigest()
+    versions.append({
+        "version": ver,
+        "providers": [{
+            "name": "docker",
+            "url": box.resolve().as_uri(),
+            "checksum_type": "sha256",
+            "checksum": sha,
+            "architecture": "amd64",
+            "default_architecture": True,
+        }],
+    })
+versions.sort(key=lambda v: [int(x) for x in v["version"].split(".")])
+catalog = {
+    "name": "devops/ubuntu2204",
+    "description": "Internal Ubuntu 22.04 base box (docker provider)",
+    "versions": versions,
+}
+(boxdir / "catalog.json").write_text(json.dumps(catalog, indent=2) + "\n")
+print("catalog.json lists versions:", ", ".join(v["version"] for v in versions))
+PY
+EOF
+chmod +x ~/vagrant-lab/boxes/publish-box.sh
+Step 2: Publish version 1.0.0 and inspect the artefacts
+~/vagrant-lab/boxes/publish-box.sh 1.0.0
+tar -tzvf ~/vagrant-lab/boxes/devops-ubuntu2204-docker-1.0.0.box
+jq '.versions[] | {version, url: .providers[0].url}' ~/vagrant-lab/boxes/catalog.json
+>> Building image devops-lab/vagrant-ubuntu:1.0.0 (extra packages: none)
+sha256:...
+>> Assembling box contents in /home/<you>/vagrant-lab/boxes/build-1.0.0
+>> Box written: /home/<you>/vagrant-lab/boxes/devops-ubuntu2204-docker-1.0.0.box
+>> Regenerating catalog.json
+catalog.json lists versions: 1.0.0
+-rw-r--r-- ... metadata.json
+-rw-r--r-- ... Vagrantfile
+-rw------- ... vagrant_private_key
+{
+  "version": "1.0.0",
+  "url": "file:///home/<you>/vagrant-lab/boxes/devops-ubuntu2204-docker-1.0.0.box"
+}
+Step 3: Add the box from the catalog
+Adding from the catalog, rather than from the .box file, records the metadata URL. Vagrant uses it later to check for updates.
+vagrant box add "file://$HOME/vagrant-lab/boxes/catalog.json"
+vagrant box list
+cat ~/.vagrant.d/boxes/devops-VAGRANTSLASH-ubuntu2204/metadata_url; echo
+find ~/.vagrant.d/boxes/devops-VAGRANTSLASH-ubuntu2204 -maxdepth 4 -type d
+==> box: Loading metadata for box 'file:///home/<you>/vagrant-lab/boxes/catalog.json'
+==> box: Adding box 'devops/ubuntu2204' (v1.0.0) for provider: docker (amd64)
+    box: Calculating and comparing box checksum...
+==> box: Successfully added box 'devops/ubuntu2204' (v1.0.0) for 'docker (amd64)'!
+devops/ubuntu2204 (docker, 1.0.0, (amd64))
+file:///home/<you>/vagrant-lab/boxes/catalog.json
+.../devops-VAGRANTSLASH-ubuntu2204
+.../devops-VAGRANTSLASH-ubuntu2204/1.0.0
+.../devops-VAGRANTSLASH-ubuntu2204/1.0.0/amd64
+.../devops-VAGRANTSLASH-ubuntu2204/1.0.0/amd64/docker
+The / in the box name is stored on disk as -VAGRANTSLASH-.
+Step 4: Smoke-test the box with vagrant init
+mkdir -p ~/vagrant-lab/boxtest && cd ~/vagrant-lab/boxtest
+vagrant init -m --box-version 1.0.0 devops/ubuntu2204
+cat Vagrantfile
+vagrant up
+vagrant ssh -c "cat /etc/box-release"
+Vagrant.configure("2") do |config|
+  config.vm.box = "devops/ubuntu2204"
+  config.vm.box_version = "1.0.0"
+end
+...
+==> default: Machine booted and ready!
+devops/ubuntu2204 1.0.0
+This Vagrantfile is three lines long. The image name, has_ssh and SSH key all come from the box's embedded Vagrantfile.
+Verification
+cd ~/vagrant-lab/boxtest
+vagrant box list | grep -c "devops/ubuntu2204 (docker, 1.0.0"
+vagrant ssh -c "cat /etc/box-release" 2>/dev/null
+vagrant destroy -f && cd ~ && rm -rf ~/vagrant-lab/boxtest
+1
+devops/ubuntu2204 1.0.0
+==> default: Deleting the container...
+
+Task 3: A Provisioned Web Server with Synced Folder and Forwarded Port
+In this task you build web01, an nginx server. The setup is as follows:
+• Site content lives on the host and is synced into the guest.
+• A file provisioner uploads the nginx config.
+• A shell provisioner (with args and env) installs and configures nginx.
+• A run: "always" provisioner starts nginx on every boot. A container does not run systemd, so nothing would start nginx otherwise.
+Step 1: Create the project files
+cd ~/vagrant-lab/web
+mkdir -p site provision
+cat <<'EOF' > site/index.html
+<!doctype html>
+<html><head><title>Vagrant Lab Web</title></head>
+<body><h1>Vagrant Lab Web</h1><p>Served from a synced folder.</p></body></html>
+EOF
+cat <<'EOF' > provision/nginx-site.conf
+server {
+    listen 80 default_server;
+    server_name _;
+    root /srv/site;
+    index index.html;
+location / {
+        try_files $uri $uri/ =404;
+    }
+    location /meta/ {
+        alias /var/www/meta/;
+        default_type text/plain;
+    }
+    location = /healthz {
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+}
+EOF
+cat <<'EOF' > provision/bootstrap.sh
+#!/usr/bin/env bash
+# Idempotent web bootstrap. $1 = host label, SITE_OWNER comes from provisioner env.
+set -euo pipefail
+HOST_LABEL="${1:-unknown}"
+export DEBIAN_FRONTEND=noninteractive
+if ! command -v nginx >/dev/null 2>&1; then
+  apt-get update -qq
+  apt-get install -y -qq nginx >/dev/null
+  echo "nginx installed"
+else
+  echo "nginx already installed - skipping package step"
+fi
+install -m 0644 /tmp/nginx-site.conf /etc/nginx/sites-available/lab-site
+ln -sf /etc/nginx/sites-available/lab-site /etc/nginx/sites-enabled/lab-site
+rm -f /etc/nginx/sites-enabled/default
+mkdir -p /var/www/meta
+cat > /var/www/meta/info.txt <<INFO
+host=${HOST_LABEL}
+owner=${SITE_OWNER:-unset}
+box=$(cat /etc/box-release)
+provisioned=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+INFO
+nginx -t
+EOF
+chmod +x provision/bootstrap.sh
+Step 2: Write the Vagrantfile
+The Vagrantfile pins the box version and names every provisioner.
+cat <<'EOF' > ~/vagrant-lab/web/Vagrantfile
+Vagrant.configure("2") do |config|
+  config.vm.box         = "devops/ubuntu2204"
+  config.vm.box_version = "1.0.0"
+  config.vm.hostname    = "web01"
+# Host 127.0.0.1:8080 -> guest :80
+  config.vm.network "forwarded_port", guest: 80, host: 8080, host_ip: "127.0.0.1"
+# Host ./site -> guest /srv/site (bind mount with the docker provider)
+  config.vm.synced_folder "site", "/srv/site"
+config.vm.provider "docker" do |d|
+    d.name = "lab-web"
+  end
+# 1. Upload config as the vagrant user (file provisioner cannot write to root-owned dirs)
+  config.vm.provision "nginx-conf", type: "file",
+    source: "provision/nginx-site.conf", destination: "/tmp/nginx-site.conf"
+# 2. Install and configure (runs as root via sudo by default)
+  config.vm.provision "bootstrap", type: "shell",
+    path: "provision/bootstrap.sh",
+    args: ["web01"],
+    env:  { "SITE_OWNER" => "Ops Team" }
+# 3. Start or reload nginx on EVERY 'vagrant up', not just the first one
+  config.vm.provision "start-nginx", type: "shell", run: "always", inline: <<-SHELL
+    if pgrep -x nginx >/dev/null; then nginx -s reload; else nginx; fi
+    echo "nginx master running: pid $(pgrep -o -x nginx)"
+  SHELL
+end
+EOF
+Step 3: Bring the machine up and test from the host
+Test the site with curl from the host.
+cd ~/vagrant-lab/web
+vagrant up
+curl -s http://127.0.0.1:8080/healthz
+curl -s http://127.0.0.1:8080/ | grep "<h1>"
+curl -s http://127.0.0.1:8080/meta/info.txt
+docker ps --filter name=lab-web --format '{{.Names}}: {{.Ports}}'
+Key lines:
+==> default: Running provisioner: nginx-conf (file)...
+==> default: Running provisioner: bootstrap (shell)...
+    default: nginx installed
+    default: nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+    default: nginx: configuration file /etc/nginx/nginx.conf test is successful
+==> default: Running provisioner: start-nginx (shell)...
+    default: nginx master running: pid <n>
+ok
+<body><h1>Vagrant Lab Web</h1><p>Served from a synced folder.</p></body></html>
+host=web01
+owner=Ops Team
+box=devops/ubuntu2204 1.0.0
+provisioned=2025-...Z
+lab-web: 127.0.0.1:8080->80/tcp, 127.0.0.1:2222->22/tcp
+Step 4: Prove the synced folder is live
+Edit the content on the host. The change should be served immediately, with no reprovisioning.
+sed -i 's#</body>#<p>Edited on the host</p></body>#' site/index.html
+curl -s http://127.0.0.1:8080/ | grep -o "Edited on the host"
+Edited on the host
+Step 5: Observe provisioner behaviour across reboots
+After halt and up, only start-nginx runs, because it is marked run: "always".
+vagrant halt
+vagrant up 2>&1 | grep -E "Running provisioner|Machine already provisioned|nginx master"
+curl -s http://127.0.0.1:8080/healthz
+==> default: Machine already provisioned. Run `vagrant provision` or use the `--provision`
+==> default: Running provisioner: start-nginx (shell)...
+    default: nginx master running: pid <n>
+ok
+Step 6: Run only selected provisioners and confirm idempotence
+vagrant provision --provision-with nginx-conf,bootstrap 2>&1 | grep -E "provisioner|nginx"
+==> default: Running provisioner: nginx-conf (file)...
+==> default: Running provisioner: bootstrap (shell)...
+    default: nginx already installed - skipping package step
+    default: nginx: configuration file /etc/nginx/nginx.conf test is successful
+The bootstrap script ran a second time without reinstalling nginx, so it is idempotent.
+Verification
+cd ~/vagrant-lab/web
+vagrant status --machine-readable | awk -F, '$3=="state"{print $4}'
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/healthz
+curl -s http://127.0.0.1:8080/meta/info.txt | grep owner
+vagrant ssh -c "mount | grep /srv/site | cut -d' ' -f1-3; pgrep -c -x nginx" 2>/dev/null
+running
+200
+owner=Ops Team
+/dev/... on /srv/site
+3
+The nginx process count is one master plus one worker per CPU.
+
+Task 4: Multi-Machine Cluster on a Private Network
+Next you build a three-tier topology in a single Vagrantfile:
+Machine	Private IP	Role
+app1	192.168.60.11	Python app on :5000
+app2	192.168.60.12	Python app on :5000
+lb	192.168.60.10	nginx round-robin, forwarded to host 127.0.0.1:8090
+With the Docker provider, private_network creates a dedicated Docker network for the subnet.
+Step 1: Create the application and provisioning scripts
+cd ~/vagrant-lab/cluster
+mkdir -p app provision
+cat <<'EOF' > app/app.py
+#!/usr/bin/env python3
+"""Tiny JSON service used by the cluster lab (stdlib only)."""
+import json
+import os
+import socket
+from http.server import BaseHTTPRequestHandler, HTTPServer
+NODE = os.environ.get("APP_NODE", socket.gethostname())
+VERSION = os.environ.get("APP_VERSION", "1.0")
+COLOR = os.environ.get("APP_COLOR", "none")
+PORT = int(os.environ.get("APP_PORT", "5000"))
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/healthz":
+            body, ctype = b"ok\n", "text/plain"
+        else:
+            payload = {"node": NODE, "version": VERSION, "color": COLOR, "path": self.path}
+            body, ctype = (json.dumps(payload) + "\n").encode(), "application/json"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+def log_message(self, fmt, *args):
+        pass
+if __name__ == "__main__":
+    HTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+EOF
+cat <<'EOF' > provision/app.sh
+#!/usr/bin/env bash
+# (Re)start the app. Safe to run on every boot. $1 = node name
+set -euo pipefail
+NODE="$1"
+install -d /opt/app
+install -m 0755 /vagrant/app/app.py /opt/app/app.py
+pkill -f /opt/app/app.py || true
+sleep 1
+APP_NODE="$NODE" APP_VERSION="1.0" \
+  setsid nohup python3 /opt/app/app.py > /var/log/app.log 2>&1 < /dev/null &
+for _ in $(seq 1 20); do
+  curl -fs http://127.0.0.1:5000/healthz >/dev/null && break
+  sleep 0.5
+done
+curl -fs http://127.0.0.1:5000/
+EOF
+cat <<'EOF' > provision/lb.sh
+#!/usr/bin/env bash
+# Configure nginx as a round-robin load balancer. Args: backend IPs
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+if ! command -v nginx >/dev/null 2>&1; then
+  apt-get update -qq
+  apt-get install -y -qq nginx >/dev/null
+fi
+{
+  echo "upstream app_pool {"
+  for ip in "$@"; do
+    echo "    server ${ip}:5000 max_fails=2 fail_timeout=10s;"
+  done
+  echo "}"
+  cat <<'NGINX'
+server {
+    listen 80 default_server;
+    location = /healthz {
+        default_type text/plain;
+        return 200 "lb ok\n";
+    }
+    location / {
+        proxy_pass http://app_pool;
+        proxy_connect_timeout 2s;
+        proxy_next_upstream error timeout http_502;
+        add_header X-Upstream $upstream_addr always;
+    }
+}
+NGINX
+} > /etc/nginx/conf.d/lab-lb.conf
+rm -f /etc/nginx/sites-enabled/default
+nginx -t
+if pgrep -x nginx >/dev/null; then nginx -s reload; else nginx; fi
+echo "lb backends: $*"
+EOF
+chmod +x provision/*.sh
+Step 2: Write the multi-machine Vagrantfile
+The Vagrantfile defines all three machines from a Ruby hash, in a loop.
+cat <<'EOF' > ~/vagrant-lab/cluster/Vagrantfile
+# Order matters: app nodes are defined (and therefore started) before the lb.
+NODES = {
+  "app1" => { ip: "192.168.60.11", role: "app" },
+  "app2" => { ip: "192.168.60.12", role: "app" },
+  "lb"   => { ip: "192.168.60.10", role: "lb"  },
+}
+APP_IPS = NODES.select { |_, o| o[:role] == "app" }.map { |_, o| o[:ip] }
+# Build one 'echo ... >> /tmp/hosts.new' line per node
+HOSTS_CMDS = NODES.map { |n, o| "echo '#{o[:ip]} #{n} # lab-cluster' >> /tmp/hosts.new" }.join("\n")
+Vagrant.configure("2") do |config|
+  config.vm.box         = "devops/ubuntu2204"
+  config.vm.box_version = "1.0.0"
+# Outer-scope provisioner: runs first on every machine, on every boot.
+  # /etc/hosts is a bind mount in containers, so overwrite in place (no sed -i).
+  config.vm.provision "hosts", type: "shell", run: "always", inline: <<-SHELL
+    grep -v '# lab-cluster$' /etc/hosts > /tmp/hosts.new || true
+    #{HOSTS_CMDS}
+    cat /tmp/hosts.new > /etc/hosts
+  SHELL
+NODES.each do |name, opts|
+    config.vm.define name, primary: (name == "lb") do |node|
+      node.vm.hostname = name
+      node.vm.network "private_network", ip: opts[:ip], netmask: "24"
+node.vm.provider "docker" do |d|
+        d.name = "lab-#{name}"
+      end
+if opts[:role] == "app"
+        node.vm.provision "app", type: "shell", run: "always",
+          path: "provision/app.sh", args: [name]
+      else
+        node.vm.network "forwarded_port", guest: 80, host: 8090, host_ip: "127.0.0.1"
+        node.vm.provision "lb", type: "shell", run: "always",
+          path: "provision/lb.sh", args: APP_IPS
+      end
+    end
+  end
+end
+EOF
+Step 3: Bring the whole environment up
+cd ~/vagrant-lab/cluster
+vagrant up
+vagrant status
+docker network ls --filter name=vagrant_network --format '{{.Name}}'
+Key lines:
+==> app1: Creating and configuring docker networks...
+...
+    app1: {"node": "app1", "version": "1.0", "color": "none", "path": "/"}
+...
+    app2: {"node": "app2", "version": "1.0", "color": "none", "path": "/"}
+...
+    lb: lb backends: 192.168.60.11 192.168.60.12
+app1                      running (docker)
+app2                      running (docker)
+lb                        running (docker)
+vagrant_network_192.168.60.0/24
+The network name format may differ slightly. You should see one vagrant_network... entry for the subnet.
+Step 4: Test load balancing, name resolution and direct private-network access
+for i in 1 2 3 4; do curl -s http://127.0.0.1:8090/; done
+curl -sI http://127.0.0.1:8090/ | grep -i x-upstream
+vagrant ssh -c "hostname; getent hosts app1 app2; curl -s http://app2:5000/healthz"
+curl -s http://192.168.60.11:5000/
+Because lb is marked primary, vagrant ssh with no machine name connects to it.
+{"node": "app1", "version": "1.0", "color": "none", "path": "/"}
+{"node": "app2", "version": "1.0", "color": "none", "path": "/"}
+{"node": "app1", "version": "1.0", "color": "none", "path": "/"}
+{"node": "app2", "version": "1.0", "color": "none", "path": "/"}
+X-Upstream: 192.168.60.11:5000
+lb
+192.168.60.11   app1
+192.168.60.12   app2
+ok
+{"node": "app1", "version": "1.0", "color": "none", "path": "/"}
+The host can reach the private network directly because Docker created a bridge interface on the host for that subnet.
+Step 5: Failure drill
+Stop one backend and watch the load balancer route around it. Then bring it back.
+vagrant halt app2
+for i in 1 2 3 4; do curl -s -m 5 http://127.0.0.1:8090/; done
+vagrant up app2 2>&1 | grep -E "Running provisioner"
+for i in 1 2 3 4; do curl -s http://127.0.0.1:8090/ | grep -o '"node": "app[12]"'; done | sort | uniq -c
+{"node": "app1", ...}
+{"node": "app1", ...}
+{"node": "app1", ...}
+{"node": "app1", ...}
+==> app2: Running provisioner: hosts (shell)...
+==> app2: Running provisioner: app (shell)...
+      2 "node": "app1"
+      2 "node": "app2"
+The first request after the halt can take about 2 seconds. That is proxy_connect_timeout expiring before nginx retries on app1.
+Verification
+cd ~/vagrant-lab/cluster
+vagrant status --machine-readable | awk -F, '$3=="state"{print $2"="$4}'
+for i in 1 2 3 4; do curl -s http://127.0.0.1:8090/; done | grep -o '"node": "app[12]"' | sort -u | wc -l
+curl -s http://127.0.0.1:8090/healthz
+app1=running
+app2=running
+lb=running
+2
+lb ok
+
+Task 5: Replace Shell Provisioning of the App Tier with Ansible
+Shell scripts become hard to maintain as environments grow. In this task you switch the app provisioner to Vagrant's ansible provisioner, which runs ansible-playbook on the host. Vagrant generates the inventory for you. You will deploy app version 2.0, set per-host variables, and prove the playbook is idempotent.
+Step 1: Activate the Ansible virtual environment
+Every vagrant command in this project that provisions the app nodes needs ansible-playbook on the PATH.
+source ~/vagrant-lab/.venv/bin/activate
+which ansible-playbook
+/home/<you>/vagrant-lab/.venv/bin/ansible-playbook
+Step 2: Create the environment-file template
+The app reads this file at start-up.
+mkdir -p ~/vagrant-lab/cluster/ansible/templates
+cat <<'EOF' > ~/vagrant-lab/cluster/ansible/templates/app.env.j2
+# Managed by Ansible - do not edit by hand
+APP_NODE={{ inventory_hostname }}
+APP_VERSION={{ app_version }}
+APP_COLOR={{ app_color | default('none') }}
+APP_PORT={{ app_port }}
+EOF
+Step 3: Complete the starter playbook
+Write the starter playbook below, then complete the three TODOs.
+Specification:
+1. TODO 1: Render templates/app.env.j2 to /etc/lab-app.env with mode 0644, and register the result as app_env.
+2. TODO 2: Stop the running app only when it is running (app_proc.rc == 0) and either the code or the env file changed.
+3. TODO 3: Assert that the health check body equals ok\n, with a clear failure message.
+4. On a second run with no changes, the play recap must show changed=0 for both nodes.
+cat <<'EOF' > ~/vagrant-lab/cluster/ansible/app.yml
+---
+- name: Deploy the lab app
+  hosts: all
+  become: true
+  vars:
+    app_dir: /opt/app
+    app_port: 5000
+tasks:
+    - name: Create application directory
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        mode: "0755"
+- name: Install application code
+      ansible.builtin.copy:
+        src: ../app/app.py
+        dest: "{{ app_dir }}/app.py"
+        mode: "0755"
+      register: app_code
+# TODO 1: render templates/app.env.j2 to /etc/lab-app.env (mode 0644), register as app_env
+- name: Check whether the app is running
+      ansible.builtin.command: pgrep -f /opt/app/app.py
+      register: app_proc
+      changed_when: false
+      failed_when: false
+- name: Stop the app because code or config changed
+      ansible.builtin.command: pkill -f /opt/app/app.py
+      # TODO 2: add a 'when:' so this only runs if the app is running AND (code or env changed)
+      register: app_stopped
+- name: Wait until the port is released
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ app_port }}"
+        state: stopped
+        timeout: 15
+      when: app_stopped is changed
+- name: Start the app with the rendered environment
+      ansible.builtin.shell: |
+        set -a; . /etc/lab-app.env; set +a
+        setsid nohup python3 {{ app_dir }}/app.py > /var/log/app.log 2>&1 < /dev/null &
+      when: app_proc.rc != 0 or app_stopped is changed
+- name: Wait for the app port
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ app_port }}"
+        timeout: 15
+- name: Health check
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ app_port }}/healthz"
+        return_content: true
+      register: health
+# TODO 3: assert that health.content == "ok\n" with a fail_msg
+EOF
+Note that the stop task uses the command module, not shell. With shell, the /bin/sh -c "pkill -f /opt/app/app.py" process would match its own pattern and kill itself.
+Try the TODOs yourself first. You can then compare your work with the reference tasks below:
+    - name: Render environment file
+      ansible.builtin.template:
+        src: templates/app.env.j2
+        dest: /etc/lab-app.env
+        mode: "0644"
+      register: app_env
+# stop task condition:
+      when: app_proc.rc == 0 and (app_code is changed or app_env is changed)
+- name: Assert healthy
+      ansible.builtin.assert:
+        that: health.content == "ok\n"
+        fail_msg: "App on {{ inventory_hostname }} is not healthy"
+        success_msg: "App on {{ inventory_hostname }} is healthy"
+Step 4: Switch the Vagrantfile to the Ansible provisioner
+Rewrite the Vagrantfile so the app nodes use Ansible. The lb keeps its shell provisioner.
+cat <<'EOF' > ~/vagrant-lab/cluster/Vagrantfile
+NODES = {
+  "app1" => { ip: "192.168.60.11", role: "app" },
+  "app2" => { ip: "192.168.60.12", role: "app" },
+  "lb"   => { ip: "192.168.60.10", role: "lb"  },
+}
+APP_IPS    = NODES.select { |_, o| o[:role] == "app" }.map { |_, o| o[:ip] }
+HOSTS_CMDS = NODES.map { |n, o| "echo '#{o[:ip]} #{n} # lab-cluster' >> /tmp/hosts.new" }.join("\n")
+Vagrant.configure("2") do |config|
+  config.vm.box         = "devops/ubuntu2204"
+  config.vm.box_version = "1.0.0"
+config.vm.provision "hosts", type: "shell", run: "always", inline: <<-SHELL
+    grep -v '# lab-cluster$' /etc/hosts > /tmp/hosts.new || true
+    #{HOSTS_CMDS}
+    cat /tmp/hosts.new > /etc/hosts
+  SHELL
+NODES.each do |name, opts|
+    config.vm.define name, primary: (name == "lb") do |node|
+      node.vm.hostname = name
+      node.vm.network "private_network", ip: opts[:ip], netmask: "24"
+      node.vm.provider "docker" do |d|
+        d.name = "lab-#{name}"
+      end
+if opts[:role] == "app"
+        node.vm.provision "app", type: "ansible", run: "always" do |ansible|
+          ansible.playbook           = "ansible/app.yml"
+          ansible.compatibility_mode = "2.0"
+          ansible.groups             = { "app" => ["app1", "app2"], "lb" => ["lb"] }
+          ansible.host_vars          = {
+            "app1" => { "app_color" => "blue" },
+            "app2" => { "app_color" => "green" },
+          }
+          ansible.extra_vars         = {
+            "app_version"               => "2.0",
+            "ansible_python_interpreter" => "/usr/bin/python3",
+          }
+        end
+      else
+        node.vm.network "forwarded_port", guest: 80, host: 8090, host_ip: "127.0.0.1"
+        node.vm.provision "lb", type: "shell", run: "always",
+          path: "provision/lb.sh", args: APP_IPS
+      end
+    end
+  end
+end
+EOF
+Step 5: Run the Ansible provisioner on the app nodes only
+Run it once, then run it again to check idempotence.
+cd ~/vagrant-lab/cluster
+vagrant provision app1 app2 --provision-with app 2>&1 | grep -E "PLAY RECAP|ok=|changed:|healthy"
+echo "---- second run ----"
+vagrant provision app1 app2 --provision-with app 2>&1 | grep -E "ok=.*changed="
+changed: [app1]
+...
+    app1: ok: [app1] => {... "msg": "App on app1 is healthy" ...}
+    app1: PLAY RECAP *********************************************************
+    app1: app1 : ok=9  changed=3  unreachable=0  failed=0  skipped=0 ...
+...
+    app2: app2 : ok=9  changed=3  unreachable=0  failed=0  skipped=0 ...
+---- second run ----
+    app1: app1 : ok=7  changed=0  unreachable=0  failed=0  skipped=2 ...
+    app2: app2 : ok=7  changed=0  unreachable=0  failed=0  skipped=2 ...
+Exact ok and skipped counts depend on your TODO implementation. The required result is changed=0 and failed=0 on the second run.
+Step 6: Inspect the inventory Vagrant generated and run an ad-hoc command against it
+cat .vagrant/provisioners/ansible/inventory/vagrant_ansible_inventory
+ANSIBLE_HOST_KEY_CHECKING=False \
+ANSIBLE_SSH_ARGS="-o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no" \
+  ansible -i .vagrant/provisioners/ansible/inventory/vagrant_ansible_inventory app \
+  -e ansible_python_interpreter=/usr/bin/python3 -m ansible.builtin.command -a "cat /etc/lab-app.env"
+# Generated by Vagrant
+app1 ansible_host=127.0.0.1 ansible_port=2200 ansible_user='vagrant' ansible_ssh_private_key_file='/home/<you>/.vagrant.d/boxes/.../vagrant_private_key'
+app2 ansible_host=127.0.0.1 ansible_port=2201 ...
+lb ansible_host=127.0.0.1 ansible_port=... 
+[app]
+app1
+app2
+[lb]
+lb
+app1 | CHANGED | rc=0 >>
+# Managed by Ansible - do not edit by hand
+APP_NODE=app1
+APP_VERSION=2.0
+APP_COLOR=blue
+APP_PORT=5000
+app2 | CHANGED | rc=0 >>
+...
+APP_COLOR=green
+Verification
+cd ~/vagrant-lab/cluster
+for i in 1 2 3 4; do curl -s http://127.0.0.1:8090/; done | sort -u
+vagrant halt app1 && vagrant up app1 2>&1 | grep -E "ok=.*changed="
+curl -s http://192.168.60.11:5000/
+deactivate
+{"node": "app1", "version": "2.0", "color": "blue", "path": "/"}
+{"node": "app2", "version": "2.0", "color": "green", "path": "/"}
+    app1: app1 : ok=... changed=1 ... failed=0 ...
+{"node": "app1", "version": "2.0", "color": "blue", "path": "/"}
+After the reboot, changed=1 is expected: the app was not running, so the start task ran.
+
+Task 6: Box Release 1.1.0, Data-Driven Fleet and Triggers
+The platform team releases box version 1.1.0, which adds jq. In this task you will:
+• Publish the new version, detect it with vagrant box outdated, and download it.
+• Build a fleet whose machines and box versions come from a YAML file, so two versions run side by side.
+• Add host-side and guest-side triggers.
+Step 1: Publish 1.1.0 and update the installed boxes
+~/vagrant-lab/boxes/publish-box.sh 1.1.0 jq
+vagrant box outdated --global
+vagrant box update --box devops/ubuntu2204
+vagrant box list
+catalog.json lists versions: 1.0.0, 1.1.0
+* 'devops/ubuntu2204' for 'docker' (v1.0.0) is outdated! Current: 1.0.0. Latest: 1.1.0
+Checking for updates to 'devops/ubuntu2204'
+Latest installed version: 1.0.0
+...
+Updating 'devops/ubuntu2204' with provider 'docker' from version
+'1.0.0' to '1.1.0'...
+...
+Successfully added box 'devops/ubuntu2204' (v1.1.0) for 'docker (amd64)'!
+devops/ubuntu2204 (docker, 1.0.0, (amd64))
+devops/ubuntu2204 (docker, 1.1.0, (amd64))
+vagrant box update never changes existing machines. It downloads the new version for future vagrant up runs. Your web and cluster projects stay on 1.0.0 because they pin box_version. From now on they will print a "newer version available" notice.
+Step 2: Create the fleet inventory
+cat <<'EOF' > ~/vagrant-lab/fleet/machines.yaml
+defaults:
+  box: devops/ubuntu2204
+  box_version: "1.1.0"
+machines:
+  - name: tools
+    ip: 192.168.70.20
+    role: tooling
+  - name: legacy
+    ip: 192.168.70.21
+    role: legacy-app
+    box_version: "1.0.0"     # pinned to the previous release
+  - name: scratch
+    ip: 192.168.70.22
+    role: scratch
+    autostart: false         # only started on explicit request
+EOF
+Step 3: Complete the starter Vagrantfile
+Specification:
+1. Load machines.yaml, resolving the path relative to the Vagrantfile.
+2. For every entry, define a machine with:
+• autostart taken from the YAML (default true)
+• the box and box_version (per-machine value, else the default)
+• hostname = name
+• a private network with the given IP and netmask: "24"
+• Docker container name fleet-<name>
+3. Add a shell provisioner named role that writes the role into /etc/fleet-role.
+4. Add these triggers:
+• an after :up trigger with a Ruby block that appends <UTC ISO8601 time> up <machine name> to fleet-events.log on the host;
+• an after :up trigger that runs cat /etc/box-release on the guest (run_remote);
+• a before :destroy trigger that appends <time> destroy <machine name>.
+cat <<'EOF' > ~/vagrant-lab/fleet/Vagrantfile
+require "yaml"
+require "time"
+PROJECT_DIR = File.dirname(__FILE__)
+SETTINGS    = YAML.load_file(File.join(PROJECT_DIR, "machines.yaml"))
+DEFAULTS    = SETTINGS.fetch("defaults", {})
+EVENTS_LOG  = File.join(PROJECT_DIR, "fleet-events.log")
+Vagrant.configure("2") do |config|
+# TODO A: trigger after :up -> t.ruby block appending "<time> up <machine.name>" to EVENTS_LOG
+# TODO B: trigger after :up -> t.run_remote = { inline: "cat /etc/box-release" }
+# TODO C: trigger before :destroy -> t.ruby block appending "<time> destroy <machine.name>"
+SETTINGS.fetch("machines").each do |m|
+    # TODO D: config.vm.define with autostart from YAML (default true)
+    #         inside: box, box_version (string), hostname, private_network, docker d.name,
+    #         and a shell provisioner named "role" writing m["role"] to /etc/fleet-role
+  end
+end
+EOF
+Try the TODOs yourself first. If you get stuck, the reference solution below replaces the whole file:
+cat <<'EOF' > ~/vagrant-lab/fleet/Vagrantfile
+require "yaml"
+require "time"
+PROJECT_DIR = File.dirname(__FILE__)
+SETTINGS    = YAML.load_file(File.join(PROJECT_DIR, "machines.yaml"))
+DEFAULTS    = SETTINGS.fetch("defaults", {})
+EVENTS_LOG  = File.join(PROJECT_DIR, "fleet-events.log")
+Vagrant.configure("2") do |config|
+  config.trigger.after :up do |t|
+    t.name = "record-up"
+    t.info = "Recording successful boot in fleet-events.log"
+    t.ruby do |env, machine|
+      File.open(EVENTS_LOG, "a") { |f| f.puts("#{Time.now.utc.iso8601} up #{machine.name}") }
+    end
+  end
+config.trigger.after :up do |t|
+    t.name       = "report-box"
+    t.info       = "Reporting box release from inside the guest"
+    t.run_remote = { inline: "cat /etc/box-release" }
+  end
+config.trigger.before :destroy do |t|
+    t.name = "record-destroy"
+    t.ruby do |env, machine|
+      File.open(EVENTS_LOG, "a") { |f| f.puts("#{Time.now.utc.iso8601} destroy #{machine.name}") }
+    end
+  end
+SETTINGS.fetch("machines").each do |m|
+    config.vm.define m["name"], autostart: m.fetch("autostart", true) do |node|
+      node.vm.box         = m.fetch("box", DEFAULTS["box"])
+      node.vm.box_version = m.fetch("box_version", DEFAULTS["box_version"]).to_s
+      node.vm.hostname    = m["name"]
+      node.vm.network "private_network", ip: m["ip"], netmask: "24"
+      node.vm.provider "docker" do |d|
+        d.name = "fleet-#{m["name"]}"
+      end
+      node.vm.provision "role", type: "shell",
+        inline: "echo '#{m["role"]}' > /etc/fleet-role"
+    end
+  end
+end
+EOF
+Step 4: Validate, bring up the fleet, and check versions and tools
+cd ~/vagrant-lab/fleet
+vagrant validate
+vagrant up 2>&1 | grep -E "Running (action )?trigger|devops/ubuntu2204 1\.|Machine booted"
+vagrant status
+vagrant ssh tools  -c "cat /etc/box-release /etc/fleet-role; jq --version"
+vagrant ssh legacy -c "cat /etc/box-release /etc/fleet-role; jq --version"; echo "exit=$?"
+cat fleet-events.log
+Vagrantfile validated successfully.
+==> tools: Machine booted and ready!
+==> tools: Running action triggers after up ...
+==> tools: Running trigger: record-up...
+==> tools: Running trigger: report-box...
+    tools: devops/ubuntu2204 1.1.0
+==> legacy: Machine booted and ready!
+...
+    legacy: devops/ubuntu2204 1.0.0
+tools                     running (docker)
+legacy                    running (docker)
+scratch                   not created (docker)
+devops/ubuntu2204 1.1.0
+tooling
+jq-1.6
+devops/ubuntu2204 1.0.0
+legacy-app
+bash: line 1: jq: command not found
+exit=127
+2025-...Z up tools
+2025-...Z up legacy
+The scratch machine was not created because it has autostart: false.
+Step 5: Start and destroy the non-autostart machine explicitly, then preview a box prune
+vagrant up scratch 2>&1 | tail -2
+vagrant destroy -f scratch
+tail -2 fleet-events.log
+vagrant box prune --dry-run
+==> scratch: Running trigger: report-box...
+    scratch: devops/ubuntu2204 1.1.0
+==> scratch: Deleting the container...
+2025-...Z up scratch
+2025-...Z destroy scratch
+...
+vagrant box prune --dry-run lists what it would remove, without removing anything. Version 1.0.0 is still used by legacy, web and cluster, so it must be kept. Do not run prune for real here.
+Verification
+cd ~/vagrant-lab/fleet
+vagrant status --machine-readable | awk -F, '$3=="state"{print $2"="$4}'
+vagrant ssh tools -c "cat /etc/box-release" 2>/dev/null
+grep -cE " up (tools|legacy)$" fleet-events.log
+docker ps --filter name=fleet- --format '{{.Names}} {{.Image}}'
+tools=running
+legacy=running
+scratch=not_created
+devops/ubuntu2204 1.1.0
+2
+fleet-tools devops-lab/vagrant-ubuntu:1.1.0
+fleet-legacy devops-lab/vagrant-ubuntu:1.0.0
+The grep -c count is at least 2.
+
+Task 7: Troubleshooting Drills
+A colleague handed over a broken environment. Find and fix every fault. Use only these tools:
+• Vagrant's own error output
+• vagrant validate
+• VAGRANT_LOG
+• direct inspection of the provider with docker
+Step 1: Create the broken project
+cd ~/vagrant-lab/troubleshoot
+cat <<'EOF' > Vagrantfile
+Vagrant.configure("2") do |config|
+  config.vm.box         = "devops/ubuntu2204"
+  config.vm.box_version = "1.1.0"
+  config.vm.hostname    = "tshoot_01"
+config.vm.netwrok "forwarded_port", guest: 80, host: 8080, host_ip: "127.0.0.1"
+  config.vm.synced_folder "content", "/srv/content"
+config.vm.provision "setup", type: "shell", path: "provision.sh"
+config.vm.provider "docker" do |d|
+    d.name = "tshoot"
+  end
+end
+EOF
+cat <<'EOF' > provision.sh
+#!/usr/bin/env bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+if ! command -v nginx >/dev/null 2>&1; then
+  apt-get update -qq
+  apt-get install -y -qq ngnix
+fi
+cp /srv/content/index.html /var/www/html/index.html
+if pgrep -x nginx >/dev/null; then nginx -s reload; else nginx; fi
+echo "tshoot provisioning complete"
+EOF
+chmod +x provision.sh
+Step 2: Drill A, configuration errors
+Run the validator:
+vagrant validate
+There are errors in the configuration of this machine. Please fix
+the following errors and try again:
+vm:
+* The hostname set for the VM should only contain letters, numbers,
+hyphens or dots. It cannot start with a hyphen or dot.
+* The host path of the shared folder is missing: content
+* The following settings shouldn't exist: netwrok
+The wording and order may vary slightly. Fix all three faults yourself:
+• Use a valid hostname such as tshoot-01.
+• Correct the typo in the method name.
+• Create the missing host folder with an index.html containing the text tshoot ok.
+Re-run vagrant validate until it prints Vagrantfile validated successfully.
+Step 3: Drill B, port collision
+vagrant up
+Port 8080 is already used by lab-web from Task 3. You will see one of these errors, depending on where the collision is detected:
+Vagrant cannot forward the specified ports on this VM, since they
+would collide with some other application that is already listening
+on these ports. The forwarded port to 8080 is already in use
+on the host machine.
+or
+... Bind for 127.0.0.1:8080 failed: port is already allocated
+Confirm what owns the port:
+docker ps --format '{{.Names}} {{.Ports}}' | grep 8080
+sudo ss -ltnp | grep ':8080 '
+Fix it by changing the host port to 8095. Setting auto_correct: true is an alternative, but then the port changes unpredictably. After fixing, run the following, which also clears a half-created container if Docker failed:
+vagrant destroy -f
+vagrant up
+Step 4: Drill C, a provisioner failure
+The vagrant up now creates the machine, but provisioning fails:
+    default: E: Unable to locate package ngnix
+The SSH command responded with a non-zero exit status. Vagrant
+assumes that this means the command failed. The output for this command
+should be in the log above. Please read the output to determine what
+went wrong.
+The machine is running, but it is only partly provisioned:
+vagrant status | grep default
+Fix the typo in provision.sh, then re-run only the provisioners. There is no need to recreate the machine.
+vagrant provision
+curl -s http://127.0.0.1:8095/
+==> default: Running provisioner: setup (shell)...
+    default: tshoot provisioning complete
+tshoot ok
+Your fixed Vagrantfile should now match this reference:
+cat <<'EOF' > ~/vagrant-lab/troubleshoot/Vagrantfile.good
+Vagrant.configure("2") do |config|
+  config.vm.box         = "devops/ubuntu2204"
+  config.vm.box_version = "1.1.0"
+  config.vm.hostname    = "tshoot-01"
+config.vm.network "forwarded_port", guest: 80, host: 8095, host_ip: "127.0.0.1"
+  config.vm.synced_folder "content", "/srv/content"
+config.vm.provision "setup", type: "shell", path: "provision.sh"
+config.vm.provider "docker" do |d|
+    d.name = "tshoot"
+  end
+end
+EOF
+diff <(grep -v '^\s*$' Vagrantfile) <(grep -v '^\s*$' Vagrantfile.good) && echo "matches reference"
+Step 5: Drill D, the machine never finishes booting
+Simulate a teammate who overrides the container command and lowers the boot timeout:
+cd ~/vagrant-lab/troubleshoot
+cp Vagrantfile.good Vagrantfile
+cat <<'EOF' > Vagrantfile
+Vagrant.configure("2") do |config|
+  config.vm.box          = "devops/ubuntu2204"
+  config.vm.box_version  = "1.1.0"
+  config.vm.hostname     = "tshoot-01"
+  config.vm.boot_timeout = 45
+config.vm.network "forwarded_port", guest: 80, host: 8095, host_ip: "127.0.0.1"
+  config.vm.synced_folder "content", "/srv/content"
+  config.vm.provision "setup", type: "shell", path: "provision.sh"
+config.vm.provider "docker" do |d|
+    d.name = "tshoot"
+    d.cmd  = ["sleep", "infinity"]
+  end
+end
+EOF
+vagrant destroy -f
+vagrant up
+After about 45 seconds:
+Timed out while waiting for the machine to boot. This means that
+Vagrant was unable to communicate with the guest machine within
+the configured ("config.vm.boot_timeout" value) time period.
+vagrant ssh is useless here, so diagnose by going around Vagrant to the provider:
+docker ps --filter name=tshoot --format '{{.Names}} {{.Status}}'
+docker inspect -f '{{.Config.Cmd}}' tshoot
+docker exec tshoot ps -eo pid,cmd
+VAGRANT_LOG=info vagrant status 2>&1 | grep "Starting process" | grep docker | head -3
+tshoot Up About a minute
+[sleep infinity]
+    PID CMD
+      1 sleep infinity
+     .. ps -eo pid,cmd
+ INFO subprocess: Starting process: ["/usr/bin/docker", "ps", "-a", "-q", "--no-trunc"]
+ ...
+The container is up, but sshd is not running, because d.cmd replaced the image's CMD. The VAGRANT_LOG output shows the exact Docker commands that Vagrant runs.
+Restore the good configuration and recreate the machine:
+cp Vagrantfile.good Vagrantfile
+vagrant destroy -f && vagrant up
+curl -s http://127.0.0.1:8095/
+Step 6: Drill E, state drift
+Someone removes the container behind Vagrant's back:
+docker rm -f tshoot
+vagrant status | grep default
+vagrant global-status --prune | grep troubleshoot || echo "stale entry pruned"
+vagrant up 2>&1 | grep -E "Creating the container|tshoot provisioning complete"
+curl -s http://127.0.0.1:8095/
+default                   not created (docker)
+...
+==> default: Creating the container...
+    default: tshoot provisioning complete
+tshoot ok
+The machine was rebuilt identically because its provisioning is fully declarative. This is the core value of Vagrant.
+Verification
+cd ~/vagrant-lab/troubleshoot
+vagrant validate
+vagrant status --machine-readable | awk -F, '$3=="state"{print $4}'
+curl -s http://127.0.0.1:8095/
+docker inspect -f '{{.Config.Cmd}} {{.Config.Hostname}}' tshoot
+Vagrantfile validated successfully.
+running
+tshoot ok
+[/usr/sbin/sshd -D -e] tshoot-01
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your shell has not picked up the docker group yet	Log out and back in. Check with id -nG.
+The provider 'virtualbox' could not be found or VirtualBox is not installed	VAGRANT_DEFAULT_PROVIDER is not set in the current shell	Run source ~/.bashrc, or use vagrant up --provider=docker.
+Timed out while waiting for the machine to boot	sshd is not running in the container, the key does not match, or d.cmd overrides the image CMD	Run docker exec <name> ps -eo cmd and docker logs <name>. Check config.ssh.private_key_path and the box Vagrantfile.
+The box 'devops/ubuntu2204' could not be found or a version constraint error	The box is not added, or box_version names a version that is not installed	Run vagrant box list and vagrant box add file://$HOME/vagrant-lab/boxes/catalog.json --box-version <v>.
+Checksum ... did not match on box add	The .box file was rebuilt after catalog.json was generated	Re-run publish-box.sh <version> so that the checksum is regenerated, then add again.
+bsdtar: command not found during box add	libarchive-tools is missing	sudo apt-get install -y libarchive-tools
+Port collision on vagrant up	Another container or process uses the host port	Run sudo ss -ltnp | grep :<port>. Change the host: value or use auto_correct: true. Then vagrant destroy -f && vagrant up.
+A change to ports or synced folders has no effect	The Docker provider fixes ports and volumes when the container is created	vagrant destroy -f && vagrant up
+Pool overlaps with other one on this address space	The private network subnet clashes with an existing Docker or host network	Choose another subnet, or remove unused networks with docker network prune.
+ansible-playbook ... was not found in the PATH	The virtual environment is not activated	source ~/vagrant-lab/.venv/bin/activate
+nginx or the app is down after vagrant halt / vagrant up	No init system runs in the container, and the start step is not run: "always"	Mark start provisioners run: "always", or run vagrant provision --provision-with <name>.
+sed: cannot rename /etc/...: Device or resource busy	/etc/hosts and /etc/resolv.conf are bind mounts in containers	Rewrite in place (cat new > /etc/hosts) instead of using sed -i.
+vagrant global-status shows machines that no longer exist	The cached index is stale	vagrant global-status --prune
+vagrant suspend or vagrant snapshot fails	The Docker provider does not support these features	Use halt/up. Use a hypervisor provider when snapshots are required.
+
+Challenge Extension
+Goal: serve boxes over HTTP and perform a zero-downtime rolling upgrade.
+1. Serve the catalog over HTTP. Run an nginx:1.25-alpine container that serves ~/vagrant-lab/boxes read-only on 127.0.0.1:8200. Extend publish-box.sh with an option so that catalog URLs become http://127.0.0.1:8200/<file>.box instead of file://.
+2. Bake a release. Publish box 1.2.0, in which the image already contains nginx (add nginx as an extra package). Re-add the box under a new name, devops/ubuntu2204-http, from the HTTP catalog URL. Confirm the new metadata URL with cat ~/.vagrant.d/boxes/devops-VAGRANTSLASH-ubuntu2204-http/metadata_url.
+3. Upgrade the app tier one node at a time. Bump app_version to 3.0 in the cluster Vagrantfile, and make the Ansible play support serial-style safety. Write rolling.sh, which:
+• provisions app1 only;
+• waits until curl http://192.168.60.11:5000/ reports version 3.0;
+• then does the same for app2.
+4. Prove zero downtime. While rolling.sh runs, a second loop in the background must send at least 200 requests to http://127.0.0.1:8090/, one every 0.1 s, and record HTTP status codes.
+Success criteria:
+• curl http://127.0.0.1:8200/catalog.json returns HTTP URLs.
+• vagrant box list shows devops/ubuntu2204-http (docker, 1.2.0.
+• Both app nodes report "version": "3.0".
+• The recorded status-code file contains only 200. Check with sort status.txt | uniq -c.
+Hint: nginx's proxy_next_upstream already retries a failed backend. Think about the moment between pkill and the new process listening.
+
+Validation Checklist
+Run this script at the end of the lab. Every line should report PASS.
+cat <<'EOF' > ~/vagrant-lab/check-lab.sh
+#!/usr/bin/env bash
+LAB="$HOME/vagrant-lab"
+PASS=0; FAIL=0
+check() {
+  local desc="$1" cmd="$2"
+  if eval "$cmd" >/dev/null 2>&1; then
+    echo "PASS  $desc"; PASS=$((PASS+1))
+  else
+    echo "FAIL  $desc"; FAIL=$((FAIL+1))
+  fi
+}
+state() {  # state <project> <machine>
+  (cd "$LAB/$1" && vagrant status "$2" --machine-readable 2>/dev/null | awk -F, '$3=="state"{print $4}')
+}
+echo "== Setup"
+check "Vagrant 2.4.x installed"            'vagrant --version | grep -q "Vagrant 2\.4\."'
+check "Docker usable without sudo"         'docker info'
+check "Ansible in venv"                    '"$LAB/.venv/bin/ansible-playbook" --version'
+echo "== Task 1"
+check "Base image 1.0.0 built"             'docker image inspect devops-lab/vagrant-ubuntu:1.0.0'
+check "First machine cleaned up"           'test "$(state first default)" = "not_created"'
+echo "== Task 2 / Task 6 boxes"
+check "Catalog lists 1.0.0 and 1.1.0"      'jq -e "[.versions[].version] == [\"1.0.0\",\"1.1.0\"]" "$LAB/boxes/catalog.json"'
+check "Box 1.0.0 installed"                'vagrant box list | grep "devops/ubuntu2204" | grep -q "1.0.0"'
+check "Box 1.1.0 installed"                'vagrant box list | grep "devops/ubuntu2204" | grep -q "1.1.0"'
+echo "== Task 3"
+check "web machine running"                'test "$(state web default)" = "running"'
+check "web /healthz returns ok"            'curl -fs http://127.0.0.1:8080/healthz | grep -qx ok'
+check "web meta shows provisioner env"     'curl -fs http://127.0.0.1:8080/meta/info.txt | grep -q "owner=Ops Team"'
+echo "== Task 4 / Task 5"
+for m in app1 app2 lb; do
+  check "cluster $m running"               "test \"\$(state cluster $m)\" = running"
+done
+check "lb balances across 2 backends"      'for i in 1 2 3 4; do curl -fs http://127.0.0.1:8090/; done | grep -o "\"node\": \"app[12]\"" | sort -u | wc -l | grep -qx 2'
+check "apps deployed by Ansible (v2.0)"    'curl -fs http://127.0.0.1:8090/ | grep -q "\"version\": \"2.0\""'
+check "per-host color variables applied"   'curl -fs http://192.168.60.12:5000/ | grep -q "\"color\": \"green\""'
+echo "== Task 6"
+check "fleet tools running"                'test "$(state fleet tools)" = "running"'
+check "fleet legacy running"               'test "$(state fleet legacy)" = "running"'
+check "fleet scratch not autostarted"      'test "$(state fleet scratch)" = "not_created"'
+check "tools runs box 1.1.0"               '(cd "$LAB/fleet" && vagrant ssh tools -c "cat /etc/box-release") | grep -q "1.1.0"'
+check "legacy runs box 1.0.0"              '(cd "$LAB/fleet" && vagrant ssh legacy -c "cat /etc/box-release") | grep -q "1.0.0"'
+check "triggers wrote events log"          'grep -q " up tools$" "$LAB/fleet/fleet-events.log"'
+echo "== Task 7"
+check "troubleshoot Vagrantfile valid"     '(cd "$LAB/troubleshoot" && vagrant validate)'
+check "troubleshoot machine running"       'test "$(state troubleshoot default)" = "running"'
+check "troubleshoot serves content"        'curl -fs http://127.0.0.1:8095/ | grep -q "tshoot ok"'
+check "sshd restored as container CMD"     'docker inspect -f "{{.Config.Cmd}}" tshoot | grep -q sshd'
+echo
+echo "Result: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/vagrant-lab/check-lab.sh
+~/vagrant-lab/check-lab.sh
+== Setup
+PASS  Vagrant 2.4.x installed
+PASS  Docker usable without sudo
+PASS  Ansible in venv
+...
+== Task 7
+PASS  troubleshoot Vagrantfile valid
+PASS  troubleshoot machine running
+PASS  troubleshoot serves content
+PASS  sshd restored as container CMD
+Result: 26 passed, 0 failed
+
+Cleanup
+Step 1: Destroy all machines
+for d in troubleshoot fleet cluster web first boxtest; do
+  if [ -f ~/vagrant-lab/$d/Vagrantfile ]; then
+    (cd ~/vagrant-lab/$d && vagrant destroy -f)
+  fi
+done
+vagrant global-status --prune
+Step 2: Remove the boxes, images and leftover Docker networks
+vagrant box remove devops/ubuntu2204 --all --force
+docker image rm devops-lab/vagrant-ubuntu:1.0.0 devops-lab/vagrant-ubuntu:1.1.0
+docker network ls --filter name=vagrant_network -q | xargs -r docker network rm
+docker ps -a --format '{{.Names}}' | grep -E '^(lab-|fleet-|tshoot)' || echo "no lab containers left"
+vagrant box list
+no lab containers left
+There are no installed boxes! Use `vagrant box add` to add some.
+Step 3: Remove the workspace
+You can also remove Vagrant itself; the second block below is optional.
+rm -rf ~/vagrant-lab
+# Optional
+sudo apt-mark unhold vagrant
+sudo apt-get remove -y vagrant
+
+Summary and Key Takeaways
+• A Vagrantfile is executable Ruby. Hashes, loops and YAML.load_file turn one file into a whole topology. Keep data (machine lists, IPs, versions) separate from logic.
+• Boxes are the unit of reuse.
+• A box bundles the provider image together with default configuration and credentials.
+• A metadata catalog adds versions and checksums, which enables box outdated, box update and box prune.
+• Pinning box_version makes environments reproducible while new releases roll out.
+• Provisioners have a clear contract.
+• file uploads as the SSH user.
+• shell runs as root by default and accepts args and env.
+• ansible drives configuration management from the host using a generated inventory.
+• Named provisioners, --provision-with and run: "always" give fine control. Idempotent scripts make re-provisioning safe.
+• Networking concepts carry over between providers.
+• Forwarded ports expose guest services on the host.
+• Private networks give machines stable addresses to talk to each other.
+• Multi-machine options (primary, autostart, per-machine vagrant up <name>) model real topologies on one laptop or server.
+• Triggers add host-side or guest-side hooks around lifecycle events, such as audit trails, smoke tests or notifications, without changing provisioners.
+• Troubleshooting is layered.
+1. Start with vagrant validate for configuration errors.
+2. Next, read the error output: port collisions, non-zero provisioner exits, boot timeouts.
+3. Then use VAGRANT_LOG=info to see the exact provider commands.
+4. Finally, inspect the provider directly (docker inspect, docker exec) when the guest is unreachable.
+When state drifts, a declarative Vagrantfile lets you simply destroy and rebuild.
+• The Docker provider is a practical substitute for a hypervisor where none is available. Everything you wrote, apart from the docker provider blocks, applies unchanged to VirtualBox, libvirt or Hyper-V. Those providers add features such as snapshots and full kernels.
+
+ 
