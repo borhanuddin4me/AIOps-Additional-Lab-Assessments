@@ -1,0 +1,1360 @@
+Docker Deep Dive I: Engine Internals, Images, Networking, Storage and Operations
+Overview
+Scenario. Northwind Analytics is moving its "visit counter" API off a hand-built VM and into containers. You are the DevSysOps engineer. You will:
+• Stand up and configure a production-style Docker Engine.
+• Look inside the engine to see how images, layers, namespaces and cgroups work.
+• Build a small, hardened image for the Python API and publish it to a private registry.
+• Run a multi-container stack on the server: an nginx reverse proxy, two API replicas and Redis with persistent storage.
+• Operate the stack and troubleshoot a set of broken deployments left behind by a colleague.
+What you will build.
+             127.0.0.1:8080
+                  |
+            +-----------+        northwind-net (172.30.0.0/24, user-defined bridge)
+            |  proxy    |----------------------------------------------+
+            |  nginx    |                                              |
+            +-----------+                                              |
+               |      |                                                |
+         +--------+ +--------+       +---------+                       |
+         |  api1  | |  api2  |-----> |  redis  |  volume: redis-data   |
+         +--------+ +--------+       +---------+                       |
+   image: localhost:5000/northwind/api:1.0.0  (from private registry)  |
+                                                                       |
+   registry (127.0.0.1:5000, volume: registry-data)     toolbox (mgmt-net + northwind-net)
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Install a pinned Docker Engine version from the official repository, configure the daemon with daemon.json, and explain how the CLI, dockerd, containerd, the shim and runc relate to each other.
+2. Inspect images, layers, digests and manifests. Explain copy-on-write in overlay2, including whiteout files. Save and load images.
+3. Show the Linux namespaces and cgroup v2 controls behind a container. Apply and change CPU, memory and PID limits. Diagnose an OOM kill.
+4. Write a multi-stage Dockerfile that runs as a non-root user, uses a healthcheck and a .dockerignore, and makes good use of the build cache. Measure the gains against a naive Dockerfile.
+5. Run a private registry, push and pull by tag and by digest, and query the Registry HTTP API with curl.
+6. Use user-defined bridge networks: embedded DNS, network aliases, network isolation, multi-homed containers and port publishing (docker-proxy and iptables DNAT).
+7. Persist data with named volumes, use read-only bind mounts and tmpfs, harden containers, and back up and restore a volume.
+8. Operate containers with logs, events, restart policies and healthchecks. Troubleshoot common failures by exit code and state.
+These objectives map to the Docker Certified Associate (DCA) domains: Installation and Configuration, Image Creation/Management/Registry, Networking, Security, and Storage and Volumes.
+Prerequisites
+• You are comfortable with the Linux shell: files, permissions, processes, systemctl and package management.
+• You know basic container ideas: images, containers, docker run, docker ps.
+• You can SSH to an Ubuntu 22.04 server as a non-root user with passwordless sudo, and the server has internet access.
+• About 6 GB of free disk space for images.
+Lab Environment Setup
+Step 0.1 Check the host
+lsb_release -ds
+uname -r
+nproc
+free -h | head -2
+df -h / | tail -1
+stat -fc %T /sys/fs/cgroup/
+Expected output (values vary):
+Ubuntu 22.04.x LTS
+5.15.0-xxx-generic
+2
+               total        used        free      shared  buff/cache   available
+Mem:           3.8Gi       ...
+/dev/root        29G  ...
+cgroup2fs
+cgroup2fs confirms the host uses cgroup v2. Ubuntu 22.04 uses it by default, and Task 3 depends on it.
+Step 0.2 Install helper tools and create the workspace
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl jq tree util-linux iproute2
+mkdir -p ~/docker-lab/{layers,app,proxy/conf.d,backup,troubleshoot,bin}
+tree -d ~/docker-lab
+Expected output:
+/home/<you>/docker-lab
+├── app
+├── backup
+├── bin
+├── layers
+├── proxy
+│   └── conf.d
+└── troubleshoot
+
+7 directories
+
+Task 1: Install, Configure and Explore the Docker Engine
+Goal: Install a pinned Docker Engine (27.5.1), give your user socket access, configure the daemon, and trace how a container is actually launched.
+Step 1.1 Remove conflicting packages and add the official repository
+Ubuntu's own docker.io package and the upstream docker-ce package conflict, so remove any old packages first.
+for pkg in docker.io docker-doc docker-compose docker-compose-v2 podman-docker containerd runc; do
+  sudo apt-get remove -y "$pkg" 2>/dev/null
+done
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+apt-cache madison docker-ce | grep 27.5.1
+Expected output:
+ docker-ce | 5:27.5.1-1~ubuntu.22.04~jammy | https://download.docker.com/linux/ubuntu jammy/stable amd64 Packages
+Step 1.2 Install a pinned version and hold it
+Pinning matters here for two reasons. Production fleets must run identical engines. Docker 29 and later also switch new installs to the containerd image store, which would change some outputs in this lab.
+DOCKER_VERSION="5:27.5.1-1~ubuntu.22.04~jammy"
+sudo apt-get install -y \
+  docker-ce="$DOCKER_VERSION" docker-ce-cli="$DOCKER_VERSION" \
+  containerd.io docker-buildx-plugin docker-compose-plugin
+sudo apt-mark hold docker-ce docker-ce-cli
+Expected key lines:
+docker-ce set on hold.
+docker-ce-cli set on hold.
+Step 1.3 Grant your user access to the Docker socket
+ls -l /var/run/docker.sock
+sudo usermod -aG docker "$USER"
+Expected output:
+srw-rw---- 1 root docker 0 ... /var/run/docker.sock
+Your existing session does not pick up the new group. Log out (exit) and SSH back in, then check:
+id -nG | tr ' ' '\n' | grep -x docker
+docker run --rm hello-world | grep "Hello from Docker"
+Expected output:
+docker
+Hello from Docker!
+	Security note: membership of the docker group is equivalent to root on the host. Anyone in the group can run docker run -v /:/host .... Grant it only to trusted administrators.
+Step 1.4 Talk to the Engine API directly
+The docker CLI is only a REST client for dockerd. You can call the same API yourself over the socket:
+docker version
+curl -s --unix-socket /var/run/docker.sock http://localhost/version | jq '{Version, ApiVersion, Os, Arch}'
+Expected key lines:
+Client: Docker Engine - Community
+ Version:           27.5.1
+ API version:       1.47
+...
+Server: Docker Engine - Community
+ Engine:
+  Version:          27.5.1
+ containerd:
+  Version:          1.7.x
+ runc:
+  Version:          1.2.x
+ docker-init:
+  Version:          0.19.0
+{
+  "Version": "27.5.1",
+  "ApiVersion": "1.47",
+  "Os": "linux",
+  "Arch": "amd64"
+}
+Step 1.5 Configure the daemon
+You will set two things:
+• A default log rotation policy, so container logs cannot fill the disk.
+• Live restore, so containers keep running while dockerd restarts or upgrades.
+sudo mkdir -p /etc/docker
+cat <<'EOF' | sudo tee /etc/docker/daemon.json > /dev/null
+{
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  },
+  "live-restore": true
+}
+EOF
+jq . /etc/docker/daemon.json
+sudo dockerd --validate --config-file=/etc/docker/daemon.json
+sudo systemctl restart docker
+docker info --format 'Driver={{.Driver}} Cgroup={{.CgroupDriver}}/v{{.CgroupVersion}} Logging={{.LoggingDriver}} LiveRestore={{.LiveRestoreEnabled}}'
+Expected output:
+configuration OK
+Driver=overlay2 Cgroup=systemd/v2 Logging=json-file LiveRestore=true
+	Always validate before restarting. A single JSON typo in daemon.json prevents dockerd from starting at all.
+Step 1.6 Trace the process chain of a running container
+docker run -d --name arch-demo alpine:3.20 sleep 600
+ps -e -o pid,ppid,user,cmd --forest | grep -E 'containerd-shim|sleep 600' | grep -v grep
+sudo ctr -n moby containers ls
+sudo ctr -n moby tasks ls
+sudo ls /var/lib/docker
+Expected key lines:
+  23101       1 root     /usr/bin/containerd-shim-runc-v2 -namespace moby -id 5c1f... -address /run/containerd/containerd.sock
+  23122   23101 root      \_ sleep 600
+CONTAINER                                                           IMAGE    RUNTIME
+5c1f...                                                             -        io.containerd.runc.v2
+TASK                                                                PID      STATUS
+5c1f...                                                             23122    RUNNING
+buildkit  containers  engine-id  image  network  overlay2  plugins  runtimes  swarm  tmp  volumes
+The launch chain is: CLI → REST → dockerd → gRPC → containerd (namespace moby) → containerd-shim-runc-v2 → runc.
+runc creates the namespaces and cgroups and then exits. The shim stays behind as the parent of the container process. Its parent is PID 1 (systemd), not dockerd.
+Step 1.7 Prove live-restore works
+docker ps --filter name=arch-demo --format '{{.Names}} {{.Status}}'
+sudo systemctl restart docker
+docker ps --filter name=arch-demo --format '{{.Names}} {{.Status}}'
+Expected output:
+arch-demo Up 45 seconds
+arch-demo Up 52 seconds
+The uptime keeps counting across the restart. The container was never restarted, because its shim, not dockerd, owns the process.
+docker rm -f arch-demo
+Verification
+docker version --format 'server={{.Server.Version}}'
+apt-mark showhold | grep docker-ce
+id -nG | grep -qw docker && echo "group: OK"
+docker info --format '{{.LiveRestoreEnabled}} {{.LoggingDriver}}'
+jq -r '."log-opts"."max-size"' /etc/docker/daemon.json
+Expected output:
+server=27.5.1
+docker-ce
+docker-ce-cli
+group: OK
+true json-file
+10m
+
+Task 2: Images, Layers, Digests and Copy-on-Write
+Goal: Understand what an image is on disk. You will look at layers, content-addressable IDs, multi-arch manifests, image sharing and the overlay2 copy-on-write mechanism.
+Step 2.1 Pull the base images used in this lab
+for img in alpine:3.20 python:3.12-slim redis:7.2-alpine nginx:1.27-alpine registry:2.8.3; do
+  docker pull -q "$img"
+done
+docker image ls --format 'table {{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}'
+Expected output (IDs and sizes vary):
+REPOSITORY:TAG        IMAGE ID       SIZE
+python:3.12-slim      ...            ~125MB
+nginx:1.27-alpine     ...            ~48MB
+redis:7.2-alpine      ...            ~40MB
+registry:2.8.3        ...            ~25MB
+alpine:3.20           ...            ~7.8MB
+hello-world:latest    ...            13kB
+Step 2.2 Tags, digests and multi-architecture manifests
+docker image inspect alpine:3.20 --format '{{index .RepoDigests 0}}'
+docker manifest inspect alpine:3.20 \
+  | jq -r '.manifests[] | "\(.platform.os)/\(.platform.architecture)\(.platform.variant // "") \(.digest)"' | head -8
+Expected output (digests vary):
+alpine@sha256:<index-digest>
+linux/amd64 sha256:...
+linux/armv6 sha256:...
+linux/armv7 sha256:...
+linux/arm64v8 sha256:...
+linux/386 sha256:...
+...
+A tag such as 3.20 is a movable pointer. A digest is immutable. It points at the image index, which lists one manifest per platform, and your daemon picked linux/amd64. Some official images also list unknown/unknown entries; those are attestations such as SBOMs and provenance.
+Pull by digest, which is how production deployments pin images exactly:
+DIGEST_REF=$(docker image inspect alpine:3.20 --format '{{index .RepoDigests 0}}')
+docker pull "$DIGEST_REF"
+Expected key line:
+Status: Image is up to date for alpine@sha256:...
+Step 2.3 Build a small image and see layer sharing
+cd ~/docker-lab/layers
+cat <<'EOF' > Dockerfile
+FROM alpine:3.20
+RUN echo "northwind build layer" > /etc/northwind-release
+RUN apk add --no-cache curl
+EOF
+docker build -q -t layer-demo:1 .
+docker image inspect layer-demo:1 --format '{{len .RootFS.Layers}} layers'
+echo "alpine     first layer: $(docker image inspect alpine:3.20 --format '{{index .RootFS.Layers 0}}')"
+echo "layer-demo first layer: $(docker image inspect layer-demo:1 --format '{{index .RootFS.Layers 0}}')"
+docker history layer-demo:1 --format 'table {{.CreatedBy}}\t{{.Size}}'
+Expected output:
+3 layers
+alpine     first layer: sha256:abc123...
+layer-demo first layer: sha256:abc123...     <- identical: the layer is stored once and shared
+CREATED BY                                      SIZE
+RUN /bin/sh -c apk add --no-cache curl # bui…   ~5MB
+RUN /bin/sh -c echo "northwind build layer" …   22B
+CMD ["/bin/sh"]                                 0B
+ADD alpine-minirootfs-3.20.x-x86_64.tar.gz / …   7.8MB
+
+Only RUN, COPY and ADD create filesystem layers. Instructions such as CMD, ENV and LABEL change only the image config and add 0 B.
+Step 2.4 Observe copy-on-write and whiteouts
+docker run -d --name cow-demo layer-demo:1 sleep 3600
+docker exec cow-demo sh -c 'echo hello > /root/notes.txt && rm /etc/northwind-release'
+docker diff cow-demo
+UPPER=$(docker inspect -f '{{.GraphDriver.Data.UpperDir}}' cow-demo)
+echo "$UPPER"
+sudo ls -la "$UPPER/etc" | grep northwind
+sudo cat "$UPPER/root/notes.txt"
+docker run --rm layer-demo:1 cat /etc/northwind-release
+docker ps -s --filter name=cow-demo --format '{{.Names}} {{.Size}}'
+Expected output:
+C /etc
+D /etc/northwind-release
+C /root
+A /root/notes.txt
+/var/lib/docker/overlay2/<id>/diff
+c--------- 1 root root 0, 0 ... northwind-release
+hello
+northwind build layer
+cow-demo 6B (virtual 13.xMB)
+The deletion did not touch the image. overlay2 records it as a whiteout, a character device with major/minor 0,0, in the container's writable upper layer. A new container from the same image still sees the file.
+Step 2.5 Save and load an image (air-gapped transfer)
+docker save -o ~/docker-lab/layers/layer-demo.tar layer-demo:1
+tar -tf ~/docker-lab/layers/layer-demo.tar | grep -vE '^blobs/sha256/.{64}$'
+docker rmi layer-demo:1
+Expected output: the archive is OCI layout, and the rmi fails:
+blobs/
+blobs/sha256/
+index.json
+manifest.json
+oci-layout
+repositories
+Error response from daemon: conflict: unable to remove repository reference "layer-demo:1" (must force) - container ... is using its referenced image ...
+Troubleshoot it: an image cannot be removed while a container, even a stopped one, still references it. Remove the container, then retry:
+docker rm -f cow-demo
+docker rmi layer-demo:1
+docker load -i ~/docker-lab/layers/layer-demo.tar
+docker system df
+Expected key lines:
+Untagged: layer-demo:1
+Loaded image: layer-demo:1
+TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE
+Images          7         0         ...
+Verification
+[ "$(docker image inspect layer-demo:1 --format '{{index .RootFS.Layers 0}}')" = \
+  "$(docker image inspect alpine:3.20 --format '{{index .RootFS.Layers 0}}')" ] && echo "shared base layer: OK"
+test -s ~/docker-lab/layers/layer-demo.tar && echo "saved archive: OK"
+docker image inspect layer-demo:1 --format '{{len .RootFS.Layers}}'
+Expected output:
+shared base layer: OK
+saved archive: OK
+3
+
+Task 3: Container Isolation with Namespaces, cgroups and Resource Limits
+Goal: See the kernel features that make up a container, apply resource limits, watch them being enforced, and diagnose an OOM kill.
+Step 3.1 Inspect namespaces
+docker run -d --name ns-demo --hostname ns-demo-host alpine:3.20 sleep 3600
+PID=$(docker inspect -f '{{.State.Pid}}' ns-demo)
+echo "host PID of container process: $PID"
+docker exec ns-demo ps
+sudo lsns -p "$PID"
+sudo readlink /proc/1/ns/pid "/proc/$PID/ns/pid"
+sudo nsenter -t "$PID" -u hostname
+sudo nsenter -t "$PID" -n ip -br addr
+Expected output (numbers vary):
+host PID of container process: 24510
+PID   USER     TIME  COMMAND
+    1 root      0:00 sleep 3600
+    7 root      0:00 ps
+        NS TYPE   NPROCS   PID USER COMMAND
+4026531837 user      ...     1 root /sbin/init
+4026532301 mnt         1 24510 root sleep 3600
+4026532302 uts         1 24510 root sleep 3600
+4026532303 ipc         1 24510 root sleep 3600
+4026532304 pid         1 24510 root sleep 3600
+4026532306 net         1 24510 root sleep 3600
+4026532372 cgroup      1 24510 root sleep 3600
+pid:[4026531836]
+pid:[4026532304]
+ns-demo-host
+lo               UNKNOWN        127.0.0.1/8
+eth0@if27        UP             172.17.0.2/16
+The process is PID 1 inside the container and an ordinary PID on the host. It has private mnt, uts, ipc, pid, net and cgroup namespaces.
+It does not have its own user namespace, because user namespace remapping is off by default. Confirm what that means:
+docker exec ns-demo id
+ps -o user,pid,cmd -p "$PID"
+Expected output:
+uid=0(root) gid=0(root) groups=0(root),...
+USER         PID CMD
+root       24510 sleep 3600
+Root in the container is root on the host. This is why the image you build in Task 4 must run as a non-root user.
+Step 3.2 Apply resource limits and read them from cgroup v2
+docker run -d --name limited --memory 128m --memory-swap 128m --cpus 0.5 --pids-limit 50 alpine:3.20 sleep 3600
+CID=$(docker inspect -f '{{.Id}}' limited)
+CG=/sys/fs/cgroup/system.slice/docker-$CID.scope
+echo "memory.max: $(cat $CG/memory.max)"
+echo "cpu.max:    $(cat $CG/cpu.max)"
+echo "pids.max:   $(cat $CG/pids.max)"
+docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' limited
+Expected output:
+memory.max: 134217728
+cpu.max:    50000 100000
+pids.max:   50
+limited 400KiB / 128MiB
+--cpus 0.5 becomes a CFS quota of 50 ms of CPU time per 100 ms period.
+Step 3.3 Watch the limits being enforced
+PID limit. The sleeps redirect their output so that docker exec does not wait for them:
+docker exec limited sh -c 'for i in $(seq 1 60); do sleep 60 >/dev/null 2>&1 & done; wait'
+echo "exit: $?   pids.current: $(cat $CG/pids.current)"
+Expected output:
+sh: can't fork: Resource temporarily unavailable
+exit: 2   pids.current: 50
+CPU limit:
+docker exec -d limited sh -c 'while :; do :; done'
+sleep 5
+docker stats --no-stream --format '{{.Name}} CPU={{.CPUPerc}}' limited
+grep -E 'nr_throttled|throttled_usec' $CG/cpu.stat
+Expected output:
+limited CPU=50.xx%
+nr_throttled 4x
+throttled_usec 2xxxxxx
+An infinite loop would normally use a full core. Here the container is held at about 50%, and nr_throttled keeps rising.
+Now change the memory limit on the running container, then restart it to clear the busy loop and the sleeps:
+docker update --memory 256m --memory-swap 256m limited
+cat $CG/memory.max
+time docker restart -t 2 limited
+Expected output:
+limited
+268435456
+...
+real    0m2.xs
+	Why did the restart wait for the timeout? sleep runs as PID 1 and installs no SIGTERM handler. The kernel ignores default-action signals sent to PID 1 of a PID namespace, so Docker had to wait the 2-second timeout and then send SIGKILL. Running with docker run --init adds a tiny init (docker-init/tini) that forwards signals. This is also why the Task 4 image uses exec-form CMD.
+Step 3.4 Diagnose an OOM kill
+docker run --name oom-test --memory 64m --memory-swap 64m python:3.12-slim \
+  python -c "data = b'x' * (200 * 1024 * 1024); print(len(data))"
+echo "exit code: $?"
+docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oomkilled={{.State.OOMKilled}}' oom-test
+sudo dmesg | grep -i "memory cgroup out of memory" | tail -1
+Expected output:
+exit code: 137
+status=exited exit=137 oomkilled=true
+[...] Memory cgroup out of memory: Killed process 25102 (python) total-vm:... anon-rss:...
+Exit code 137 means 128 + 9 (SIGKILL). On its own, 137 only tells you the process was SIGKILLed. You need OOMKilled=true to confirm that the cgroup memory limit was the cause.
+docker rm -f ns-demo
+Keep limited and oom-test; the final validation checks them.
+Verification
+docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}} {{.HostConfig.PidsLimit}}' limited
+docker inspect -f '{{.State.OOMKilled}} {{.State.ExitCode}}' oom-test
+Expected output:
+268435456 500000000 50
+true 137
+
+Task 4: Build a Hardened, Cache-Efficient Image
+Goal: Containerise the Northwind API. First you will build it the naive way and record what is wrong. Then you will write a multi-stage, non-root, health-checked Dockerfile and measure the difference.
+Step 4.1 Create the application
+cd ~/docker-lab/app
+cat <<'EOF' > app.py
+import os
+import socket
+import redis
+from flask import Flask, jsonify
+app = Flask(__name__)
+REDIS_HOST = os.environ.get("REDIS_HOST", "redis")
+REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
+APP_VERSION = os.environ.get("APP_VERSION", "dev")
+cache = redis.Redis(host=REDIS_HOST, port=REDIS_PORT,
+                    socket_connect_timeout=2, socket_timeout=2)
+@app.get("/health")
+def health():
+    """Liveness probe: only proves the web process answers."""
+    return jsonify(status="ok")
+@app.get("/")
+def index():
+    try:
+        hits = cache.incr("hits")
+    except redis.exceptions.RedisError as exc:
+        return jsonify(error="redis unavailable",
+                       detail=type(exc).__name__,
+                       host=socket.gethostname()), 503
+    return jsonify(message="Hello from Northwind",
+                   hits=hits,
+                   host=socket.gethostname(),
+                   uid=os.getuid(),
+                   version=APP_VERSION)
+EOF
+cat <<'EOF' > requirements.txt
+flask==3.0.3
+redis==5.0.8
+gunicorn==23.0.0
+EOF
+# Simulate a messy developer directory: a large debug dump and a secrets file
+dd if=/dev/zero of=debug-dump.bin bs=1M count=50 status=none
+cat <<'EOF' > .env
+DB_PASSWORD=supersecret-do-not-ship
+EOF
+ls -la
+Expected output (key entries):
+-rw-rw-r-- 1 you you       31 ... .env
+-rw-rw-r-- 1 you you      ... app.py
+-rw-rw-r-- 1 you you 52428800 ... debug-dump.bin
+-rw-rw-r-- 1 you you       47 ... requirements.txt
+Step 4.2 Build the naive image (the "before" picture)
+cat <<'EOF' > Dockerfile.naive
+FROM python:3.12-slim
+RUN apt-get update
+RUN apt-get install -y build-essential curl
+WORKDIR /app
+COPY . .
+RUN pip install -r requirements.txt
+EXPOSE 8000
+CMD gunicorn -b 0.0.0.0:8000 app:app
+EOF
+docker build --progress=plain -f Dockerfile.naive -t northwind/api:naive . 2>&1 | grep -E 'transferring context|warning|JSONArgs'
+docker run --rm northwind/api:naive cat /app/.env
+docker run --rm northwind/api:naive id
+Expected key lines (the build takes 2 to 4 minutes):
+#5 transferring context: 52.43MB 0.4s done
+ - JSONArgsRecommended: JSON arguments recommended for CMD to prevent unintended behavior related to OS signals (line 8)
+DB_PASSWORD=supersecret-do-not-ship
+uid=0(root) gid=0(root) groups=0(root)
+Record the problems before moving on:
+1. A 50 MB junk file is sent to the builder.
+2. The secret is baked into the image.
+3. Compilers ship to production.
+4. The image runs as root.
+5. Shell-form CMD breaks signal handling.
+6. There is no healthcheck.
+7. COPY . . comes before pip install, so any code change reinstalls all dependencies.
+Step 4.3 Write the .dockerignore (your work)
+Specification. The build context must not contain:
+• the Dockerfiles and the .dockerignore itself
+• any *.bin file
+• any .env file
+• Python bytecode caches
+• a .git directory
+Starter:
+cat <<'EOF' > .dockerignore
+# TODO: exclude Dockerfiles (Dockerfile*) and this file
+# TODO: exclude binary dumps (*.bin)
+# TODO: exclude secrets (.env)
+# TODO: exclude Python caches (__pycache__/ and *.pyc)
+# TODO: exclude version control metadata (.git)
+EOF
+Reference solution (try it yourself first):
+cat <<'EOF' > .dockerignore
+Dockerfile*
+.dockerignore
+*.bin
+.env
+__pycache__/
+*.pyc
+.git
+EOF
+Step 4.4 Write the multi-stage Dockerfile (your work)
+Specification.
+• Stage builder (python:3.12-slim): create a venv in /opt/venv and install requirements.txt into it. Copy only requirements.txt before installing, so that the dependency layer is cached.
+• Stage runtime (python:3.12-slim), set up in this order:
+1. Build argument APP_VERSION (default dev), exposed both as an OCI label and as an environment variable.
+2. Venv on PATH.
+3. System user and group app with UID/GID 10001 and no home directory.
+4. Copy the venv from builder.
+5. WORKDIR /app, then copy only app.py, owned by app.
+6. Run as app, expose port 8000.
+• HEALTHCHECK: interval 10s, timeout 3s, start period 5s, 3 retries. It must request /health using Python's urllib, because curl is not in the slim image.
+• CMD: exec form, gunicorn -b 0.0.0.0:8000 -w 2 --access-logfile - app:app.
+Starter:
+cat <<'EOF' > Dockerfile
+# ---------- Stage 1: builder ----------
+# TODO 1: FROM python:3.12-slim, stage name "builder"
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /build
+# TODO 2: create a venv at /opt/venv and prepend /opt/venv/bin to PATH
+# TODO 3: COPY only requirements.txt, then RUN pip install -r requirements.txt
+# ---------- Stage 2: runtime ----------
+# TODO 4: FROM python:3.12-slim, stage name "runtime"
+ARG APP_VERSION=dev
+LABEL org.opencontainers.image.title="northwind-api" \
+      org.opencontainers.image.version="${APP_VERSION}" \
+      org.opencontainers.image.vendor="Northwind Analytics"
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    APP_VERSION=${APP_VERSION}
+# TODO 5: prepend /opt/venv/bin to PATH in this stage too
+# TODO 6: groupadd --system --gid 10001 app; useradd --system --uid 10001 --gid app --no-create-home app
+# TODO 7: COPY the venv from the builder stage
+WORKDIR /app
+# TODO 8: COPY app.py with ownership app:app
+# TODO 9: switch to USER app
+EXPOSE 8000
+# TODO 10: HEALTHCHECK (10s/3s/5s/3) calling http://127.0.0.1:8000/health via python urllib
+# TODO 11: exec-form CMD for gunicorn (see specification)
+EOF
+Reference solution:
+cat <<'EOF' > Dockerfile
+# ---------- Stage 1: builder ----------
+FROM python:3.12-slim AS builder
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /build
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:${PATH}"
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+# ---------- Stage 2: runtime ----------
+FROM python:3.12-slim AS runtime
+ARG APP_VERSION=dev
+LABEL org.opencontainers.image.title="northwind-api" \
+      org.opencontainers.image.version="${APP_VERSION}" \
+      org.opencontainers.image.vendor="Northwind Analytics"
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    APP_VERSION=${APP_VERSION} \
+    PATH="/opt/venv/bin:${PATH}"
+RUN groupadd --system --gid 10001 app \
+ && useradd --system --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app
+COPY --from=builder /opt/venv /opt/venv
+WORKDIR /app
+COPY --chown=app:app app.py .
+USER app
+EXPOSE 8000
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+  CMD ["python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)"]
+CMD ["gunicorn", "-b", "0.0.0.0:8000", "-w", "2", "--access-logfile", "-", "app:app"]
+EOF
+Step 4.5 Build and compare
+docker build --progress=plain --build-arg APP_VERSION=1.0.0 -t northwind/api:1.0.0 . 2>&1 | grep -E 'transferring context|warning'
+docker image ls northwind/api --format 'table {{.Tag}}\t{{.Size}}'
+docker run --rm northwind/api:1.0.0 id
+docker run --rm northwind/api:1.0.0 ls -A /app
+docker image inspect northwind/api:1.0.0 --format 'User={{.Config.User}} Health={{index .Config.Healthcheck.Test 0}} Version={{index .Config.Labels "org.opencontainers.image.version"}}'
+Expected output:
+#x transferring context: 1.xxkB done
+TAG       SIZE
+1.0.0     ~140-170MB
+naive     ~450-520MB
+uid=10001(app) gid=10001(app) groups=10001(app)
+app.py
+User=app Health=CMD Version=1.0.0
+There are no BuildKit warnings, the context is a few kB instead of 52 MB, the image is less than half the size, there is no .env, and the process is not root.
+Step 4.6 Prove the build cache layout matters
+Make a trivial code change and rebuild both images:
+echo "# cache test $(date +%s)" >> app.py
+echo "== naive =="
+docker build --progress=plain -f Dockerfile.naive -t northwind/api:naive . 2>&1 | grep -A1 'RUN pip install'
+echo "== optimised =="
+docker build --progress=plain --build-arg APP_VERSION=1.0.0 -t northwind/api:1.0.0 . 2>&1 | grep -A1 'RUN pip install'
+Expected key lines:
+== naive ==
+#9 [5/5] RUN pip install -r requirements.txt
+#9 1.2 Collecting flask==3.0.3 (from -r requirements.txt (line 1))
+== optimised ==
+#8 [builder 5/5] RUN pip install -r requirements.txt
+#8 CACHED
+In the naive image, every code edit throws away the dependency layer. In the optimised image only the small COPY app.py layer is rebuilt.
+Step 4.7 Smoke-test the container and its healthcheck
+docker run -d --name api-test -p 127.0.0.1:8000:8000 northwind/api:1.0.0
+sleep 15
+docker ps --filter name=api-test --format '{{.Names}} {{.Status}}'
+curl -s http://127.0.0.1:8000/health
+curl -s -w ' HTTP %{http_code}\n' http://127.0.0.1:8000/
+docker top api-test
+docker logs api-test 2>&1 | head -5
+docker rm -f api-test
+Expected output:
+api-test Up 15 seconds (healthy)
+{"status":"ok"}
+{"detail":"ConnectionError","error":"redis unavailable","host":"3f2a..."} HTTP 503
+UID      PID     PPID    C   STIME   TTY   TIME       CMD
+10001    ...     ...     0   ...     ?     00:00:00   /opt/venv/bin/python /opt/venv/bin/gunicorn -b 0.0.0.0:8000 ...
+10001    ...
+10001    ...
+[... +0000] [1] [INFO] Starting gunicorn 23.0.0
+[... +0000] [1] [INFO] Listening at: http://0.0.0.0:8000 (1)
+[... +0000] [1] [INFO] Using worker: sync
+[... +0000] [7] [INFO] Booting worker with pid: 7
+The 503 is expected, because there is no Redis yet. Note that gunicorn is PID 1, thanks to the exec-form CMD.
+Verification
+docker image inspect northwind/api:1.0.0 --format '{{.Config.User}}'
+docker image inspect northwind/api:1.0.0 --format '{{if .Config.Healthcheck}}healthcheck: present{{end}}'
+docker run --rm northwind/api:1.0.0 test -e /app/.env || echo ".env not in image: OK"
+echo "size MB: $(( $(docker image inspect -f '{{.Size}}' northwind/api:1.0.0) / 1000000 ))"
+Expected output:
+app
+healthcheck: present
+.env not in image: OK
+size MB: 1xx      (must be below 250)
+
+Task 5: Run a Private Registry and Distribute by Digest
+Goal: Host your own OCI registry, push versioned images to it, query it over HTTP, and deploy by immutable digest.
+Step 5.1 Start the registry with persistent storage
+docker volume create registry-data
+docker run -d --name registry --restart unless-stopped \
+  -p 127.0.0.1:5000:5000 -v registry-data:/var/lib/registry registry:2.8.3
+sleep 2
+curl -s -w ' HTTP %{http_code}\n' http://localhost:5000/v2/
+Expected output:
+registry-data
+<container id>
+{} HTTP 200
+	Docker refuses plain-HTTP registries unless they are listed in insecure-registries. 127.0.0.0/8 is trusted by default, which is why localhost:5000 works without TLS. Any other hostname would give "http: server gave HTTP response to HTTPS client".
+Step 5.2 Tag and push two versions
+cd ~/docker-lab/app
+docker tag northwind/api:1.0.0 localhost:5000/northwind/api:1.0.0
+docker push localhost:5000/northwind/api:1.0.0
+docker build -q --build-arg APP_VERSION=1.1.0 -t northwind/api:1.1.0 .
+docker tag northwind/api:1.1.0 localhost:5000/northwind/api:1.1.0
+docker push localhost:5000/northwind/api:1.1.0
+Expected key lines:
+The push refers to repository [localhost:5000/northwind/api]
+...: Pushed
+1.0.0: digest: sha256:<digest-1.0.0> size: 1xxx
+...
+...: Layer already exists
+...: Layer already exists
+1.1.0: digest: sha256:<digest-1.1.0> size: 1xxx
+Version 1.1.0 differs only in ENV and LABEL, which are config, not layers. The filesystem layers are identical, so nothing new is uploaded except a new config and manifest, and therefore a new digest.
+Step 5.3 Query the Registry HTTP API
+curl -s http://localhost:5000/v2/_catalog | jq -c .
+curl -s http://localhost:5000/v2/northwind/api/tags/list | jq -c .
+curl -sI \
+  -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+  -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+  http://localhost:5000/v2/northwind/api/manifests/1.0.0 | grep -i docker-content-digest
+docker image inspect localhost:5000/northwind/api:1.0.0 --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep localhost
+docker exec registry ls /var/lib/registry/docker/registry/v2/repositories/northwind/api/_manifests/tags
+Expected output:
+{"repositories":["northwind/api"]}
+{"name":"northwind/api","tags":["1.0.0","1.1.0"]}
+Docker-Content-Digest: sha256:<digest-1.0.0>
+localhost:5000/northwind/api@sha256:<digest-1.0.0>
+1.0.0
+1.1.0
+The digest from the registry header matches the local RepoDigests entry.
+Step 5.4 Deploy by digest
+DIGEST=$(curl -sI -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+  -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+  http://localhost:5000/v2/northwind/api/manifests/1.0.0 | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}' | tr -d '\r')
+echo "$DIGEST"
+docker rmi localhost:5000/northwind/api:1.0.0
+docker pull "localhost:5000/northwind/api@$DIGEST"
+docker tag "localhost:5000/northwind/api@$DIGEST" localhost:5000/northwind/api:1.0.0
+docker run --rm "localhost:5000/northwind/api@$DIGEST" printenv APP_VERSION
+Expected output:
+sha256:...
+Untagged: localhost:5000/northwind/api:1.0.0
+...
+Digest: sha256:...
+1.0.0
+Verification
+curl -s http://localhost:5000/v2/_catalog | jq -e '.repositories | index("northwind/api")' >/dev/null && echo "catalog: OK"
+curl -s http://localhost:5000/v2/northwind/api/tags/list | jq -r '.tags | join(",")'
+docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' registry
+Expected output:
+catalog: OK
+1.0.0,1.1.0
+unless-stopped
+
+Task 6: Container Networking with DNS, Isolation and Port Publishing
+Goal: Build the application network. You will compare the default bridge with a user-defined bridge, use DNS-based discovery and aliases, check isolation between networks, and trace port publishing down to iptables.
+Step 6.1 The default bridge has no name resolution
+docker network ls
+docker run -d --name web-default nginx:1.27-alpine
+docker run --rm alpine:3.20 ping -c1 -W2 web-default
+docker rm -f web-default
+Expected output:
+NETWORK ID     NAME      DRIVER    SCOPE
+...            bridge    bridge    local
+...            host      host      local
+...            none      null      local
+ping: bad address 'web-default'
+Step 6.2 Create user-defined networks
+docker network create --driver bridge --subnet 172.30.0.0/24 --gateway 172.30.0.1 northwind-net
+docker network create --driver bridge --subnet 172.31.0.0/24 --gateway 172.31.0.1 mgmt-net
+docker network inspect northwind-net -f '{{.Driver}} {{(index .IPAM.Config 0).Subnet}} id={{printf "%.12s" .Id}}'
+ip -br addr | grep 172.30.0.1
+Expected output:
+bridge 172.30.0.0/24 id=8c0e4f2d1a3b
+br-8c0e4f2d1a3b  UP   172.30.0.1/24 ...
+Each user-defined network is a Linux bridge named br-<first 12 chars of network ID>.
+Step 6.3 Deploy Redis and two API replicas from the registry
+docker run -d --name redis --hostname redis --network northwind-net redis:7.2-alpine
+for n in api1 api2; do
+  docker run -d --name "$n" --hostname "$n" --network northwind-net --network-alias api \
+    -e REDIS_HOST=redis localhost:5000/northwind/api:1.0.0
+done
+docker network inspect northwind-net --format '{{range .Containers}}{{.Name}} {{.IPv4Address}}{{"\n"}}{{end}}'
+Expected output (addresses may differ):
+redis 172.30.0.2/24
+api1 172.30.0.3/24
+api2 172.30.0.4/24
+Create a reusable helper that calls the API from inside the network:
+cat <<'EOF' > ~/docker-lab/bin/nw-hit
+#!/usr/bin/env bash
+# Usage: nw-hit [target-name-or-alias] [count]
+target="${1:-api}"
+count="${2:-1}"
+for _ in $(seq 1 "$count"); do
+  docker run --rm --network northwind-net alpine:3.20 wget -qO- -T 5 "http://${target}:8000/"
+  echo
+done
+EOF
+chmod +x ~/docker-lab/bin/nw-hit
+~/docker-lab/bin/nw-hit api1 2
+~/docker-lab/bin/nw-hit api2 1
+Expected output:
+{"hits":1,"host":"api1","message":"Hello from Northwind","uid":10001,"version":"1.0.0"}
+{"hits":2,"host":"api1","message":"Hello from Northwind","uid":10001,"version":"1.0.0"}
+{"hits":3,"host":"api2","message":"Hello from Northwind","uid":10001,"version":"1.0.0"}
+Both replicas share one counter in Redis.
+Step 6.4 Embedded DNS and network aliases
+docker exec api1 cat /etc/resolv.conf | grep nameserver
+docker run --rm --network northwind-net alpine:3.20 nslookup api
+Expected key lines:
+nameserver 127.0.0.11
+Server:		127.0.0.11
+Name:	api
+Address: 172.30.0.3
+Name:	api
+Address: 172.30.0.4
+The alias api resolves to both replicas. This is DNS round robin, served by Docker's embedded resolver at 127.0.0.11.
+Step 6.5 Network isolation and multi-homed containers
+API1_IP=$(docker inspect -f '{{(index .NetworkSettings.Networks "northwind-net").IPAddress}}' api1)
+echo "api1 is $API1_IP"
+docker run --rm --network mgmt-net alpine:3.20 ping -c1 -W2 redis
+docker run --rm --network mgmt-net alpine:3.20 wget -qO- -T 3 "http://$API1_IP:8000/health"
+docker run -d --name toolbox --network mgmt-net alpine:3.20 sleep infinity
+docker network connect northwind-net toolbox
+docker inspect toolbox -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}'
+docker exec toolbox wget -qO- -T 3 http://api1:8000/health; echo
+Expected output:
+api1 is 172.30.0.3
+ping: bad address 'redis'
+wget: download timed out
+mgmt-net northwind-net
+{"status":"ok"}
+Containers on separate bridges cannot resolve each other, and they cannot reach each other by IP either; the DOCKER-ISOLATION iptables chains drop that traffic. A container attached to both networks, like toolbox, can reach both.
+Step 6.6 Trace a published port
+docker run -d --name api-pub --network northwind-net -p 127.0.0.1:8081:8000 -e REDIS_HOST=redis localhost:5000/northwind/api:1.0.0
+sleep 3
+docker port api-pub
+curl -s http://127.0.0.1:8081/ | jq -c '{host, hits}'
+sudo ss -lntp | grep 8081
+sudo iptables -t nat -S DOCKER | grep 8081
+docker rm -f api-pub
+Expected output:
+8000/tcp -> 127.0.0.1:8081
+{"host":"<container id>","hits":4}
+LISTEN 0  4096  127.0.0.1:8081  0.0.0.0:*  users:(("docker-proxy",pid=...,fd=...))
+-A DOCKER -d 127.0.0.1/32 ! -i br-8c0e4f2d1a3b -p tcp -m tcp --dport 8081 -j DNAT --to-destination 172.30.0.5:8000
+The address prefix in -p 127.0.0.1:8081:8000 matters. Without it, Docker publishes on 0.0.0.0 and inserts its own iptables rules, which bypass host firewalls such as ufw.
+Verification
+docker network inspect northwind-net -f '{{(index .IPAM.Config 0).Subnet}}'
+docker run --rm --network northwind-net alpine:3.20 nslookup api | grep -c '^Address: 172.30'
+docker inspect toolbox -f '{{len .NetworkSettings.Networks}}'
+docker exec redis redis-cli GET hits
+Expected output:
+172.30.0.0/24
+2
+2
+4
+
+Task 7: Persistent Storage, Bind Mounts and Hardened Runtime
+Goal:
+• Make Redis data survive container replacement.
+• Run the API replicas with a read-only root filesystem, no capabilities and resource limits.
+• Front the replicas with nginx, using a read-only bind-mounted configuration.
+• Back up and restore a volume.
+Step 7.1 Discover the anonymous-volume trap
+docker exec redis redis-cli GET hits
+docker inspect redis --format '{{range .Mounts}}{{.Type}} name={{.Name}} -> {{.Destination}}{{end}}'
+docker rm -f redis
+docker run -d --name redis --hostname redis --network northwind-net redis:7.2-alpine
+sleep 2
+echo "hits after recreate: [$(docker exec redis redis-cli GET hits)]"
+docker volume ls -f dangling=true
+Expected output:
+4
+volume name=3b9d0c...e1 -> /data
+hits after recreate: []
+DRIVER    VOLUME NAME
+local     3b9d0c...e1
+The redis image declares VOLUME /data, so each new container silently gets a new anonymous volume. Your data is still in the old volume, now orphaned. Clean up:
+docker rm -fv redis
+docker volume prune -f
+Expected key line:
+Total reclaimed space: ...
+(docker volume prune removes only unused anonymous volumes by default. registry-data is safe.)
+Step 7.2 Run Redis on a named volume with AOF persistence
+docker volume create redis-data
+docker run -d --name redis --hostname redis --network northwind-net \
+  --restart unless-stopped --memory 256m --memory-swap 256m \
+  -v redis-data:/data redis:7.2-alpine redis-server --appendonly yes
+sleep 2
+~/docker-lab/bin/nw-hit api 3
+If the first call prints 503 SERVICE UNAVAILABLE, run it again. The client reconnects to the new Redis on the next request.
+Expected key line (last call):
+{"hits":3,...}
+Replace the Redis container and confirm the data survives:
+docker rm -f redis
+docker run -d --name redis --hostname redis --network northwind-net \
+  --restart unless-stopped --memory 256m --memory-swap 256m \
+  -v redis-data:/data redis:7.2-alpine redis-server --appendonly yes
+sleep 2
+docker exec redis redis-cli GET hits
+docker volume inspect redis-data --format '{{.Mountpoint}}'
+sudo ls "$(docker volume inspect redis-data --format '{{.Mountpoint}}')"
+Expected output:
+3
+/var/lib/docker/volumes/redis-data/_data
+appendonlydir
+Step 7.3 Harden and limit the API replicas
+Recreate both replicas with these hardening measures:
+• a read-only root filesystem
+• a small noexec tmpfs for /tmp, which gunicorn needs for worker heartbeat files
+• all Linux capabilities dropped and privilege escalation blocked
+• CPU, memory and PID limits
+• a restart policy
+for n in api1 api2; do
+  docker rm -f "$n"
+  docker run -d --name "$n" --hostname "$n" \
+    --network northwind-net --network-alias api \
+    -e REDIS_HOST=redis \
+    --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+    --cap-drop ALL --security-opt no-new-privileges:true \
+    --memory 256m --memory-swap 256m --cpus 0.5 --pids-limit 100 \
+    --restart unless-stopped \
+    localhost:5000/northwind/api:1.0.0
+done
+sleep 15
+docker ps --filter name=api --format 'table {{.Names}}\t{{.Status}}'
+docker exec api1 touch /app/hack
+docker exec api1 sh -c 'touch /tmp/ok && echo tmp-writable'
+docker exec api1 grep CapEff /proc/1/status
+docker inspect api1 -f 'ro={{.HostConfig.ReadonlyRootfs}} capdrop={{.HostConfig.CapDrop}} secopt={{.HostConfig.SecurityOpt}}'
+Expected output:
+NAMES   STATUS
+api2    Up 15 seconds (healthy)
+api1    Up 16 seconds (healthy)
+touch: cannot touch '/app/hack': Read-only file system
+tmp-writable
+CapEff:	0000000000000000
+ro=true capdrop=[ALL] secopt=[no-new-privileges:true]
+Step 7.4 Add the nginx reverse proxy with a read-only bind mount
+You mount a directory, not a single file, on purpose. Many editors and sed -i replace a file with a new inode. A single-file bind mount would keep showing the old content (see Troubleshooting).
+cat <<'EOF' > ~/docker-lab/proxy/conf.d/northwind.conf
+upstream api_backend {
+    server api1:8000;
+    server api2:8000;
+}
+server {
+    listen 80;
+location / {
+        proxy_pass http://api_backend;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+location /nginx-health {
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+}
+EOF
+docker run -d --name proxy --network northwind-net --restart unless-stopped \
+  -p 127.0.0.1:8080:80 \
+  -v "$HOME/docker-lab/proxy/conf.d:/etc/nginx/conf.d:ro" \
+  nginx:1.27-alpine
+sleep 2
+curl -s http://127.0.0.1:8080/nginx-health
+for i in 1 2 3 4 5 6; do curl -s http://127.0.0.1:8080/ | jq -c '{host, hits}'; done
+docker exec proxy sh -c 'echo "# tamper" >> /etc/nginx/conf.d/northwind.conf'
+Expected output:
+ok
+{"host":"api1","hits":4}
+{"host":"api2","hits":5}
+{"host":"api1","hits":6}
+...
+sh: can't create /etc/nginx/conf.d/northwind.conf: Read-only file system
+Both api1 and api2 appear, and the counter increases on every request.
+Step 7.5 Change the configuration live (your work)
+Specification. Without restarting the container, update northwind.conf so that:
+1. Every response carries the header X-Served-By: northwind-proxy. Use add_header ... always; inside the server block.
+2. A new location /proxy-info returns served by northwind proxy as text/plain with status 200.
+Then test the configuration and reload nginx.
+Starter. Add your lines where the TODOs are:
+cat <<'EOF' > ~/docker-lab/proxy/conf.d/northwind.conf
+upstream api_backend {
+    server api1:8000;
+    server api2:8000;
+}
+server {
+    listen 80;
+    # TODO 1: add the X-Served-By header to all responses
+location / {
+        proxy_pass http://api_backend;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+location /nginx-health {
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+# TODO 2: add location /proxy-info returning "served by northwind proxy\n"
+}
+EOF
+Reference solution:
+cat <<'EOF' > ~/docker-lab/proxy/conf.d/northwind.conf
+upstream api_backend {
+    server api1:8000;
+    server api2:8000;
+}
+server {
+    listen 80;
+    add_header X-Served-By northwind-proxy always;
+location / {
+        proxy_pass http://api_backend;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+location /nginx-health {
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+location /proxy-info {
+        default_type text/plain;
+        return 200 "served by northwind proxy\n";
+    }
+}
+EOF
+Apply and test:
+docker exec proxy nginx -t
+docker exec proxy nginx -s reload
+sleep 1
+curl -s http://127.0.0.1:8080/proxy-info
+curl -sI http://127.0.0.1:8080/ | grep -i x-served-by
+Expected output:
+nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+... signal process started
+served by northwind proxy
+X-Served-By: northwind-proxy
+Step 7.6 Back up and restore the Redis volume
+docker exec redis redis-cli SAVE
+docker run --rm -v redis-data:/data:ro -v "$HOME/docker-lab/backup:/backup" \
+  alpine:3.20 tar czf /backup/redis-data.tgz -C /data .
+ls -lh ~/docker-lab/backup/
+tar -tzf ~/docker-lab/backup/redis-data.tgz
+Expected output:
+OK
+-rw-r--r-- 1 root root ... redis-data.tgz
+./
+./appendonlydir/
+./appendonlydir/appendonly.aof.1.base.rdb
+./appendonlydir/appendonly.aof.1.incr.aof
+./appendonlydir/appendonly.aof.manifest
+./dump.rdb
+Restore the backup into a fresh volume and verify it in a throwaway Redis:
+docker volume create redis-restore
+docker run --rm -v redis-restore:/data -v "$HOME/docker-lab/backup:/backup:ro" \
+  alpine:3.20 tar xzf /backup/redis-data.tgz -C /data
+docker run -d --name redis-verify -v redis-restore:/data redis:7.2-alpine redis-server --appendonly yes
+sleep 2
+echo "live:     $(docker exec redis redis-cli GET hits)"
+echo "restored: $(docker exec redis-verify redis-cli GET hits)"
+docker rm -f redis-verify
+Expected output (the two numbers must match):
+live:     10
+restored: 10
+Verification
+docker inspect redis -f '{{range .Mounts}}{{.Name}}{{end}}'
+docker inspect api1 api2 -f '{{.Name}} ro={{.HostConfig.ReadonlyRootfs}} caps={{.HostConfig.CapDrop}} health={{.State.Health.Status}}'
+curl -s http://127.0.0.1:8080/ | jq -e '.hits >= 1' >/dev/null && echo "proxy -> api -> redis: OK"
+test -s ~/docker-lab/backup/redis-data.tgz && echo "backup: OK"
+Expected output:
+redis-data
+/api1 ro=true caps=[ALL] health=healthy
+/api2 ro=true caps=[ALL] health=healthy
+proxy -> api -> redis: OK
+backup: OK
+
+Task 8: Operating and Troubleshooting Containers
+Goal: Use logs, events, restart policies and healthchecks the way an on-call engineer would. Then diagnose and fix four broken deployments.
+Step 8.1 Logs and log rotation
+docker inspect -f '{{json .HostConfig.LogConfig}}' api1
+sudo ls -lh "$(docker inspect -f '{{.LogPath}}' api1)"
+docker logs --since 5m api1 2>&1 | grep -v '/health' | tail -3
+docker logs -t --tail 3 proxy
+Expected output:
+{"Type":"json-file","Config":{"max-file":"3","max-size":"10m"}}
+-rw-r----- 1 root root 1xK ... /var/lib/docker/containers/<id>/<id>-json.log
+172.30.0.x - - [...] "GET / HTTP/1.0" 200 9x "-" "curl/7.81.0"
+...
+2025-...Z 172.30.0.1 - - [...] "HEAD / HTTP/1.1" 200 0 "-" "curl/7.81.0" "-"
+The daemon defaults from Task 1 were copied into each container's configuration when the container was created. Containers created before a daemon.json change keep their old settings until they are recreated.
+Step 8.2 Restart policies and events
+docker run -d --name crashy --restart on-failure:3 alpine:3.20 \
+  sh -c 'echo "starting at $(date +%T)"; sleep 2; exit 3'
+sleep 20
+docker logs crashy
+docker inspect -f 'restarts={{.RestartCount}} status={{.State.Status}} exit={{.State.ExitCode}}' crashy
+docker events --since 1m --until "$(date +%s)" --filter container=crashy \
+  --format '{{.Action}} {{index .Actor.Attributes "exitCode"}}'
+Expected output:
+starting at 10:41:02
+starting at 10:41:04
+starting at 10:41:06
+starting at 10:41:09
+restarts=3 status=exited exit=3
+create
+start
+die 3
+start
+die 3
+start
+die 3
+start
+die 3
+on-failure:3 allows the first run plus 3 restarts, with an increasing back-off delay between attempts, and then stops. unless-stopped, used by the stack, restarts indefinitely unless an operator stops the container.
+Step 8.3 Healthchecks: liveness is not readiness
+Simulate a Redis outage:
+docker stop redis
+curl -s -o /dev/null -w 'proxy returned HTTP %{http_code}\n' http://127.0.0.1:8080/
+sleep 12
+docker inspect -f '{{.Name}} {{.State.Health.Status}}' api1 api2
+docker start redis
+sleep 2
+curl -s -o /dev/null -w 'proxy returned HTTP %{http_code}\n' http://127.0.0.1:8080/
+Expected output:
+proxy returned HTTP 503
+/api1 healthy
+/api2 healthy
+proxy returned HTTP 200
+The API still reports healthy even though it cannot serve requests. /health is a liveness check only. Consider whether a healthcheck should test dependencies: an orchestrator that restarts containers on failure could put healthy replicas into a restart loop during an outage that only affects the database. If the second curl returns 503, repeat it.
+Now watch a container go unhealthy:
+docker run -d --name sick --health-cmd 'test -f /tmp/ok' --health-interval 3s --health-retries 2 \
+  alpine:3.20 sh -c 'touch /tmp/ok; sleep infinity'
+sleep 5
+docker ps --filter name=sick --format '{{.Names}} {{.Status}}'
+docker exec sick rm /tmp/ok
+sleep 10
+docker ps --filter health=unhealthy --format '{{.Names}} {{.Status}}'
+docker inspect sick --format '{{json .State.Health}}' | jq '{Status, FailingStreak, last_exit: .Log[-1].ExitCode}'
+docker events --since 1m --until "$(date +%s)" --filter container=sick --format '{{.Action}}' | grep health_status | uniq
+docker rm -f sick
+Expected output:
+sick Up 5 seconds (healthy)
+sick Up 15 seconds (unhealthy)
+{
+  "Status": "unhealthy",
+  "FailingStreak": 3,
+  "last_exit": 1
+}
+health_status: healthy
+health_status: unhealthy
+The exact FailingStreak depends on timing; anything of 2 or more is correct.
+Step 8.4 Incident drill: diagnose four broken deployments (your work)
+A colleague left a script that "deploys the reporting services". Create it and run it:
+cat <<'EOF' > ~/docker-lab/troubleshoot/break-things.sh
+#!/usr/bin/env bash
+set -u
+IMG=localhost:5000/northwind/api:1.0.0
+docker rm -f nw-report nw-batch nw-admin nw-worker >/dev/null 2>&1
+echo "[1] deploying nw-report"
+docker run -d --name nw-report --network northwind-net -e REDIS_HOST=redis-db "$IMG" >/dev/null
+echo "[2] running nw-batch"
+docker run -d --name nw-batch --memory 32m --memory-swap 32m python:3.12-slim \
+  python -c "data = b'x' * (100 * 1024 * 1024); print('processed', len(data))" >/dev/null
+echo "[3] deploying nw-admin"
+docker run -d --name nw-admin --network northwind-net -e REDIS_HOST=redis \
+  -p 127.0.0.1:8080:8000 "$IMG" >/dev/null 2>&1 || true
+echo "[4] deploying nw-worker"
+docker run -d --name nw-worker --network northwind-net -e REDIS_HOST=redis \
+  "$IMG" gunicron -b 0.0.0.0:8000 app:app >/dev/null 2>&1 || true
+echo "done"
+EOF
+chmod +x ~/docker-lab/troubleshoot/break-things.sh
+~/docker-lab/troubleshoot/break-things.sh
+sleep 15
+docker ps -a --filter name=nw- --format 'table {{.Names}}\t{{.Status}}'
+Expected output:
+NAMES       STATUS
+nw-worker   Created
+nw-admin    Created
+nw-batch    Exited (137) 14 seconds ago
+nw-report   Up 15 seconds (healthy)
+Your job. For each container, find the root cause using only these tools, then fix it:
+docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' <name>
+docker logs <name>
+docker inspect -f '{{.Config.Env}} {{.Config.Cmd}} {{json .HostConfig.PortBindings}}' <name>
+~/docker-lab/bin/nw-hit <name>
+docker run --rm --network northwind-net alpine:3.20 nslookup <hostname>
+sudo ss -lntp | grep <port>
+Record your findings in this template before you read the reference answers:
+cat <<'EOF' > ~/docker-lab/troubleshoot/findings.md
+| Container | Symptom | Evidence (command + key output) | Root cause | Fix |
+|-----------|---------|----------------------------------|------------|-----|
+| nw-report | TODO    | TODO                             | TODO       | TODO |
+| nw-batch  | TODO    | TODO                             | TODO       | TODO |
+| nw-admin  | TODO    | TODO                             | TODO       | TODO |
+| nw-worker | TODO    | TODO                             | TODO       | TODO |
+EOF
+Reference diagnosis.
+Container	Evidence	Root cause
+nw-report	It shows "healthy", but nw-hit nw-report gives HTTP/1.1 503 SERVICE UNAVAILABLE. Env contains REDIS_HOST=redis-db, and nslookup redis-db returns NXDOMAIN.	Wrong service name in configuration. The liveness check hides the fault.
+nw-batch	exit=137 oom=true, and the logs are empty.	The job needs about 110 MB, but the limit is 32 MB.
+nw-admin	error=... Bind for 127.0.0.1:8080 failed: port is already allocated. ss shows docker-proxy for proxy on port 8080.	Port conflict with the proxy.
+nw-worker	exit=127 error=... exec: "gunicron": executable file not found in $PATH.	Typo in the command override.
+Reference fixes.
+IMG=localhost:5000/northwind/api:1.0.0
+docker rm -f nw-report
+docker run -d --name nw-report --network northwind-net -e REDIS_HOST=redis --restart unless-stopped "$IMG"
+docker rm -f nw-batch
+docker run --name nw-batch --memory 256m --memory-swap 256m python:3.12-slim \
+  python -c "data = b'x' * (100 * 1024 * 1024); print('processed', len(data))"
+docker rm -f nw-admin
+docker run -d --name nw-admin --network northwind-net -e REDIS_HOST=redis -p 127.0.0.1:8082:8000 "$IMG"
+docker rm -f nw-worker
+docker run -d --name nw-worker --network northwind-net -e REDIS_HOST=redis "$IMG"
+sleep 15
+~/docker-lab/bin/nw-hit nw-report
+curl -s http://127.0.0.1:8082/health; echo
+docker ps -a --filter name=nw- --format 'table {{.Names}}\t{{.Status}}'
+Expected output:
+processed 104857600
+{"hits":1x,"host":"<id>","message":"Hello from Northwind","uid":10001,"version":"1.0.0"}
+{"status":"ok"}
+NAMES       STATUS
+nw-worker   Up 15 seconds (healthy)
+nw-admin    Up 16 seconds (healthy)
+nw-batch    Exited (0) 17 seconds ago
+nw-report   Up 18 seconds (healthy)
+Verification
+docker inspect -f '{{.RestartCount}} {{.State.ExitCode}}' crashy
+docker inspect -f 'exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' nw-batch
+docker inspect -f '{{.State.Health.Status}}' nw-report nw-admin nw-worker
+docker inspect -f '{{.Config.Env}}' nw-report | grep -o 'REDIS_HOST=[a-z-]*'
+Expected output:
+3 3
+exit=0 oom=false
+healthy
+healthy
+healthy
+REDIS_HOST=redis
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your shell started before you were added to the docker group	Log out and SSH back in; confirm with id -nG
+E: Version '5:27.5.1-1~ubuntu.22.04~jammy' for 'docker-ce' was not found	Repository line missing or wrong, or apt-get update not run	Check /etc/apt/sources.list.d/docker.list, run sudo apt-get update, then apt-cache madison docker-ce
+Job for docker.service failed after editing daemon.json	JSON syntax error or unknown key	sudo dockerd --validate --config-file=/etc/docker/daemon.json; then journalctl -u docker --no-pager -n 30
+toomanyrequests: You have reached your pull rate limit	Anonymous Docker Hub pull limit	Wait, or avoid deleting and re-pulling base images; the lab pulls each image only once
+conflict: unable to remove repository reference	A container (even a stopped one) uses the image	docker ps -a --filter ancestor=<image>, remove the containers, then docker rmi
+ping: bad address '<name>'	Container is on the default bridge or a different network	Attach both containers to the same user-defined network; check with docker inspect -f '{{json .NetworkSettings.Networks}}'
+Bind for 127.0.0.1:8080 failed: port is already allocated	Another container or process holds the host port	sudo ss -lntp | grep 8080, docker ps --filter publish=8080; choose a different host port
+nginx returns 502 Bad Gateway after an API container is recreated	nginx resolved api1/api2 at startup and cached the old IP	docker restart proxy, or use resolver 127.0.0.11 valid=10s; with a variable in proxy_pass
+host not found in upstream "api1:8000" and the proxy exits	Proxy started before the API containers existed, or on another network	Start api1/api2 first; check that the proxy is on northwind-net
+Edits to a bind-mounted single file are not visible in the container	The editor or sed -i replaced the file (new inode); the mount still points at the old inode	Bind-mount the parent directory (as this lab does), or restart the container
+Container exits with code 137	SIGKILL: OOM kill or docker kill/stop timeout	docker inspect -f '{{.State.OOMKilled}}'; raise --memory, or fix the memory use
+Container stuck in Created, exit code 127	Command or entrypoint not found in the image	docker inspect -f '{{.State.Error}}'; fix the command or PATH
+docker stop always takes 10 seconds	PID 1 ignores SIGTERM (shell-form CMD or no signal handler)	Use exec-form CMD, add --init, or handle SIGTERM in the app
+Gunicorn fails with Read-only file system	--read-only without a writable /tmp	Add --tmpfs /tmp:rw,noexec,nosuid,size=16m
+Data lost after recreating Redis	Image VOLUME created a new anonymous volume	Always mount a named volume: -v redis-data:/data
+http: server gave HTTP response to HTTPS client on push	Registry addressed by a non-loopback name or IP over plain HTTP	Use localhost:5000, or add the address to insecure-registries in daemon.json (lab only)
+Healthcheck stuck at starting	App slow to boot, or the check command is missing from the image	docker inspect --format '{{json .State.Health}}'; check that the probe binary (here python) exists
+Challenge Extension
+Goal: Turn the imperative docker run stack into a declarative Docker Compose application. Run it as a separate project alongside the existing one.
+Requirements:
+1. Create ~/docker-lab/compose/compose.yaml with services redis, api and proxy. Use project name nwc and publish the proxy on 127.0.0.1:9080.
+2. redis:
+• Uses a named volume and AOF persistence.
+• Has a healthcheck using redis-cli ping.
+3. api:
+• Uses localhost:5000/northwind/api:1.0.0.
+• Runs 2 replicas (deploy.replicas: 2).
+• Has read_only: true, a tmpfs at /tmp, cap_drop: [ALL], security_opt: [no-new-privileges:true], and memory, CPU and PID limits.
+• Uses depends_on with condition: service_healthy on redis.
+4. proxy:
+• Uses nginx with a read-only bind-mounted config directory ~/docker-lab/compose/conf.d.
+• Load-balances to the service name api instead of hard-coded replicas. Hint: use resolver 127.0.0.11 valid=5s; and set $backend http://api:8000; with proxy_pass $backend;.
+5. Two networks:
+• frontend: proxy and api.
+• backend: api and redis. Mark it internal: true so Redis has no route out.
+Acceptance tests:
+cd ~/docker-lab/compose
+docker compose -p nwc up -d --wait
+docker compose -p nwc ps --format 'table {{.Service}}\t{{.Status}}'
+for i in 1 2 3 4 5 6; do curl -s http://127.0.0.1:9080/ | jq -r .host; done | sort -u | wc -l   # expect 2
+docker compose -p nwc exec proxy ping -c1 -W2 redis 2>&1 | grep -q 'bad address' && echo "proxy cannot see redis: OK"
+docker compose -p nwc down && docker compose -p nwc up -d --wait && curl -s http://127.0.0.1:9080/ | jq .hits   # counter continues
+docker compose -p nwc down -v
+Validation Checklist
+Create the script below and run it. Every line should print PASS.
+cat <<'EOF' > ~/docker-lab/validate.sh
+#!/usr/bin/env bash
+pass=0; fail=0
+check() {
+  local desc="$1"; shift
+  if bash -c "$*" >/dev/null 2>&1; then
+    printf 'PASS  %s\n' "$desc"; pass=$((pass+1))
+  else
+    printf 'FAIL  %s\n' "$desc"; fail=$((fail+1))
+  fi
+}
+echo "== Task 1: engine =="
+check "Docker server is 27.5.1"            '[ "$(docker version --format "{{.Server.Version}}")" = "27.5.1" ]'
+check "User is in docker group"            'id -nG | grep -qw docker'
+check "Live restore enabled"               '[ "$(docker info --format "{{.LiveRestoreEnabled}}")" = "true" ]'
+check "Default log max-size is 10m"        '[ "$(jq -r ".\"log-opts\".\"max-size\"" /etc/docker/daemon.json)" = "10m" ]'
+echo "== Task 2: images =="
+check "layer-demo shares alpine base layer" '[ "$(docker image inspect layer-demo:1 -f "{{index .RootFS.Layers 0}}")" = "$(docker image inspect alpine:3.20 -f "{{index .RootFS.Layers 0}}")" ]'
+check "Saved image archive exists"          'test -s ~/docker-lab/layers/layer-demo.tar'
+echo "== Task 3: isolation and limits =="
+check "limited has 256m memory limit"      '[ "$(docker inspect -f "{{.HostConfig.Memory}}" limited)" = "268435456" ]'
+check "limited has pids limit 50"          '[ "$(docker inspect -f "{{.HostConfig.PidsLimit}}" limited)" = "50" ]'
+check "oom-test was OOM killed"            '[ "$(docker inspect -f "{{.State.OOMKilled}}" oom-test)" = "true" ]'
+echo "== Task 4: image build =="
+check "Image runs as non-root user"        'u=$(docker image inspect -f "{{.Config.User}}" northwind/api:1.0.0); [ "$u" = "app" ] || [ "$u" = "10001" ]'
+check "Image has a healthcheck"            'docker image inspect -f "{{.Config.Healthcheck.Test}}" northwind/api:1.0.0 | grep -q CMD'
+check "Image smaller than 250 MB"          '[ "$(docker image inspect -f "{{.Size}}" northwind/api:1.0.0)" -lt 250000000 ]'
+check "No .env baked into image"           '! docker run --rm northwind/api:1.0.0 test -e /app/.env'
+check ".dockerignore excludes .env"        'grep -qx ".env" ~/docker-lab/app/.dockerignore'
+echo "== Task 5: registry =="
+check "Registry catalog has northwind/api" 'curl -s http://localhost:5000/v2/_catalog | jq -e ".repositories | index(\"northwind/api\")"'
+check "Registry has tags 1.0.0 and 1.1.0"  '[ "$(curl -s http://localhost:5000/v2/northwind/api/tags/list | jq -r ".tags|sort|join(\",\")")" = "1.0.0,1.1.0" ]'
+echo "== Task 6: networking =="
+check "northwind-net subnet 172.30.0.0/24" '[ "$(docker network inspect northwind-net -f "{{(index .IPAM.Config 0).Subnet}}")" = "172.30.0.0/24" ]'
+check "Alias api resolves to 2 replicas"   '[ "$(docker run --rm --network northwind-net alpine:3.20 nslookup api | grep -c "^Address: 172.30")" -ge 2 ]'
+check "toolbox attached to two networks"   '[ "$(docker inspect -f "{{len .NetworkSettings.Networks}}" toolbox)" = "2" ]'
+echo "== Task 7: storage and hardening =="
+for c in registry redis api1 api2 proxy; do
+  check "Container $c is running"          "[ \"\$(docker inspect -f '{{.State.Running}}' $c)\" = true ]"
+done
+check "redis uses named volume redis-data" 'docker inspect -f "{{range .Mounts}}{{.Name}} {{end}}" redis | grep -qw redis-data'
+check "api1 read-only root fs"             '[ "$(docker inspect -f "{{.HostConfig.ReadonlyRootfs}}" api1)" = "true" ]'
+check "api1 drops ALL capabilities"        '[ "$(docker inspect -f "{{.HostConfig.CapDrop}}" api1)" = "[ALL]" ]'
+check "api1 is healthy"                    '[ "$(docker inspect -f "{{.State.Health.Status}}" api1)" = "healthy" ]'
+check "Proxy serves counter via Redis"     'curl -s http://127.0.0.1:8080/ | jq -e ".hits >= 1"'
+check "Proxy adds X-Served-By header"      'curl -sI http://127.0.0.1:8080/ | grep -qi "x-served-by: northwind-proxy"'
+check "Proxy config is mounted read-only"  'docker inspect -f "{{range .Mounts}}{{.Destination}}:{{.RW}} {{end}}" proxy | grep -q "/etc/nginx/conf.d:false"'
+check "Redis backup archive exists"        'test -s ~/docker-lab/backup/redis-data.tgz'
+echo "== Task 8: operations =="
+check "crashy restarted exactly 3 times"   '[ "$(docker inspect -f "{{.RestartCount}}" crashy)" = "3" ]'
+check "nw-batch fixed (exit 0, no OOM)"    '[ "$(docker inspect -f "{{.State.ExitCode}}{{.State.OOMKilled}}" nw-batch)" = "0false" ]'
+check "nw-report reaches Redis"            '~/docker-lab/bin/nw-hit nw-report | jq -e ".hits >= 1"'
+check "nw-admin published on 8082"         'curl -sf http://127.0.0.1:8082/health'
+check "nw-worker healthy"                  '[ "$(docker inspect -f "{{.State.Health.Status}}" nw-worker)" = "healthy" ]'
+echo
+echo "Result: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x ~/docker-lab/validate.sh
+~/docker-lab/validate.sh
+Expected final line:
+Result: 36 passed, 0 failed
+Cleanup
+Remove the lab containers, networks, volumes and images:
+docker rm -f proxy api1 api2 redis registry toolbox limited oom-test crashy \
+  nw-report nw-batch nw-admin nw-worker 2>/dev/null
+docker network rm northwind-net mgmt-net
+docker volume rm redis-data redis-restore registry-data
+docker rmi northwind/api:naive northwind/api:1.0.0 northwind/api:1.1.0 \
+  localhost:5000/northwind/api:1.0.0 localhost:5000/northwind/api:1.1.0 \
+  layer-demo:1 2>/dev/null
+docker builder prune -af
+docker system df
+Optionally remove everything Docker has stored, including base images:
+docker system prune -af --volumes
+Optionally uninstall Docker Engine completely:
+sudo apt-mark unhold docker-ce docker-ce-cli
+sudo apt-get purge -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo rm -rf /var/lib/docker /var/lib/containerd /etc/docker
+rm -rf ~/docker-lab
+Summary and Key Takeaways
+• Engine architecture.
+• The CLI is an API client for dockerd.
+• dockerd delegates to containerd. A per-container shim and runc create the process.
+• Live restore works because the shim, not dockerd, owns the container process.
+• Pin engine versions, validate daemon.json before restarting, and remember that daemon log options apply only to newly created containers.
+• Images.
+• Images are stacks of content-addressed layers plus a config.
+• Tags move; digests do not. Deploy by digest when reproducibility matters.
+• Only filesystem instructions create layers. Identical layers are stored once and shared.
+• Writes go to a per-container upper layer, and deletions are recorded as whiteouts.
+• Containers are processes.
+• Isolation comes from namespaces and resource control from cgroup v2 (memory.max, cpu.max, pids.max).
+• Without user namespace remapping, root in the container is root on the host.
+• Exit code 137 with OOMKilled=true means the memory limit was hit.
+• Build discipline.
+• Multi-stage builds, a .dockerignore, dependency-first layer ordering, a non-root USER, exec-form CMD and a HEALTHCHECK give smaller, faster-building and safer images.
+• Secrets must never enter the build context.
+• Registries.
+• A registry is an HTTP API (/v2/_catalog, /tags/list, /manifests/<ref>).
+• Pushing a new tag uploads only the layers the registry does not already have.
+• Networking.
+• User-defined bridges give DNS discovery (127.0.0.11), aliases for simple load spreading, and isolation between networks.
+• Multi-homed containers bridge networks on purpose.
+• Published ports are DNAT rules plus docker-proxy; bind them to specific addresses.
+• Storage and hardening.
+• Named volumes persist data. Image VOLUME declarations silently create anonymous volumes.
+• Mount configuration directories read-only.
+• Combine --read-only, tmpfs, --cap-drop ALL, no-new-privileges and resource limits.
+• Back up volumes with a throwaway container and tar.
+• Operations.
+• Use docker logs, docker events, docker inspect .State (Status, ExitCode, OOMKilled, Error, Health) and ss/iptables to find most failures quickly.
+• Restart policies handle crashes.
+• Healthchecks report liveness. Decide deliberately whether they should also check dependencies (readiness).
+
+ 
