@@ -1,0 +1,1756 @@
+
+Securing a Cloud-Native Workload End-to-End: Least-Privilege IAM, Vault Secrets, Policy-as-Code and AI-Assisted Runtime Threat Detection on a Local Kubernetes Cloud
+Overview
+Scenario. You are the cloud security engineer for ShopCo, a retailer moving its shop-api microservice to Kubernetes. The service reads database credentials and writes order files to an object-storage bucket. The CISO asks you to show, before go-live, that the platform enforces defence in depth:
+1. The cluster baseline is benchmarked against CIS.
+2. Cloud IAM for the service follows least privilege and is checked as code before it is deployed.
+3. Container images and manifests are scanned, and deployment fails if they have high-severity findings.
+4. Kubernetes RBAC and admission policies (OPA Gatekeeper and Kyverno) block insecure workloads.
+5. Network traffic is default-deny, with only explicit flows allowed (Calico).
+6. Secrets come from HashiCorp Vault and are never stored in manifests. TLS certificates are issued by cert-manager.
+7. Runtime behaviour is monitored with Falco.
+8. Falco alerts are triaged with an unsupervised machine-learning model (Isolation Forest), so analysts look at the most anomalous activity first.
+What you will build. Everything runs on a single Ubuntu 22.04 VM:
+• A local Kubernetes "cloud" built with k3d and Calico.
+• A local AWS emulator (LocalStack community) that you drive with Terraform and the AWS CLI.
+• A security toolchain: Checkov, tfsec, Trivy, kube-bench, Gatekeeper, Kyverno, Vault, cert-manager and Falco.
+• A Python anomaly-detection pipeline.
+Estimated time: 2.5 to 3 hours. Add about 30 minutes for the Challenge Extension.
+Architecture (text view):
+ Ubuntu 22.04 VM
+ +--------------------------------------------------------------------------+
+ |  Docker Engine                                                           |
+ |  +-----------------------+      +-------------------------------------+  |
+ |  | LocalStack (S3, IAM,  |      | k3d cluster "aiops-sec" (k3s 1.30)  |  |
+ |  | STS) :4566            |      |  CNI: Calico (NetworkPolicy)        |  |
+ |  |  <- Terraform/AWS CLI |      |  gatekeeper-system  kyverno         |  |
+ |  +-----------------------+      |  cert-manager       vault (dev)     |  |
+ |                                 |  falco              shop (workload) |  |
+ |  Scanners: Checkov, tfsec,      |    shop-api + vault-agent sidecar   |  |
+ |  Trivy, kube-bench (Job)        |    TLS from cert-manager CA         |  |
+ |  ML: pandas + scikit-learn      +-------------------------------------+  |
+ +--------------------------------------------------------------------------+
+Learning Objectives
+By the end of this lab you will be able to:
+9. Build a local Kubernetes cluster with a policy-capable CNI (Calico) and benchmark it with kube-bench against the CIS k3s benchmark.
+10. Write least-privilege AWS IAM policies in Terraform, detect over-permissive policies and insecure buckets with Checkov and tfsec, and deploy them to an emulated AWS.
+11. Scan container images and Kubernetes manifests with Trivy and use the exit code as a CI gate.
+12. Apply least-privilege Kubernetes RBAC and verify it with kubectl auth can-i.
+13. Author OPA Gatekeeper ConstraintTemplates in Rego, and Kyverno validate and generate policies.
+14. Implement default-deny NetworkPolicies with explicit allow rules, and verify them.
+15. Integrate HashiCorp Vault through Kubernetes auth and the agent injector, and prove that a Vault policy limits what a workload can read.
+16. Issue and verify workload TLS certificates from a private CA with cert-manager and OpenSSL.
+17. Detect runtime threats with Falco default and custom rules.
+18. Engineer features from security events and rank anomalies with an Isolation Forest model.
+Prerequisites
+• Comfort with the Linux shell, YAML, and basic Kubernetes objects (Pod, Deployment, Service, Namespace).
+• Basic knowledge of AWS IAM policy structure (Effect, Action, Resource, Condition).
+• Basic Python.
+• An Ubuntu 22.04 VM with 2 vCPU, 4 GB RAM minimum (8 GB recommended) and at least 20 GB of free disk.
+• A non-root user with passwordless sudo, and Internet access.
+	Memory note: on a 4 GB VM, run the tasks in order and do not start optional extras. The cluster and LocalStack together use about 3 to 3.5 GB at peak.
+Lab Environment Setup
+Step 1: Base packages and kernel parameters
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg lsb-release unzip jq git \
+  python3-venv python3-pip openssl make
+# Falco and multiple k3s components need more inotify instances than the default
+cat <<'EOF' | sudo tee /etc/sysctl.d/99-aiops-lab.conf
+fs.inotify.max_user_instances = 1024
+fs.inotify.max_user_watches = 524288
+EOF
+sudo sysctl --system | grep inotify
+Expected output (key lines):
+fs.inotify.max_user_instances = 1024
+fs.inotify.max_user_watches = 524288
+Step 2: Docker Engine
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | \
+  sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Log out of SSH and log back in so your group membership takes effect. Then check Docker:
+docker run --rm hello-world | grep "Hello from Docker"
+Hello from Docker!
+Step 3: Kubernetes and cloud CLIs (pinned)
+# kubectl 1.30.4
+curl -fsSLO https://dl.k8s.io/release/v1.30.4/bin/linux/amd64/kubectl
+sudo install -m 0755 kubectl /usr/local/bin/kubectl && rm kubectl
+# k3d 5.7.4
+curl -fsSL https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.7.4 bash
+# Helm 3.15.4
+curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash -s -- --version v3.15.4
+# Terraform 1.7.5
+curl -fsSLO https://releases.hashicorp.com/terraform/1.7.5/terraform_1.7.5_linux_amd64.zip
+unzip -o terraform_1.7.5_linux_amd64.zip terraform && sudo install -m 0755 terraform /usr/local/bin/ && rm -f terraform terraform_1.7.5_linux_amd64.zip
+# AWS CLI v2
+curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o awscliv2.zip
+unzip -q awscliv2.zip && sudo ./aws/install --update && rm -rf aws awscliv2.zip
+# tfsec 1.28.6
+curl -fsSL -o tfsec https://github.com/aquasecurity/tfsec/releases/download/v1.28.6/tfsec-linux-amd64
+sudo install -m 0755 tfsec /usr/local/bin/tfsec && rm tfsec
+# Trivy 0.55.2
+curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin v0.55.2
+Step 4: Python virtual environments
+Checkov has many dependencies, so it gets its own virtual environment. The ML tools go in a second one.
+mkdir -p ~/aiops-lab && cd ~/aiops-lab
+python3 -m venv .venv-sec
+./.venv-sec/bin/pip install --upgrade pip
+./.venv-sec/bin/pip install "checkov>=3.2,<3.3"
+python3 -m venv .venv-ml
+./.venv-ml/bin/pip install --upgrade pip
+./.venv-ml/bin/pip install numpy==1.26.4 pandas==2.2.2 scikit-learn==1.5.1
+Step 5: Version check
+cd ~/aiops-lab
+kubectl version --client | head -1
+k3d version | head -1
+helm version --short
+terraform version | head -1
+aws --version
+tfsec --version
+trivy --version | head -1
+./.venv-sec/bin/checkov --version
+./.venv-ml/bin/python -c "import sklearn, pandas; print(sklearn.__version__, pandas.__version__)"
+Expected output (key lines):
+Client Version: v1.30.4
+k3d version v5.7.4
+v3.15.4+g...
+Terraform v1.7.5
+aws-cli/2.x.x Python/3.x ...
+v1.28.6
+Version: 0.55.2
+3.2.x
+1.5.1 2.2.2
+Task 1: Build the Local Cloud Cluster with Calico and Benchmark It with kube-bench
+The default k3s CNI is Flannel. In this task you replace it with Calico so the cluster has a policy-capable CNI, then measure the cluster against the CIS k3s benchmark.
+Step 1.1: Create the cluster without Flannel
+cd ~/aiops-lab
+k3d cluster create aiops-sec \
+  --image rancher/k3s:v1.30.4-k3s1 \
+  --servers 1 --agents 0 \
+  --k3s-arg "--flannel-backend=none@server:*" \
+  --k3s-arg "--disable-network-policy@server:*" \
+  --k3s-arg "--disable=traefik@server:*" \
+  --k3s-arg "--cluster-cidr=10.42.0.0/16@server:*"
+kubectl get nodes
+Expected output (the node is NotReady because there is no CNI yet):
+NAME                     STATUS     ROLES                  AGE   VERSION
+k3d-aiops-sec-server-0   NotReady   control-plane,master   20s   v1.30.4+k3s1
+Step 1.2: Install Calico with the Tigera operator
+kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.28.1/manifests/tigera-operator.yaml
+mkdir -p ~/aiops-lab/k8s/calico
+cat <<'EOF' > ~/aiops-lab/k8s/calico/installation.yaml
+apiVersion: operator.tigera.io/v1
+kind: Installation
+metadata:
+  name: default
+spec:
+  calicoNetwork:
+    # Required for k3s: k3s nodes need IP forwarding inside containers
+    containerIPForwarding: Enabled
+    ipPools:
+    - blockSize: 26
+      cidr: 10.42.0.0/16
+      encapsulation: VXLANCrossSubnet
+      natOutgoing: Enabled
+      nodeSelector: all()
+EOF
+kubectl create -f ~/aiops-lab/k8s/calico/installation.yaml
+# wait for the operator to create calico-system
+until kubectl get ns calico-system >/dev/null 2>&1; do sleep 5; done
+until kubectl -n calico-system get ds calico-node >/dev/null 2>&1; do sleep 5; done
+kubectl -n calico-system rollout status ds/calico-node --timeout=600s
+kubectl wait --for=condition=Ready node --all --timeout=300s
+kubectl get tigerastatus
+Expected output:
+daemon set "calico-node" successfully rolled out
+node/k3d-aiops-sec-server-0 condition met
+NAME     AVAILABLE   PROGRESSING   DEGRADED   SINCE
+calico   True        False         False      30s
+If Calico fails to become Available after 10 minutes, see the Troubleshooting entry "Calico pods crash / node stays NotReady". It includes a supported fallback.
+Step 1.3: Run kube-bench as a Job
+kube-bench must read node configuration and process arguments. That is why the Job below uses hostPID and read-only host mounts. The k3s node is itself a Docker container, so "host" here means the k3d node container.
+mkdir -p ~/aiops-lab/k8s/bench
+cat <<'EOF' > ~/aiops-lab/k8s/bench/kube-bench-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kube-bench
+  namespace: default
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      hostPID: true
+      restartPolicy: Never
+      containers:
+      - name: kube-bench
+        image: docker.io/aquasec/kube-bench:v0.8.0
+        command: ["kube-bench", "run", "--targets", "node,policies", "--benchmark", "k3s-cis-1.7"]
+        volumeMounts:
+        - { name: var-lib-rancher, mountPath: /var/lib/rancher, readOnly: true }
+        - { name: etc-rancher, mountPath: /etc/rancher, readOnly: true }
+        - { name: var-lib-kubelet, mountPath: /var/lib/kubelet, readOnly: true }
+        - { name: etc-systemd, mountPath: /etc/systemd, readOnly: true }
+      volumes:
+      - { name: var-lib-rancher, hostPath: { path: /var/lib/rancher } }
+      - { name: etc-rancher, hostPath: { path: /etc/rancher } }
+      - { name: var-lib-kubelet, hostPath: { path: /var/lib/kubelet } }
+      - { name: etc-systemd, hostPath: { path: /etc/systemd } }
+EOF
+kubectl apply -f ~/aiops-lab/k8s/bench/kube-bench-job.yaml
+kubectl wait --for=condition=complete job/kube-bench --timeout=300s
+kubectl logs job/kube-bench > ~/aiops-lab/kube-bench-baseline.txt
+grep -E "^== Summary|checks (PASS|FAIL|WARN|INFO)" ~/aiops-lab/kube-bench-baseline.txt
+Expected output (the numbers vary; this is the shape):
+== Summary node ==
+14 checks PASS
+2 checks FAIL
+8 checks WARN
+0 checks INFO
+== Summary policies ==
+0 checks PASS
+0 checks FAIL
+24 checks WARN
+0 checks INFO
+== Summary total ==
+...
+Step 1.4: Analyse the results
+grep -E "^\[(FAIL|WARN)\] 5\." ~/aiops-lab/kube-bench-baseline.txt | head -15
+Many section 5 (policies) checks are WARN. kube-bench cannot judge them automatically. Examples are "5.2.x Minimize the admission of privileged containers" and "5.3.2 Ensure that all Namespaces have NetworkPolicies defined". Write down the check IDs. Tasks 4 to 6 implement the controls these checks ask for:
+CIS check (policies)	Implemented in
+5.1.x RBAC least privilege	Task 4
+5.2.x Pod security (privileged, root, escalation)	Task 4 (Gatekeeper)
+5.3.2 NetworkPolicies in all namespaces	Task 5 (Kyverno generate) and Task 6
+5.4.1 Prefer secrets as files, external secret store	Task 6 (Vault)
+Verification
+kubectl get nodes -o wide | grep -c " Ready "
+kubectl -n calico-system get pods -l k8s-app=calico-node -o jsonpath='{.items[*].status.phase}{"\n"}'
+test -s ~/aiops-lab/kube-bench-baseline.txt && grep -c "^\[" ~/aiops-lab/kube-bench-baseline.txt
+1
+Running
+48
+The last number is the count of evaluated checks. Any value greater than 0 is fine.
+Task 2: Least-Privilege Cloud IAM as Code with Terraform, LocalStack, Checkov and tfsec
+shop-api needs to read and write objects under orders/ in one bucket, and nothing else. A developer submitted an over-permissive Terraform change. You will detect the problems, fix them, prove the fix with two scanners, and deploy to emulated AWS.
+	Important: LocalStack community edition does not enforce IAM policies. Every authenticated call succeeds. That is why least privilege is proven here statically (policy-as-code scanning and policy review), which is how most pipelines gate IAM changes anyway. Runtime enforcement of least privilege is proven in Kubernetes (Task 4) and Vault (Task 6), where it is enforced.
+Step 2.1: Start LocalStack
+docker run -d --name localstack -p 127.0.0.1:4566:4566 \
+  -e SERVICES=s3,iam,sts localstack/localstack:3.7.2
+until curl -s http://localhost:4566/_localstack/health | jq -e '.services.s3' >/dev/null 2>&1; do sleep 3; done
+curl -s http://localhost:4566/_localstack/health | jq '.services | {s3, iam, sts}'
+{
+  "s3": "available",
+  "iam": "available",
+  "sts": "available"
+}
+Credentials must come from the environment, never from code. Checkov check CKV_AWS_41 flags hard-coded provider keys.
+cat <<'EOF' > ~/aiops-lab/localstack.env
+export AWS_ACCESS_KEY_ID=test
+export AWS_SECRET_ACCESS_KEY=test
+export AWS_DEFAULT_REGION=us-east-1
+awsl() { aws --endpoint-url=http://localhost:4566 "$@"; }
+EOF
+source ~/aiops-lab/localstack.env
+awsl sts get-caller-identity --query Account --output text
+000000000000
+Step 2.2: The insecure Terraform submission
+mkdir -p ~/aiops-lab/terraform && cd ~/aiops-lab/terraform
+cat <<'EOF' > providers.tf
+terraform {
+  required_version = ">= 1.6.0"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.60"
+    }
+  }
+}
+# Credentials come from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY env vars.
+provider "aws" {
+  region                      = "us-east-1"
+  skip_credentials_validation = true
+  skip_metadata_api_check     = true
+  skip_requesting_account_id  = true
+  s3_use_path_style           = true
+  endpoints {
+    s3  = "http://localhost:4566"
+    iam = "http://localhost:4566"
+    sts = "http://localhost:4566"
+  }
+}
+EOF
+cat <<'EOF' > main.tf
+resource "aws_s3_bucket" "orders" {
+  bucket = "shopco-orders"
+}
+data "aws_iam_policy_document" "assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:aws:iam::000000000000:root"]
+    }
+  }
+}
+resource "aws_iam_role" "shop_api" {
+  name               = "shop-api"
+  assume_role_policy = data.aws_iam_policy_document.assume.json
+}
+# INSECURE: submitted by a developer "to make it work"
+data "aws_iam_policy_document" "shop_api" {
+  statement {
+    sid       = "AllS3"
+    actions   = ["s3:*"]
+    resources = ["*"]
+  }
+}
+resource "aws_iam_policy" "shop_api" {
+  name   = "shop-api-s3"
+  policy = data.aws_iam_policy_document.shop_api.json
+}
+resource "aws_iam_role_policy_attachment" "shop_api" {
+  role       = aws_iam_role.shop_api.name
+  policy_arn = aws_iam_policy.shop_api.arn
+}
+EOF
+terraform init -input=false | tail -1
+Terraform has been successfully initialized!
+Step 2.3: Scan with Checkov and tfsec
+Use a focused set of Checkov IAM and S3 checks:
+• CKV_AWS_286 to CKV_AWS_290: privilege escalation, credentials exposure, data exfiltration, permission management, unconstrained write.
+• CKV_AWS_355: * resource on restrictable actions.
+• CKV_AWS_53 to CKV_AWS_56: bucket public access block.
+cd ~/aiops-lab/terraform
+CHECKS=CKV_AWS_41,CKV_AWS_286,CKV_AWS_287,CKV_AWS_288,CKV_AWS_289,CKV_AWS_290,CKV_AWS_355,CKV_AWS_53,CKV_AWS_54,CKV_AWS_55,CKV_AWS_56
+echo "export CHECKS=$CHECKS" >> ~/aiops-lab/localstack.env
+~/aiops-lab/.venv-sec/bin/checkov -d . --framework terraform --check "$CHECKS" --compact --quiet; echo "checkov exit=$?"
+Expected output (key lines):
+terraform scan results:
+Passed checks: 1, Failed checks: 6, Skipped checks: 0
+Check: CKV_AWS_286: "Ensure IAM policies does not allow privilege escalation"
+    FAILED for resource: aws_iam_policy_document.shop_api
+Check: CKV_AWS_288: "Ensure IAM policies does not allow data exfiltration"
+    FAILED for resource: aws_iam_policy_document.shop_api
+Check: CKV_AWS_290: "Ensure IAM policies does not allow write access without constraints"
+    FAILED for resource: aws_iam_policy_document.shop_api
+Check: CKV_AWS_355: "Ensure no IAM policies documents allow "*" as a statement's resource for restrictable actions"
+    FAILED for resource: aws_iam_policy_document.shop_api
+...
+checkov exit=1
+The exact pass and fail counts can differ slightly between Checkov 3.2.x releases. What matters is that IAM checks fail and the exit code is 1.
+The public access block checks (CKV_AWS_53 to CKV_AWS_56) only evaluate aws_s3_bucket_public_access_block resources. Because the block does not exist yet, they are not reported. tfsec catches that gap:
+tfsec . --minimum-severity HIGH --no-colour | grep -E "Result #|^\s+(HIGH|CRITICAL)|problem" | head -20
+Expected output (key lines):
+Result #1 HIGH IAM policy document uses sensitive action 's3:*' on wildcarded resource '*'
+Result #2 HIGH No public access block so not blocking public acls
+Result #3 HIGH No public access block so not blocking public policies
+Result #4 HIGH No public access block so not ignoring public acls
+Result #5 HIGH Bucket does not encrypt data with a customer managed key.
+Result #6 HIGH Bucket does not have encryption enabled
+...
+  x potential problem(s) detected.
+Step 2.4: Fix the policy and harden the bucket (your work)
+Specification.
+• Statement ListOrdersPrefix allows only s3:ListBucket on the bucket ARN, with a StringLike condition s3:prefix = orders/*.
+• Statement ReadWriteOrders allows only s3:GetObject and s3:PutObject on <bucket ARN>/orders/*.
+• The bucket has a public access block (all four flags true), SSE (AES256) and versioning enabled.
+• Customer-managed KMS keys and access logging are accepted risks for this lab. Exclude them explicitly on the command line, so the exception is visible in the pipeline definition rather than hidden.
+Starter. Replace the insecure data source in main.tf:
+cd ~/aiops-lab/terraform
+python3 - <<'EOF'
+import re, pathlib
+p = pathlib.Path("main.tf")
+s = p.read_text()
+start = s.index('# INSECURE')
+end = s.index('resource "aws_iam_policy" "shop_api"')
+p.write_text(s[:start] + s[end:])
+EOF
+cat <<'EOF' > iam_policy.tf
+data "aws_iam_policy_document" "shop_api" {
+  statement {
+    sid       = "ListOrdersPrefix"
+    actions   = ["TODO"]                        # TODO: only listing
+    resources = ["TODO"]                        # TODO: bucket ARN (aws_s3_bucket.orders.arn)
+    # TODO: condition block: test StringLike, variable s3:prefix, values ["orders/*"]
+  }
+  statement {
+    sid       = "ReadWriteOrders"
+    actions   = ["TODO"]                        # TODO: get and put object only
+    resources = ["TODO"]                        # TODO: objects under orders/ only
+  }
+}
+EOF
+cat <<'EOF' > bucket_hardening.tf
+# TODO: aws_s3_bucket_public_access_block "orders" (4 flags true)
+# TODO: aws_s3_bucket_server_side_encryption_configuration "orders" (AES256)
+# TODO: aws_s3_bucket_versioning "orders" (Enabled)
+EOF
+Try it yourself first. When you are done, compare your files with the reference solution below. You can overwrite your files with it if needed.
+cd ~/aiops-lab/terraform
+cat <<'EOF' > iam_policy.tf
+data "aws_iam_policy_document" "shop_api" {
+  statement {
+    sid       = "ListOrdersPrefix"
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.orders.arn]
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["orders/*"]
+    }
+  }
+  statement {
+    sid       = "ReadWriteOrders"
+    actions   = ["s3:GetObject", "s3:PutObject"]
+    resources = ["${aws_s3_bucket.orders.arn}/orders/*"]
+  }
+}
+EOF
+cat <<'EOF' > bucket_hardening.tf
+resource "aws_s3_bucket_public_access_block" "orders" {
+  bucket                  = aws_s3_bucket.orders.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+resource "aws_s3_bucket_server_side_encryption_configuration" "orders" {
+  bucket = aws_s3_bucket.orders.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+resource "aws_s3_bucket_versioning" "orders" {
+  bucket = aws_s3_bucket.orders.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+EOF
+terraform fmt && terraform validate
+Success! The configuration is valid.
+Step 2.5: Rescan, then deploy
+cd ~/aiops-lab/terraform && source ~/aiops-lab/localstack.env
+~/aiops-lab/.venv-sec/bin/checkov -d . --framework terraform --check "$CHECKS" --compact --quiet; echo "checkov exit=$?"
+tfsec . --minimum-severity HIGH --no-colour \
+  --exclude aws-s3-encryption-customer-key,aws-s3-enable-bucket-logging | tail -3; echo "tfsec exit=${PIPESTATUS[0]}"
+Expected output:
+terraform scan results:
+Passed checks: 10, Failed checks: 0, Skipped checks: 0
+checkov exit=0
+  No problems detected!
+tfsec exit=0
+If tfsec still reports aws-iam-no-policy-wildcards for the orders/* object path, read the finding carefully. A suffix wildcard scoped to a single prefix is the narrowest form that S3 object access allows. Document it as an accepted risk by adding --exclude aws-iam-no-policy-wildcards only after the Checkov result confirms the actions are not wildcarded.
+Deploy and inspect the effective policy:
+terraform apply -auto-approve -input=false | tail -2
+awsl iam list-attached-role-policies --role-name shop-api --query 'AttachedPolicies[].PolicyName' --output text
+ARN=$(awsl iam list-policies --scope Local --query "Policies[?PolicyName=='shop-api-s3'].Arn" --output text)
+awsl iam get-policy-version --policy-arn "$ARN" --version-id v1 --query 'PolicyVersion.Document' | jq -c '.Statement[] | {Sid, Action, Resource}'
+Expected output:
+Apply complete! Resources: 7 added, 0 changed, 0 destroyed.
+shop-api-s3
+{"Sid":"ListOrdersPrefix","Action":"s3:ListBucket","Resource":"arn:aws:s3:::shopco-orders"}
+{"Sid":"ReadWriteOrders","Action":["s3:PutObject","s3:GetObject"],"Resource":"arn:aws:s3:::shopco-orders/orders/*"}
+The order of the actions may differ.
+Verification
+cd ~/aiops-lab/terraform && source ~/aiops-lab/localstack.env
+~/aiops-lab/.venv-sec/bin/checkov -d . --framework terraform --check "$CHECKS" --quiet --compact >/dev/null && echo "IAM-AS-CODE: PASS"
+awsl s3api get-public-access-block --bucket shopco-orders --query 'PublicAccessBlockConfiguration' --output json | jq -c .
+awsl s3api get-bucket-versioning --bucket shopco-orders --query Status --output text
+IAM-AS-CODE: PASS
+{"BlockPublicAcls":true,"IgnorePublicAcls":true,"BlockPublicPolicy":true,"RestrictPublicBuckets":true}
+Enabled
+Task 3: Supply-Chain Gate: Build, Scan and Harden the Image and Manifests with Trivy
+Step 3.1: The application
+The app is a small HTTPS service. It reads the Vault-rendered secret file on each request, so later tasks can observe file access with Falco.
+mkdir -p ~/aiops-lab/app && cd ~/aiops-lab/app
+cat <<'EOF' > app.py
+import http.server, json, os, ssl
+SECRET_FILE = os.environ.get("DB_SECRET_FILE", "/vault/secrets/db.env")
+CERT = os.environ.get("TLS_CERT", "/tls/tls.crt")
+KEY = os.environ.get("TLS_KEY", "/tls/tls.key")
+def read_secret():
+    data = {}
+    try:
+        with open(SECRET_FILE) as f:
+            for line in f:
+                if "=" in line:
+                    k, v = line.strip().split("=", 1)
+                    data[k] = v
+    except FileNotFoundError:
+        pass
+    return data
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/healthz":
+            body = b"ok"
+        else:
+            s = read_secret()
+            body = json.dumps({
+                "service": "shop-api",
+                "db_secret_loaded": bool(s),
+                "db_user": s.get("DB_USER", None),
+            }).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+def log_message(self, fmt, *args):
+        pass
+if __name__ == "__main__":
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(CERT, KEY)
+    srv = http.server.ThreadingHTTPServer(("0.0.0.0", 8443), Handler)
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    print("shop-api listening on 8443 (TLS)", flush=True)
+    srv.serve_forever()
+EOF
+Step 3.2: Scan an outdated base image
+cat <<'EOF' > Dockerfile.v0
+FROM python:3.9-slim-bullseye
+WORKDIR /app
+COPY app.py .
+EXPOSE 8443
+CMD ["python", "/app/app.py"]
+EOF
+docker build -q -f Dockerfile.v0 -t shop/api:0.9.0 .
+trivy image --quiet --severity HIGH,CRITICAL --ignore-unfixed shop/api:0.9.0 | grep -E "^Total|^shop" | head -5
+trivy image --quiet --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 shop/api:0.9.0 >/dev/null; echo "gate exit=$?"
+Expected output (the counts vary as new CVEs are published):
+shop/api:0.9.0 (debian 11.x)
+Total: 25 (HIGH: 21, CRITICAL: 4)
+gate exit=1
+Notice also that the image runs as root, because there is no USER instruction.
+Step 3.3: Build the hardened image
+cat <<'EOF' > Dockerfile
+FROM python:3.12-alpine3.20
+RUN adduser -D -H -u 10001 -s /sbin/nologin app
+WORKDIR /app
+COPY --chown=root:root app.py .
+USER 10001:10001
+EXPOSE 8443
+CMD ["python", "/app/app.py"]
+EOF
+docker build -q -t shop/api:1.0.0 .
+trivy image --quiet --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 shop/api:1.0.0 | grep -E "^Total" ; echo "gate exit=${PIPESTATUS[0]}"
+docker inspect shop/api:1.0.0 --format '{{.Config.User}}'
+k3d image import shop/api:1.0.0 -c aiops-sec | tail -1
+Expected output:
+Total: 0 (HIGH: 0, CRITICAL: 0)
+gate exit=0
+10001:10001
+INFO[0005] Successfully imported 1 image(s) into 1 cluster(s)
+If a newly published CVE makes the gate fail, rebuild with docker build --pull. If no fix is available yet, record the CVE in a .trivyignore file with a justification.
+Step 3.4: Scan Kubernetes manifests (misconfiguration)
+mkdir -p ~/aiops-lab/k8s/scan && cd ~/aiops-lab/k8s/scan
+cat <<'EOF' > insecure-deploy.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop-api
+  namespace: shop
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: shop-api } }
+  template:
+    metadata: { labels: { app: shop-api } }
+    spec:
+      containers:
+      - name: api
+        image: shop/api:1.0.0
+        ports: [{ containerPort: 8443 }]
+EOF
+trivy config --quiet --severity HIGH,CRITICAL insecure-deploy.yaml | grep -E "^Failures|^(HIGH|CRITICAL):|KSV" | head -10
+Expected output (key lines):
+Failures: 3 (HIGH: 3, CRITICAL: 0)
+HIGH: Container 'api' of Deployment 'shop-api' should set 'securityContext.readOnlyRootFilesystem' to true
+...
+You will also see medium and low findings, such as KSV001, KSV003, KSV011, KSV012 and KSV018, if you drop --severity.
+Step 3.5: Write the hardened Deployment (your work)
+Specification. Create ~/aiops-lab/k8s/shop/deployment.yaml. You will deploy this manifest in Task 6. It must:
+• Use ServiceAccount shop-api and image shop/api:1.0.0 with imagePullPolicy: IfNotPresent.
+• Set a pod securityContext with runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001 and seccompProfile: RuntimeDefault.
+• Set a container securityContext with allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, drop ALL capabilities and runAsNonRoot: true.
+• Set CPU and memory requests and limits.
+• Use an HTTPS readiness probe on /healthz:8443.
+• Mount secret shop-api-tls at /tls.
+• Carry the Vault agent annotations that render secret/data/shop/db to /vault/secrets/db.env as DB_USER= and DB_PASS= lines, using role shop-api.
+Reference solution:
+mkdir -p ~/aiops-lab/k8s/shop && cd ~/aiops-lab/k8s/shop
+cat <<'EOF' > deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop-api
+  namespace: shop
+  labels: { app: shop-api }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: shop-api }
+  template:
+    metadata:
+      labels: { app: shop-api }
+      annotations:
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/role: "shop-api"
+        vault.hashicorp.com/agent-inject-secret-db.env: "secret/data/shop/db"
+        vault.hashicorp.com/agent-inject-template-db.env: |
+          {{- with secret "secret/data/shop/db" -}}
+          DB_USER={{ .Data.data.username }}
+          DB_PASS={{ .Data.data.password }}
+          {{- end }}
+    spec:
+      serviceAccountName: shop-api
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+      - name: api
+        image: shop/api:1.0.0
+        imagePullPolicy: IfNotPresent
+        ports:
+        - { name: https, containerPort: 8443 }
+        env:
+        - { name: DB_SECRET_FILE, value: /vault/secrets/db.env }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          capabilities: { drop: ["ALL"] }
+        resources:
+          requests: { cpu: 50m, memory: 64Mi }
+          limits: { cpu: 250m, memory: 128Mi }
+        readinessProbe:
+          httpGet: { path: /healthz, port: 8443, scheme: HTTPS }
+          initialDelaySeconds: 3
+          periodSeconds: 5
+        volumeMounts:
+        - { name: tls, mountPath: /tls, readOnly: true }
+      volumes:
+      - name: tls
+        secret: { secretName: shop-api-tls }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop-api
+  namespace: shop
+spec:
+  selector: { app: shop-api }
+  ports:
+  - { name: https, port: 443, targetPort: 8443 }
+EOF
+Verification
+cd ~/aiops-lab
+trivy image --quiet --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 shop/api:1.0.0 >/dev/null && echo "IMAGE GATE: PASS"
+trivy config --quiet --severity HIGH,CRITICAL --exit-code 1 k8s/shop/deployment.yaml >/dev/null && echo "MANIFEST GATE: PASS"
+docker exec k3d-aiops-sec-server-0 crictl images | grep -c "shop/api"
+IMAGE GATE: PASS
+MANIFEST GATE: PASS
+1
+Task 4: Least-Privilege RBAC and Admission Control with OPA Gatekeeper
+Step 4.1: Namespace, service accounts and RBAC
+There are two identities:
+• shop-api: the runtime identity. It needs no Kubernetes API permissions. It only uses its token to authenticate to Vault.
+• ci-deployer: the CI pipeline identity. It may manage Deployments, Services and ConfigMaps in shop. It may not read Secrets, exec into pods, or change RBAC.
+cat <<'EOF' > ~/aiops-lab/k8s/shop/rbac.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: shop-api, namespace: shop }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: ci-deployer, namespace: shop }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: shop-deployer, namespace: shop }
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "watch", "create", "update", "patch"]
+- apiGroups: [""]
+  resources: ["services", "configmaps"]
+  verbs: ["get", "list", "watch", "create", "update", "patch"]
+- apiGroups: [""]
+  resources: ["pods", "pods/log"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: shop-deployer, namespace: shop }
+subjects:
+- kind: ServiceAccount
+  name: ci-deployer
+  namespace: shop
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: shop-deployer
+EOF
+kubectl apply -f ~/aiops-lab/k8s/shop/rbac.yaml
+Test the effective permissions through impersonation:
+CI=system:serviceaccount:shop:ci-deployer
+for check in "create deployments" "get secrets" "create pods/exec" "create rolebindings" "delete deployments" "create deployments -n default"; do
+  printf "%-32s %s\n" "$check" "$(kubectl auth can-i $check --as=$CI -n shop 2>/dev/null)"
+done
+kubectl auth can-i --list --as=system:serviceaccount:shop:shop-api -n shop | grep -vE "selfsubject|^Resources|nonResourceURLs|^\s+\[" | head -5
+Expected output:
+create deployments               yes
+get secrets                      no
+create pods/exec                 no
+create rolebindings              no
+delete deployments               no
+create deployments -n default    no
+The shop-api listing should show only the default discovery and self-review permissions that every authenticated identity gets. It should show nothing on deployments, secrets or pods.
+Step 4.2: Install Gatekeeper
+kubectl apply -f https://raw.githubusercontent.com/open-policy-agent/gatekeeper/v3.17.1/deploy/gatekeeper.yaml
+kubectl -n gatekeeper-system scale deploy gatekeeper-controller-manager --replicas=1
+kubectl -n gatekeeper-system rollout status deploy/gatekeeper-controller-manager --timeout=300s
+kubectl -n gatekeeper-system rollout status deploy/gatekeeper-audit --timeout=300s
+deployment "gatekeeper-controller-manager" successfully rolled out
+deployment "gatekeeper-audit" successfully rolled out
+Step 4.3: ConstraintTemplate 1: pod security (provided)
+mkdir -p ~/aiops-lab/k8s/gatekeeper && cd ~/aiops-lab/k8s/gatekeeper
+cat <<'EOF' > tpl-pod-security.yaml
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequirednonroot
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequiredNonRoot
+  targets:
+  - target: admission.k8s.gatekeeper.sh
+    rego: |
+      package k8srequirednonroot
+input_containers[c] { c := input.review.object.spec.containers[_] }
+      input_containers[c] { c := input.review.object.spec.initContainers[_] }
+container_nonroot(c) { c.securityContext.runAsNonRoot == true }
+      container_nonroot(c) {
+        not c.securityContext.runAsNonRoot == false
+        input.review.object.spec.securityContext.runAsNonRoot == true
+      }
+violation[{"msg": msg}] {
+        c := input_containers[_]
+        not container_nonroot(c)
+        msg := sprintf("container <%v> must run with runAsNonRoot: true", [c.name])
+      }
+      violation[{"msg": msg}] {
+        c := input_containers[_]
+        c.securityContext.privileged == true
+        msg := sprintf("container <%v> must not be privileged", [c.name])
+      }
+      violation[{"msg": msg}] {
+        c := input_containers[_]
+        not c.securityContext.allowPrivilegeEscalation == false
+        msg := sprintf("container <%v> must set allowPrivilegeEscalation: false", [c.name])
+      }
+EOF
+kubectl apply -f tpl-pod-security.yaml
+Step 4.4: ConstraintTemplate 2: allowed image repositories (your work)
+Specification. Kind K8sAllowedRepos takes a parameter repos (an array of strings). It reports a violation for every container or initContainer whose image does not start with any of the listed prefixes. The message must be container <NAME> has image <IMAGE>, allowed repos are [...].
+Starter:
+cat <<'EOF' > tpl-allowed-repos.yaml
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8sallowedrepos
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sAllowedRepos
+      validation:
+        openAPIV3Schema:
+          type: object
+          properties:
+            repos:
+              type: array
+              items: { type: string }
+  targets:
+  - target: admission.k8s.gatekeeper.sh
+    rego: |
+      package k8sallowedrepos
+input_containers[c] { c := input.review.object.spec.containers[_] }
+      input_containers[c] { c := input.review.object.spec.initContainers[_] }
+# TODO: helper rule repo_allowed(image) that is true if image starts
+      #       with any element of input.parameters.repos (use startswith)
+violation[{"msg": msg}] {
+        c := input_containers[_]
+        # TODO: condition - image is NOT allowed
+        msg := sprintf("container <%v> has image <%v>, allowed repos are %v", [c.name, c.image, input.parameters.repos])
+      }
+EOF
+Reference solution:
+cat <<'EOF' > tpl-allowed-repos.yaml
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8sallowedrepos
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sAllowedRepos
+      validation:
+        openAPIV3Schema:
+          type: object
+          properties:
+            repos:
+              type: array
+              items: { type: string }
+  targets:
+  - target: admission.k8s.gatekeeper.sh
+    rego: |
+      package k8sallowedrepos
+input_containers[c] { c := input.review.object.spec.containers[_] }
+      input_containers[c] { c := input.review.object.spec.initContainers[_] }
+repo_allowed(image) {
+        repo := input.parameters.repos[_]
+        startswith(image, repo)
+      }
+violation[{"msg": msg}] {
+        c := input_containers[_]
+        not repo_allowed(c.image)
+        msg := sprintf("container <%v> has image <%v>, allowed repos are %v", [c.name, c.image, input.parameters.repos])
+      }
+EOF
+kubectl apply -f tpl-allowed-repos.yaml
+kubectl wait --for=condition=established crd/k8srequirednonroot.constraints.gatekeeper.sh --timeout=60s
+kubectl wait --for=condition=established crd/k8sallowedrepos.constraints.gatekeeper.sh --timeout=60s
+Step 4.5: Constraints scoped to the shop namespace
+cat <<'EOF' > constraints.yaml
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequiredNonRoot
+metadata:
+  name: shop-pod-security
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+    - apiGroups: [""]
+      kinds: ["Pod"]
+    namespaces: ["shop"]
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sAllowedRepos
+metadata:
+  name: shop-allowed-repos
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+    - apiGroups: [""]
+      kinds: ["Pod"]
+    namespaces: ["shop"]
+  parameters:
+    repos:
+    - "shop/"
+    - "hashicorp/vault:"
+    - "curlimages/curl:"
+EOF
+kubectl apply -f constraints.yaml
+sleep 15
+kubectl get constraints
+NAME                                                         ENFORCEMENT-ACTION   TOTAL-VIOLATIONS
+k8sallowedrepos.constraints.gatekeeper.sh/shop-allowed-repos   deny                 0
+k8srequirednonroot.constraints.gatekeeper.sh/shop-pod-security deny                 0
+Step 4.6: Test admission
+kubectl -n shop run bad-nginx --image=nginx:1.27 --restart=Never 2>&1 | fold -w 160
+Expected output (the order of the messages can vary):
+Error from server (Forbidden): admission webhook "validation.gatekeeper.sh" denied the request: [shop-allowed-repos] container <bad-nginx> has image <nginx:1.27>, allowed repos are ["shop/", "hashicorp/vault:", "curlimages/curl:"]
+[shop-pod-security] container <bad-nginx> must run with runAsNonRoot: true
+[shop-pod-security] container <bad-nginx> must set allowPrivilegeEscalation: false
+Troubleshooting exercise. Constraints match Pod, not Deployment. Observe what happens when a non-compliant Deployment is created:
+kubectl -n shop create deployment bad-deploy --image=nginx:1.27
+sleep 5
+kubectl -n shop get deploy bad-deploy
+kubectl -n shop get events --field-selector reason=FailedCreate -o custom-columns=MSG:.message --no-headers | head -1 | cut -c1-160
+kubectl -n shop delete deployment bad-deploy
+NAME         READY   UP-TO-DATE   AVAILABLE   AGE
+bad-deploy   0/1     0            0           5s
+Error creating: admission webhook "validation.gatekeeper.sh" denied the request: [shop-allowed-repos] container <nginx> has image ...
+The Deployment object is accepted, but its ReplicaSet cannot create Pods. The denial is only visible in events. Task 5 shows how Kyverno auto-generates controller rules to reject the Deployment itself.
+Verification
+kubectl auth can-i get secrets -n shop --as=system:serviceaccount:shop:ci-deployer
+kubectl get constrainttemplates -o name
+kubectl -n shop run gk-test --image=busybox:1.36 --restart=Never --dry-run=server 2>&1 | grep -c "denied"
+no
+constrainttemplate.templates.gatekeeper.sh/k8sallowedrepos
+constrainttemplate.templates.gatekeeper.sh/k8srequirednonroot
+1
+Task 5: Kyverno Policies and Default-Deny Network Segmentation with Calico
+Step 5.1: Install Kyverno
+helm repo add kyverno https://kyverno.github.io/kyverno/
+helm repo update
+helm install kyverno kyverno/kyverno -n kyverno --create-namespace --version 3.2.6 --wait --timeout 10m
+kubectl -n kyverno get deploy
+NAME                            READY   UP-TO-DATE   AVAILABLE   AGE
+kyverno-admission-controller    1/1     1            1           60s
+kyverno-background-controller   1/1     1            1           60s
+kyverno-cleanup-controller      1/1     1            1           60s
+kyverno-reports-controller      1/1     1            1           60s
+Step 5.2: Give Kyverno permission to generate NetworkPolicies
+Since Kyverno 1.10, the generate controller only gets the permissions you grant it explicitly, through aggregated ClusterRoles.
+mkdir -p ~/aiops-lab/k8s/kyverno && cd ~/aiops-lab/k8s/kyverno
+cat <<'EOF' > rbac-generate.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kyverno:background:networkpolicies
+  labels:
+    app.kubernetes.io/component: background-controller
+    app.kubernetes.io/instance: kyverno
+    app.kubernetes.io/part-of: kyverno
+rules:
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: ["create", "update", "patch", "delete", "get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kyverno:admission:networkpolicies
+  labels:
+    app.kubernetes.io/component: admission-controller
+    app.kubernetes.io/instance: kyverno
+    app.kubernetes.io/part-of: kyverno
+rules:
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: ["create", "update", "patch", "delete", "get", "list", "watch"]
+EOF
+kubectl apply -f rbac-generate.yaml
+Step 5.3: Generate policy: default-deny for restricted namespaces (provided)
+cat <<'EOF' > generate-default-deny.yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: generate-default-deny
+spec:
+  generateExisting: true
+  rules:
+  - name: default-deny-all
+    match:
+      any:
+      - resources:
+          kinds: ["Namespace"]
+          selector:
+            matchLabels:
+              security.aiops/tier: restricted
+    generate:
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      name: default-deny-all
+      namespace: "{{request.object.metadata.name}}"
+      synchronize: true
+      data:
+        spec:
+          podSelector: {}
+          policyTypes: ["Ingress", "Egress"]
+EOF
+kubectl apply -f generate-default-deny.yaml
+kubectl wait --for=condition=Ready clusterpolicy/generate-default-deny --timeout=60s
+kubectl label ns shop security.aiops/tier=restricted --overwrite
+sleep 10
+kubectl -n shop get networkpolicy
+NAME               POD-SELECTOR   AGE
+default-deny-all   <none>         8s
+synchronize: true means that if someone deletes the policy, Kyverno recreates it. Test this:
+kubectl -n shop delete networkpolicy default-deny-all
+sleep 10
+kubectl -n shop get networkpolicy default-deny-all -o name
+networkpolicy.networking.k8s.io/default-deny-all
+Step 5.4: Validate policy: require resource limits (your work)
+Specification. ClusterPolicy require-limits:
+• validationFailureAction: Enforce and background: true.
+• One rule require-cpu-mem-limits that matches Pod in namespace shop.
+• Every container must have resources.limits.cpu and resources.limits.memory (any non-empty value).
+• Message: CPU and memory limits are required in namespace shop.
+Starter:
+cat <<'EOF' > require-limits.yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-limits
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+  - name: require-cpu-mem-limits
+    match:
+      any:
+      - resources:
+          kinds: ["Pod"]
+          namespaces: ["shop"]
+    validate:
+      message: "CPU and memory limits are required in namespace shop."
+      pattern:
+        spec:
+          containers:
+          # TODO: for every container, require resources.limits.cpu and
+          #       resources.limits.memory to be non-empty (Kyverno wildcard "?*")
+          - name: "*"
+EOF
+Reference solution:
+cat <<'EOF' > require-limits.yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-limits
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+  - name: require-cpu-mem-limits
+    match:
+      any:
+      - resources:
+          kinds: ["Pod"]
+          namespaces: ["shop"]
+    validate:
+      message: "CPU and memory limits are required in namespace shop."
+      pattern:
+        spec:
+          containers:
+          - resources:
+              limits:
+                cpu: "?*"
+                memory: "?*"
+EOF
+kubectl apply -f require-limits.yaml
+kubectl wait --for=condition=Ready clusterpolicy/require-limits --timeout=60s
+kubectl get clusterpolicy require-limits -o jsonpath='{.status.autogen.rules[*].name}{"\n"}'
+autogen-require-cpu-mem-limits autogen-cronjob-require-cpu-mem-limits
+Kyverno auto-generated rules for Deployments and CronJobs, so non-compliant controllers are rejected at creation time:
+kubectl -n shop create deployment nolimits --image=shop/api:1.0.0 --dry-run=server 2>&1 | fold -w 160 | head -3
+error: failed to create deployment: admission webhook "validate.kyverno.svc-fail" denied the request:
+resource Deployment/shop/nolimits was blocked due to the following policies
+require-limits: autogen-require-cpu-mem-limits: 'validation error: CPU and memory limits are required in namespace shop. ...'
+Step 5.5: Prove that default-deny is enforced by Calico
+Create a compliant test client. It satisfies Gatekeeper (allowed repository, non-root, no escalation) and Kyverno (limits).
+cat <<'EOF' > ~/aiops-lab/k8s/shop/clients.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: client-allowed
+  namespace: shop
+  labels: { access: shop-api }
+spec:
+  securityContext: { runAsNonRoot: true, runAsUser: 100, seccompProfile: { type: RuntimeDefault } }
+  containers:
+  - name: curl
+    image: curlimages/curl:8.9.1
+    command: ["sleep", "infinity"]
+    securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] }, readOnlyRootFilesystem: true }
+    resources: { limits: { cpu: 100m, memory: 32Mi } }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: client-denied
+  namespace: shop
+spec:
+  securityContext: { runAsNonRoot: true, runAsUser: 100, seccompProfile: { type: RuntimeDefault } }
+  containers:
+  - name: curl
+    image: curlimages/curl:8.9.1
+    command: ["sleep", "infinity"]
+    securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] }, readOnlyRootFilesystem: true }
+    resources: { limits: { cpu: 100m, memory: 32Mi } }
+EOF
+kubectl apply -f ~/aiops-lab/k8s/shop/clients.yaml
+kubectl -n shop wait --for=condition=Ready pod/client-allowed pod/client-denied --timeout=120s
+kubectl -n shop exec client-allowed -- curl -s -m 5 -o /dev/null -w '%{http_code}\n' https://kubernetes.default.svc -k; echo "exit=$?"
+Expected output (DNS and egress are both blocked by default-deny):
+000
+command terminated with exit code 6
+exit=6
+Exit code 6 means "could not resolve host". Egress to CoreDNS is denied. You open exactly the required flows in Task 6.
+Verification
+kubectl get clusterpolicy -o custom-columns=NAME:.metadata.name,READY:.status.conditions[0].status --no-headers
+kubectl -n shop get networkpolicy default-deny-all -o jsonpath='{.spec.policyTypes}{"\n"}'
+kubectl -n shop run nolimit --image=shop/api:1.0.0 --dry-run=server 2>&1 | grep -c "require-limits"
+generate-default-deny   True
+require-limits          True
+["Ingress","Egress"]
+1
+Task 6: Vault-Managed Secrets, cert-manager TLS and Explicit Allow Flows
+Step 6.1: Install Vault (dev mode) with the agent injector
+	Dev mode stores data in memory and is auto-unsealed with a known root token. It is for labs only. Production Vault uses HA storage (Raft), auto-unseal through a KMS, and no root token in day-to-day use.
+helm repo add hashicorp https://helm.releases.hashicorp.com
+helm repo update
+helm install vault hashicorp/vault -n vault --create-namespace --version 0.28.1 \
+  --set server.dev.enabled=true \
+  --set server.dev.devRootToken=root \
+  --set injector.enabled=true \
+  --set server.resources.limits.memory=256Mi \
+  --wait --timeout 10m
+kubectl -n vault get pods
+NAME                                    READY   STATUS    RESTARTS   AGE
+vault-0                                 1/1     Running   0          60s
+vault-agent-injector-xxxxxxxxxx-xxxxx   1/1     Running   0          60s
+Create a helper and write the secrets:
+cat <<'EOF' >> ~/aiops-lab/localstack.env
+vault_exec() { kubectl -n vault exec -i vault-0 -- env VAULT_TOKEN=root VAULT_ADDR=http://127.0.0.1:8200 vault "$@"; }
+EOF
+source ~/aiops-lab/localstack.env
+vault_exec kv put secret/shop/db username=shop_app password="$(openssl rand -hex 16)" >/dev/null
+vault_exec kv put secret/admin/root username=dba password="$(openssl rand -hex 16)" >/dev/null
+vault_exec kv list secret/
+Keys
+----
+admin/
+shop/
+Step 6.2: Kubernetes auth method, policy and role
+vault_exec auth enable kubernetes
+kubectl -n vault exec vault-0 -- sh -c 'VAULT_TOKEN=root vault write auth/kubernetes/config kubernetes_host="https://$KUBERNETES_PORT_443_TCP_ADDR:443"'
+vault_exec policy write shop-api - <<'EOF'
+# Least privilege: read exactly one KV v2 secret, nothing else
+path "secret/data/shop/db" {
+  capabilities = ["read"]
+}
+EOF
+vault_exec write auth/kubernetes/role/shop-api \
+  bound_service_account_names=shop-api \
+  bound_service_account_namespaces=shop \
+  policies=shop-api ttl=1h
+Success! Enabled kubernetes auth method at: kubernetes/
+Success! Data written to: auth/kubernetes/config
+Success! Uploaded policy: shop-api
+Success! Data written to: auth/kubernetes/role/shop-api
+Prove the policy boundary by logging in with the real ServiceAccount token:
+JWT=$(kubectl -n shop create token shop-api --duration=10m)
+APP_TOKEN=$(vault_exec write -field=token auth/kubernetes/login role=shop-api jwt="$JWT")
+kubectl -n vault exec vault-0 -- env VAULT_TOKEN="$APP_TOKEN" vault kv get -field=username secret/shop/db
+kubectl -n vault exec vault-0 -- env VAULT_TOKEN="$APP_TOKEN" vault kv get secret/admin/root 2>&1 | grep -E "Code|permission"
+# A token from a different service account must be rejected by the role binding
+JWT2=$(kubectl -n shop create token ci-deployer --duration=10m)
+vault_exec write auth/kubernetes/login role=shop-api jwt="$JWT2" 2>&1 | grep -E "Code|not authorized|error"
+Expected output:
+shop_app
+Code: 403. Errors:
+* permission denied
+Code: 403. Errors:
+* service account name not authorized
+Step 6.3: Install cert-manager and build a private CA
+kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.15.3/cert-manager.yaml
+kubectl -n cert-manager rollout status deploy/cert-manager-webhook --timeout=300s
+mkdir -p ~/aiops-lab/k8s/pki && cd ~/aiops-lab/k8s/pki
+cat <<'EOF' > ca.yaml
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: selfsigned-bootstrap
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: aiops-root-ca
+  namespace: cert-manager
+spec:
+  isCA: true
+  commonName: aiops-lab-root-ca
+  secretName: aiops-root-ca
+  duration: 87600h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: selfsigned-bootstrap
+    kind: ClusterIssuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: aiops-ca
+spec:
+  ca:
+    secretName: aiops-root-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: shop-api-tls
+  namespace: shop
+spec:
+  secretName: shop-api-tls
+  duration: 2160h
+  renewBefore: 360h
+  commonName: shop-api.shop.svc
+  dnsNames:
+  - shop-api
+  - shop-api.shop.svc
+  - shop-api.shop.svc.cluster.local
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    rotationPolicy: Always
+  usages: ["server auth", "digital signature", "key encipherment"]
+  issuerRef:
+    name: aiops-ca
+    kind: ClusterIssuer
+    group: cert-manager.io
+EOF
+kubectl apply -f ca.yaml
+kubectl -n shop wait --for=condition=Ready certificate/shop-api-tls --timeout=120s
+If the first apply fails with failed calling webhook "webhook.cert-manager.io", the webhook is not serving yet. Wait 20 seconds and apply again.
+Inspect the certificate with OpenSSL:
+cd ~/aiops-lab/k8s/pki
+kubectl -n shop get secret shop-api-tls -o jsonpath='{.data.tls\.crt}' | base64 -d > tls.crt
+kubectl -n shop get secret shop-api-tls -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
+openssl verify -CAfile ca.crt tls.crt
+openssl x509 -in tls.crt -noout -subject -issuer -enddate -ext subjectAltName,extendedKeyUsage
+tls.crt: OK
+subject=CN = shop-api.shop.svc
+issuer=CN = aiops-lab-root-ca
+notAfter=...
+X509v3 Subject Alternative Name:
+    DNS:shop-api, DNS:shop-api.shop.svc, DNS:shop-api.shop.svc.cluster.local
+X509v3 Extended Key Usage:
+    TLS Web Server Authentication
+Step 6.4: Allow only the required network flows (your work)
+Specification. Create ~/aiops-lab/k8s/shop/netpol-allow.yaml with three policies:
+19. allow-dns-egress: all pods in shop may send to pods labelled k8s-app=kube-dns in namespace kube-system, on UDP and TCP port 53.
+20. shop-api-flows: pods labelled app=shop-api may receive on TCP 8443 only from pods labelled access=shop-api in the same namespace. They may send to namespace vault on TCP 8200, which the Vault agent needs.
+21. clients-to-shop-api: pods labelled access=shop-api may send to app=shop-api pods on TCP 8443.
+Starter:
+cat <<'EOF' > ~/aiops-lab/k8s/shop/netpol-allow.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: allow-dns-egress, namespace: shop }
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+  - to:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+      podSelector: { matchLabels: { k8s-app: kube-dns } }
+    ports:
+    # TODO: UDP 53 and TCP 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: shop-api-flows, namespace: shop }
+spec:
+  podSelector: { matchLabels: { app: shop-api } }
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+  # TODO: from pods with label access=shop-api, TCP 8443
+  egress:
+  # TODO: to namespace vault, TCP 8200
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: clients-to-shop-api, namespace: shop }
+spec:
+  podSelector: { matchLabels: { access: shop-api } }
+  policyTypes: ["Egress"]
+  egress:
+  # TODO: to pods app=shop-api, TCP 8443
+EOF
+Reference solution:
+cat <<'EOF' > ~/aiops-lab/k8s/shop/netpol-allow.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: allow-dns-egress, namespace: shop }
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+  - to:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+      podSelector: { matchLabels: { k8s-app: kube-dns } }
+    ports:
+    - { protocol: UDP, port: 53 }
+    - { protocol: TCP, port: 53 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: shop-api-flows, namespace: shop }
+spec:
+  podSelector: { matchLabels: { app: shop-api } }
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+  - from:
+    - podSelector: { matchLabels: { access: shop-api } }
+    ports:
+    - { protocol: TCP, port: 8443 }
+  egress:
+  - to:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: vault } }
+    ports:
+    - { protocol: TCP, port: 8200 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: clients-to-shop-api, namespace: shop }
+spec:
+  podSelector: { matchLabels: { access: shop-api } }
+  policyTypes: ["Egress"]
+  egress:
+  - to:
+    - podSelector: { matchLabels: { app: shop-api } }
+    ports:
+    - { protocol: TCP, port: 8443 }
+EOF
+kubectl apply -f ~/aiops-lab/k8s/shop/netpol-allow.yaml
+Step 6.5: Deploy shop-api
+The Deployment passes through four admission layers in order: the Vault injector (mutating), then Gatekeeper and Kyverno (validating). Run the deploy as the CI identity to prove the RBAC is sufficient:
+kubectl apply -f ~/aiops-lab/k8s/shop/deployment.yaml --as=system:serviceaccount:shop:ci-deployer
+kubectl -n shop rollout status deploy/shop-api --timeout=180s
+kubectl -n shop get pod -l app=shop-api -o jsonpath='{range .items[0].spec.initContainers[*]}init:{.name} {end}{range .items[0].spec.containers[*]}{.name} {end}{"\n"}'
+deployment "shop-api" successfully rolled out
+init:vault-agent-init api vault-agent
+Check that the secret is present only as an in-memory file, not as a Kubernetes Secret:
+kubectl -n shop exec deploy/shop-api -c api -- sh -c 'mount | grep /vault/secrets; cut -d= -f1 /vault/secrets/db.env'
+kubectl -n shop get secrets -o name
+tmpfs on /vault/secrets type tmpfs (rw,relatime)
+DB_USER
+DB_PASS
+secret/shop-api-tls
+Step 6.6: Test the traffic matrix and TLS
+kubectl -n shop exec client-allowed -- curl -s -m 5 --cacert /dev/null -k https://shop-api.shop.svc/ ; echo
+kubectl -n shop exec client-denied -- curl -s -m 5 -k https://shop-api.shop.svc/ ; echo "client-denied exit=$?"
+API_IP=$(kubectl -n shop get pod -l app=shop-api -o jsonpath='{.items[0].status.podIP}')
+kubectl -n shop exec client-denied -- curl -s -m 5 -k "https://$API_IP:8443/" ; echo "client-denied by IP exit=$?"
+Expected output:
+{"service": "shop-api", "db_secret_loaded": true, "db_user": "shop_app"}
+client-denied exit=6
+client-denied by IP exit=28
+Exit code 6 means DNS works but there is no egress to shop-api for this pod. Exit code 28 is a timeout. The request to the IP is dropped by client-denied's missing egress rule and by shop-api's ingress rule.
+Full TLS verification against the private CA, with hostname check, through a port-forward:
+cd ~/aiops-lab/k8s/pki
+kubectl -n shop port-forward deploy/shop-api 18443:8443 >/dev/null 2>&1 &
+PF=$!; sleep 3
+curl -s --cacert ca.crt --resolve shop-api.shop.svc:18443:127.0.0.1 https://shop-api.shop.svc:18443/healthz; echo
+echo | openssl s_client -connect 127.0.0.1:18443 -servername shop-api.shop.svc -CAfile ca.crt -verify_hostname shop-api.shop.svc 2>/dev/null | grep -E "Verify return code|Protocol"
+kill $PF
+ok
+    Protocol  : TLSv1.3
+    Verify return code: 0 (ok)
+Verification
+kubectl -n shop get deploy shop-api -o jsonpath='{.status.readyReplicas}{"\n"}'
+kubectl -n shop get certificate shop-api-tls -o jsonpath='{.status.conditions[0].status}{"\n"}'
+kubectl -n shop get networkpolicy --no-headers | wc -l
+kubectl -n shop exec client-allowed -- curl -s -m 5 -k https://shop-api.shop.svc/ | jq -r .db_secret_loaded
+1
+True
+4
+true
+Task 7: Runtime Threat Detection with Falco
+Step 7.1: Custom rule for the workload
+Falco default rules cover generic threats such as shells in containers and sensitive file reads. Add a workload-specific rule: only the application interpreter (and the Vault agent) may read /vault/secrets.
+mkdir -p ~/aiops-lab/k8s/falco && cd ~/aiops-lab/k8s/falco
+cat <<'EOF' > values.yaml
+driver:
+  kind: modern_ebpf
+tty: true
+collectors:
+  docker:
+    enabled: false
+  crio:
+    enabled: false
+  containerd:
+    enabled: true
+    socket: /run/k3s/containerd/containerd.sock
+falco:
+  json_output: true
+  json_include_output_property: true
+  priority: notice
+resources:
+  requests: { cpu: 100m, memory: 256Mi }
+  limits: { cpu: 1000m, memory: 768Mi }
+customRules:
+  aiops-rules.yaml: |-
+    - list: shop_api_allowed_secret_readers
+      items: [python, python3, python3.12, vault]
+- rule: Shop API Vault Secret Read by Unexpected Process
+      desc: >
+        A process other than the application interpreter or vault-agent
+        opened a Vault-rendered secret file in the shop namespace.
+      condition: >
+        open_read and container
+        and k8s.ns.name = "shop"
+        and fd.name startswith /vault/secrets/
+        and not proc.name in (shop_api_allowed_secret_readers)
+      output: >
+        Vault secret read by unexpected process (user=%user.name uid=%user.uid
+        proc=%proc.name cmdline=%proc.cmdline file=%fd.name ns=%k8s.ns.name
+        pod=%k8s.pod.name container=%container.name)
+      priority: WARNING
+      tags: [aiops, secrets, mitre_credential_access, T1552]
+EOF
+helm repo add falcosecurity https://falcosecurity.github.io/charts
+helm repo update
+helm install falco falcosecurity/falco -n falco --create-namespace --version 4.8.1 -f values.yaml --wait --timeout 10m
+kubectl -n falco get pods
+kubectl -n falco logs ds/falco -c falco | grep -E "Loading rules|Opening|aiops" | head -5
+Expected output (key lines):
+NAME          READY   STATUS    RESTARTS   AGE
+falco-xxxxx   2/2     Running   0          90s
+... Loading rules from file /etc/falco/falco_rules.yaml
+... Loading rules from file /etc/falco/rules.d/aiops-rules.yaml
+... Opening 'syscall' source with modern BPF probe.
+Step 7.2: Simulate an intruder
+The intruder uses kubectl exec with a TTY (an interactive shell), dumps the secret, enumerates users and fetches a tool:
+for i in 1 2 3; do
+  kubectl -n shop exec -t deploy/shop-api -c api -- sh -c 'id; cat /vault/secrets/db.env >/dev/null; cat /etc/passwd >/dev/null; wget -q -T 2 -O /dev/null http://example.com || true'
+  sleep 2
+done
+# legitimate traffic, which must NOT alert
+for i in $(seq 1 5); do kubectl -n shop exec client-allowed -- curl -s -k -o /dev/null https://shop-api.shop.svc/; done
+sleep 5
+Step 7.3: Read the alerts
+kubectl -n falco logs ds/falco -c falco --since=10m | grep '^{' > ~/aiops-lab/falco-live.jsonl
+jq -r 'select(.output_fields["k8s.ns.name"]=="shop") | [.priority, .rule, .output_fields["proc.name"]] | @tsv' ~/aiops-lab/falco-live.jsonl | sort | uniq -c
+Expected output (key lines):
+      3 Notice	Terminal shell in container	sh
+      3 Warning	Shop API Vault Secret Read by Unexpected Process	cat
+Note that no alert appears for python. The application's own reads, triggered by the curl calls, match the allowlist.
+Troubleshooting exercise: tuning. Inspect one alert to see the full Kubernetes context that Falco attaches:
+jq 'select(.rule|test("Vault Secret")) | .output_fields | {"k8s.pod.name","container.name","proc.cmdline","user.uid"}' ~/aiops-lab/falco-live.jsonl | head -8
+If you see alerts for the app's own process, its proc.name is not in the list. Find the real name with jq -r '.output_fields["proc.name"]', then add it to shop_api_allowed_secret_readers and helm upgrade with the same values file. Do not widen the list to every process. That would blind the rule.
+Verification
+kubectl -n falco get ds falco -o jsonpath='{.status.numberReady}{"\n"}'
+grep -c "Shop API Vault Secret Read by Unexpected Process" ~/aiops-lab/falco-live.jsonl
+grep -c "Terminal shell in container" ~/aiops-lab/falco-live.jsonl
+1
+3
+3
+Any count of 1 or more for the last two lines is a pass.
+Task 8: AI-Assisted Alert Triage with an Isolation Forest
+The SOC receives thousands of low-value Falco events a week. You will train an unsupervised anomaly detector on one week of baseline events. The dataset is synthetic and generated by the lab; it contains one hidden intrusion. The model ranks 5-minute activity windows per pod by anomaly score. You will then score your live Falco alerts from Task 7 with the same model.
+Step 8.1: Generate the training dataset
+mkdir -p ~/aiops-lab/ml && cd ~/aiops-lab/ml
+cat <<'EOF' > gen_events.py
+#!/usr/bin/env python3
+"""Generate one week of synthetic Falco-like events with one hidden intrusion."""
+import csv
+import datetime as dt
+import random
+random.seed(7)
+START = dt.datetime(2024, 9, 2, 0, 0, 0)
+WINDOWS = 7 * 24 * 12  # 5-minute windows in one week
+# ns, pod, rule, priority, candidate procs, file
+SOURCES = [
+    ("kyverno", "kyverno-admission-controller", "Contact K8S API Server From Container", "Notice", ["kyverno"], ""),
+    ("gatekeeper-system", "gatekeeper-audit", "Contact K8S API Server From Container", "Notice", ["manager"], ""),
+    ("vault", "vault-0", "Contact K8S API Server From Container", "Notice", ["vault"], ""),
+    ("cert-manager", "cert-manager-cainjector", "Contact K8S API Server From Container", "Notice", ["cainjector"], ""),
+    # rare, benign business-hours false positive: deploy hook reading secret via sh
+    ("shop", "shop-api", "Shop API Vault Secret Read by Unexpected Process", "Warning", ["sh"], "/vault/secrets/db.env"),
+]
+ATTACK_CHAIN = [
+    ("Terminal shell in container", "Notice", "sh", ""),
+    ("Shop API Vault Secret Read by Unexpected Process", "Warning", "cat", "/vault/secrets/db.env"),
+    ("Read sensitive file untrusted", "Warning", "cat", "/etc/shadow"),
+    ("Launch Suspicious Network Tool in Container", "Notice", "nc", ""),
+    ("Drop and execute new binary in container", "Critical", "xmrig", "/tmp/xmrig"),
+]
+rows = []
+for w in range(WINDOWS):
+    base = START + dt.timedelta(minutes=5 * w)
+    for ns, pod, rule, prio, procs, f in SOURCES:
+        p = 0.25
+        if ns == "shop":
+            p = 0.02 if 8 <= base.hour < 18 else 0.0
+        if random.random() < p:
+            for _ in range(random.randint(1, 3)):
+                ts = base + dt.timedelta(seconds=random.randint(0, 299))
+                rows.append(dict(time=ts.isoformat() + "Z", rule=rule, priority=prio, ns=ns,
+                                 pod=pod, proc=random.choice(procs), file=f, is_attack=0))
+attack_start = dt.datetime(2024, 9, 6, 3, 10, 0)
+for i in range(4):
+    base = attack_start + dt.timedelta(minutes=5 * i)
+    for _ in range(random.randint(8, 14)):
+        rule, prio, proc, f = random.choice(ATTACK_CHAIN)
+        ts = base + dt.timedelta(seconds=random.randint(0, 299))
+        rows.append(dict(time=ts.isoformat() + "Z", rule=rule, priority=prio, ns="shop",
+                         pod="shop-api", proc=proc, file=f, is_attack=1))
+rows.sort(key=lambda r: r["time"])
+with open("events_week.csv", "w", newline="") as fh:
+    w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+    w.writeheader()
+    w.writerows(rows)
+print(f"events: {len(rows)} (attack events: {sum(r['is_attack'] for r in rows)})")
+EOF
+../.venv-ml/bin/python gen_events.py
+head -3 events_week.csv
+Expected output (exact counts depend on the seed; they are stable between runs):
+events: 9xxx (attack events: 4x)
+time,rule,priority,ns,pod,proc,file,is_attack
+2024-09-02T00:00:..Z,Contact K8S API Server From Container,Notice,kyverno,kyverno-admission-controller,kyverno,,0
+Step 8.2: Feature engineering and model (your work)
+Specification for build_features(df).
+Group events by (ns, pod, window), where window is time floored to 5 minutes. For each group compute:
+Feature	Definition
+n_events	number of events
+n_rules	number of distinct rules
+n_procs	number of distinct process names
+max_prio	maximum numeric priority (use the PRIO map; unknown values become 2)
+n_shell	events whose rule contains "shell" (case-insensitive)
+n_secret	events whose file starts with /vault/secrets
+night	1 if the window hour is between 00 and 05 inclusive, else 0
+is_attack	maximum of is_attack in the group (label, used only for evaluation)
+Return a DataFrame with ns, pod, window and these columns.
+Starter:
+cat <<'EOF' > triage.py
+#!/usr/bin/env python3
+import json
+import sys
+import pandas as pd
+from sklearn.ensemble import IsolationForest
+PRIO = {"EMERGENCY": 7, "ALERT": 6, "CRITICAL": 5, "ERROR": 4, "WARNING": 3,
+        "NOTICE": 2, "INFORMATIONAL": 1, "INFO": 1, "DEBUG": 0}
+FEATURES = ["n_events", "n_rules", "n_procs", "max_prio", "n_shell", "n_secret", "night"]
+def load_csv(path):
+    df = pd.read_csv(path, keep_default_na=False)
+    df["time"] = pd.to_datetime(df["time"], utc=True, format="ISO8601")
+    return df
+def load_falco_jsonl(path):
+    recs = []
+    with open(path) as fh:
+        for line in fh:
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            e = json.loads(line)
+            of = e.get("output_fields", {})
+            recs.append(dict(time=e["time"], rule=e["rule"], priority=e["priority"],
+                             ns=of.get("k8s.ns.name") or "host", pod=of.get("k8s.pod.name") or "host",
+                             proc=of.get("proc.name") or "", file=of.get("fd.name") or "", is_attack=0))
+    df = pd.DataFrame(recs)
+    if not df.empty:
+        df["time"] = pd.to_datetime(df["time"], utc=True, format="ISO8601")
+    return df
+def build_features(df):
+    df = df.copy()
+    # TODO 1: df["window"] = 5-minute floor of df["time"]
+    # TODO 2: helper columns prio_num, is_shell, is_secret
+    # TODO 3: groupby(["ns","pod","window"]).agg(...) producing n_events, n_rules,
+    #         n_procs, max_prio, n_shell, n_secret, is_attack ; reset_index()
+    # TODO 4: night = 1 when window hour in 0..5
+    raise NotImplementedError("implement build_features")
+def explain(row, baseline):
+    z = ((row[FEATURES] - baseline[FEATURES].mean()) / (baseline[FEATURES].std() + 1e-9)).astype(float)
+    top = z.sort_values(ascending=False).head(3)
+    return ", ".join(f"{k}={row[k]} (z={v:.1f})" for k, v in top.items())
+def main():
+    train = build_features(load_csv("events_week.csv"))
+    model = IsolationForest(n_estimators=300, contamination=0.005, random_state=42)
+    model.fit(train[FEATURES])
+    train["score"] = -model.decision_function(train[FEATURES])
+    train["flag"] = model.predict(train[FEATURES]) == -1
+print(f"windows: {len(train)}  attack windows: {int(train.is_attack.sum())}  flagged: {int(train.flag.sum())}")
+    top = train.sort_values("score", ascending=False).head(8)
+    print("\nTOP ANOMALIES (training week)")
+    for _, r in top.iterrows():
+        print(f"{r.window:%Y-%m-%d %H:%M} {r.ns}/{r.pod:<30} score={r.score:.3f} attack={r.is_attack} | {explain(r, train)}")
+att = train[train.is_attack == 1]
+    recall = att.flag.mean() if len(att) else 0.0
+    prec = train[train.flag].is_attack.mean() if train.flag.any() else 0.0
+    print(f"\nrecall={recall:.2f} precision={prec:.2f}")
+if len(sys.argv) > 1:
+        live = load_falco_jsonl(sys.argv[1])
+        if live.empty:
+            print("\nno live events")
+            return
+        lf = build_features(live)
+        lf["score"] = -model.decision_function(lf[FEATURES])
+        lf["flag"] = model.predict(lf[FEATURES]) == -1
+        print("\nLIVE FALCO WINDOWS")
+        for _, r in lf.sort_values("score", ascending=False).head(5).iterrows():
+            print(f"{r.window:%H:%M} {r.ns}/{r.pod:<34} score={r.score:.3f} flagged={r.flag} | {explain(r, train)}")
+        lf.to_csv("live_scored.csv", index=False)
+train.sort_values("score", ascending=False).head(50).to_csv("triage_report.csv", index=False)
+if __name__ == "__main__":
+    main()
+EOF
+Reference implementation of build_features. Apply it with the patch below if you get stuck:
+cd ~/aiops-lab/ml
+../.venv-ml/bin/python - <<'PYEOF'
+import pathlib, re
+p = pathlib.Path("triage.py")
+s = p.read_text()
+impl = '''def build_features(df):
+    df = df.copy()
+    df["window"] = df["time"].dt.floor("5min")
+    df["prio_num"] = df["priority"].astype(str).str.upper().map(PRIO).fillna(2)
+    df["is_shell"] = df["rule"].str.contains("shell", case=False).astype(int)
+    df["is_secret"] = df["file"].astype(str).str.startswith("/vault/secrets").astype(int)
+    feats = (df.groupby(["ns", "pod", "window"])
+               .agg(n_events=("rule", "size"), n_rules=("rule", "nunique"),
+                    n_procs=("proc", "nunique"), max_prio=("prio_num", "max"),
+                    n_shell=("is_shell", "sum"), n_secret=("is_secret", "sum"),
+                    is_attack=("is_attack", "max"))
+               .reset_index())
+    feats["night"] = feats["window"].dt.hour.between(0, 5).astype(int)
+    return feats
+'''
+s = re.sub(r"def build_features\(df\):.*?raise NotImplementedError\(\"implement build_features\"\)\n", impl, s, flags=re.S)
+p.write_text(s)
+PYEOF
+grep -c NotImplementedError triage.py
+0
+Step 8.3: Run the triage
+cd ~/aiops-lab/ml
+../.venv-ml/bin/python triage.py ~/aiops-lab/falco-live.jsonl
+Expected output (scores vary slightly; the structure and the ranking are what matter):
+windows: 3xxx  attack windows: 4  flagged: 1x
+TOP ANOMALIES (training week)
+2024-09-06 03:15 shop/shop-api                       score=0.2xx attack=1 | n_rules=5 (z=2x.x), n_procs=4 (z=1x.x), n_shell=3 (z=...)
+2024-09-06 03:20 shop/shop-api                       score=0.2xx attack=1 | ...
+2024-09-06 03:10 shop/shop-api                       score=0.2xx attack=1 | ...
+2024-09-06 03:25 shop/shop-api                       score=0.2xx attack=1 | ...
+2024-09-0x 1x:xx shop/shop-api                       score=0.0xx attack=0 | n_secret=1 ...
+...
+recall=1.00 precision=0.2x
+LIVE FALCO WINDOWS
+hh:mm shop/shop-api-xxxxxxxxxx-xxxxx               score=0.1xx flagged=True | n_shell=3 (z=...), n_rules=2 (z=...), n_secret=3 (z=...)
+Interpretation questions. Answer these in ~/aiops-lab/ml/answers.txt:
+22. Why do the attack windows rank at the top even though no single event in them has a unique rule name? (Hint: n_rules and n_procs combine several weak signals.)
+23. Precision is much lower than recall. Why is that acceptable for a triage ranker, and what would you change (contamination, features) to reduce false positives?
+24. Your live windows have night=0, but they are still flagged. Which features drove that?
+25. Name one way an attacker could evade this model, and one compensating control from Tasks 4 to 7.
+cat <<'EOF' > ~/aiops-lab/ml/answers.txt
+1.
+2.
+3.
+4.
+EOF
+Verification
+cd ~/aiops-lab/ml
+test -s triage_report.csv && head -5 triage_report.csv | cut -d, -f1-4,12-13
+../.venv-ml/bin/python -c "
+import pandas as pd
+r = pd.read_csv('triage_report.csv')
+print('attack windows in top 5:', int(r.head(5).is_attack.sum()))
+"
+test -s live_scored.csv && ../.venv-ml/bin/python -c "import pandas as pd; d=pd.read_csv('live_scored.csv'); print('live flagged windows:', int(d.flag.sum()))"
+ns,pod,window,n_events,score,flag
+shop,shop-api,2024-09-06 03:15:00+00:00,...
+attack windows in top 5: 4
+live flagged windows: 1
+A live flagged count of 1 or more is a pass. If it is 0, run the intruder loop from Step 7.2 again two or three more times in the same 5-minute window, then re-export the logs and re-run the triage.
+Troubleshooting
+Symptom	Cause	Fix
+docker: permission denied ... docker.sock	The group change has not taken effect	Log out and back in, or run newgrp docker
+Calico pods crash, or the node stays NotReady for more than 10 minutes	CNI path or IP-forwarding issue on k3s-in-Docker	Check kubectl -n calico-system logs ds/calico-node and kubectl describe node. Fallback: k3d cluster delete aiops-sec and recreate with only --k3s-arg "--disable=traefik@server:*". k3s then uses Flannel and its built-in NetworkPolicy controller, which enforces the same NetworkPolicy objects. Skip Step 1.2 and continue.
+kube-bench Job fails with unable to find config for benchmark	Benchmark name differs in the image	kubectl logs job/kube-bench, then try --benchmark k3s-cis-1.24. Delete the Job and re-apply.
+Checkov reports CKV_AWS_41	Keys hard-coded in the provider block	Remove access_key and secret_key; use the environment variables from localstack.env
+terraform apply hangs on IAM or STS	LocalStack is not ready, or the endpoint is wrong	Run curl localhost:4566/_localstack/health; confirm the endpoints block and skip_requesting_account_id = true
+ErrImageNeverPull or ImagePullBackOff for shop/api:1.0.0	Image not imported into k3d	k3d image import shop/api:1.0.0 -c aiops-sec; keep imagePullPolicy: IfNotPresent
+Deployment 0/1 and no pods	Admission denial on Pods (Gatekeeper matches Pods)	kubectl -n shop get events --field-selector reason=FailedCreate and read the constraint message
+Pod stuck in Init:0/1 (vault-agent-init)	The Vault agent cannot reach Vault: missing DNS or 8200 egress, or wrong role	kubectl -n shop logs <pod> -c vault-agent-init. A dial tcp ... i/o timeout means a NetworkPolicy problem; permission denied means check the role's bound SA and namespace
+vault-agent containers denied by Gatekeeper	The repo list does not include hashicorp/vault:	Fix the constraint parameters; check the injected image with `kubectl -n vault get deploy vault-agent-injector -o yaml
+failed calling webhook "webhook.cert-manager.io"	cert-manager webhook still starting	Wait 20 to 30 seconds and re-apply
+Kyverno generate does not create the NetworkPolicy	Missing RBAC for the background controller	Apply rbac-generate.yaml, then `kubectl -n kyverno logs deploy/kyverno-background-controller
+Falco pod CrashLoopBackOff with a driver error	Kernel lacks BTF, or the modern eBPF probe is unsupported	Check ls /sys/kernel/btf/vmlinux on the VM. Ubuntu 22.04 GA and HWE kernels include it. If missing, helm upgrade ... --set driver.kind=ebpf
+Falco alerts lack k8s.ns.name (shows <NA>)	Wrong containerd socket	Confirm collectors.containerd.socket=/run/k3s/containerd/containerd.sock, then helm upgrade
+No "Terminal shell in container" alert	kubectl exec without -t gives no TTY	Use kubectl exec -t ... from an interactive SSH session
+OOMKilled pods or a very slow cluster	VM below 6 GB RAM	Stop LocalStack after Task 2 (docker stop localstack) and keep single replicas
+Challenge Extension
+Goal: close the loop from detection to response (automated containment) and add Vault dynamic credentials.
+26. Write ~/aiops-lab/ml/respond.py. It reads live_scored.csv and, for every flagged window in namespace shop, labels the offending pod quarantine=true using kubectl (subprocess). Use a dedicated ServiceAccount, soc-responder, whose Role allows only get and patch on pods in shop. Run it with kubectl --as=system:serviceaccount:shop:soc-responder and prove with kubectl auth can-i that it cannot delete pods.
+27. Create a NetworkPolicy quarantine-isolate that selects quarantine=true and allows no ingress or egress. Because NetworkPolicies are additive, explain in writing why this alone does not isolate a pod that other policies already allow. Then solve the problem with a Calico GlobalNetworkPolicy (projectcalico.org/v3, applied with calicoctl or the Calico API server). Give it a lower order value than the Kubernetes policies and a Deny action for quarantine == 'true'. Hint: this requires the Calico CNI path, not the k3s fallback.
+28. Replace the static KV secret with a Vault database secrets engine. Run a PostgreSQL 16 pod in a new namespace data (respecting the Kyverno and Gatekeeper rules if you extend them to it). Configure database/roles/shop-api with default_ttl=5m, and change the agent template to database/creds/shop-api. Show that the rendered username changes after the TTL, and that the old credential stops working.
+Success criteria: the quarantined pod cannot be reached by client-allowed, soc-responder cannot delete or exec into pods, and two consecutive reads of /vault/secrets/db.env taken 6 minutes apart show different usernames.
+Validation Checklist
+Run this script at the end. Every line should print PASS.
+cat <<'EOF' > ~/aiops-lab/validate.sh
+#!/usr/bin/env bash
+set -u
+source ~/aiops-lab/localstack.env
+pass=0; fail=0
+check() { local name="$1"; shift; if eval "$@" >/dev/null 2>&1; then echo "PASS  $name"; pass=$((pass+1)); else echo "FAIL  $name"; fail=$((fail+1)); fi; }
+echo "== Task 1: cluster and CNI"
+check "node Ready"                       "kubectl get nodes --no-headers | grep -q ' Ready '"
+check "Calico or NetworkPolicy capable"  "kubectl -n calico-system get ds calico-node || kubectl -n kube-system get pods | grep -q coredns"
+check "kube-bench baseline saved"        "grep -q 'Summary' ~/aiops-lab/kube-bench-baseline.txt"
+echo "== Task 2: IAM as code"
+check "Checkov IAM/S3 checks pass"       "cd ~/aiops-lab/terraform && ~/aiops-lab/.venv-sec/bin/checkov -d . --framework terraform --check \$CHECKS --quiet --compact"
+check "policy has no s3:*"               "! awsl iam get-policy-version --policy-arn \$(awsl iam list-policies --scope Local --query \"Policies[?PolicyName=='shop-api-s3'].Arn\" --output text) --version-id v1 | grep -q 's3:\\*'"
+check "bucket public access blocked"     "awsl s3api get-public-access-block --bucket shopco-orders | grep -q '\"BlockPublicAcls\": true'"
+echo "== Task 3: supply chain"
+check "image gate (Trivy)"               "trivy image --quiet --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 shop/api:1.0.0"
+check "manifest gate (Trivy)"            "trivy config --quiet --severity HIGH,CRITICAL --exit-code 1 ~/aiops-lab/k8s/shop/deployment.yaml"
+echo "== Task 4: RBAC and Gatekeeper"
+check "ci-deployer cannot read secrets"  "[ \"\$(kubectl auth can-i get secrets -n shop --as=system:serviceaccount:shop:ci-deployer)\" = no ]"
+check "ci-deployer can deploy"           "[ \"\$(kubectl auth can-i create deployments -n shop --as=system:serviceaccount:shop:ci-deployer)\" = yes ]"
+check "Gatekeeper denies nginx"          "kubectl -n shop run v-gk --image=nginx:1.27 --dry-run=server 2>&1 | grep -q validation.gatekeeper.sh"
+echo "== Task 5: Kyverno and NetworkPolicy"
+check "Kyverno denies no-limits pod"     "kubectl -n shop run v-ky --image=shop/api:1.0.0 --dry-run=server 2>&1 | grep -q require-limits"
+check "default-deny generated"           "kubectl -n shop get networkpolicy default-deny-all"
+echo "== Task 6: Vault, TLS, flows"
+check "shop-api ready"                   "[ \"\$(kubectl -n shop get deploy shop-api -o jsonpath='{.status.readyReplicas}')\" = 1 ]"
+check "certificate Ready"                "kubectl -n shop get certificate shop-api-tls -o jsonpath='{.status.conditions[0].status}' | grep -q True"
+check "allowed client gets secret flag"  "kubectl -n shop exec client-allowed -- curl -s -m 5 -k https://shop-api.shop.svc/ | grep -q '\"db_secret_loaded\": true'"
+check "denied client blocked"            "! kubectl -n shop exec client-denied -- curl -s -m 5 -k https://shop-api.shop.svc/"
+check "no DB secret in k8s Secrets"      "! kubectl -n shop get secrets -o name | grep -qi db"
+echo "== Task 7: Falco"
+check "Falco running"                    "[ \"\$(kubectl -n falco get ds falco -o jsonpath='{.status.numberReady}')\" -ge 1 ]"
+check "custom rule fired"                "grep -q 'Shop API Vault Secret Read' ~/aiops-lab/falco-live.jsonl"
+echo "== Task 8: ML triage"
+check "triage report exists"             "test -s ~/aiops-lab/ml/triage_report.csv"
+check "attacks in top 5"                 "~/aiops-lab/.venv-ml/bin/python -c \"import pandas as pd,sys; sys.exit(0 if pd.read_csv('$HOME/aiops-lab/ml/triage_report.csv').head(5).is_attack.sum()>=3 else 1)\""
+echo; echo "Result: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x ~/aiops-lab/validate.sh
+~/aiops-lab/validate.sh
+Expected final line:
+Result: 22 passed, 0 failed
+Cleanup
+# Kubernetes cloud (removes every in-cluster component at once)
+k3d cluster delete aiops-sec
+# Local AWS emulator
+docker rm -f localstack
+# Optional: free disk space used by images
+docker image rm shop/api:1.0.0 shop/api:0.9.0 2>/dev/null
+docker system prune -f
+# Optional: remove lab files and virtual environments
+rm -rf ~/aiops-lab
+# Optional: revert the kernel parameter file
+sudo rm -f /etc/sysctl.d/99-aiops-lab.conf && sudo sysctl --system >/dev/null
+Expected:
+INFO[0000] Deleting cluster 'aiops-sec'
+...
+INFO[0003] Successfully deleted cluster aiops-sec!
+localstack
+Summary and Key Takeaways
+• Benchmark first, then control. kube-bench gave a CIS baseline. Many policy-level checks are manual by nature, and you closed them with concrete controls: RBAC, admission policy, NetworkPolicy and an external secret store.
+• Least privilege is something you prove, not just write.
+• AWS IAM: Checkov and tfsec gated scope, actions and conditions as code, because the emulator does not enforce IAM.
+• Kubernetes RBAC: kubectl auth can-i proved the boundaries of each identity.
+• Vault: a 403 on any path except one proved the boundary, and the role is bound to a single ServiceAccount in a single namespace.
+• Shift-left gates rely on exit codes. Trivy, Checkov and tfsec return non-zero on findings, which makes them CI gates. Exceptions such as KMS and logging were excluded explicitly and with justification, not silently.
+• Admission control is layered. Gatekeeper (Rego, matched on Pods) and Kyverno (YAML patterns, auto-generated controller rules, generate with synchronize) complement each other. Matching on Pods catches injected sidecars. Kyverno's autogen catches problems earlier, on the Deployment.
+• Network policy starts with default-deny. Kyverno guaranteed a default-deny in every restricted namespace. Calico enforced it, and only the DNS, Vault and client-to-API flows were opened.
+• Secrets never touch Git or etcd. The Vault agent rendered credentials into an in-memory volume, with authentication based on short-lived ServiceAccount tokens. cert-manager issued and rotates the workload certificate from a private CA, and OpenSSL verified the chain and hostname.
+• Runtime detection needs workload context. Falco's default rules caught the interactive shell. A custom, allowlist-based rule caught credential access (MITRE T1552) and stayed silent for the legitimate interpreter.
+• AI assists triage; it does not replace controls. An Isolation Forest over per-pod, per-window features put the intrusion at the top of thousands of noisy events, with explainable z-score drivers. Its low precision and possible evasion are why it sits on top of preventive controls, not instead of them.
+
+ 
+
