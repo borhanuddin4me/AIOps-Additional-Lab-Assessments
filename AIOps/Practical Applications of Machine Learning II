@@ -1,0 +1,1499 @@
+Practical Applications of Machine Learning II: Building an AIOps Anomaly Detection, Forecasting and Model Operations Pipeline
+Overview
+Scenario. You are an ML engineer on the AIOps team of "ShopFast", an e-commerce platform. The SRE team is tired of static alert thresholds that fire constantly at peak traffic and miss slow failures such as memory leaks. You have been asked to build a machine-learning operations pipeline that does the following:
+1. Detects anomalies in service metrics (requests, CPU, memory, latency, error rate).
+2. Detects anomalous behaviour in application logs, using template mining.
+3. Forecasts traffic for capacity planning.
+4. Is tracked, versioned and registered in a model registry.
+5. Is served as a containerised scoring API with Prometheus metrics.
+6. Is monitored for data drift and retrained, then promoted with a champion/challenger process.
+All telemetry is generated locally by a reproducible simulator that injects labelled incidents. No cloud services are used.
+What you will build:
+Component	Tooling
+Synthetic telemetry (metrics and logs with labelled incidents)	Python, NumPy, pandas
+Statistical baseline detector (rolling robust z-score)	pandas
+Unsupervised ML detectors (Isolation Forest, Local Outlier Factor)	scikit-learn
+Experiment tracking and model registry (aliases)	MLflow 2.14 (local server, SQLite)
+Log template mining and log anomaly detection	Drain3, scikit-learn
+Traffic forecasting with quantile regression	scikit-learn HistGradientBoosting
+Scoring microservice	FastAPI, Uvicorn, Docker
+Model monitoring and alerting	prometheus-client, Prometheus 2.53
+Drift detection	PSI and Kolmogorov-Smirnov test (SciPy)
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+• Engineer time-series features for operational telemetry and explain the train/serve skew risk.
+• Build and evaluate statistical and ML anomaly detectors with AIOps-relevant metrics: point precision/recall/F1, event recall and false alerts per day.
+• Tune decision thresholds on a validation split without leaking test data.
+• Track experiments, register models and manage aliases (champion, challenger, previous) in MLflow, using the Python API and the REST API.
+• Parse unstructured logs into templates with Drain3 and detect anomalous log windows.
+• Produce point and quantile traffic forecasts and turn them into a capacity recommendation.
+• Package a model as a containerised REST service with input validation, health checks and Prometheus instrumentation.
+• Detect data drift with PSI and KS tests, retrain, and promote a model through a champion/challenger gate.
+Prerequisites
+• Comfortable with the Linux shell, SSH, file editing and process management.
+• Working knowledge of Python, pandas and scikit-learn (fit/predict, pipelines).
+• Basic understanding of anomaly detection, classification metrics and Docker.
+• Server: Ubuntu 22.04, sudo access, internet access, about 6 GB of free disk space.
+Lab Environment Setup
+Step 1: Install system packages and Docker
+sudo apt-get update
+sudo apt-get install -y python3-venv python3-pip python3-dev build-essential \
+  jq curl ca-certificates docker.io
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+Group membership only takes effect in a new login session. Log out and reconnect:
+exit
+Reconnect with SSH, then confirm that Docker works without sudo:
+docker run --rm hello-world | grep "Hello from Docker"
+Expected output:
+Hello from Docker!
+Step 2: Create the project layout
+mkdir -p ~/aiops-lab/{src,data,results,mlflow/artifacts,service/model,monitoring}
+cd ~/aiops-lab
+Step 3: Create a Python virtual environment with pinned packages
+cat <<'EOF' > ~/aiops-lab/requirements-lab.txt
+numpy==1.26.4
+pandas==2.2.2
+scipy==1.13.1
+scikit-learn==1.4.2
+joblib==1.4.2
+mlflow==2.14.3
+drain3==0.9.11
+fastapi==0.111.0
+uvicorn==0.30.1
+prometheus-client==0.20.0
+requests==2.32.3
+EOF
+cd ~/aiops-lab
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip==24.0 wheel
+pip install -r requirements-lab.txt
+The installation takes 2 to 5 minutes because MLflow pulls in several dependencies.
+Step 4: Verify the environment
+python - <<'EOF'
+from importlib.metadata import version
+for p in ["numpy", "pandas", "scikit-learn", "mlflow", "drain3", "fastapi", "prometheus-client"]:
+    print(f"{p:<18} {version(p)}")
+EOF
+python3 --version
+docker --version
+Expected output (the Docker patch version may differ):
+numpy              1.26.4
+pandas             2.2.2
+scikit-learn       1.4.2
+mlflow             2.14.3
+drain3             0.9.11
+fastapi            0.111.0
+prometheus-client  0.20.0
+Python 3.10.12
+Docker version 24.0.x, build ...
+	Every time you open a new SSH session, run cd ~/aiops-lab && source .venv/bin/activate before continuing. All commands in this lab assume this working directory.
+
+Task 1: Generate and Explore Labelled Operational Telemetry
+You need realistic data with ground truth. The simulator below produces the following:
+• 14 days of per-minute metrics with daily seasonality and a weekend dip. It contains 28 labelled incidents of five types: cpu_spike, latency_spike, error_burst, memory_leak and traffic_drop.
+• 3 days of application logs (about 66,000 lines), with 12 labelled incident periods that emit error and warning messages.
+• A v2 variant (used in Task 7) that simulates the platform after a major release: 25% more traffic and 40% higher baseline latency.
+Step 1: Create the generator
+cat <<'EOF' > src/gen_data.py
+#!/usr/bin/env python3
+"""Synthetic AIOps telemetry generator.
+Produces per-minute service metrics with labelled incidents and
+application logs with labelled incident periods. Fully seeded.
+"""
+import argparse
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+import numpy as np
+import pandas as pd
+DATA = Path(__file__).resolve().parent.parent / "data"
+TYPES = ["cpu_spike", "latency_spike", "error_burst", "memory_leak", "traffic_drop"]
+VARIANTS = {
+    "v1": {"seed": 42, "start": "2024-03-01", "req_scale": 1.0, "lat_scale": 1.0, "suffix": ""},
+    "v2": {"seed": 7, "start": "2024-03-15", "req_scale": 1.25, "lat_scale": 1.4, "suffix": "_v2"},
+}
+NORMAL_LOGS = [
+    (0.55, "INFO", "GET /api/orders/{oid} status=200 duration={ms}ms"),
+    (0.20, "INFO", "User {uid} logged in from 10.0.{a}.{b}"),
+    (0.15, "INFO", "Cache hit ratio {ratio}"),
+    (0.10, "DEBUG", "DB query completed in {ms}ms rows={rows}"),
+]
+ANOMALY_LOGS = [
+    ("ERROR", "Connection refused to db-{n}:5432"),
+    ("WARN", "Retry {k}/5 for request {oid}"),
+    ("ERROR", "Timeout after {ms}ms calling payment-svc"),
+    ("ERROR", "OutOfMemoryError in worker-{n}"),
+]
+def make_metrics(rng, start, req_scale, lat_scale, days=14):
+    idx = pd.date_range(start, periods=days * 1440, freq="min")
+    n = len(idx)
+    minute_of_day = np.arange(n) % 1440
+    load = (np.sin(2 * np.pi * minute_of_day / 1440 - np.pi / 2) + 1) / 2
+    weekend = np.isin(idx.dayofweek, [5, 6])
+    requests = (300 + 500 * load * np.where(weekend, 0.6, 1.0)) * req_scale + rng.normal(0, 20, n)
+    cpu = 15 + 0.07 * requests + rng.normal(0, 3, n)
+    mem = 45 + rng.normal(0, 1.5, n)
+    latency = (80 + 0.05 * requests) * lat_scale + rng.gamma(2.0, 3.0, n)
+    error_rate = 0.5 + np.abs(rng.normal(0, 0.2, n))
+label = np.zeros(n, dtype=int)
+    incidents = []
+    for i in range(28):
+        start_i = 360 + i * 700 + int(rng.integers(0, 300))
+        kind = TYPES[i % len(TYPES)]
+        dur = int(rng.integers(60, 121)) if kind == "memory_leak" else int(rng.integers(5, 21))
+        sl = slice(start_i, start_i + dur)
+        if kind == "cpu_spike":
+            cpu[sl] += 35
+        elif kind == "latency_spike":
+            latency[sl] *= 4
+        elif kind == "error_burst":
+            error_rate[sl] += 8
+        elif kind == "memory_leak":
+            mem[sl] += np.linspace(10, 40, dur)
+        elif kind == "traffic_drop":
+            requests[sl] *= 0.2
+            cpu[sl] = 15 + 0.07 * requests[sl] + rng.normal(0, 3, dur)
+        label[sl] = 1
+        incidents.append({
+            "id": f"INC-{i + 1:03d}", "type": kind,
+            "start": str(idx[start_i]), "end": str(idx[start_i + dur - 1]), "minutes": dur,
+        })
+df = pd.DataFrame({
+        "timestamp": idx,
+        "requests": requests.round(1),
+        "cpu_pct": np.clip(cpu, 0, 100).round(2),
+        "mem_pct": np.clip(mem, 0, 100).round(2),
+        "latency_ms": latency.round(1),
+        "error_rate_pct": error_rate.round(3),
+        "is_anomaly": label,
+    })
+    return df, incidents
+def fill(tpl, rng):
+    return tpl.format(
+        oid=rng.integers(10000, 99999), ms=rng.integers(5, 400), uid=rng.integers(1000, 9999),
+        a=rng.integers(0, 255), b=rng.integers(1, 255), ratio=f"{rng.uniform(0.7, 0.99):.2f}",
+        rows=rng.integers(1, 500), n=rng.integers(1, 4), k=rng.integers(1, 6),
+    )
+def make_logs(rng, days=3):
+    minutes = days * 1440
+    base = datetime(2024, 3, 1)
+    in_incident = np.zeros(minutes, dtype=bool)
+    log_incidents = []
+    for i in range(12):
+        start = 120 + i * 350 + int(rng.integers(0, 150))
+        dur = int(rng.integers(10, 26))
+        in_incident[start:start + dur] = True
+        log_incidents.append({"start_minute": start, "end_minute": start + dur - 1})
+weights = np.array([w for w, _, _ in NORMAL_LOGS])
+    lines = []
+    for m in range(minutes):
+        picks = rng.choice(len(NORMAL_LOGS), size=rng.poisson(15), p=weights)
+        events = [(NORMAL_LOGS[j][1], NORMAL_LOGS[j][2]) for j in picks]
+        if rng.random() < 0.02:                      # benign background retries
+            events.append(("WARN", "Retry {k}/5 for request {oid}"))
+        if in_incident[m]:
+            for _ in range(rng.poisson(8)):
+                events.append(ANOMALY_LOGS[int(rng.integers(len(ANOMALY_LOGS)))])
+        secs = np.sort(rng.integers(0, 60, len(events)))
+        for s, (lvl, tpl) in zip(secs, events):
+            ts = (base + timedelta(minutes=m, seconds=int(s))).strftime("%Y-%m-%dT%H:%M:%SZ")
+            lines.append(f"{ts} app-0{rng.integers(1, 4)} {lvl} {fill(tpl, rng)}")
+    return lines, log_incidents
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--variant", choices=list(VARIANTS), default="v1")
+    args = ap.parse_args()
+    v = VARIANTS[args.variant]
+    rng = np.random.default_rng(v["seed"])
+    DATA.mkdir(exist_ok=True)
+df, incidents = make_metrics(rng, v["start"], v["req_scale"], v["lat_scale"])
+    df.to_csv(DATA / f"metrics{v['suffix']}.csv", index=False)
+    (DATA / f"incidents{v['suffix']}.json").write_text(json.dumps(incidents, indent=2))
+    print(f"metrics{v['suffix']}.csv: {len(df)} rows, {df.is_anomaly.sum()} anomalous minutes "
+          f"({df.is_anomaly.mean():.1%}), {len(incidents)} incidents")
+if args.variant == "v1":
+        lines, log_inc = make_logs(rng)
+        (DATA / "app.log").write_text("\n".join(lines) + "\n")
+        (DATA / "log_incidents.json").write_text(json.dumps(log_inc, indent=2))
+        print(f"app.log: {len(lines)} lines, {len(log_inc)} log incident periods")
+if __name__ == "__main__":
+    main()
+EOF
+Step 2: Generate the v1 dataset
+python src/gen_data.py
+Expected output. The data is seeded, so the values are fixed, but they may differ slightly from the approximations below:
+metrics.csv: 20160 rows, ~740 anomalous minutes (~3.7%), 28 incidents
+app.log: ~66000 lines, 12 log incident periods
+Step 3: Explore the data
+head -3 data/metrics.csv
+head -3 data/app.log
+jq -r '.[] | [.id, .type, .start, .minutes] | @tsv' data/incidents.json | head -6
+jq -r 'group_by(.type)[] | "\(.[0].type): \(length)"' data/incidents.json
+Expected output (the numeric values vary):
+timestamp,requests,cpu_pct,mem_pct,latency_ms,error_rate_pct,is_anomaly
+2024-03-01 00:00:00,...
+2024-03-01T00:00:01Z app-02 INFO GET /api/orders/48213 status=200 duration=211ms
+...
+INC-001  cpu_spike      2024-03-01 06:..:00  ..
+...
+cpu_spike: 6
+error_burst: 6
+latency_spike: 6
+memory_leak: 5
+traffic_drop: 5
+Compare normal and anomalous minutes:
+python - <<'EOF'
+import pandas as pd
+df = pd.read_csv("data/metrics.csv", parse_dates=["timestamp"])
+print(df.groupby("is_anomaly")[["requests","cpu_pct","mem_pct","latency_ms","error_rate_pct"]].median().round(1))
+hourly = df[df.is_anomaly == 0].groupby(df.timestamp.dt.hour)["requests"].mean()
+print("min hourly requests:", round(hourly.min()), "at hour", hourly.idxmin(),
+      "| max:", round(hourly.max()), "at hour", hourly.idxmax())
+EOF
+Expected (key lines):
+            requests  cpu_pct  mem_pct  latency_ms  error_rate_pct
+is_anomaly
+0              ~520     ~51     ~45       ~112          ~0.6
+1              ...      ...     ~6x       ...           ...
+min hourly requests: ~3xx at hour 0 | max: ~7xx at hour 12
+Observation. The medians of anomalous minutes are only moderately different from normal. Many anomalies affect a single metric, and some (low-traffic CPU spikes) fall inside the normal range of daytime values. A static threshold such as "CPU > 80%" cannot capture this. That gap is why context-aware detectors are needed.
+Verification
+wc -l data/metrics.csv
+jq length data/incidents.json
+test -s data/app.log && echo "app.log OK: $(wc -l < data/app.log) lines"
+Expected:
+20161 data/metrics.csv
+28
+app.log OK: ~66000 lines
+
+Task 2: Feature Engineering and a Statistical Baseline Detector
+Before using ML, you build a strong statistical baseline. If your ML model cannot beat it, the ML model is not worth operating. In this task you also create the shared feature module that both training and serving will import. Sharing one module is the main defence against train/serve skew.
+Step 1: Create the shared feature module
+cat <<'EOF' > src/features.py
+"""Shared feature engineering. Imported by training AND serving code.
+Any change here must be followed by retraining, otherwise the served model
+sees features it was not trained on (train/serve skew).
+"""
+import numpy as np
+import pandas as pd
+BASE_COLS = ["requests", "cpu_pct", "mem_pct", "latency_ms", "error_rate_pct"]
+WINDOW = 30          # minutes of context used for rolling features
+MIN_PERIODS = 5
+DAY = 1440           # minutes per day
+FEATURE_COLS = [f for c in BASE_COLS for f in (c, f"{c}_z{WINDOW}", f"{c}_diff1")] + [
+    "hour_sin", "hour_cos", "cpu_per_req", "lat_per_req"]
+def load_metrics(path):
+    return pd.read_csv(path, parse_dates=["timestamp"])
+def build_features(df: pd.DataFrame) -> pd.DataFrame:
+    out = pd.DataFrame(index=df.index)
+    for c in BASE_COLS:
+        x = df[c].astype(float)
+        roll = x.rolling(WINDOW, min_periods=MIN_PERIODS)
+        out[c] = x
+        out[f"{c}_z{WINDOW}"] = (x - roll.mean()) / (roll.std() + 1e-6)
+        out[f"{c}_diff1"] = x.diff()
+    ts = pd.to_datetime(df["timestamp"])
+    hour = ts.dt.hour + ts.dt.minute / 60.0
+    out["hour_sin"] = np.sin(2 * np.pi * hour / 24)
+    out["hour_cos"] = np.cos(2 * np.pi * hour / 24)
+    out["cpu_per_req"] = df["cpu_pct"] / (df["requests"] + 1)
+    out["lat_per_req"] = df["latency_ms"] / (df["requests"] + 1)
+    return out[FEATURE_COLS].fillna(0.0)
+def time_split(df: pd.DataFrame):
+    """Chronological split: days 1-7 train, 8-10 validation, 11-14 test."""
+    return df.iloc[: 7 * DAY], df.iloc[7 * DAY: 10 * DAY], df.iloc[10 * DAY:]
+EOF
+Step 2: Create the evaluation utilities
+AIOps evaluation must reflect how operators experience alerts. Point F1 alone is misleading, so this module also reports the following:
+• Event recall: the fraction of incidents that raised at least one alert.
+• False alerts per day: the number of contiguous alert bursts that do not overlap any real incident.
+cat <<'EOF' > src/eval_utils.py
+"""Evaluation helpers for operational anomaly detection."""
+import numpy as np
+from sklearn.metrics import precision_recall_curve, precision_recall_fscore_support
+def _runs(mask):
+    """Return (start, end_exclusive) tuples of contiguous True runs."""
+    m = np.concatenate([[0], np.asarray(mask).astype(int), [0]])
+    d = np.diff(m)
+    return list(zip(np.where(d == 1)[0], np.where(d == -1)[0]))
+def evaluate(y_true, y_pred, steps_per_day=1440):
+    y_true = np.asarray(y_true).astype(int)
+    y_pred = np.asarray(y_pred).astype(int)
+    p, r, f, _ = precision_recall_fscore_support(y_true, y_pred, average="binary", zero_division=0)
+    incidents = _runs(y_true)
+    detected = sum(1 for s, e in incidents if y_pred[s:e].any())
+    false_alerts = sum(1 for s, e in _runs(y_pred) if not y_true[s:e].any())
+    days = len(y_true) / steps_per_day
+    return {
+        "precision": round(float(p), 4),
+        "recall": round(float(r), 4),
+        "f1": round(float(f), 4),
+        "event_recall": round(detected / len(incidents), 4) if incidents else 0.0,
+        "incidents": len(incidents),
+        "false_alerts_per_day": round(false_alerts / days, 2),
+    }
+def best_threshold(scores, y_true):
+    """Threshold that maximises F1 (prediction rule: score >= threshold)."""
+    p, r, t = precision_recall_curve(np.asarray(y_true).astype(int), scores)
+    f1 = 2 * p * r / (p + r + 1e-12)
+    i = int(np.nanargmax(f1[:-1]))
+    return float(t[i]), float(f1[i])
+EOF
+Step 3: Write the baseline detector (your code)
+Specification for robust_z(x, window=60):
+• Use only past values. Shift the series by one so the current point never contaminates its own baseline.
+• med is the rolling median of the shifted series over window points, with min_periods=10.
+• mad is the rolling median (same window and min_periods) of |shifted - med|.
+• Return 0.6745 * (x - med) / (mad + 1e-6).
+The value 0.6745 scales the MAD so that the result is comparable to a standard z-score for Gaussian data. The median and MAD are robust: a single spike does not inflate the baseline the way it would inflate a mean and standard deviation.
+cat <<'EOF' > src/baseline.py
+#!/usr/bin/env python3
+"""Statistical baseline: rolling robust z-score on every base metric."""
+import json
+from pathlib import Path
+import pandas as pd
+from eval_utils import evaluate
+from features import BASE_COLS, load_metrics, time_split
+def robust_z(x: pd.Series, window: int = 60) -> pd.Series:
+    # TODO 1: shift x by one step so only past values form the baseline
+    # TODO 2: rolling median of the shifted series (window, min_periods=10)
+    # TODO 3: rolling median absolute deviation from that median
+    # TODO 4: return 0.6745 * (x - med) / (mad + 1e-6)
+    raise NotImplementedError("implement robust_z")
+def main():
+    df = load_metrics("data/metrics.csv")
+    z = pd.DataFrame({c: robust_z(df[c]) for c in BASE_COLS}).fillna(0.0)
+    max_abs = z.abs().max(axis=1)
+    _, _, test = time_split(df)
+rows = []
+    for thr in (3.0, 3.5, 4.0, 5.0, 6.0):
+        pred = (max_abs.loc[test.index] > thr).astype(int)
+        m = evaluate(test["is_anomaly"], pred)
+        m["threshold"] = thr
+        rows.append(m)
+    table = pd.DataFrame(rows)[["threshold", "precision", "recall", "f1", "event_recall",
+                                "false_alerts_per_day"]]
+    print("Robust z-score baseline on TEST split (days 11-14)")
+    print(table.to_string(index=False))
+# Root-cause hint: which metric deviated most during each test incident?
+    inc = pd.DataFrame(json.loads(Path("data/incidents.json").read_text()))
+    inc["start"], inc["end"] = pd.to_datetime(inc["start"]), pd.to_datetime(inc["end"])
+    inc = inc[inc["start"] >= test["timestamp"].iloc[0]].copy()
+    detected, top_metric = [], []
+    for _, r in inc.iterrows():
+        mask = (df["timestamp"] >= r["start"]) & (df["timestamp"] <= r["end"])
+        detected.append(bool((max_abs[mask] > 4.0).any()))
+        top_metric.append(z[mask].abs().max().idxmax())
+    inc["detected@4.0"], inc["top_metric"] = detected, top_metric
+    print("\nPer-incident view at threshold 4.0")
+    print(inc[["id", "type", "minutes", "detected@4.0", "top_metric"]].to_string(index=False))
+Path("results").mkdir(exist_ok=True)
+    Path("results/baseline.json").write_text(json.dumps(rows, indent=2))
+if __name__ == "__main__":
+    main()
+EOF
+Reference solution, to use only if you are stuck after a genuine attempt:
+    prev = x.shift(1)
+    med = prev.rolling(window, min_periods=10).median()
+    mad = (prev - med).abs().rolling(window, min_periods=10).median()
+    return 0.6745 * (x - med) / (mad + 1e-6)
+Step 4: Run the baseline
+python src/baseline.py
+Expected output structure. The values are illustrative; the pattern is what matters:
+Robust z-score baseline on TEST split (days 11-14)
+ threshold  precision  recall     f1  event_recall  false_alerts_per_day
+       3.0       0.2x    0.9x   0.3x          1.00                  6x.x
+       3.5       ...
+       4.0       ...
+       5.0       ...
+       6.0       0.7x    0.7x   0.7x          0.9x                   x.x
+Per-incident view at threshold 4.0
+      id          type  minutes  detected@4.0      top_metric
+ INC-0xx    cpu_spike        ..          True         cpu_pct
+ INC-0xx latency_spike       ..          True      latency_ms
+ INC-0xx  error_burst        ..          True  error_rate_pct
+ INC-0xx  memory_leak        ..          True         mem_pct
+ INC-0xx traffic_drop        ..          True        requests
+Interpret the results.
+• As the threshold rises, precision rises and false alerts per day fall sharply, while recall decreases. This is the alert-fatigue trade-off.
+• Even at its best threshold, the baseline produces many false alert bursts per day. Operators would have to triage each of these.
+• The top_metric column usually matches the incident type. Use this as a simple root-cause hint that you can attach to alerts.
+Verification
+jq -r '.[] | "\(.threshold) f1=\(.f1) false_alerts_per_day=\(.false_alerts_per_day)"' results/baseline.json
+python -c "import sys; sys.path.insert(0,'src'); from features import *; import pandas as pd; X=build_features(load_metrics('data/metrics.csv')); print(X.shape, int(X.isna().sum().sum()))"
+Expected:
+3.0 f1=0.3... false_alerts_per_day=...
+...
+6.0 f1=0.7... false_alerts_per_day=...
+(20160, 19) 0
+The false alerts per day must decrease monotonically as the threshold increases. The feature matrix must have 19 columns and no NaNs.
+
+Task 3: ML Anomaly Detection with MLflow Tracking and Model Registry
+You now train unsupervised detectors and track every run in MLflow. You select the best candidate on validation data only, then register it as the champion.
+Step 1: Start a local MLflow tracking server
+cd ~/aiops-lab
+nohup mlflow server \
+  --backend-store-uri "sqlite:///$HOME/aiops-lab/mlflow/mlflow.db" \
+  --artifacts-destination "$HOME/aiops-lab/mlflow/artifacts" \
+  --host 127.0.0.1 --port 5000 --workers 2 \
+  > mlflow/server.out 2>&1 &
+until curl -sf http://127.0.0.1:5000/health >/dev/null; do sleep 2; done; echo
+curl -s http://127.0.0.1:5000/health; echo
+Expected output:
+OK
+The first start takes 10 to 20 seconds while the SQLite schema is created.
+Step 2: Create the training script (your code)
+Specification. The script sweeps several candidate detectors. For each one it does the following:
+1. Fits StandardScaler + estimator on the train split.
+2. Computes an anomaly score as -score_samples (higher means more anomalous).
+3. Picks the F1-optimal threshold on the validation split.
+4. Reports test metrics using that frozen threshold.
+5. Logs params, metrics and the model to MLflow.
+The best candidate by val_f1 is registered. The test split is never used for any selection; using it would leak information and give optimistic numbers.
+Your TODO. Add two LocalOutlierFactor candidates with novelty=True (which is required for scoring new data) and n_neighbors set to 20 and 50.
+cat <<'EOF' > src/train_detectors.py
+#!/usr/bin/env python3
+"""Train and compare unsupervised anomaly detectors; track in MLflow; register best."""
+import argparse
+import mlflow
+import mlflow.sklearn
+from mlflow.exceptions import MlflowException
+from mlflow.models import infer_signature
+from mlflow.tracking import MlflowClient
+from sklearn.ensemble import IsolationForest
+from sklearn.neighbors import LocalOutlierFactor
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from eval_utils import best_threshold, evaluate
+from features import build_features, load_metrics, time_split
+MODEL_NAME = "infra-anomaly-detector"
+EXPERIMENT = "infra-anomaly"
+PIP_REQS = ["scikit-learn==1.4.2", "numpy==1.26.4", "pandas==2.2.2"]
+def candidates():
+    cands = []
+    for n_est in (100, 200):
+        for max_samples in (256, 1024):
+            cands.append((
+                f"iforest_n{n_est}_s{max_samples}",
+                {"model": "iforest", "n_estimators": n_est, "max_samples": max_samples},
+                IsolationForest(n_estimators=n_est, max_samples=max_samples,
+                                random_state=42, n_jobs=-1),
+            ))
+    # TODO: append two LocalOutlierFactor candidates (novelty=True, n_jobs=-1)
+    #       named "lof_k20" and "lof_k50" with params {"model": "lof", "n_neighbors": k}
+    return cands
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default="data/metrics.csv")
+    ap.add_argument("--run-tag", default="initial")
+    ap.add_argument("--tracking-uri", default="http://127.0.0.1:5000")
+    args = ap.parse_args()
+mlflow.set_tracking_uri(args.tracking_uri)
+    mlflow.set_experiment(EXPERIMENT)
+df = load_metrics(args.data)
+    X = build_features(df)
+    tr, va, te = time_split(df)
+    Xtr, Xva, Xte = X.loc[tr.index], X.loc[va.index], X.loc[te.index]
+    yva, yte = va["is_anomaly"].to_numpy(), te["is_anomaly"].to_numpy()
+results = []
+    for name, params, est in candidates():
+        with mlflow.start_run(run_name=f"{args.run_tag}-{name}") as run:
+            pipe = make_pipeline(StandardScaler(), est)
+            pipe.fit(Xtr)
+            s_va = -pipe.score_samples(Xva)
+            thr, _ = best_threshold(s_va, yva)
+            s_te = -pipe.score_samples(Xte)
+            m_va = evaluate(yva, (s_va >= thr).astype(int))
+            m_te = evaluate(yte, (s_te >= thr).astype(int))
+mlflow.log_params({**params, "threshold": round(thr, 6), "train_rows": len(Xtr)})
+            mlflow.set_tags({"run_tag": args.run_tag, "data_file": args.data})
+            mlflow.log_metrics({f"val_{k}": v for k, v in m_va.items()}
+                               | {f"test_{k}": v for k, v in m_te.items()})
+            mlflow.sklearn.log_model(pipe, artifact_path="model",
+                                     signature=infer_signature(Xva.head(50), s_va[:50]),
+                                     pip_requirements=PIP_REQS)
+            results.append({"name": name, "run_id": run.info.run_id, "threshold": thr,
+                            "val_f1": m_va["f1"], "test_f1": m_te["f1"]})
+            print(f"{name:<22} val_f1={m_va['f1']:.3f} test_f1={m_te['f1']:.3f} "
+                  f"test_event_recall={m_te['event_recall']:.2f} "
+                  f"test_false_alerts/day={m_te['false_alerts_per_day']:.1f}")
+best = max(results, key=lambda r: r["val_f1"])
+    print(f"\nBest candidate by validation F1: {best['name']} (val_f1={best['val_f1']:.3f})")
+client = MlflowClient()
+    mv = mlflow.register_model(f"runs:/{best['run_id']}/model", MODEL_NAME)
+    client.set_model_version_tag(MODEL_NAME, mv.version, "threshold", str(best["threshold"]))
+    client.set_model_version_tag(MODEL_NAME, mv.version, "candidate", best["name"])
+    client.set_model_version_tag(MODEL_NAME, mv.version, "data_file", args.data)
+    try:
+        client.get_model_version_by_alias(MODEL_NAME, "champion")
+        alias = "challenger"
+    except MlflowException:
+        alias = "champion"
+    client.set_registered_model_alias(MODEL_NAME, alias, mv.version)
+    print(f"Registered version {mv.version} with alias '{alias}' (threshold={best['threshold']:.4f})")
+if __name__ == "__main__":
+    main()
+EOF
+Reference for the TODO:
+    for k in (20, 50):
+        cands.append((f"lof_k{k}", {"model": "lof", "n_neighbors": k},
+                      LocalOutlierFactor(n_neighbors=k, novelty=True, n_jobs=-1)))
+Step 3: Run the sweep
+python src/train_detectors.py
+Expected output. The values are illustrative and MLflow INFO lines are trimmed:
+INFO mlflow.tracking.fluent: Experiment with name 'infra-anomaly' does not exist. Creating a new experiment.
+iforest_n100_s256      val_f1=0.7xx test_f1=0.7xx test_event_recall=0.9x test_false_alerts/day=x.x
+iforest_n100_s1024     val_f1=...
+iforest_n200_s256      val_f1=...
+iforest_n200_s1024     val_f1=...
+lof_k20                val_f1=...
+lof_k50                val_f1=...
+Best candidate by validation F1: <name> (val_f1=0.7xx)
+Successfully registered model 'infra-anomaly-detector'.
+Created version '1' of model 'infra-anomaly-detector'.
+Registered version 1 with alias 'champion' (threshold=0.xxxx)
+Compare the best ML result with the baseline. You should see a similar or better F1 with clearly fewer false alerts per day.
+	Note. If you run the script a second time on the same data, the new version receives the challenger alias, because a champion already exists. That behaviour is intentional and is the basis of Task 8.
+Step 4: Inspect runs through the MLflow REST API
+There is no browser, so use the API directly. This is also how CI pipelines interact with MLflow.
+EXP_ID=$(curl -s "http://127.0.0.1:5000/api/2.0/mlflow/experiments/get-by-name?experiment_name=infra-anomaly" | jq -r .experiment.experiment_id)
+echo "experiment id: $EXP_ID"
+curl -s -X POST http://127.0.0.1:5000/api/2.0/mlflow/runs/search \
+  -H 'Content-Type: application/json' \
+  -d "{\"experiment_ids\":[\"$EXP_ID\"],\"order_by\":[\"metrics.val_f1 DESC\"],\"max_results\":3}" \
+  | jq -r '.runs[] | [.info.run_name,
+      (.data.metrics[] | select(.key=="val_f1") | .value),
+      (.data.metrics[] | select(.key=="test_false_alerts_per_day") | .value)] | @tsv'
+curl -s "http://127.0.0.1:5000/api/2.0/mlflow/registered-models/alias?name=infra-anomaly-detector&alias=champion" \
+  | jq '.model_version | {name, version, aliases, tags}'
+Expected (key lines):
+experiment id: 1
+initial-<best>     0.7xx   x.x
+...
+{
+  "name": "infra-anomaly-detector",
+  "version": "1",
+  "aliases": ["champion"],
+  "tags": [ {"key": "candidate", ...}, {"key": "data_file", ...}, {"key": "threshold", "value": "0.xx..."} ]
+}
+Verification
+find mlflow/artifacts -name MLmodel | wc -l
+curl -s "http://127.0.0.1:5000/api/2.0/mlflow/registered-models/alias?name=infra-anomaly-detector&alias=champion" | jq -r .model_version.version
+Expected: at least 6 model artifacts (4 if you skipped the TODO; go back and complete it), and the champion version 1.
+
+Task 4: Log Anomaly Detection with Drain3 Template Mining
+Metrics show that something is wrong. Logs often show why. Raw log lines are high-cardinality text. Template mining collapses them into a small set of event types, and those event types become features.
+Step 1: Create the log pipeline (your code)
+Specification for build_count_matrix(events, all_windows):
+• events is a DataFrame with columns window (5-minute bucket timestamps) and cluster_id (Drain3 template id).
+• Return a DataFrame with one row per window in all_windows (in order) and one column per cluster_id, sorted ascending. Values are event counts, and windows with no events get 0.
+cat <<'EOF' > src/log_anomaly.py
+#!/usr/bin/env python3
+"""Log anomaly detection: Drain3 templates -> event count matrix -> Isolation Forest."""
+import json
+import re
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from drain3 import TemplateMiner
+from drain3.masking import MaskingInstruction
+from drain3.template_miner_config import TemplateMinerConfig
+from sklearn.ensemble import IsolationForest
+from eval_utils import best_threshold, evaluate
+LINE_RE = re.compile(r"^(\S+) (\S+) (\S+) (.*)$")
+WINDOW_MIN = 5
+WINDOWS_PER_DAY = 1440 // WINDOW_MIN
+def make_miner():
+    cfg = TemplateMinerConfig()
+    cfg.masking_instructions = [MaskingInstruction(r"\d+(\.\d+)*", "NUM")]
+    cfg.drain_sim_th = 0.5
+    cfg.profiling_enabled = False
+    return TemplateMiner(config=cfg)
+def parse(path, miner):
+    rows = []
+    with open(path) as fh:
+        for line in fh:
+            m = LINE_RE.match(line.rstrip("\n"))
+            if not m:
+                continue
+            ts, host, level, msg = m.groups()
+            res = miner.add_log_message(f"{level} {msg}")
+            rows.append((ts, host, level, res["cluster_id"]))
+    ev = pd.DataFrame(rows, columns=["ts", "host", "level", "cluster_id"])
+    ev["ts"] = pd.to_datetime(ev["ts"], utc=True)
+    ev["window"] = ev["ts"].dt.floor(f"{WINDOW_MIN}min")
+    return ev
+def build_count_matrix(events: pd.DataFrame, all_windows: pd.DatetimeIndex) -> pd.DataFrame:
+    # TODO: count events per (window, cluster_id), one column per cluster_id (sorted),
+    #       one row per window in all_windows (fill missing with 0)
+    raise NotImplementedError("implement build_count_matrix")
+def main():
+    miner = make_miner()
+    events = parse("data/app.log", miner)
+templates = pd.DataFrame(
+        [(c.cluster_id, c.size, c.get_template()) for c in miner.drain.clusters],
+        columns=["cluster_id", "size", "template"]).sort_values("size", ascending=False)
+    print(f"Parsed {len(events)} lines into {len(templates)} templates")
+    print(templates.to_string(index=False))
+    Path("results").mkdir(exist_ok=True)
+    templates.to_csv("results/templates.csv", index=False)
+base = pd.Timestamp("2024-03-01", tz="UTC")
+    n_windows = 3 * WINDOWS_PER_DAY
+    all_windows = pd.date_range(base, periods=n_windows, freq=f"{WINDOW_MIN}min")
+    counts = build_count_matrix(events, all_windows)
+labels = np.zeros(n_windows, dtype=int)
+    for inc in json.loads(Path("data/log_incidents.json").read_text()):
+        labels[inc["start_minute"] // WINDOW_MIN: inc["end_minute"] // WINDOW_MIN + 1] = 1
+X = np.log1p(counts.to_numpy(dtype=float))
+    tr = slice(0, WINDOWS_PER_DAY)                 # day 1: fit + threshold
+    te = slice(WINDOWS_PER_DAY, n_windows)         # days 2-3: evaluation
+    model = IsolationForest(n_estimators=200, random_state=42).fit(X[tr])
+    scores = -model.score_samples(X)
+    thr, _ = best_threshold(scores[tr], labels[tr])
+    pred = (scores >= thr).astype(int)
+    m_tr = evaluate(labels[tr], pred[tr], steps_per_day=WINDOWS_PER_DAY)
+    m_te = evaluate(labels[te], pred[te], steps_per_day=WINDOWS_PER_DAY)
+    print(f"\nthreshold={thr:.4f}")
+    print("day 1   :", m_tr)
+    print("days 2-3:", m_te)
+# Explain the most anomalous test window: which templates are over-represented?
+    test_idx = np.arange(n_windows)[te]
+    w = test_idx[np.argmax(scores[te])]
+    baseline = counts.iloc[tr].mean()
+    ratio = (counts.iloc[w] / (baseline + 0.1)).sort_values(ascending=False).head(3)
+    tmap = templates.set_index("cluster_id")["template"]
+    print(f"\nMost anomalous window {all_windows[w]} (score {scores[w]:.3f}); top templates vs day-1 mean:")
+    for cid, r in ratio.items():
+        print(f"  x{r:6.1f}  [{cid}] {tmap[cid]}")
+Path("results/log_anomaly.json").write_text(json.dumps(
+        {"n_templates": int(len(templates)), "threshold": thr, "train": m_tr, "test": m_te}, indent=2))
+if __name__ == "__main__":
+    main()
+EOF
+Reference for the TODO:
+    m = pd.crosstab(events["window"], events["cluster_id"])
+    return m.reindex(index=all_windows, fill_value=0).sort_index(axis=1)
+Step 2: Run it
+python src/log_anomaly.py
+Expected output (key lines; sizes and scores are illustrative):
+Parsed ~66000 lines into 8 templates
+ cluster_id  size                                              template
+          1 ~35xxx    INFO GET /api/orders/<NUM> status=<NUM> duration=<NUM>ms
+          2 ~13xxx    INFO User <NUM> logged in from <NUM>
+          3  ~9xxx    INFO Cache hit ratio <NUM>
+          4  ~6xxx    DEBUG DB query completed in <NUM>ms rows=<NUM>
+          .    ...    WARN Retry <NUM>/<NUM> for request <NUM>
+          .    ...    ERROR Connection refused to db-<NUM>:<NUM>
+          .    ...    ERROR Timeout after <NUM>ms calling payment-svc
+          .    ...    ERROR OutOfMemoryError in worker-<NUM>
+threshold=0.5xxx
+day 1   : {'precision': ..., 'recall': ..., 'f1': 0.9x, ...}
+days 2-3: {'precision': 0.9x, 'recall': 0.9x, 'f1': 0.9x, 'event_recall': 1.0, ...}
+Most anomalous window 2024-03-0x xx:xx:00+00:00 (score 0.7xx); top templates vs day-1 mean:
+  x  ...  [..] ERROR ...
+The cluster ids depend on the order in which templates are first seen.
+Discussion.
+• The masking regex is what makes the templates stable. Comment out the masking_instructions line and rerun: Drain3 still generalises the templates, but the template text becomes noisier.
+• The WARN Retry template also appears in normal windows as background noise. The model must learn that one retry is normal and that a burst of retries is not. Count-based features capture this; a simple "ERROR or WARN seen" rule would not.
+Verification
+jq '{n_templates, test_f1: .test.f1, test_event_recall: .test.event_recall}' results/log_anomaly.json
+wc -l < results/templates.csv
+Expected: n_templates is 8, test_f1 is at least 0.8, test_event_recall is 1.0, and the CSV has 9 lines (header plus 8 templates).
+
+Task 5: Traffic Forecasting for Capacity Planning
+Anomaly detection is reactive. Forecasting lets SRE teams scale before peak traffic arrives. Here you compare a seasonal-naive baseline with a gradient-boosted model and produce a 95th-percentile forecast for headroom planning.
+Step 1: Create the forecasting script (your code)
+Specifications:
+• mape(y_true, y_pred): mean absolute percentage error in percent, mean(|y - yhat| / |y|) * 100, returned as a float.
+• seasonal_naive(series, season=24): the forecast for each hour is the value season hours earlier, which is series.shift(season).
+cat <<'EOF' > src/forecast.py
+#!/usr/bin/env python3
+"""Hourly traffic forecast: seasonal naive vs gradient boosting, plus P95 for capacity."""
+import argparse
+import json
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingRegressor
+from features import load_metrics
+HORIZON = 96                 # forecast the last 4 days (hours)
+REPLICA_CAPACITY = 250       # requests/min one replica serves at target utilisation
+FEATS = ["hour", "hour_sin", "hour_cos", "dow", "is_weekend"]
+def mape(y_true, y_pred) -> float:
+    # TODO: mean absolute percentage error in percent
+    raise NotImplementedError("implement mape")
+def seasonal_naive(series: pd.Series, season: int = 24) -> pd.Series:
+    # TODO: value from `season` steps earlier
+    raise NotImplementedError("implement seasonal_naive")
+def calendar_features(idx: pd.DatetimeIndex) -> pd.DataFrame:
+    f = pd.DataFrame(index=idx)
+    f["hour"] = idx.hour
+    f["hour_sin"] = np.sin(2 * np.pi * idx.hour / 24)
+    f["hour_cos"] = np.cos(2 * np.pi * idx.hour / 24)
+    f["dow"] = idx.dayofweek
+    f["is_weekend"] = (idx.dayofweek >= 5).astype(int)
+    return f
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default="data/metrics.csv")
+    args = ap.parse_args()
+df = load_metrics(args.data)
+    y = df.set_index("timestamp")["requests"].resample("1h").mean()
+    X = calendar_features(y.index)
+    X_tr, y_tr, X_te, y_te = X.iloc[:-HORIZON], y.iloc[:-HORIZON], X.iloc[-HORIZON:], y.iloc[-HORIZON:]
+naive = seasonal_naive(y).iloc[-HORIZON:]
+    gbm = HistGradientBoostingRegressor(max_iter=300, learning_rate=0.05, random_state=42)
+    pred = pd.Series(gbm.fit(X_tr[FEATS], y_tr).predict(X_te[FEATS]), index=y_te.index)
+    q95m = HistGradientBoostingRegressor(loss="quantile", quantile=0.95, max_iter=300,
+                                         learning_rate=0.05, random_state=42)
+    p95 = pd.Series(q95m.fit(X_tr[FEATS], y_tr).predict(X_te[FEATS]), index=y_te.index)
+res = {
+        "naive": {"mae": round(float((y_te - naive).abs().mean()), 2), "mape": round(mape(y_te, naive), 2)},
+        "gbm": {"mae": round(float((y_te - pred).abs().mean()), 2), "mape": round(mape(y_te, pred), 2)},
+        "p95_coverage": round(float((y_te <= p95).mean()), 3),
+    }
+    err = pd.DataFrame({"naive_abs": (y_te - naive).abs(), "gbm_abs": (y_te - pred).abs(), "p95": p95})
+    daily = err.groupby(err.index.date).agg(naive_mae=("naive_abs", "mean"),
+                                            gbm_mae=("gbm_abs", "mean"), peak_p95=("p95", "max"))
+    daily["replicas"] = np.ceil(daily["peak_p95"] / REPLICA_CAPACITY).astype(int)
+    daily.index = daily.index.astype(str)
+    daily.index.name = "date"
+print(f"Test horizon: {y_te.index[0]} -> {y_te.index[-1]} ({HORIZON} hours)")
+    print(f"Seasonal naive : MAE={res['naive']['mae']:7.2f}  MAPE={res['naive']['mape']:5.2f}%")
+    print(f"Gradient boost : MAE={res['gbm']['mae']:7.2f}  MAPE={res['gbm']['mape']:5.2f}%")
+    print(f"P95 coverage   : {res['p95_coverage']:.1%} of actual hours below the P95 forecast\n")
+    print("Per-day error and capacity plan:")
+    print(daily.round(1).to_string())
+    res["capacity_plan"] = daily.round(2).reset_index().to_dict("records")
+    Path("results").mkdir(exist_ok=True)
+    Path("results/forecast.json").write_text(json.dumps(res, indent=2))
+if __name__ == "__main__":
+    main()
+EOF
+Reference for the TODOs:
+def mape(y_true, y_pred) -> float:
+    y_true, y_pred = np.asarray(y_true, float), np.asarray(y_pred, float)
+    return float(np.mean(np.abs(y_true - y_pred) / np.abs(y_true)) * 100)
+def seasonal_naive(series, season=24):
+    return series.shift(season)
+Step 2: Run the forecast
+python src/forecast.py
+Expected output (illustrative values; the pattern is what matters):
+Test horizon: 2024-03-11 00:00:00 -> 2024-03-14 23:00:00 (96 hours)
+Seasonal naive : MAE=  2x.xx  MAPE= x.xx%
+Gradient boost : MAE=   x.xx  MAPE= x.xx%
+P95 coverage   : 9x.x% of actual hours below the P95 forecast
+Per-day error and capacity plan:
+            naive_mae  gbm_mae  peak_p95  replicas
+date
+2024-03-11       9x.x      x.x     8xx.x         4
+2024-03-12        x.x      x.x     8xx.x         4
+2024-03-13        x.x      x.x     8xx.x         4
+2024-03-14        x.x      x.x     8xx.x         4
+Interpret the results. Monday 2024-03-11 breaks the seasonal-naive model, because it copies Sunday's low weekend traffic. The calendar-aware model knows about weekends. Capacity is sized from the P95 forecast rather than the mean, so the service has headroom on most hours. Coverage should be close to the 95% target; a much lower value means the model under-provisions.
+Verification
+jq -e '.gbm.mae < .naive.mae' results/forecast.json && echo "GBM beats naive"
+jq -r '.capacity_plan[] | "\(.date) replicas=\(.replicas)"' results/forecast.json
+Expected:
+true
+GBM beats naive
+2024-03-11 replicas=4
+...
+
+Task 6: Package and Serve the Champion Model as a Container
+You now deploy the registered champion. The service receives the last 30 minutes of raw observations, builds features with the same features.py used in training, scores the latest point, and exposes Prometheus metrics.
+Step 1: Export the champion from the registry
+cat <<'EOF' > src/export_model.py
+#!/usr/bin/env python3
+"""Export a registry alias to a self-contained serving bundle (model.joblib + metadata.json)."""
+import argparse
+import json
+from pathlib import Path
+import joblib
+import mlflow
+import mlflow.sklearn
+from mlflow.tracking import MlflowClient
+from features import FEATURE_COLS, WINDOW
+MODEL_NAME = "infra-anomaly-detector"
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--alias", default="champion")
+    ap.add_argument("--out", default="service/model")
+    ap.add_argument("--tracking-uri", default="http://127.0.0.1:5000")
+    args = ap.parse_args()
+    mlflow.set_tracking_uri(args.tracking_uri)
+    client = MlflowClient()
+    mv = client.get_model_version_by_alias(MODEL_NAME, args.alias)
+    model = mlflow.sklearn.load_model(f"models:/{MODEL_NAME}/{mv.version}")
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    joblib.dump(model, out / "model.joblib")
+    meta = {"model_name": MODEL_NAME, "version": mv.version, "alias": args.alias,
+            "threshold": float(mv.tags["threshold"]), "candidate": mv.tags.get("candidate"),
+            "run_id": mv.run_id, "feature_cols": FEATURE_COLS, "window": WINDOW}
+    (out / "metadata.json").write_text(json.dumps(meta, indent=2))
+    print(f"Exported {MODEL_NAME} v{mv.version} ({meta['candidate']}, alias={args.alias}) "
+          f"threshold={meta['threshold']:.4f} -> {out}")
+if __name__ == "__main__":
+    main()
+EOF
+python src/export_model.py
+ls -l service/model
+Expected:
+Exported infra-anomaly-detector v1 (<candidate>, alias=champion) threshold=0.xxxx -> service/model
+-rw-rw-r-- 1 <user> <user>  ... metadata.json
+-rw-rw-r-- 1 <user> <user>  ... model.joblib
+Step 2: Create the scoring service
+cp src/features.py service/features.py
+cat <<'EOF' > service/app.py
+"""AIOps anomaly scoring service."""
+import json
+import os
+import time
+from pathlib import Path
+import joblib
+import pandas as pd
+from fastapi import FastAPI, HTTPException, Response
+from fastapi.responses import JSONResponse
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
+from pydantic import BaseModel, Field
+from features import BASE_COLS, FEATURE_COLS, build_features
+MODEL_DIR = Path(os.getenv("MODEL_DIR", "/app/model"))
+PREDICTIONS = Counter("anomaly_predictions", "Scored observations by result", ["result"])
+for _r in ("anomaly", "normal"):
+    PREDICTIONS.labels(result=_r)
+INFER_SECONDS = Histogram("anomaly_inference_seconds", "Feature building + scoring time",
+                          buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0))
+SCORE = Histogram("anomaly_score", "Distribution of anomaly scores",
+                  buckets=(0.4, 0.5, 0.6, 0.7, 0.8, 1.0, 1.5, 2.0, 5.0))
+INPUT_VALUE = Gauge("anomaly_input_value", "Latest raw input value per metric", ["metric"])
+MODEL_INFO = Gauge("anomaly_model_info", "Currently loaded model", ["version", "candidate"])
+MODEL_LOADED = Gauge("anomaly_model_loaded", "1 if a model is loaded, else 0")
+STATE = {"model": None, "meta": {}, "error": "not loaded yet"}
+def load_model() -> bool:
+    """Load the bundle. On failure keep the previously loaded model (if any)."""
+    try:
+        meta = json.loads((MODEL_DIR / "metadata.json").read_text())
+        if meta.get("feature_cols") != FEATURE_COLS:
+            raise ValueError("feature_cols in metadata.json do not match features.py (train/serve skew)")
+        model = joblib.load(MODEL_DIR / "model.joblib")
+    except Exception as exc:  # noqa: BLE001
+        STATE["error"] = f"{type(exc).__name__}: {exc}"
+        MODEL_LOADED.set(1 if STATE["model"] is not None else 0)
+        return False
+    STATE.update(model=model, meta=meta, error=None)
+    MODEL_INFO.clear()
+    MODEL_INFO.labels(version=str(meta["version"]), candidate=str(meta.get("candidate"))).set(1)
+    MODEL_LOADED.set(1)
+    return True
+class Observation(BaseModel):
+    timestamp: str
+    requests: float = Field(ge=0)
+    cpu_pct: float = Field(ge=0, le=100)
+    mem_pct: float = Field(ge=0, le=100)
+    latency_ms: float = Field(ge=0)
+    error_rate_pct: float = Field(ge=0)
+class ScoreRequest(BaseModel):
+    observations: list[Observation] = Field(min_length=5, max_length=500)
+app = FastAPI(title="AIOps anomaly scoring service", version="1.0")
+load_model()
+@app.get("/health")
+def health():
+    if STATE["model"] is None:
+        return JSONResponse(status_code=503, content={"status": "unavailable", "error": STATE["error"]})
+    m = STATE["meta"]
+    return {"status": "ok", "model_version": m["version"], "candidate": m.get("candidate"),
+            "threshold": m["threshold"]}
+@app.post("/reload")
+def reload():
+    if not load_model():
+        raise HTTPException(status_code=500, detail=STATE["error"])
+    return {"status": "reloaded", "model_version": STATE["meta"]["version"]}
+@app.post("/score")
+def score(req: ScoreRequest):
+    model, meta = STATE["model"], STATE["meta"]
+    if model is None:
+        raise HTTPException(status_code=503, detail=f"model not loaded: {STATE['error']}")
+    start = time.perf_counter()
+    df = pd.DataFrame([o.model_dump() for o in req.observations])
+    ts = pd.to_datetime(df["timestamp"], errors="coerce")
+    if ts.isna().any() or not ts.is_monotonic_increasing:
+        raise HTTPException(status_code=400, detail="timestamps must be valid and in ascending order")
+    feats = build_features(df)
+    s = float(-model.score_samples(feats.iloc[[-1]])[0])
+    is_anom = s >= float(meta["threshold"])
+    INFER_SECONDS.observe(time.perf_counter() - start)
+    SCORE.observe(s)
+    PREDICTIONS.labels(result="anomaly" if is_anom else "normal").inc()
+    last = req.observations[-1]
+    for c in BASE_COLS:
+        INPUT_VALUE.labels(metric=c).set(getattr(last, c))
+    return {"timestamp": last.timestamp, "score": s, "threshold": meta["threshold"],
+            "is_anomaly": bool(is_anom), "model_version": meta["version"]}
+@app.get("/metrics")
+def metrics():
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+EOF
+Step 3: Create the container build files
+The model is not baked into the image. It is mounted at runtime, so new model versions can be rolled out without rebuilding. The .dockerignore file enforces this.
+cat <<'EOF' > service/requirements.txt
+numpy==1.26.4
+pandas==2.2.2
+scipy==1.13.1
+scikit-learn==1.4.2
+joblib==1.4.2
+fastapi==0.111.0
+uvicorn==0.30.1
+prometheus-client==0.20.0
+EOF
+cat <<'EOF' > service/.dockerignore
+model/
+__pycache__/
+*.pyc
+EOF
+cat <<'EOF' > service/Dockerfile
+FROM python:3.10-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY features.py app.py ./
+RUN useradd --create-home appuser
+USER appuser
+EXPOSE 8000
+HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \
+  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health').status == 200 else 1)"
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+EOF
+docker build -t aiops/anomaly-svc:1.0 service/
+Expected (last lines). With the docker.io package you may also see a "legacy builder is deprecated" notice; it is harmless.
+Successfully built <id>
+Successfully tagged aiops/anomaly-svc:1.0
+Step 4: Deliberate failure: start without the model bundle
+docker network create aiops-net
+docker run -d --name anomaly-svc --network aiops-net -p 8000:8000 aiops/anomaly-svc:1.0
+sleep 5
+curl -s -w '\nHTTP %{http_code}\n' http://127.0.0.1:8000/health
+Expected:
+{"status":"unavailable","error":"FileNotFoundError: [Errno 2] No such file or directory: '/app/model/metadata.json'"}
+HTTP 503
+Diagnose. The container is running but not ready. The health endpoint shows the root cause: no model is mounted. Orchestrators such as Kubernetes use this kind of readiness signal to keep traffic away from a broken pod. Fix the problem by recreating the container with the model directory mounted read-only:
+docker rm -f anomaly-svc
+docker run -d --name anomaly-svc --network aiops-net -p 8000:8000 \
+  -v "$HOME/aiops-lab/service/model:/app/model:ro" aiops/anomaly-svc:1.0
+sleep 5
+curl -s http://127.0.0.1:8000/health | jq
+Expected:
+{
+  "status": "ok",
+  "model_version": "1",
+  "candidate": "<candidate>",
+  "threshold": 0.xxxx
+}
+Step 5: Create a payload helper and score normal and incident windows
+cat <<'EOF' > src/make_payload.py
+#!/usr/bin/env python3
+"""Build a /score payload of WINDOW observations ending at a chosen minute."""
+import argparse
+import json
+import pandas as pd
+from features import BASE_COLS, DAY, WINDOW, load_metrics
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default="data/metrics.csv")
+    ap.add_argument("--incidents", default="data/incidents.json")
+    ap.add_argument("--incident", help="pick the middle of the first test-period incident of this type")
+    ap.add_argument("--index", type=int, help="explicit row index")
+    ap.add_argument("--out", default="/tmp/payload.json")
+    args = ap.parse_args()
+    df = load_metrics(args.data)
+    test_start = 10 * DAY
+    if args.index is not None:
+        i = args.index
+    elif args.incident:
+        inc = [x for x in json.load(open(args.incidents))
+               if x["type"] == args.incident and pd.Timestamp(x["start"]) >= df.timestamp[test_start]][0]
+        i = int(df.index[df.timestamp == pd.Timestamp(inc["start"])][0]) + inc["minutes"] // 2
+    else:  # first fully normal window in the test period
+        lab = df.is_anomaly.rolling(WINDOW).max()
+        i = int(lab[(lab == 0) & (df.index >= test_start)].index[0])
+    rows = df.iloc[i - WINDOW + 1: i + 1].copy()
+    rows["timestamp"] = rows.timestamp.dt.strftime("%Y-%m-%dT%H:%M:%S")
+    with open(args.out, "w") as fh:
+        json.dump({"observations": rows[["timestamp"] + BASE_COLS].to_dict("records")}, fh)
+    print(f"row {i}: {len(rows)} observations ending {rows.timestamp.iloc[-1]}, "
+          f"true label is_anomaly={int(df.is_anomaly.iloc[i])} -> {args.out}")
+if __name__ == "__main__":
+    main()
+EOF
+python src/make_payload.py --out /tmp/normal.json
+curl -s -X POST http://127.0.0.1:8000/score -H 'Content-Type: application/json' -d @/tmp/normal.json | jq
+python src/make_payload.py --incident latency_spike --out /tmp/incident.json
+curl -s -X POST http://127.0.0.1:8000/score -H 'Content-Type: application/json' -d @/tmp/incident.json | jq
+Expected (scores are illustrative):
+row 144xx: 30 observations ending 2024-03-11T..., true label is_anomaly=0 -> /tmp/normal.json
+{ "timestamp": "...", "score": 0.4x, "threshold": 0.xx, "is_anomaly": false, "model_version": "1" }
+row 1xxxx: 30 observations ending ..., true label is_anomaly=1 -> /tmp/incident.json
+{ "timestamp": "...", "score": 0.6x, "threshold": 0.xx, "is_anomaly": true, "model_version": "1" }
+Step 6: Troubleshooting drill: invalid inputs
+Use jq to corrupt the payload in three realistic ways and confirm that the service rejects each one cleanly instead of returning a wrong score:
+jq 'del(.observations[-1].latency_ms)' /tmp/normal.json | \
+  curl -s -X POST http://127.0.0.1:8000/score -H 'Content-Type: application/json' -d @- | jq -c '.detail[0] | {type, loc, msg}'
+jq '.observations |= .[:3]' /tmp/normal.json | \
+  curl -s -X POST http://127.0.0.1:8000/score -H 'Content-Type: application/json' -d @- | jq -c '.detail[0].msg'
+jq '.observations |= reverse' /tmp/normal.json | \
+  curl -s -w ' HTTP %{http_code}\n' -X POST http://127.0.0.1:8000/score -H 'Content-Type: application/json' -d @-
+Expected:
+{"type":"missing","loc":["body","observations",29,"latency_ms"],"msg":"Field required"}
+"List should have at least 5 items after validation, not 3"
+{"detail":"timestamps must be valid and in ascending order"} HTTP 400
+Verification
+This check proves that there is no train/serve skew: the score computed offline from the training-time feature matrix must equal the score returned by the container.
+python - <<'EOF'
+import json, sys
+sys.path.insert(0, "src")
+import joblib, requests
+from features import BASE_COLS, WINDOW, build_features, load_metrics
+df = load_metrics("data/metrics.csv")
+X = build_features(df)
+model = joblib.load("service/model/model.joblib")
+worst = 0.0
+for i in (14500, 15321, 17777, 20000):
+    offline = float(-model.score_samples(X.iloc[[i]])[0])
+    obs = df.iloc[i - WINDOW + 1:i + 1].copy()
+    obs["timestamp"] = obs.timestamp.dt.strftime("%Y-%m-%dT%H:%M:%S")
+    r = requests.post("http://127.0.0.1:8000/score",
+                      json={"observations": obs[["timestamp"] + BASE_COLS].to_dict("records")}, timeout=10)
+    online = r.json()["score"]
+    worst = max(worst, abs(offline - online))
+    print(f"row {i}: offline={offline:.6f} online={online:.6f}")
+assert worst < 1e-6, "train/serve skew detected"
+print("CONSISTENT, max abs diff =", worst)
+EOF
+diff src/features.py service/features.py && echo "features.py identical"
+docker inspect -f '{{.State.Health.Status}}' anomaly-svc
+Expected:
+row 14500: offline=0.4xxxxx online=0.4xxxxx
+...
+CONSISTENT, max abs diff = 0.0   (or a value below 1e-6)
+features.py identical
+healthy
+If the container health shows starting, wait 20 seconds and check again.
+
+Task 7: Model Monitoring with Prometheus and Data Drift Detection
+A deployed model degrades silently when the world changes. In this task you monitor the service with Prometheus, simulate a major platform release that shifts the input distributions, and detect the drift both statistically and operationally.
+Step 1: Write the Prometheus configuration and alert rules
+cat <<'EOF' > monitoring/prometheus.yml
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+rule_files:
+  - /etc/prometheus/rules.yml
+scrape_configs:
+  - job_name: anomaly-svc
+    static_configs:
+      - targets: ["anomaly-svc:8000"]
+EOF
+cat <<'EOF' > monitoring/rules.yml
+groups:
+  - name: aiops-model
+    rules:
+      - record: aiops:anomaly_rate:2m
+        expr: >
+          sum(rate(anomaly_predictions_total{result="anomaly"}[2m]))
+          / clamp_min(sum(rate(anomaly_predictions_total[2m])), 1e-9)
+      - alert: ModelAnomalyRateHigh
+        expr: aiops:anomaly_rate:2m > 0.15
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Anomaly rate {{ $value | humanizePercentage }}: real incident or input drift"
+      - alert: ModelNotLoaded
+        expr: anomaly_model_loaded == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Scoring service is running without a model"
+EOF
+docker run --rm -v "$HOME/aiops-lab/monitoring:/etc/prometheus:ro" \
+  --entrypoint promtool prom/prometheus:v2.53.0 check config /etc/prometheus/prometheus.yml
+Expected:
+Checking /etc/prometheus/prometheus.yml
+  SUCCESS: 1 rule files found
+ SUCCESS: /etc/prometheus/prometheus.yml is valid prometheus config file syntax
+Checking /etc/prometheus/rules.yml
+  SUCCESS: 3 rules found
+Step 2: Start Prometheus on the same Docker network
+docker run -d --name prometheus --network aiops-net -p 9090:9090 \
+  -v "$HOME/aiops-lab/monitoring:/etc/prometheus:ro" prom/prometheus:v2.53.0 \
+  --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus
+sleep 10
+curl -s http://127.0.0.1:9090/api/v1/targets | jq -r '.data.activeTargets[] | "\(.labels.job) \(.health) \(.lastError)"'
+Expected:
+anomaly-svc up
+Step 3: Create a traffic replayer and send baseline (v1) traffic
+cat <<'EOF' > src/send_traffic.py
+#!/usr/bin/env python3
+"""Replay telemetry against the scoring API, one sliding window per minute."""
+import argparse
+import time
+import requests
+from features import BASE_COLS, DAY, WINDOW, load_metrics
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default="data/metrics.csv")
+    ap.add_argument("--start", type=int, default=10 * DAY)
+    ap.add_argument("--count", type=int, default=1500)
+    ap.add_argument("--url", default="http://127.0.0.1:8000/score")
+    args = ap.parse_args()
+    df = load_metrics(args.data)
+    df["timestamp"] = df["timestamp"].dt.strftime("%Y-%m-%dT%H:%M:%S")
+    records = df[["timestamp"] + BASE_COLS].to_dict("records")
+    labels = df["is_anomaly"].to_numpy()
+    tp = fp = fn = tn = 0
+    sess = requests.Session()
+    t0 = time.time()
+    for i in range(max(args.start, WINDOW - 1), min(args.start + args.count, len(df))):
+        r = sess.post(args.url, json={"observations": records[i - WINDOW + 1:i + 1]}, timeout=10)
+        r.raise_for_status()
+        pred, truth = r.json()["is_anomaly"], bool(labels[i])
+        tp += pred and truth; fp += pred and not truth; fn += truth and not pred; tn += not pred and not truth
+    n, dt = tp + fp + fn + tn, time.time() - t0
+    prec = tp / (tp + fp) if tp + fp else 0.0
+    rec = tp / (tp + fn) if tp + fn else 0.0
+    print(f"sent={n} in {dt:.1f}s ({n / dt:.0f} req/s) alerts={tp + fp} alert_rate={(tp + fp) / n:.1%} "
+          f"TP={tp} FP={fp} FN={fn} precision={prec:.2f} recall={rec:.2f}")
+if __name__ == "__main__":
+    main()
+EOF
+python src/send_traffic.py --data data/metrics.csv
+Expected (illustrative):
+sent=1500 in 3x.xs (4x req/s) alerts=5x alert_rate=3.x% TP=4x FP=1x FN=1x precision=0.8x recall=0.7x
+Query the live service metrics through Prometheus:
+q() { curl -s -G http://127.0.0.1:9090/api/v1/query --data-urlencode "query=$1" | jq -r '.data.result[] | "\(.metric | tostring) => \(.value[1])"'; }
+sleep 10
+q 'sum by (result) (anomaly_predictions_total)'
+q 'aiops:anomaly_rate:2m'
+q 'histogram_quantile(0.95, sum by (le) (rate(anomaly_inference_seconds_bucket[2m])))'
+q 'anomaly_model_info'
+Expected (illustrative):
+{"result":"anomaly"} => 5x
+{"result":"normal"} => 14xx
+{} => 0.03x
+{} => 0.02x
+{"__name__":"anomaly_model_info","candidate":"...","instance":"anomaly-svc:8000","job":"anomaly-svc","version":"1"} => 1
+The P95 inference latency should be well under 100 ms. The anomaly rate should be roughly equal to the true incident rate.
+Step 4: Simulate the release and detect drift statistically (your code)
+Generate the post-release telemetry:
+python src/gen_data.py --variant v2
+Expected:
+metrics_v2.csv: 20160 rows, ~7xx anomalous minutes (~3.x%), 28 incidents
+Specification for psi(reference, current, bins=10, eps=1e-4), the Population Stability Index:
+1. Compute bin edges as the quantiles of reference at linspace(0, 1, bins+1). Apply np.unique to the edges, then set the first edge to -inf and the last to +inf.
+2. Compute the fraction of reference and of current in each bin with np.histogram.
+3. Clip both fraction arrays to a minimum of eps, which avoids taking the log of zero.
+4. Return sum((cur - ref) * ln(cur / ref)).
+The rule of thumb for interpretation is: below 0.1 means no drift, 0.1 to 0.2 means moderate drift, and 0.2 or above means significant drift.
+cat <<'EOF' > src/drift_check.py
+#!/usr/bin/env python3
+"""Compare a reference window with current data: PSI + two-sample KS per metric.
+Exit code 2 when significant drift is found (usable as a pipeline gate)."""
+import argparse
+import json
+import sys
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from scipy.stats import ks_2samp
+from features import BASE_COLS, DAY, load_metrics
+def psi(reference, current, bins=10, eps=1e-4) -> float:
+    # TODO 1: quantile-based edges from the reference (np.unique), open-ended first/last edge
+    # TODO 2: bin fractions for reference and current (np.histogram / len)
+    # TODO 3: clip fractions to eps
+    # TODO 4: return sum((cur - ref) * ln(cur / ref))
+    raise NotImplementedError("implement psi")
+def status(v):
+    return "significant" if v >= 0.2 else ("moderate" if v >= 0.1 else "none")
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--reference", default="data/metrics.csv")
+    ap.add_argument("--current", default="data/metrics_v2.csv")
+    ap.add_argument("--current-days", type=int, default=2)
+    args = ap.parse_args()
+    ref = load_metrics(args.reference).iloc[: 7 * DAY]          # the model's training window
+    cur = load_metrics(args.current).iloc[: args.current_days * DAY]
+    rows = []
+    for c in BASE_COLS:
+        r, k = ref[c].to_numpy(), cur[c].to_numpy()
+        ks = ks_2samp(r, k)
+        p = psi(r, k)
+        rows.append({"metric": c, "ref_mean": round(float(r.mean()), 2), "cur_mean": round(float(k.mean()), 2),
+                     "psi": round(p, 4), "ks_stat": round(float(ks.statistic), 4),
+                     "ks_p": float(ks.pvalue), "status": status(p)})
+    table = pd.DataFrame(rows)
+    print(table.to_string(index=False, formatters={"ks_p": "{:.2e}".format}))
+    drift = bool((table["status"] == "significant").any())
+    Path("results").mkdir(exist_ok=True)
+    Path("results/drift_report.json").write_text(json.dumps({"drift_detected": drift, "metrics": rows}, indent=2))
+    print("\nDRIFT DETECTED: retraining recommended" if drift else "\nNo significant drift")
+    sys.exit(2 if drift else 0)
+if __name__ == "__main__":
+    main()
+EOF
+Reference for the TODO:
+    edges = np.unique(np.quantile(reference, np.linspace(0, 1, bins + 1)))
+    edges[0], edges[-1] = -np.inf, np.inf
+    ref_pct = np.histogram(reference, edges)[0] / len(reference)
+    cur_pct = np.histogram(current, edges)[0] / len(current)
+    ref_pct, cur_pct = np.clip(ref_pct, eps, None), np.clip(cur_pct, eps, None)
+    return float(np.sum((cur_pct - ref_pct) * np.log(cur_pct / ref_pct)))
+Run a sanity check first (v1 against itself, days 8-9), then run the real check:
+python src/drift_check.py --current data/metrics.csv ; echo "exit code: $?"
+python src/drift_check.py ; echo "exit code: $?"
+The sanity check compares the v1 reference with v1 data from days 1-2, which overlap the reference window. The expected result is low PSI everywhere, No significant drift and exit code: 0.
+Expected output of the real check (illustrative):
+        metric  ref_mean  cur_mean     psi  ks_stat     ks_p       status
+      requests    5xx.xx    6xx.xx  0.3x..   0.2x..  x.xxe-xx  significant
+       cpu_pct     5x.xx     5x.xx  0.3x..   ...                significant
+       mem_pct     4x.xx     4x.xx  0.00..   0.0x..  ...        none
+    latency_ms    11x.xx    16x.xx  x.xx..   0.9x..  0.00e+00   significant
+error_rate_pct      0.xx      0.xx  0.00..   ...                none
+DRIFT DETECTED: retraining recommended
+exit code: 2
+Note on KS versus PSI. With thousands of samples, KS p-values become tiny even for operationally irrelevant shifts. PSI with agreed cut-offs gives a more stable decision rule; KS is still useful as supporting evidence. Unchanged metrics such as mem_pct should show near-zero PSI.
+Step 5: Observe the operational impact: alert storm on drifted data
+Wait for the 2-minute rate window to clear, then replay post-release traffic through the old champion:
+sleep 120
+python src/send_traffic.py --data data/metrics_v2.csv
+sleep 40
+q 'aiops:anomaly_rate:2m'
+q 'avg_over_time(anomaly_input_value{metric="latency_ms"}[1m])'
+curl -s http://127.0.0.1:9090/api/v1/alerts | jq -r '.data.alerts[] | "\(.labels.alertname) \(.state) \(.annotations.summary)"'
+Expected (illustrative):
+sent=1500 in 3x.xs ... alerts=6xx alert_rate=4x.x% TP=5x FP=6xx FN=x precision=0.0x recall=0.9x
+{} => 0.4x
+{...latency_ms...} => 16x.x
+ModelAnomalyRateHigh firing Anomaly rate 4x.x%: real incident or input drift
+If the alert state is pending, wait 15 seconds and query again. The model is "working": it flags everything that looks different from its training data. Precision has collapsed, though, and on-call engineers would be paged hundreds of times. The combination of a high-anomaly-rate alert and a PSI drift report tells you that the input changed, not the system health. That combination is your retraining trigger.
+Verification
+curl -s -G http://127.0.0.1:9090/api/v1/query --data-urlencode 'query=up{job="anomaly-svc"}' | jq -r '.data.result[0].value[1]'
+curl -s http://127.0.0.1:9090/api/v1/rules | jq -r '.data.groups[].rules[].name'
+jq -r '.metrics[] | "\(.metric) \(.status)"' results/drift_report.json
+Expected:
+1
+aiops:anomaly_rate:2m
+ModelAnomalyRateHigh
+ModelNotLoaded
+requests significant
+cpu_pct significant
+mem_pct none
+latency_ms significant
+error_rate_pct none
+
+Task 8: Retrain, Champion/Challenger Evaluation and Zero-Downtime Promotion
+You retrain on post-release data, prove that the new model is better on held-out post-release data, promote it through registry aliases, and hot-reload the running service. The service is not rebuilt and no requests are dropped.
+Step 1: Retrain on the new data distribution
+python src/train_detectors.py --data data/metrics_v2.csv --run-tag retrain-v2
+Expected (last lines):
+Best candidate by validation F1: <name> (val_f1=0.7xx)
+Created version '2' of model 'infra-anomaly-detector'.
+Registered version 2 with alias 'challenger' (threshold=0.xxxx)
+The new version receives the challenger alias, not champion. Training never promotes on its own; a separate gate decides.
+Step 2: Create the champion/challenger gate
+cat <<'EOF' > src/champion_challenger.py
+#!/usr/bin/env python3
+"""Evaluate champion vs challenger on the same held-out data; promote if clearly better."""
+import argparse
+import json
+from pathlib import Path
+import mlflow
+import mlflow.sklearn
+from mlflow.tracking import MlflowClient
+from eval_utils import evaluate
+from features import build_features, load_metrics, time_split
+MODEL_NAME = "infra-anomaly-detector"
+def score_alias(client, alias, Xte, yte):
+    mv = client.get_model_version_by_alias(MODEL_NAME, alias)
+    model = mlflow.sklearn.load_model(f"models:/{MODEL_NAME}/{mv.version}")
+    thr = float(mv.tags["threshold"])
+    pred = (-model.score_samples(Xte) >= thr).astype(int)
+    m = evaluate(yte, pred)
+    m.update(alias=alias, version=mv.version, candidate=mv.tags.get("candidate"),
+             threshold=round(thr, 4), alert_rate=round(float(pred.mean()), 4))
+    return m
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default="data/metrics_v2.csv")
+    ap.add_argument("--min-gain", type=float, default=0.02, help="required F1 improvement")
+    ap.add_argument("--tracking-uri", default="http://127.0.0.1:5000")
+    args = ap.parse_args()
+    mlflow.set_tracking_uri(args.tracking_uri)
+    client = MlflowClient()
+df = load_metrics(args.data)
+    X = build_features(df)
+    _, _, te = time_split(df)
+    Xte, yte = X.loc[te.index], te["is_anomaly"].to_numpy()
+    champ = score_alias(client, "champion", Xte, yte)
+    chal = score_alias(client, "challenger", Xte, yte)
+    for m in (champ, chal):
+        print(f"{m['alias']:<10} v{m['version']:<3} {str(m['candidate']):<20} f1={m['f1']:.3f} "
+              f"precision={m['precision']:.3f} recall={m['recall']:.3f} "
+              f"false_alerts/day={m['false_alerts_per_day']:.1f} alert_rate={m['alert_rate']:.1%}")
+if chal["f1"] >= champ["f1"] + args.min_gain:
+        client.set_registered_model_alias(MODEL_NAME, "previous", champ["version"])
+        client.set_registered_model_alias(MODEL_NAME, "champion", chal["version"])
+        client.delete_registered_model_alias(MODEL_NAME, "challenger")
+        decision = "promoted"
+        print(f"\nDECISION: promote v{chal['version']} to champion (v{champ['version']} -> 'previous')")
+    else:
+        decision = "kept"
+        print(f"\nDECISION: keep v{champ['version']}; challenger gain below {args.min_gain}")
+    Path("results/promotion.json").write_text(json.dumps(
+        {"decision": decision, "data": args.data, "champion_before": champ, "challenger": chal}, indent=2))
+if __name__ == "__main__":
+    main()
+EOF
+python src/champion_challenger.py
+Expected (illustrative):
+champion   v1   <candidate>          f1=0.1xx precision=0.0xx recall=0.9xx false_alerts/day=xx.x alert_rate=4x.x%
+challenger v2   <candidate>          f1=0.7xx precision=0.7xx recall=0.7xx false_alerts/day=x.x alert_rate=3.x%
+DECISION: promote v2 to champion (v1 -> 'previous')
+Step 3: Roll out the new champion with a hot reload
+python src/export_model.py
+curl -s -X POST http://127.0.0.1:8000/reload | jq -c
+curl -s http://127.0.0.1:8000/health | jq -c
+Expected:
+Exported infra-anomaly-detector v2 (<candidate>, alias=champion) threshold=0.xxxx -> service/model
+{"status":"reloaded","model_version":"2"}
+{"status":"ok","model_version":"2","candidate":"<candidate>","threshold":0.xxxx}
+Step 4: Confirm recovery in production metrics
+sleep 120
+python src/send_traffic.py --data data/metrics_v2.csv
+sleep 15
+q 'aiops:anomaly_rate:2m'
+q 'anomaly_model_info'
+Expected (illustrative):
+sent=1500 ... alert_rate=3.x% ... precision=0.7x recall=0.7x
+{} => 0.03x
+{"__name__":"anomaly_model_info","candidate":"...","version":"2"} => 1
+The ModelAnomalyRateHigh alert resolves on its own once the 2-minute window no longer contains the old high rate.
+Step 5: Rollback readiness drill
+A rollback must be a single, tested command. Verify that the previous alias exports cleanly into a scratch directory, without touching production:
+python src/export_model.py --alias previous --out /tmp/rollback-bundle
+jq -r '"rollback target: v\(.version) \(.candidate)"' /tmp/rollback-bundle/metadata.json
+Expected:
+Exported infra-anomaly-detector v1 (<candidate>, alias=previous) threshold=0.xxxx -> /tmp/rollback-bundle
+rollback target: v1 <candidate>
+For a real rollback you would run export_model.py --alias previous into service/model and then POST /reload.
+Verification
+for a in champion previous; do
+  curl -s "http://127.0.0.1:5000/api/2.0/mlflow/registered-models/alias?name=infra-anomaly-detector&alias=$a" \
+    | jq -r --arg a "$a" '"\($a) -> v\(.model_version.version)"'
+done
+jq -r .decision results/promotion.json
+curl -s http://127.0.0.1:8000/health | jq -r .model_version
+Expected:
+champion -> v2
+previous -> v1
+promoted
+2
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your session predates the docker group membership	Log out and back in, then check with id -nG | grep docker
+ModuleNotFoundError: No module named 'mlflow' (or pandas)	Virtual environment not activated in this SSH session	cd ~/aiops-lab && source .venv/bin/activate
+ModuleNotFoundError: No module named 'features'	Script run from inside src/ with a different path, or an inline snippet without sys.path	Run scripts as python src/<script>.py from ~/aiops-lab; inline snippets must call sys.path.insert(0, "src")
+NotImplementedError: implement ...	The TODO in that script has not been completed	Implement it according to the specification (reference solutions are given under each starter)
+ConnectionRefusedError / Max retries exceeded ... port=5000	MLflow server not running (for example after reconnecting or rebooting)	Restart it with the nohup mlflow server ... command from Task 3, Step 1, and check tail mlflow/server.out
+MLflow fails with Address already in use	Port 5000 is taken by an old server	pkill -f "mlflow server"; pkill -f "gunicorn.*mlflow" and start again
+RestException: ... alias champion not found in export_model.py	Training was never run, or ran against a different tracking URI	Run python src/train_detectors.py and check the alias with the REST call from Task 3
+Task 3 shows only 4 runs per sweep	The LOF TODO was skipped	Add the two LOF candidates and rerun; the new best becomes challenger
+/health returns 503 FileNotFoundError	Model bundle not mounted, or export_model.py not run	Run python src/export_model.py and recreate the container with -v $HOME/aiops-lab/service/model:/app/model:ro
+/reload returns 500 feature_cols ... do not match	features.py was changed after the model was trained (train/serve skew guard)	Copy the same features.py into service/, rebuild the image, retrain and export
+InconsistentVersionWarning from scikit-learn in docker logs anomaly-svc	Different scikit-learn versions in the venv and the image	Keep scikit-learn==1.4.2 pinned in both requirement files and rebuild
+/score returns 422	Payload fails schema validation (missing field, out-of-range value, fewer than 5 observations)	Read .detail[].loc and .detail[].msg in the response and fix the payload
+Prometheus target down with no such host	The service container is not on aiops-net or has a different name	docker network connect aiops-net anomaly-svc, or recreate it with --name anomaly-svc --network aiops-net
+promtool reports YAML errors	Indentation or tab characters in rules.yml	Recreate the file exactly as shown (spaces only) and rerun the check
+ModelAnomalyRateHigh never fires	Rate window still diluted by earlier traffic, or the query ran too early	Wait 2 minutes between replays and query again 30 to 60 seconds after sending
+drift_check.py says "No significant drift" for v2	--current points at v1 data, or the PSI implementation is wrong	Run the self-test (v1 against v1 should be low PSI, v2 high); check the edge handling and the clipping
+Training or the Docker build is killed or very slow	Low memory (other containers or old servers still running)	docker stats --no-stream, stop unused containers, and confirm free -h shows more than 1.5 GB available
+Challenge Extension
+Automate the closed loop. Write retrain_pipeline.sh so that a single command performs the full MLOps loop that you executed by hand in Tasks 7 and 8.
+Requirements:
+1. Run drift_check.py against a given --current file. If it exits with 0, print "no drift, nothing to do" and exit 0. Any exit code other than 0 or 2 must abort the pipeline with an error.
+2. On drift (exit code 2), run train_detectors.py with a run tag that includes the UTC date, for example retrain-20240315.
+3. Run champion_challenger.py. Only if results/promotion.json has "decision": "promoted", export the champion to a temporary directory first. Validate it by running the Task 6 offline/online consistency check against a second container started on port 8001 with the temporary bundle mounted. Only after that check passes, copy the bundle into service/model, call POST /reload, and confirm that /health reports the new version.
+4. Add a Prometheus alert ModelInputDrift that fires when avg_over_time(anomaly_input_value{metric="latency_ms"}[5m]) deviates by more than 25% from the training-period mean. Write the mean as a constant into the rule from the value in results/drift_report.json. Validate the rule with promtool.
+5. Make the script idempotent: running it twice in a row must not create a second promotion.
+Success criteria: running ./retrain_pipeline.sh data/metrics_v2.csv on a fresh registry, where only v1 has been trained, ends with the v2-trained model serving traffic. A second run reports either no promotion or no drift. Every step logs a clear PASS or FAIL line.
+Validation Checklist
+Run this script at the end of the lab. All checks should pass.
+cat <<'EOF' > ~/aiops-lab/validate.sh
+#!/usr/bin/env bash
+cd "$HOME/aiops-lab" || exit 1
+PASS=0; FAIL=0
+check() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then echo "[PASS] $d"; PASS=$((PASS+1)); else echo "[FAIL] $d"; FAIL=$((FAIL+1)); fi; }
+MLF=http://127.0.0.1:5000/api/2.0/mlflow
+alias_version() { curl -s "$MLF/registered-models/alias?name=infra-anomaly-detector&alias=$1" | jq -r .model_version.version; }
+runs_count() {
+  local exp; exp=$(curl -s "$MLF/experiments/get-by-name?experiment_name=infra-anomaly" | jq -r .experiment.experiment_id)
+  curl -s -X POST "$MLF/runs/search" -H 'Content-Type: application/json' \
+    -d "{\"experiment_ids\":[\"$exp\"],\"max_results\":200}" | jq '.runs | length'
+}
+prom() { curl -s -G http://127.0.0.1:9090/api/v1/query --data-urlencode "query=$1" | jq -r '.data.result[0].value[1]'; }
+check "T1 metrics.csv has 20160 rows + header"       test "$(wc -l < data/metrics.csv)" -eq 20161
+check "T1 28 labelled incidents"                     test "$(jq length data/incidents.json)" -eq 28
+check "T1 app.log generated"                         test -s data/app.log
+check "T2 baseline sweep saved (5 thresholds)"       test "$(jq length results/baseline.json)" -eq 5
+check "T3 MLflow server healthy"                     curl -sf http://127.0.0.1:5000/health
+check "T3 at least 6 tracked runs"                   test "$(runs_count)" -ge 6
+check "T3 champion alias exists"                     test -n "$(alias_version champion)" -a "$(alias_version champion)" != "null"
+check "T4 log templates mined (8)"                   test "$(jq .n_templates results/log_anomaly.json)" -eq 8
+check "T4 log anomaly test F1 >= 0.8"                jq -e '.test.f1 >= 0.8' results/log_anomaly.json
+check "T5 GBM forecast beats seasonal naive"         jq -e '.gbm.mae < .naive.mae' results/forecast.json
+check "T6 service /health returns 200"               curl -sf http://127.0.0.1:8000/health
+check "T6 container healthcheck healthy"             test "$(docker inspect -f '{{.State.Health.Status}}' anomaly-svc)" = "healthy"
+check "T6 features.py identical in service"          diff -q src/features.py service/features.py
+check "T7 Prometheus scraping service"               test "$(prom 'up{job="anomaly-svc"}')" = "1"
+check "T7 alert rules loaded"                        test "$(curl -s http://127.0.0.1:9090/api/v1/rules | jq '[.data.groups[].rules[]] | length')" -eq 3
+check "T7 drift detected on latency_ms"              jq -e '.metrics[] | select(.metric=="latency_ms") | .status == "significant"' results/drift_report.json
+check "T8 promotion decision recorded"               jq -e '.decision' results/promotion.json
+check "T8 'previous' alias exists for rollback"      test "$(alias_version previous)" != "null"
+check "T8 service runs the current champion"         test "$(curl -s http://127.0.0.1:8000/health | jq -r .model_version)" = "$(alias_version champion)"
+echo; echo "Passed: $PASS  Failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/aiops-lab/validate.sh
+~/aiops-lab/validate.sh
+Expected:
+[PASS] T1 metrics.csv has 20160 rows + header
+[PASS] T1 28 labelled incidents
+...
+[PASS] T8 service runs the current champion
+Passed: 19  Failed: 0
+Cleanup
+cd ~/aiops-lab
+docker rm -f anomaly-svc prometheus
+docker network rm aiops-net
+docker rmi aiops/anomaly-svc:1.0 prom/prometheus:v2.53.0 python:3.10-slim hello-world
+pkill -f "mlflow server"; pkill -f "gunicorn.*mlflow"
+deactivate 2>/dev/null || true
+rm -rf /tmp/rollback-bundle /tmp/payload.json /tmp/normal.json /tmp/incident.json
+To remove all lab files, including the data, the MLflow database and artifacts, and the virtual environment:
+rm -rf ~/aiops-lab
+Summary and Key Takeaways
+• Baselines first. A rolling robust z-score detector catches most incidents and also exposes the real AIOps cost, which is false alerts per day. ML must be judged against this baseline using operator-centric metrics (event recall, false alerts per day), not only point F1.
+• Threshold selection is a modelling decision. Unsupervised detectors produce scores. The threshold is tuned on a validation split and frozen before the test split is touched, which prevents optimistic, leaked results.
+• Tracking and registry make models operable. Every candidate, parameter, metric and artifact is in MLflow. Aliases (champion, challenger, previous) decouple "which model is trained" from "which model serves traffic" and make rollback a one-line operation.
+• Logs become features through template mining. Drain3 with masking turns about 66,000 free-text lines into 8 event types. Count vectors per time window are enough for accurate log anomaly detection and for root-cause hints such as "OutOfMemoryError is 40 times above normal".
+• Forecasting turns ML into capacity decisions. Calendar-aware models beat naive seasonal copies across weekly regime changes, and quantile (P95) forecasts produce concrete replica counts with headroom.
+• Serving needs the same code as training. A shared features.py, a metadata check on feature columns and an offline/online consistency test guard against train/serve skew. Schema validation, health checks and a read-only model mount make the service safe to operate.
+• Models must be monitored like services. Prometheus metrics on predictions, scores, inference latency and raw inputs revealed an alert storm caused by input drift rather than real incidents. PSI and KS quantified that drift.
+• Close the loop with gates, not hope. Retraining produces a challenger. A champion/challenger comparison on identical held-out data decides promotion, and a hot reload rolls the new model out without downtime.
+
+ 
