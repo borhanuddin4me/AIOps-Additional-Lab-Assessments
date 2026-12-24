@@ -1,0 +1,1909 @@
+Kubernetes Administrator I: Building, Securing, Recovering and Troubleshooting a Multi-Node Cluster
+Overview
+Scenario. You are joining the platform team at Northwind Logistics. The team is moving its shipment-tracking application ("tracker") onto Kubernetes. Before production, your lead wants you to prove you can operate a cluster end to end. That means bootstrapping nodes and networking, deploying and updating workloads, controlling where pods run, exposing and isolating services, provisioning storage, granting least-privilege access, backing up and restoring the control plane datastore, and fixing a broken cluster under pressure.
+What you will build. You will run a three-node Kubernetes v1.30 cluster on a single Ubuntu server with kind (Kubernetes in Docker). It has one control-plane node and two workers, and uses Calico as the CNI. On that cluster you will deploy:
+• a tracker frontend (nginx) managed with Kustomize, with ConfigMaps, Secrets, probes, resource limits, and a rolling update and rollback;
+• metrics-server, installed with Helm;
+• a batch namespace governed by a ResourceQuota and LimitRange, with a Job pinned to a tainted node;
+• an api backend, Services, CoreDNS lookups, an ingress-nginx Ingress and NetworkPolicies;
+• static (local PV) and dynamic (local-path StorageClass) persistent storage, including a Redis StatefulSet;
+• an X.509 user created through the CertificateSigningRequest API, Roles and RoleBindings, and a ServiceAccount that calls the API with a bearer token;
+• an etcd snapshot, a simulated disaster and a full etcd restore;
+• a multi-fault troubleshooting incident covering the scheduler, the kubelet, DNS and a Service.
+The tasks follow the Certified Kubernetes Administrator (CKA) domains:
+• Cluster Architecture, Installation and Configuration
+• Workloads and Scheduling
+• Services and Networking
+• Storage
+• Troubleshooting
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Bootstrap a multi-node cluster, install a CNI plugin, and identify control-plane components, static pods and kubelets.
+2. Deploy applications with Kustomize bases and overlays, inject configuration with ConfigMaps and Secrets, and perform and roll back rolling updates.
+3. Install cluster add-ons with Helm and use labels, node affinity, taints, tolerations, ResourceQuotas, LimitRanges and PodDisruptionBudgets.
+4. Safely cordon and drain a node for maintenance.
+5. Expose workloads with ClusterIP Services and Ingress, verify DNS resolution, and restrict traffic with NetworkPolicies.
+6. Provision storage with static local PersistentVolumes, dynamic StorageClasses and StatefulSet volumeClaimTemplates.
+7. Create a certificate-based user, configure RBAC (Role, ClusterRole, bindings), and use ServiceAccount tokens against the REST API.
+8. Back up etcd with etcdctl and restore it with etcdutl.
+9. Diagnose and fix failures in static pods, the kubelet, CoreDNS and Service selectors.
+Prerequisites
+• Comfortable with the Linux shell, systemctl, journalctl, sed and grep.
+• Basic Kubernetes knowledge: Pods, Deployments, Services, and kubectl get/describe/logs.
+• Ubuntu 22.04 server (x86_64), with SSH access as a non-root user that has passwordless sudo.
+• Resources:
+• At least 2 vCPU.
+• 4 GB RAM minimum; 6-8 GB recommended.
+• At least 15 GB free disk.
+• Outbound internet access to Ubuntu apt mirrors, download.docker.com, dl.k8s.io, kind.sigs.k8s.io, get.helm.sh, github.com, raw.githubusercontent.com, Docker Hub, quay.io and registry.k8s.io.
+Pinned versions used in this lab:
+Tool	Version
+Docker Engine	latest from Docker's apt repo for Ubuntu 22.04
+kind	v0.23.0
+Kubernetes node image / kubectl	v1.30.0
+Calico	v3.27.3
+ingress-nginx	controller-v1.10.1 (kind provider manifest)
+Helm	v3.15.2
+metrics-server Helm chart	3.12.1
+etcdctl / etcdutl	v3.5.12
+Lab Environment Setup
+Step 1: Check the host
+nproc
+free -h
+df -h /
+lsb_release -ds
+Expected output (values vary):
+2
+               total        used        free      shared  buff/cache   available
+Mem:           7.7Gi       400Mi       6.5Gi       1.0Mi       800Mi       7.1Gi
+...
+/dev/sda1        30G  3.1G   27G  11% /
+Ubuntu 22.04.4 LTS
+Step 2: Install base packages
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq openssl git bash-completion
+Step 3: Install Docker Engine from Docker's official repository
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Group membership only applies to new login sessions. Log out of SSH and reconnect, then test:
+exit
+Reconnect with SSH, then run:
+docker run --rm hello-world | head -n 2
+Expected output:
+
+Hello from Docker!
+Step 4: Raise inotify limits
+kind runs a kubelet and many controllers per node container. Raise the inotify limits to avoid "too many open files" failures:
+cat <<'EOF' | sudo tee /etc/sysctl.d/99-kind.conf
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+EOF
+sudo sysctl --system | grep inotify
+Expected output:
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+Step 5: Install kubectl, kind, Helm and the etcd client tools
+mkdir -p ~/cka-lab/bin && cd ~/cka-lab/bin
+curl -fsSLO https://dl.k8s.io/release/v1.30.0/bin/linux/amd64/kubectl
+sudo install -m 0755 kubectl /usr/local/bin/kubectl
+curl -fsSLo kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+sudo install -m 0755 kind /usr/local/bin/kind
+curl -fsSLO https://get.helm.sh/helm-v3.15.2-linux-amd64.tar.gz
+tar -xzf helm-v3.15.2-linux-amd64.tar.gz
+sudo install -m 0755 linux-amd64/helm /usr/local/bin/helm
+curl -fsSLO https://github.com/etcd-io/etcd/releases/download/v3.5.12/etcd-v3.5.12-linux-amd64.tar.gz
+tar -xzf etcd-v3.5.12-linux-amd64.tar.gz
+cp etcd-v3.5.12-linux-amd64/etcdctl etcd-v3.5.12-linux-amd64/etcdutl ~/cka-lab/bin/
+The etcd binaries stay in ~/cka-lab/bin. In Task 7 you will copy them onto the control-plane node, the same way an administrator would on a kubeadm control-plane host.
+Step 6: Set up shell convenience
+cat <<'EOF' >> ~/.bashrc
+source <(kubectl completion bash)
+alias k=kubectl
+complete -o default -F __start_kubectl k
+EOF
+source ~/.bashrc
+Step 7: Verify the toolchain
+kind version
+kubectl version --client
+helm version --short
+~/cka-lab/bin/etcdctl version
+~/cka-lab/bin/etcdutl version
+Expected output:
+kind v0.23.0 go1.21.10 linux/amd64
+Client Version: v1.30.0
+Kustomize Version: v5.0.4-0.20230601165947-6ce0bf390ce3
+v3.15.2+g1a500d5
+etcdctl version: 3.5.12
+API version: 3.5
+etcdutl version: 3.5.12
+API version: 3.5
+Step 8: Create the working directory layout
+mkdir -p ~/cka-lab/{cluster,tracker/base,tracker/overlays/prod,scheduling,networking,storage,rbac,etcd,troubleshooting}
+cd ~/cka-lab
+
+Task 1: Bootstrap a Multi-Node Cluster and Install the CNI
+You will build the cluster without a CNI plugin, observe the consequences, install Calico, and then map the control-plane architecture.
+Step 1.1: Write the kind cluster configuration
+cat <<'EOF' > ~/cka-lab/cluster/kind-cka.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: cka
+networking:
+  disableDefaultCNI: true
+  podSubnet: "10.244.0.0/16"
+  serviceSubnet: "10.96.0.0/12"
+nodes:
+- role: control-plane
+  image: kindest/node:v1.30.0
+  kubeadmConfigPatches:
+  - |
+    kind: InitConfiguration
+    nodeRegistration:
+      kubeletExtraArgs:
+        node-labels: "ingress-ready=true"
+  extraPortMappings:
+  - containerPort: 80
+    hostPort: 8080
+    protocol: TCP
+  - containerPort: 443
+    hostPort: 8443
+    protocol: TCP
+- role: worker
+  image: kindest/node:v1.30.0
+- role: worker
+  image: kindest/node:v1.30.0
+EOF
+Key settings:
+• disableDefaultCNI: true tells kind not to install its built-in network plugin. You will install the CNI yourself, as on a real kubeadm cluster.
+• extraPortMappings publishes the control-plane node's ports 80 and 443 on host ports 8080 and 8443. The Ingress controller in Task 4 listens there.
+Step 1.2: Create the cluster
+kind create cluster --config ~/cka-lab/cluster/kind-cka.yaml
+Expected key lines (progress icons omitted; the first run pulls the node image and takes a few minutes):
+Creating cluster "cka" ...
+ Ensuring node image (kindest/node:v1.30.0)
+ Preparing nodes
+ Writing configuration
+ Starting control-plane
+ Installing StorageClass
+ Joining worker nodes
+Set kubectl context to "kind-cka"
+Step 1.3: Observe the cluster without a CNI
+kubectl get nodes
+kubectl -n kube-system get pods -l k8s-app=kube-dns
+Expected output:
+NAME                STATUS     ROLES           AGE   VERSION
+cka-control-plane   NotReady   control-plane   75s   v1.30.0
+cka-worker          NotReady   <none>          52s   v1.30.0
+cka-worker2         NotReady   <none>          52s   v1.30.0
+NAME                       READY   STATUS    RESTARTS   AGE
+coredns-7db6d8ff4d-xxxxx   0/1     Pending   0          70s
+coredns-7db6d8ff4d-yyyyy   0/1     Pending   0          70s
+Find out why the nodes are NotReady:
+kubectl describe node cka-worker | grep -A1 -i 'Ready '
+Expected key line:
+  Ready  False ... KubeletNotReady  container runtime network not ready: NetworkReady=false reason:NetworkPluginNotReady message:Network plugin returns error: cni plugin not initialized
+The kubelet reports the node NotReady until a CNI plugin is configured. CoreDNS stays Pending because pods cannot get network sandboxes.
+Step 1.4: Install Calico with an explicit pod CIDR
+Download the manifest and set the IP pool to match the cluster podSubnet:
+cd ~/cka-lab/cluster
+curl -fsSLO https://raw.githubusercontent.com/projectcalico/calico/v3.27.3/manifests/calico.yaml
+sed -i -e 's|# - name: CALICO_IPV4POOL_CIDR|- name: CALICO_IPV4POOL_CIDR|' \
+       -e 's|#   value: "192.168.0.0/16"|  value: "10.244.0.0/16"|' calico.yaml
+grep -A1 'name: CALICO_IPV4POOL_CIDR' calico.yaml
+Expected output:
+            - name: CALICO_IPV4POOL_CIDR
+              value: "10.244.0.0/16"
+Apply the manifest:
+kubectl apply -f calico.yaml
+Ubuntu 22.04 sets rp_filter=2 (loose reverse-path filtering), and kind node containers inherit it. Calico's Felix agent refuses to run with loose RPF unless you tell it to ignore that setting. Set the flag on the DaemonSet:
+kubectl -n kube-system set env daemonset/calico-node FELIX_IGNORELOOSERPF=true
+kubectl -n kube-system rollout status daemonset/calico-node --timeout=300s
+kubectl wait --for=condition=Ready nodes --all --timeout=300s
+Expected key lines:
+daemon set "calico-node" successfully rolled out
+node/cka-control-plane condition met
+node/cka-worker condition met
+node/cka-worker2 condition met
+Step 1.5: Explore the control-plane architecture
+List the control-plane pods and where they run:
+kubectl -n kube-system get pods -o wide | grep -E 'NAME|etcd|apiserver|scheduler|controller-manager|calico|coredns|kube-proxy'
+Expected output (abridged):
+NAME                                        READY   STATUS    ...   NODE
+calico-kube-controllers-...                 1/1     Running   ...   cka-worker
+calico-node-...                             1/1     Running   ...   cka-control-plane
+coredns-...                                 1/1     Running   ...
+etcd-cka-control-plane                      1/1     Running   ...   cka-control-plane
+kube-apiserver-cka-control-plane            1/1     Running   ...   cka-control-plane
+kube-controller-manager-cka-control-plane   1/1     Running   ...   cka-control-plane
+kube-proxy-...                              1/1     Running   ...
+kube-scheduler-cka-control-plane            1/1     Running   ...   cka-control-plane
+The core control-plane components are static pods. The kubelet starts them from manifests on disk, not from the API server. In kind, each "node" is a Docker container, and docker exec is your equivalent of SSH to a node:
+docker ps --format '{{.Names}}\t{{.Status}}'
+docker exec cka-control-plane ls /etc/kubernetes/manifests
+docker exec cka-control-plane grep staticPodPath /var/lib/kubelet/config.yaml
+docker exec cka-worker systemctl is-active kubelet
+docker exec cka-control-plane crictl ps --name kube-apiserver
+Expected output:
+cka-control-plane   Up 6 minutes
+cka-worker          Up 6 minutes
+cka-worker2         Up 6 minutes
+etcd.yaml
+kube-apiserver.yaml
+kube-controller-manager.yaml
+kube-scheduler.yaml
+staticPodPath: /etc/kubernetes/manifests
+active
+CONTAINER      IMAGE          CREATED          STATE     NAME             ATTEMPT   POD ID   POD
+3f1c...        ...            6 minutes ago    Running   kube-apiserver   0         ...      kube-apiserver-cka-control-plane
+Inspect the cluster configuration kubeadm stored in the cluster, and API server health:
+kubectl -n kube-system get cm kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' | grep -E 'kubernetesVersion|podSubnet|serviceSubnet'
+kubectl get --raw='/readyz?verbose' | tail -n 3
+kubectl cluster-info
+Expected key lines:
+kubernetesVersion: v1.30.0
+  podSubnet: 10.244.0.0/16
+  serviceSubnet: 10.96.0.0/12
+[+]poststarthook/apiservice-openapiv3-controller ok
+[+]shutdown ok
+readyz check passed
+Kubernetes control plane is running at https://127.0.0.1:XXXXX
+CoreDNS is running at https://127.0.0.1:XXXXX/api/v1/namespaces/kube-system/services/kube-dns:dns/proxy
+Verification
+kubectl get nodes -o custom-columns=NAME:.metadata.name,STATUS:.status.conditions[-1].type,VERSION:.status.nodeInfo.kubeletVersion
+kubectl -n kube-system get ds calico-node -o jsonpath='{.status.numberReady}/{.status.desiredNumberScheduled}{"\n"}'
+kubectl -n kube-system get deploy coredns -o jsonpath='{.status.readyReplicas}{"\n"}'
+Expected output:
+NAME                STATUS   VERSION
+cka-control-plane   Ready    v1.30.0
+cka-worker          Ready    v1.30.0
+cka-worker2         Ready    v1.30.0
+3/3
+2
+
+Task 2: Deploy the Tracker Frontend with Kustomize, ConfigMaps and Secrets, Then Roll Updates
+Step 2.1: Create the base application content
+Create the Namespace manifest:
+cd ~/cka-lab/tracker/base
+cat <<'EOF' > namespace.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tracker
+EOF
+Create the page nginx will serve:
+cat <<'EOF' > index.html
+<!DOCTYPE html>
+<html>
+<head><title>Tracker</title></head>
+<body>
+<h1>Tracker frontend</h1>
+<p>Northwind Logistics shipment tracking portal</p>
+</body>
+</html>
+EOF
+Create the nginx server configuration, including a /healthz endpoint for probes:
+cat <<'EOF' > default.conf
+server {
+    listen 8080;
+    server_name _;
+    location / {
+        root  /usr/share/nginx/html;
+        index index.html;
+    }
+    location /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+}
+EOF
+Create the Service:
+cat <<'EOF' > frontend-service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  labels:
+    app: frontend
+spec:
+  type: ClusterIP
+  selector:
+    app: frontend
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+EOF
+Create the Kustomization:
+cat <<'EOF' > kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: tracker
+labels:
+- pairs:
+    app.kubernetes.io/part-of: tracker
+  includeSelectors: false
+resources:
+- namespace.yaml
+- frontend-deployment.yaml
+- frontend-service.yaml
+configMapGenerator:
+- name: frontend-content
+  files:
+  - index.html
+  - default.conf
+secretGenerator:
+- name: frontend-api-token
+  literals:
+  - token=s3cr3t-dev-token
+generatorOptions:
+  disableNameSuffixHash: true
+EOF
+Step 2.2: Write the Deployment (your work)
+Complete the Deployment below. Specification:
+TODO	Requirement
+TODO 1	The rollout must never reduce the number of available pods (maxUnavailable: 0). It may create at most one extra pod at a time (maxSurge: 1).
+TODO 2	Container resources: requests cpu: 50m, memory: 32Mi; limits cpu: 200m, memory: 128Mi.
+TODO 3	readinessProbe: HTTP GET /healthz on the named port http, every 5 seconds. livenessProbe: HTTP GET /healthz on port http, initialDelaySeconds: 5, periodSeconds: 10.
+TODO 4	Mount the Secret frontend-api-token read-only at /etc/tracker/secret through a volume named api-token.
+cat <<'EOF' > frontend-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  labels:
+    app: frontend
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: TODO   # TODO 1
+      maxSurge: TODO         # TODO 1
+  selector:
+    matchLabels:
+      app: frontend
+  template:
+    metadata:
+      labels:
+        app: frontend
+        tier: web
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:stable-alpine
+        ports:
+        - name: http
+          containerPort: 8080
+        # TODO 2: resources (requests and limits)
+        # TODO 3: readinessProbe and livenessProbe
+        env:
+        - name: API_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: frontend-api-token
+              key: token
+        volumeMounts:
+        - name: content
+          mountPath: /usr/share/nginx/html
+        - name: conf
+          mountPath: /etc/nginx/conf.d
+        # TODO 4: volumeMount for the api-token volume (read-only, /etc/tracker/secret)
+      volumes:
+      - name: content
+        configMap:
+          name: frontend-content
+          items:
+          - key: index.html
+            path: index.html
+      - name: conf
+        configMap:
+          name: frontend-content
+          items:
+          - key: default.conf
+            path: default.conf
+      # TODO 4: volume "api-token" from Secret "frontend-api-token"
+EOF
+Reference solution (use it only after attempting the TODOs yourself; it overwrites the file):
+cat <<'EOF' > frontend-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  labels:
+    app: frontend
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: frontend
+  template:
+    metadata:
+      labels:
+        app: frontend
+        tier: web
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:stable-alpine
+        ports:
+        - name: http
+          containerPort: 8080
+        resources:
+          requests:
+            cpu: 50m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          periodSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        env:
+        - name: API_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: frontend-api-token
+              key: token
+        volumeMounts:
+        - name: content
+          mountPath: /usr/share/nginx/html
+        - name: conf
+          mountPath: /etc/nginx/conf.d
+        - name: api-token
+          mountPath: /etc/tracker/secret
+          readOnly: true
+      volumes:
+      - name: content
+        configMap:
+          name: frontend-content
+          items:
+          - key: index.html
+            path: index.html
+      - name: conf
+        configMap:
+          name: frontend-content
+          items:
+          - key: default.conf
+            path: default.conf
+      - name: api-token
+        secret:
+          secretName: frontend-api-token
+EOF
+Step 2.3: Create a production overlay
+In production, the frontend runs 3 replicas, the image is pinned to an exact version, and every object carries an environment annotation:
+cat <<'EOF' > ~/cka-lab/tracker/overlays/prod/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../base
+replicas:
+- name: frontend
+  count: 3
+images:
+- name: nginx
+  newTag: 1.25-alpine
+commonAnnotations:
+  tracker.example.com/environment: prod
+EOF
+Render the overlay before applying it. Always review what Kustomize produces:
+cd ~/cka-lab/tracker
+kubectl kustomize overlays/prod | grep -E '^kind:|replicas:|image:|environment'
+Expected output (order may vary slightly):
+kind: Namespace
+    tracker.example.com/environment: prod
+kind: ConfigMap
+...
+kind: Deployment
+  replicas: 3
+        image: nginx:1.25-alpine
+Apply the overlay:
+kubectl apply -k overlays/prod
+kubectl -n tracker rollout status deploy/frontend --timeout=180s
+Expected output:
+namespace/tracker created
+configmap/frontend-content created
+secret/frontend-api-token created
+service/frontend created
+deployment.apps/frontend created
+deployment "frontend" successfully rolled out
+If you left a TODO in the file, the API server rejects it, for example with Invalid value: "TODO": a valid percent string must be .... Fix the file and apply again.
+Step 2.4: Inspect configuration injection
+kubectl -n tracker get pods -o wide
+kubectl -n tracker exec deploy/frontend -- printenv API_TOKEN
+kubectl -n tracker exec deploy/frontend -- cat /etc/tracker/secret/token; echo
+kubectl -n tracker get secret frontend-api-token -o jsonpath='{.data.token}' | base64 -d; echo
+Expected output:
+NAME                        READY   STATUS    RESTARTS   AGE   IP             NODE
+frontend-xxxxxxxxxx-aaaaa   1/1     Running   0          40s   10.244.x.x     cka-worker
+frontend-xxxxxxxxxx-bbbbb   1/1     Running   0          40s   10.244.x.x     cka-worker2
+frontend-xxxxxxxxxx-ccccc   1/1     Running   0          40s   10.244.x.x     cka-worker
+s3cr3t-dev-token
+s3cr3t-dev-token
+s3cr3t-dev-token
+Secrets are only base64-encoded, not encrypted. Anyone allowed to get secrets can read them, which is why RBAC in Task 6 matters.
+Test the Service from inside the cluster:
+kubectl -n tracker run web-test --rm -i --restart=Never --image=busybox:1.36 -- wget -qO- http://frontend
+Expected key lines:
+<h1>Tracker frontend</h1>
+pod "web-test" deleted
+Step 2.5: Perform a rolling update, then a failed update and a rollback
+Record a change cause for the first revision, then upgrade the image:
+kubectl -n tracker annotate deploy/frontend kubernetes.io/change-cause="initial prod release nginx 1.25" --overwrite
+kubectl -n tracker set image deploy/frontend nginx=nginx:1.26-alpine
+kubectl -n tracker annotate deploy/frontend kubernetes.io/change-cause="upgrade to nginx 1.26" --overwrite
+kubectl -n tracker rollout status deploy/frontend --timeout=180s
+kubectl -n tracker rollout history deploy/frontend
+Expected output:
+deployment.apps/frontend image updated
+deployment "frontend" successfully rolled out
+deployment.apps/frontend
+REVISION  CHANGE-CAUSE
+1         initial prod release nginx 1.25
+2         upgrade to nginx 1.26
+Now simulate a bad release that uses an image tag that does not exist:
+kubectl -n tracker set image deploy/frontend nginx=nginx:1.99-alpine
+kubectl -n tracker annotate deploy/frontend kubernetes.io/change-cause="bad release 1.99" --overwrite
+kubectl -n tracker rollout status deploy/frontend --timeout=60s
+Expected output (the command fails after 60 seconds):
+Waiting for deployment "frontend" rollout to finish: 1 out of 3 new replicas have been updated...
+error: timed out waiting for the condition
+Investigate:
+kubectl -n tracker get pods -l app=frontend
+kubectl -n tracker get rs -l app=frontend
+Expected key lines:
+frontend-yyyyyyyyyy-zzzzz   0/1     ImagePullBackOff   0          70s
+frontend-xxxxxxxxxx-...     1/1     Running            0          4m
+...
+NAME                    DESIRED   CURRENT   READY
+frontend-6d...          0         0         0
+frontend-7c...          3         3         3
+frontend-8f...          1         1         0
+Because maxUnavailable: 0, the three healthy pods kept serving the whole time. Roll back to the last good revision:
+kubectl -n tracker rollout undo deploy/frontend
+kubectl -n tracker rollout status deploy/frontend --timeout=120s
+kubectl -n tracker rollout history deploy/frontend
+Expected key lines:
+deployment.apps/frontend rolled back
+deployment "frontend" successfully rolled out
+REVISION  CHANGE-CAUSE
+1         initial prod release nginx 1.25
+3         bad release 1.99
+4         upgrade to nginx 1.26
+Revision 2 was re-deployed as revision 4. Note that running kubectl apply -k overlays/prod again would revert the image to 1.25-alpine. In a GitOps workflow you would change the overlay instead of using kubectl set image.
+Verification
+kubectl -n tracker get deploy frontend -o jsonpath='{.status.readyReplicas} {.spec.template.spec.containers[0].image} {.spec.strategy.rollingUpdate.maxUnavailable} {.spec.template.spec.containers[0].readinessProbe.httpGet.path}{"\n"}'
+kubectl -n tracker exec deploy/frontend -- cat /etc/tracker/secret/token; echo
+Expected output:
+3 nginx:1.26-alpine 0 /healthz
+s3cr3t-dev-token
+
+Task 3: Helm Add-ons, Scheduling Controls, Quotas and Node Maintenance
+Step 3.1: Install metrics-server with Helm
+kind kubelets use self-signed serving certificates, so metrics-server needs --kubelet-insecure-tls. This is acceptable in a lab only; in production, use properly signed kubelet serving certificates.
+helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
+helm repo update
+helm install metrics-server metrics-server/metrics-server \
+  --version 3.12.1 \
+  --namespace kube-system \
+  --set 'args={--kubelet-insecure-tls}'
+kubectl -n kube-system rollout status deploy/metrics-server --timeout=180s
+helm list -n kube-system
+Expected key lines:
+STATUS: deployed
+deployment "metrics-server" successfully rolled out
+NAME            NAMESPACE   REVISION  UPDATED  STATUS    CHART                  APP VERSION
+metrics-server  kube-system 1         ...      deployed  metrics-server-3.12.1  0.7.1
+Wait about 60 seconds for the first metrics scrape, then check usage:
+sleep 60
+kubectl top nodes
+kubectl -n tracker top pods
+Expected output (values vary):
+NAME                CPU(cores)   CPU%   MEMORY(bytes)   MEMORY%
+cka-control-plane   180m         9%     700Mi           9%
+cka-worker          60m          3%     350Mi           4%
+cka-worker2         55m          2%     330Mi           4%
+NAME                        CPU(cores)   MEMORY(bytes)
+frontend-...                0m           3Mi
+Step 3.2: Label nodes and dedicate a node to batch work
+Add disk and zone labels, then taint cka-worker2 so only batch workloads can schedule there:
+kubectl label node cka-worker disktype=ssd zone=zone-a
+kubectl label node cka-worker2 disktype=hdd zone=zone-b
+kubectl taint node cka-worker2 dedicated=batch:NoSchedule
+kubectl get nodes -L disktype,zone
+kubectl describe node cka-worker2 | grep -i taints
+Expected output:
+NAME                STATUS   ROLES           AGE   VERSION   DISKTYPE   ZONE
+cka-control-plane   Ready    control-plane   20m   v1.30.0
+cka-worker          Ready    <none>          20m   v1.30.0   ssd        zone-a
+cka-worker2         Ready    <none>          20m   v1.30.0   hdd        zone-b
+Taints:             dedicated=batch:NoSchedule
+NoSchedule does not evict pods that are already running. Frontend pods on cka-worker2 (if any) keep running.
+Step 3.3: Create the batch namespace with a quota and default limits
+Create the namespace, a ResourceQuota that caps total consumption, and a LimitRange that fills in defaults for containers that omit resources:
+cd ~/cka-lab/scheduling
+cat <<'EOF' > batch-governance.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: batch
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: batch-quota
+  namespace: batch
+spec:
+  hard:
+    pods: "5"
+    requests.cpu: 500m
+    requests.memory: 256Mi
+    limits.cpu: "1"
+    limits.memory: 512Mi
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: batch-defaults
+  namespace: batch
+spec:
+  limits:
+  - type: Container
+    default:
+      cpu: 200m
+      memory: 128Mi
+    defaultRequest:
+      cpu: 100m
+      memory: 64Mi
+    max:
+      cpu: "1"
+      memory: 512Mi
+EOF
+kubectl apply -f batch-governance.yaml
+kubectl -n batch describe resourcequota batch-quota
+Expected key lines:
+Resource         Used  Hard
+--------         ----  ----
+limits.cpu       0     1
+limits.memory    0     512Mi
+pods             0     5
+requests.cpu     0     500m
+requests.memory  0     256Mi
+Step 3.4: Observe a scheduling failure caused by a taint
+This pod targets zone-b with a node selector but does not tolerate the taint:
+cat <<'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: no-toleration
+  namespace: batch
+spec:
+  nodeSelector:
+    zone: zone-b
+  containers:
+  - name: sleeper
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+EOF
+sleep 5
+kubectl -n batch get pod no-toleration
+kubectl -n batch describe pod no-toleration | grep -A2 Events | tail -n 1
+Expected key lines:
+NAME            READY   STATUS    RESTARTS   AGE
+no-toleration   0/1     Pending   0          5s
+  Warning  FailedScheduling  ...  0/3 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) had untolerated taint {dedicated: batch}, 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }. preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+Remove the failed pod:
+kubectl -n batch delete pod no-toleration
+Step 3.5: Write the batch Job (your work)
+Specification: the Job nightly-report must run only on nodes labelled zone=zone-b. Use required node affinity for this, not nodeSelector. It must tolerate the taint dedicated=batch:NoSchedule. Do not set resources; the LimitRange must supply them.
+cat <<'EOF' > nightly-report-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: nightly-report
+  namespace: batch
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app: nightly-report
+    spec:
+      restartPolicy: Never
+      # TODO 1: affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution
+      #         matching key "zone" operator In values ["zone-b"]
+      # TODO 2: tolerations for key "dedicated", value "batch", effect "NoSchedule"
+      containers:
+      - name: report
+        image: busybox:1.36
+        command: ["sh", "-c", "echo report generated on $(hostname) at $(date -u); sleep 5"]
+EOF
+Reference solution (use it only after attempting the TODOs yourself):
+cat <<'EOF' > nightly-report-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: nightly-report
+  namespace: batch
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app: nightly-report
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: zone
+                operator: In
+                values: ["zone-b"]
+      tolerations:
+      - key: dedicated
+        operator: Equal
+        value: batch
+        effect: NoSchedule
+      containers:
+      - name: report
+        image: busybox:1.36
+        command: ["sh", "-c", "echo report generated on $(hostname) at $(date -u); sleep 5"]
+EOF
+Run the Job and check where it ran and which resources it received:
+kubectl apply -f nightly-report-job.yaml
+kubectl -n batch wait --for=condition=complete job/nightly-report --timeout=120s
+kubectl -n batch get pods -l job-name=nightly-report -o wide
+kubectl -n batch logs job/nightly-report
+kubectl -n batch get pod -l job-name=nightly-report -o jsonpath='{.items[0].spec.containers[0].resources}{"\n"}'
+Expected key lines:
+job.batch/nightly-report condition met
+nightly-report-xxxxx   0/1   Completed   0   20s   10.244.x.x   cka-worker2
+report generated on nightly-report-xxxxx at ...
+{"limits":{"cpu":"200m","memory":"128Mi"},"requests":{"cpu":"100m","memory":"64Mi"}}
+Step 3.6: Prove the quota is enforced
+This pod requests a full CPU, which exceeds the namespace's requests.cpu quota of 500m:
+cat <<'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hog
+  namespace: batch
+spec:
+  containers:
+  - name: hog
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+    resources:
+      requests:
+        cpu: "1"
+        memory: 64Mi
+      limits:
+        cpu: "1"
+        memory: 128Mi
+EOF
+Expected output:
+Error from server (Forbidden): error when creating "STDIN": pods "hog" is forbidden: exceeded quota: batch-quota, requested: requests.cpu=1, used: requests.cpu=0, limited: requests.cpu=500m
+Step 3.7: Protect the frontend with a PDB and drain a node
+A PodDisruptionBudget guarantees that voluntary evictions, such as a drain, keep at least two frontend pods available:
+cat <<'EOF' > frontend-pdb.yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: frontend-pdb
+  namespace: tracker
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: frontend
+EOF
+kubectl apply -f frontend-pdb.yaml
+kubectl -n tracker get pdb frontend-pdb
+Expected output:
+NAME           MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+frontend-pdb   2               N/A               1                     3s
+Put cka-worker2 into maintenance. The drain evicts pods one at a time while honouring the PDB:
+kubectl drain cka-worker2 --ignore-daemonsets --delete-emptydir-data --timeout=180s
+kubectl get nodes
+kubectl -n tracker get pods -l app=frontend -o wide
+Expected key lines:
+node/cka-worker2 cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/calico-node-..., kube-system/kube-proxy-...
+evicting pod tracker/frontend-...
+node/cka-worker2 drained
+cka-worker2         Ready,SchedulingDisabled   <none>   ...
+frontend-...   1/1   Running   0   30s   10.244.x.x   cka-worker
+All frontend pods now run on cka-worker. Bring the node back:
+kubectl uncordon cka-worker2
+kubectl get node cka-worker2
+Expected output:
+node/cka-worker2 uncordoned
+NAME          STATUS   ROLES    AGE   VERSION
+cka-worker2   Ready    <none>   30m   v1.30.0
+The dedicated=batch taint is still present. Uncordon only removes the unschedulable flag, so frontend pods will not return to this node.
+Verification
+helm -n kube-system status metrics-server | grep STATUS
+kubectl top nodes --no-headers | wc -l
+kubectl get node cka-worker2 -o jsonpath='{.spec.taints[?(@.key=="dedicated")].effect}{" unschedulable="}{.spec.unschedulable}{"\n"}'
+kubectl -n batch get job nightly-report -o jsonpath='{.status.succeeded}{"\n"}'
+kubectl -n tracker get pdb frontend-pdb -o jsonpath='{.spec.minAvailable}{"\n"}'
+Expected output:
+STATUS: deployed
+3
+NoSchedule unschedulable=
+1
+2
+
+Task 4: Services, DNS, Ingress and NetworkPolicies
+Step 4.1: Deploy the API backend
+cd ~/cka-lab/networking
+cat <<'EOF' > api.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: tracker
+  labels:
+    app: api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+        tier: backend
+    spec:
+      containers:
+      - name: http-echo
+        image: hashicorp/http-echo:0.2.3
+        args: ["-listen=:5678", "-text=tracker-api v1: shipments OK"]
+        ports:
+        - name: http
+          containerPort: 5678
+        resources:
+          requests:
+            cpu: 20m
+            memory: 16Mi
+          limits:
+            cpu: 100m
+            memory: 64Mi
+        readinessProbe:
+          httpGet:
+            path: /
+            port: http
+          periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: tracker
+  labels:
+    app: api
+spec:
+  selector:
+    app: api
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+EOF
+kubectl apply -f api.yaml
+kubectl -n tracker rollout status deploy/api --timeout=120s
+kubectl -n tracker get svc,endpointslices -l 'app in (api,frontend)'
+kubectl -n tracker get endpointslices -l kubernetes.io/service-name=api
+Expected key lines:
+deployment "api" successfully rolled out
+NAME               TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)   AGE
+service/api        ClusterIP   10.96.x.x      <none>        80/TCP    10s
+service/frontend   ClusterIP   10.96.x.x      <none>        80/TCP    25m
+NAME        ADDRESSTYPE   PORTS   ENDPOINTS                 AGE
+api-xxxxx   IPv4          5678    10.244.x.x,10.244.x.x     10s
+The Service port is 80; the EndpointSlice shows the real container port 5678 and the pod IPs.
+Step 4.2: Verify cluster DNS
+kubectl -n default run dns-test --rm -i --restart=Never --image=busybox:1.36 -- sh -c 'cat /etc/resolv.conf; nslookup api.tracker.svc.cluster.local'
+Expected key lines (an extra AAAA "No answer" line may also appear):
+search default.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+Name:	api.tracker.svc.cluster.local
+Address: 10.96.x.x
+The search list is why a pod in default can reach api.tracker with a short name, and why a pod in tracker can simply use api.
+Step 4.3: Install ingress-nginx and publish the application
+Install the kind-specific ingress-nginx manifest and wait for the controller:
+kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.10.1/deploy/static/provider/kind/deploy.yaml
+kubectl -n ingress-nginx wait --for=condition=ready pod --selector=app.kubernetes.io/component=controller --timeout=240s
+kubectl -n ingress-nginx get pods -o wide
+Expected key lines:
+pod/ingress-nginx-controller-xxxxxxxxxx-xxxxx condition met
+ingress-nginx-controller-...   1/1   Running   0   60s   10.244.x.x   cka-control-plane
+The controller runs on the node labelled ingress-ready=true and binds hostPorts 80/443. These map to host ports 8080/8443 through the kind port mappings.
+Create the Ingress, routing /api to the API and everything else to the frontend:
+cat <<'EOF' > ingress.yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: tracker
+  namespace: tracker
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: tracker.local
+    http:
+      paths:
+      - path: /api
+        pathType: Prefix
+        backend:
+          service:
+            name: api
+            port:
+              number: 80
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: frontend
+            port:
+              number: 80
+EOF
+kubectl apply -f ingress.yaml
+sleep 10
+curl -s -H 'Host: tracker.local' http://localhost:8080/ | grep h1
+curl -s -H 'Host: tracker.local' http://localhost:8080/api
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: unknown.local' http://localhost:8080/
+Expected output:
+<h1>Tracker frontend</h1>
+tracker-api v1: shipments OK
+404
+Step 4.4: Prove traffic is open before isolation
+kubectl -n default run np-test --rm -i --restart=Never --image=busybox:1.36 -- sh -c 'wget -qO- -T 3 http://api.tracker && echo REACHABLE || echo BLOCKED'
+Expected key lines:
+tracker-api v1: shipments OK
+REACHABLE
+By default, every pod can reach every other pod in any namespace.
+Step 4.5: Isolate the tracker namespace (partly your work)
+Create a default-deny policy for ingress traffic, plus a policy that admits the Ingress controller:
+cat <<'EOF' > netpol-base.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: tracker
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-ingress-nginx
+  namespace: tracker
+spec:
+  podSelector:
+    matchExpressions:
+    - key: app
+      operator: In
+      values: ["frontend", "api"]
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress-nginx
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/component: controller
+    ports:
+    - protocol: TCP
+      port: 8080
+    - protocol: TCP
+      port: 5678
+EOF
+kubectl apply -f netpol-base.yaml
+Because namespaceSelector and podSelector sit in the same from element, they are ANDed. Only controller pods in the ingress-nginx namespace match.
+Specification for your policy allow-frontend-to-api:
+• It applies to pods labelled app=api in tracker.
+• It allows ingress only from pods labelled app=frontend in the same namespace.
+• It allows only TCP port 5678 (the container port, not the Service port).
+cat <<'EOF' > netpol-frontend-to-api.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-frontend-to-api
+  namespace: tracker
+spec:
+  podSelector:
+    # TODO 1: select the api pods
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    # TODO 2: allow pods labelled app=frontend
+    ports:
+    # TODO 3: TCP 5678
+EOF
+Reference solution (use it only after attempting the TODOs yourself):
+cat <<'EOF' > netpol-frontend-to-api.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-frontend-to-api
+  namespace: tracker
+spec:
+  podSelector:
+    matchLabels:
+      app: api
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: frontend
+    ports:
+    - protocol: TCP
+      port: 5678
+EOF
+Apply your policy and list all policies in the namespace:
+kubectl apply -f netpol-frontend-to-api.yaml
+kubectl -n tracker get networkpolicy
+Expected output:
+NAME                       POD-SELECTOR           AGE
+allow-from-ingress-nginx   app in (api,frontend)  20s
+allow-frontend-to-api      app=api                3s
+default-deny-ingress       <none>                 20s
+Step 4.6: Test the policies from three different sources
+Run each test in turn. First, from the default namespace (should be blocked):
+kubectl -n default run np-test --rm -i --restart=Never --image=busybox:1.36 -- sh -c 'wget -qO- -T 3 http://api.tracker && echo REACHABLE || echo BLOCKED'
+Second, from a frontend pod (should be allowed; nginx:alpine includes busybox wget):
+kubectl -n tracker exec deploy/frontend -- wget -qO- -T 3 http://api
+Third, through the Ingress controller (should be allowed):
+curl -s -H 'Host: tracker.local' http://localhost:8080/api
+curl -s -H 'Host: tracker.local' http://localhost:8080/ | grep h1
+Expected output:
+wget: download timed out
+BLOCKED
+pod "np-test" deleted
+tracker-api v1: shipments OK
+tracker-api v1: shipments OK
+<h1>Tracker frontend</h1>
+Verification
+kubectl -n tracker get ingress tracker -o jsonpath='{.spec.rules[0].host}{"\n"}'
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: tracker.local' http://localhost:8080/api
+kubectl -n tracker get netpol --no-headers | wc -l
+kubectl -n default run np-verify --rm -i --restart=Never --image=busybox:1.36 -- sh -c 'wget -qO- -T 3 http://frontend.tracker >/dev/null 2>&1 && echo REACHABLE || echo BLOCKED' | head -n 1
+Expected output:
+tracker.local
+200
+3
+BLOCKED
+
+Task 5: Persistent Storage: Static Local PVs, Dynamic Provisioning and StatefulSets
+Step 5.1: Inspect the existing storage classes
+kubectl get storageclass
+Expected output:
+NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  40m
+kind ships the local-path provisioner as the default dynamic StorageClass.
+Step 5.2: Create a static local PersistentVolume
+The archive team needs a fixed disk on cka-worker. First, prepare the directory on the node:
+docker exec cka-worker mkdir -p /mnt/archive
+Create a StorageClass with no provisioner, a local PV pinned to cka-worker, and a claim against it:
+cd ~/cka-lab/storage
+cat <<'EOF' > archive-storage.yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-manual
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: archive-pv
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes:
+  - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /mnt/archive
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values: ["cka-worker"]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: archive-pvc
+  namespace: tracker
+spec:
+  storageClassName: local-manual
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 500Mi
+EOF
+kubectl apply -f archive-storage.yaml
+kubectl get pv archive-pv
+kubectl -n tracker get pvc archive-pvc
+Expected output:
+NAME         CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS      CLAIM   STORAGECLASS   ...
+archive-pv   1Gi        RWO            Retain           Available           local-manual   ...
+NAME          STATUS    VOLUME   CAPACITY   ACCESS MODES   STORAGECLASS   AGE
+archive-pvc   Pending                                      local-manual   2s
+The claim stays Pending on purpose. WaitForFirstConsumer delays binding until a pod uses the claim, so the scheduler can account for the PV's node affinity.
+kubectl -n tracker describe pvc archive-pvc | grep -A2 Events | tail -n 1
+Expected key line:
+  Normal  WaitForFirstConsumer  ...  waiting for first consumer to be created before binding
+Step 5.3: Consume the claim
+cat <<'EOF' > archiver-pod.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: archiver
+  namespace: tracker
+  labels:
+    app: archiver
+spec:
+  containers:
+  - name: archiver
+    image: busybox:1.36
+    command: ["sh", "-c", "while true; do echo \"$(date -u) shipment-archive-entry\" >> /archive/log.txt; sleep 10; done"]
+    resources:
+      requests:
+        cpu: 10m
+        memory: 8Mi
+      limits:
+        cpu: 50m
+        memory: 32Mi
+    volumeMounts:
+    - name: archive
+      mountPath: /archive
+  volumes:
+  - name: archive
+    persistentVolumeClaim:
+      claimName: archive-pvc
+EOF
+kubectl apply -f archiver-pod.yaml
+kubectl -n tracker wait --for=condition=Ready pod/archiver --timeout=120s
+kubectl -n tracker get pod archiver -o wide
+kubectl -n tracker get pvc archive-pvc
+sleep 15
+docker exec cka-worker cat /mnt/archive/log.txt
+Expected key lines:
+archiver   1/1   Running   0   15s   10.244.x.x   cka-worker
+archive-pvc   Bound    archive-pv   1Gi   RWO   local-manual   2m
+Mon Jun  3 10:00:01 UTC 2024 shipment-archive-entry
+Mon Jun  3 10:00:11 UTC 2024 shipment-archive-entry
+The claim asked for 500Mi but is bound to the whole 1Gi PV. A PVC binds to a single PV that satisfies its request.
+Step 5.4: Run Redis as a StatefulSet with dynamically provisioned storage
+cat <<'EOF' > redis-statefulset.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: tracker
+  labels:
+    app: redis
+spec:
+  clusterIP: None
+  selector:
+    app: redis
+  ports:
+  - name: redis
+    port: 6379
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  namespace: tracker
+spec:
+  serviceName: redis
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+      - name: redis
+        image: redis:7.2-alpine
+        args: ["--appendonly", "yes"]
+        ports:
+        - name: redis
+          containerPort: 6379
+        resources:
+          requests:
+            cpu: 50m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        volumeMounts:
+        - name: data
+          mountPath: /data
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: standard
+      resources:
+        requests:
+          storage: 1Gi
+EOF
+kubectl apply -f redis-statefulset.yaml
+kubectl -n tracker rollout status statefulset/redis --timeout=180s
+kubectl -n tracker get pvc
+kubectl get pv | grep data-redis-0
+Expected key lines:
+partitioned roll out complete: 1 new pods have been updated...
+NAME           STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   AGE
+archive-pvc    Bound    archive-pv                                 1Gi        RWO            local-manual   5m
+data-redis-0   Bound    pvc-1a2b3c4d-....                          1Gi        RWO            standard       30s
+pvc-1a2b3c4d-...   1Gi   RWO   Delete   Bound   tracker/data-redis-0   standard   ...
+The PVC name is <template-name>-<statefulset-name>-<ordinal>, which here gives data-redis-0.
+Step 5.5: Prove data survives pod deletion
+Write a key, then delete the pod:
+kubectl -n tracker exec redis-0 -- redis-cli SET shipment:1001 in-transit
+kubectl -n tracker exec redis-0 -- redis-cli SAVE
+kubectl -n tracker delete pod redis-0
+Wait for the StatefulSet to recreate the pod, then read the key back:
+kubectl -n tracker wait --for=condition=Ready pod/redis-0 --timeout=120s
+kubectl -n tracker exec redis-0 -- redis-cli GET shipment:1001
+Expected output:
+OK
+OK
+pod "redis-0" deleted
+pod/redis-0 condition met
+in-transit
+The new redis-0 reattached the same claim, data-redis-0, so the key survived.
+Verification
+kubectl -n tracker get pvc archive-pvc data-redis-0 -o custom-columns=NAME:.metadata.name,STATUS:.status.phase,SC:.spec.storageClassName
+kubectl get pv archive-pv -o jsonpath='{.spec.persistentVolumeReclaimPolicy}{"\n"}'
+kubectl -n tracker exec redis-0 -- redis-cli GET shipment:1001
+docker exec cka-worker sh -c 'wc -l < /mnt/archive/log.txt'
+Expected output (the line count grows over time):
+NAME           STATUS   SC
+archive-pvc    Bound    local-manual
+data-redis-0   Bound    standard
+Retain
+in-transit
+12
+
+Task 6: Authentication and RBAC: Certificate Users and ServiceAccounts
+Step 6.1: Create a client certificate for developer "dana" with the CSR API
+Generate a key and a certificate signing request. The certificate's CN becomes the Kubernetes username and O becomes a group:
+cd ~/cka-lab/rbac
+openssl genrsa -out dana.key 2048
+openssl req -new -key dana.key -out dana.csr -subj "/CN=dana/O=tracker-devs"
+The heredoc below is unquoted on purpose, so the shell substitutes the base64-encoded CSR into the manifest:
+CSR_B64=$(base64 -w0 dana.csr)
+cat <<EOF | kubectl apply -f -
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: dana
+spec:
+  request: ${CSR_B64}
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 86400
+  usages:
+  - client auth
+EOF
+kubectl get csr dana
+Expected output:
+certificatesigningrequest.certificates.k8s.io/dana created
+NAME   AGE   SIGNERNAME                            REQUESTOR          REQUESTEDDURATION   CONDITION
+dana   2s    kubernetes.io/kube-apiserver-client   kubernetes-admin   24h                 Pending
+Approve the request and extract the signed certificate:
+kubectl certificate approve dana
+kubectl get csr dana -o jsonpath='{.status.certificate}' | base64 -d > dana.crt
+openssl x509 -in dana.crt -noout -subject -issuer
+Expected output:
+certificatesigningrequest.certificates.k8s.io/dana approved
+subject=CN = dana, O = tracker-devs
+issuer=CN = kubernetes
+Step 6.2: Build a dedicated kubeconfig for dana
+kubectl config view --minify --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ca.crt
+SERVER=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+echo "$SERVER"
+kubectl config --kubeconfig=dana.kubeconfig set-cluster cka --server="$SERVER" --certificate-authority=ca.crt --embed-certs=true
+kubectl config --kubeconfig=dana.kubeconfig set-credentials dana --client-certificate=dana.crt --client-key=dana.key --embed-certs=true
+kubectl config --kubeconfig=dana.kubeconfig set-context dana@cka --cluster=cka --user=dana --namespace=tracker
+kubectl config --kubeconfig=dana.kubeconfig use-context dana@cka
+kubectl --kubeconfig=dana.kubeconfig auth whoami
+kubectl --kubeconfig=dana.kubeconfig get pods
+Expected output:
+https://127.0.0.1:XXXXX
+...
+ATTRIBUTE   VALUE
+Username    dana
+Groups      [tracker-devs system:authenticated]
+Error from server (Forbidden): pods is forbidden: User "dana" cannot list resource "pods" in API group "" in the namespace "tracker"
+Authentication works: the API server knows who dana is. Authorization fails because there are no RBAC rules for her yet.
+Step 6.3: Write the developer Role and RoleBinding (your work)
+Specification for Role tracker-developer in namespace tracker:
+1. get, list, watch on pods, pods/log, services and configmaps in the core API group ("").
+2. get, list, watch on deployments and replicasets in API group apps.
+3. get, update, patch on the subresource deployments/scale in API group apps.
+4. No access to Secrets and no delete rights anywhere.
+The RoleBinding tracker-developers must bind the Group tracker-devs, not the individual user.
+cat <<'EOF' > developer-rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tracker-developer
+  namespace: tracker
+rules:
+# TODO 1: core group read-only rule
+# TODO 2: apps group read-only rule
+# TODO 3: deployments/scale rule
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tracker-developers
+  namespace: tracker
+subjects:
+# TODO 4: kind Group, name tracker-devs, apiGroup rbac.authorization.k8s.io
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tracker-developer
+EOF
+Reference solution (use it only after attempting the TODOs yourself):
+cat <<'EOF' > developer-rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tracker-developer
+  namespace: tracker
+rules:
+- apiGroups: [""]
+  resources: ["pods", "pods/log", "services", "configmaps"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments", "replicasets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments/scale"]
+  verbs: ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tracker-developers
+  namespace: tracker
+subjects:
+- kind: Group
+  name: tracker-devs
+  apiGroup: rbac.authorization.k8s.io
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tracker-developer
+EOF
+Apply the Role and RoleBinding:
+kubectl apply -f developer-rbac.yaml
+Step 6.4: Test dana's permissions
+Check impersonated permissions as the admin first:
+kubectl auth can-i list pods -n tracker --as dana --as-group tracker-devs
+kubectl auth can-i update deployments --subresource=scale -n tracker --as dana --as-group tracker-devs
+kubectl auth can-i get secrets -n tracker --as dana --as-group tracker-devs
+kubectl auth can-i delete pods -n tracker --as dana --as-group tracker-devs
+kubectl auth can-i list pods -n kube-system --as dana --as-group tracker-devs
+Expected output:
+yes
+yes
+no
+no
+no
+Then test with dana's own credentials:
+kubectl --kubeconfig=dana.kubeconfig get deploy
+kubectl --kubeconfig=dana.kubeconfig scale deploy/frontend --replicas=3
+kubectl --kubeconfig=dana.kubeconfig get secrets
+kubectl --kubeconfig=dana.kubeconfig delete pod archiver
+Expected output:
+NAME       READY   UP-TO-DATE   AVAILABLE   AGE
+api        2/2     2            2           20m
+frontend   3/3     3            3           50m
+deployment.apps/frontend scaled
+Error from server (Forbidden): secrets is forbidden: User "dana" cannot list resource "secrets" in API group "" in the namespace "tracker"
+Error from server (Forbidden): pods "archiver" is forbidden: User "dana" cannot delete resource "pods" in API group "" in the namespace "tracker"
+Step 6.5: Create a ServiceAccount for a deployment bot and call the REST API
+The bot gets the built-in view ClusterRole in tracker only, plus a custom cluster-wide right to read nodes:
+cat <<'EOF' > deploy-bot-rbac.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: deploy-bot
+  namespace: tracker
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: deploy-bot-view
+  namespace: tracker
+subjects:
+- kind: ServiceAccount
+  name: deploy-bot
+  namespace: tracker
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: node-reader
+rules:
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: deploy-bot-node-reader
+subjects:
+- kind: ServiceAccount
+  name: deploy-bot
+  namespace: tracker
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: node-reader
+EOF
+kubectl apply -f deploy-bot-rbac.yaml
+Issue a short-lived token and use it with curl directly against the API server. There are three calls:
+1. List nodes (allowed cluster-wide).
+2. List pods in tracker (allowed by the RoleBinding).
+3. List pods in kube-system (not allowed).
+TOKEN=$(kubectl -n tracker create token deploy-bot --duration=1h)
+SERVER=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" "$SERVER/api/v1/nodes" | jq -r '.items[].metadata.name'
+curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" "$SERVER/api/v1/namespaces/tracker/pods" | jq -r '.items[].metadata.name' | head -n 3
+curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" "$SERVER/api/v1/namespaces/kube-system/pods" | jq -r '.reason, .message'
+Expected output:
+cka-control-plane
+cka-worker
+cka-worker2
+api-...
+api-...
+archiver
+Forbidden
+pods is forbidden: User "system:serviceaccount:tracker:deploy-bot" cannot list resource "pods" in API group "" in the namespace "kube-system"
+Verification
+kubectl --kubeconfig=$HOME/cka-lab/rbac/dana.kubeconfig get pods -n tracker --no-headers | wc -l
+kubectl auth can-i delete pods -n tracker --as dana --as-group tracker-devs
+kubectl auth can-i list nodes --as system:serviceaccount:tracker:deploy-bot
+kubectl auth can-i create deployments -n tracker --as system:serviceaccount:tracker:deploy-bot
+Expected output (the pod count may differ slightly):
+7
+no
+yes
+no
+
+Task 7: Back Up and Restore etcd
+etcd holds the entire cluster state. You will take a snapshot, simulate a disaster, and restore. The procedure is the same one you would follow on a kubeadm control-plane host; here, docker exec cka-control-plane is your shell on that host.
+Step 7.1: Discover how etcd is configured
+kubectl -n kube-system get pod etcd-cka-control-plane -o yaml | grep -E 'image:|--data-dir|--listen-client-urls|--cert-file|--key-file|--trusted-ca-file'
+docker exec cka-control-plane grep -A3 'name: etcd-data' /etc/kubernetes/manifests/etcd.yaml | head -n 4
+Expected key lines:
+    - --cert-file=/etc/kubernetes/pki/etcd/server.crt
+    - --data-dir=/var/lib/etcd
+    - --key-file=/etc/kubernetes/pki/etcd/server.key
+    - --listen-client-urls=https://127.0.0.1:2379,https://172.18.0.x:2379
+    - --trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt
+    image: registry.k8s.io/etcd:3.5.12-0
+The volume definition shows the host path backing /var/lib/etcd:
+  - hostPath:
+      path: /var/lib/etcd
+      type: DirectoryOrCreate
+    name: etcd-data
+Depending on field order in the manifest, grep -A3 may print slightly different neighbouring lines. The important line is path: /var/lib/etcd in the etcd-data volume.
+Step 7.2: Install the etcd client tools on the control-plane node and check health
+docker cp ~/cka-lab/bin/etcdctl cka-control-plane:/usr/local/bin/etcdctl
+docker cp ~/cka-lab/bin/etcdutl cka-control-plane:/usr/local/bin/etcdutl
+ETCD_FLAGS="--endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key"
+docker exec cka-control-plane etcdctl $ETCD_FLAGS endpoint health
+docker exec cka-control-plane etcdctl $ETCD_FLAGS member list -w table
+Expected output:
+https://127.0.0.1:2379 is healthy: successfully committed proposal: took = 4.1ms
++------------------+---------+-------------------+-------------------------+-------------------------+------------+
+|        ID        | STATUS  |       NAME        |       PEER ADDRS        |      CLIENT ADDRS       | IS LEARNER |
++------------------+---------+-------------------+-------------------------+-------------------------+------------+
+| 8e9e05c52164694d | started | cka-control-plane | https://172.18.0.x:2380 | https://172.18.0.x:2379 |      false |
++------------------+---------+-------------------+-------------------------+-------------------------+------------+
+etcdctl 3.5 uses API v3 by default, so ETCDCTL_API=3 is no longer required.
+Step 7.3: Take and verify a snapshot, and copy it off the node
+docker exec cka-control-plane mkdir -p /var/lib/etcd-backup
+docker exec cka-control-plane etcdctl $ETCD_FLAGS snapshot save /var/lib/etcd-backup/snapshot.db
+docker exec cka-control-plane etcdutl snapshot status /var/lib/etcd-backup/snapshot.db -w table
+docker cp cka-control-plane:/var/lib/etcd-backup/snapshot.db ~/cka-lab/etcd/snapshot.db
+ls -lh ~/cka-lab/etcd/snapshot.db
+Expected key lines:
+Snapshot saved at /var/lib/etcd-backup/snapshot.db
++----------+----------+------------+------------+
+|   HASH   | REVISION | TOTAL KEYS | TOTAL SIZE |
++----------+----------+------------+------------+
+| 5e2b7c1a |    12345 |       1500 |     8.9 MB |
++----------+----------+------------+------------+
+-rw------- 1 student student 8.9M ... /home/student/cka-lab/etcd/snapshot.db
+Step 7.4: Simulate a disaster
+Someone deletes a namespace and a deployment. You also create an object after the snapshot, so you can see that it disappears after the restore:
+kubectl -n tracker create configmap post-backup --from-literal=note=created-after-snapshot
+kubectl delete namespace batch --wait=true
+kubectl -n tracker delete deployment api
+kubectl get ns batch
+kubectl -n tracker get deploy
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: tracker.local' http://localhost:8080/api
+Expected output:
+configmap/post-backup created
+namespace "batch" deleted
+deployment.apps "api" deleted
+Error from server (NotFound): namespaces "batch" not found
+NAME       READY   UP-TO-DATE   AVAILABLE   AGE
+frontend   3/3     3            3           60m
+503
+Step 7.5: Restore etcd
+The restore follows the upstream procedure:
+1. Stop the API server and controllers.
+2. Restore the snapshot into a new data directory.
+3. Point etcd at the new directory.
+4. Start the control plane again.
+5. Restart kubelets.
+Stop the API server, controller manager and scheduler by moving their static manifests out of the manifests directory:
+docker exec cka-control-plane bash -c 'mkdir -p /root/manifests-stopped && mv /etc/kubernetes/manifests/{kube-apiserver,kube-controller-manager,kube-scheduler}.yaml /root/manifests-stopped/'
+until [ -z "$(docker exec cka-control-plane crictl ps -q --name 'kube-apiserver|kube-controller-manager|kube-scheduler')" ]; do echo waiting; sleep 3; done
+docker exec cka-control-plane crictl ps --name 'kube-|etcd' -o table | awk '{print $(NF-3)}'
+Expected output (only etcd remains among control-plane containers; kube-proxy may also be listed):
+waiting
+NAME
+etcd
+kube-proxy
+Restore the snapshot into /var/lib/etcd-restored:
+docker exec cka-control-plane etcdutl snapshot restore /var/lib/etcd-backup/snapshot.db --data-dir /var/lib/etcd-restored
+docker exec cka-control-plane ls /var/lib/etcd-restored/member
+Expected key lines:
+... "msg":"restoring snapshot","path":"/var/lib/etcd-backup/snapshot.db","wal-dir":"/var/lib/etcd-restored/member/wal" ...
+... "msg":"restored snapshot" ...
+snap
+wal
+Repoint etcd at the restored directory. Keep the manifest backup outside /etc/kubernetes/manifests; any YAML file in that directory becomes a static pod.
+OLD_ETCD=$(docker exec cka-control-plane crictl ps -q --name '^etcd$')
+docker exec cka-control-plane cp /etc/kubernetes/manifests/etcd.yaml /root/etcd.yaml.bak
+docker exec cka-control-plane sed -i 's#^\(\s*\)path: /var/lib/etcd$#\1path: /var/lib/etcd-restored#' /etc/kubernetes/manifests/etcd.yaml
+docker exec cka-control-plane grep -n 'etcd-restored' /etc/kubernetes/manifests/etcd.yaml
+Expected output (the line number may differ):
+71:      path: /var/lib/etcd-restored
+Only the hostPath changed. Inside the container, etcd still uses --data-dir=/var/lib/etcd, which is now backed by the restored directory on the node.
+Wait for the kubelet to replace the etcd container, then check that etcd is healthy:
+until NEW_ETCD=$(docker exec cka-control-plane crictl ps -q --name '^etcd$') && [ -n "$NEW_ETCD" ] && [ "$NEW_ETCD" != "$OLD_ETCD" ]; do echo waiting for new etcd; sleep 3; done
+until docker exec cka-control-plane etcdctl $ETCD_FLAGS endpoint health 2>/dev/null; do sleep 3; done
+Expected key line:
+https://127.0.0.1:2379 is healthy: successfully committed proposal: took = ...
+Start the control plane again and restart every kubelet:
+docker exec cka-control-plane bash -c 'mv /root/manifests-stopped/*.yaml /etc/kubernetes/manifests/'
+for n in cka-control-plane cka-worker cka-worker2; do docker exec "$n" systemctl restart kubelet; done
+until kubectl get --raw=/readyz >/dev/null 2>&1; do echo waiting for apiserver; sleep 5; done
+kubectl get nodes
+Expected key lines:
+waiting for apiserver
+NAME                STATUS   ROLES           AGE   VERSION
+cka-control-plane   Ready    control-plane   70m   v1.30.0
+cka-worker          Ready    <none>          70m   v1.30.0
+cka-worker2         Ready    <none>          70m   v1.30.0
+Step 7.6: Confirm the cluster state matches the snapshot
+Allow one to two minutes for controllers and kubelets to reconcile, then check:
+sleep 60
+kubectl get ns batch
+kubectl -n batch get job nightly-report
+kubectl -n tracker get deploy
+kubectl -n tracker get configmap post-backup
+curl -s -H 'Host: tracker.local' http://localhost:8080/api
+Expected output:
+NAME    STATUS   AGE
+batch   Active   45m
+NAME             COMPLETIONS   DURATION   AGE
+nightly-report   1/1           12s        40m
+NAME       READY   UP-TO-DATE   AVAILABLE   AGE
+api        2/2     2            2           30m
+frontend   3/3     3            3           70m
+Error from server (NotFound): configmaps "post-backup" not found
+tracker-api v1: shipments OK
+Objects deleted after the snapshot are back. The object created after the snapshot is gone, because a restore returns the cluster to the exact point in time of the snapshot.
+If the api pods have not become Ready after two minutes, run kubectl -n tracker rollout restart deploy/api.
+Verification
+docker exec cka-control-plane etcdctl $ETCD_FLAGS endpoint health
+docker exec cka-control-plane grep -c 'path: /var/lib/etcd-restored' /etc/kubernetes/manifests/etcd.yaml
+test -s ~/cka-lab/etcd/snapshot.db && echo "off-node snapshot present"
+kubectl -n kube-system get pods -l tier=control-plane --no-headers | awk '{print $1, $3}'
+Expected output:
+https://127.0.0.1:2379 is healthy: successfully committed proposal: took = ...
+1
+off-node snapshot present
+etcd-cka-control-plane Running
+kube-apiserver-cka-control-plane Running
+kube-controller-manager-cka-control-plane Running
+kube-scheduler-cka-control-plane Running
+
+Task 8: Incident Response: Troubleshoot a Multi-Fault Cluster
+A change window went wrong. You will run a script that injects four independent faults, then restore full service using only diagnostic tools. Do not read the script before you start; treat it as an unknown change.
+Step 8.1: Inject the faults
+cat <<'EOF' > ~/cka-lab/troubleshooting/change-window.sh
+#!/usr/bin/env bash
+set -euo pipefail
+docker exec cka-control-plane sh -c "cp /etc/kubernetes/manifests/kube-scheduler.yaml /root/kube-scheduler.yaml.orig && sed -i 's#--kubeconfig=/etc/kubernetes/scheduler.conf#--kubeconfig=/etc/kubernetes/scheduler.cnf#' /etc/kubernetes/manifests/kube-scheduler.yaml"
+kubectl -n kube-system scale deployment coredns --replicas=0 >/dev/null
+kubectl -n tracker patch service api -p '{"spec":{"selector":{"app":"api-v2"}}}' >/dev/null
+docker exec cka-worker2 sh -c "sed -i 's#clientCAFile: /etc/kubernetes/pki/ca.crt#clientCAFile: /etc/kubernetes/pki/ca-bundle.crt#' /var/lib/kubelet/config.yaml && systemctl restart kubelet"
+echo "Change window completed."
+EOF
+chmod +x ~/cka-lab/troubleshooting/change-window.sh
+~/cka-lab/troubleshooting/change-window.sh
+sleep 60
+Expected output:
+Change window completed.
+Step 8.2: The incident report
+The help desk reports four problems:
+1. http://tracker.local/api returns HTTP 503, although / still works.
+2. Newly created pods never start; they stay Pending with no events.
+3. Pods cannot resolve service names; wget http://api fails with "bad address".
+4. Monitoring shows one node as NotReady.
+Reproduce the symptoms:
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: tracker.local' http://localhost:8080/api
+kubectl get nodes
+kubectl -n default run sched-test --image=busybox:1.36 --restart=Never -- sleep 600
+sleep 10
+kubectl -n default get pod sched-test
+kubectl -n tracker exec deploy/frontend -- wget -qO- -T 3 http://api
+Expected key lines:
+503
+cka-worker2         NotReady   <none>   ...
+sched-test   0/1   Pending   0   10s
+wget: bad address 'api'
+command terminated with exit code 1
+Step 8.3: Diagnose and fix (independent work)
+Work through each symptom. A suggested method:
+• Node NotReady: run kubectl describe node <node> and look at Conditions. Then, on the node itself, use docker exec <node> systemctl status kubelet --no-pager and docker exec <node> journalctl -u kubelet --no-pager | tail -n 20.
+• Pending with no events: no FailedScheduling events at all means no scheduler is running. Check kubectl -n kube-system get pods, then kubectl -n kube-system logs <scheduler-pod>, then the static manifest on the control-plane node.
+• DNS: run kubectl -n kube-system get deploy coredns and kubectl -n kube-system get endpointslices -l kubernetes.io/service-name=kube-dns.
+• 503 from the Ingress: compare kubectl -n tracker get svc api -o wide with kubectl -n tracker get pods --show-labels, and check kubectl -n tracker get endpointslices -l kubernetes.io/service-name=api.
+Some faults interact. For example, CoreDNS cannot come back while there is no scheduler, so think about the order.
+Hints with expected diagnostic output (use only if stuck):
+docker exec cka-worker2 journalctl -u kubelet --no-pager | grep -i 'client ca' | tail -n 1
+kubectl -n kube-system logs kube-scheduler-cka-control-plane 2>&1 | tail -n 1
+kubectl -n tracker get endpointslices -l kubernetes.io/service-name=api
+kubectl -n tracker get svc api -o jsonpath='{.spec.selector}{"\n"}'
+... unable to load client CA file /etc/kubernetes/pki/ca-bundle.crt: open /etc/kubernetes/pki/ca-bundle.crt: no such file or directory
+... "command failed" err="stat /etc/kubernetes/scheduler.cnf: no such file or directory"
+NAME        ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+api-xxxxx   IPv4          <unset>   <unset>     40m
+{"app":"api-v2"}
+Reference fixes (apply them after your own diagnosis):
+# 1. Scheduler: fix the kubeconfig path in the static pod manifest (kubelet restarts it automatically)
+docker exec cka-control-plane sed -i 's#/etc/kubernetes/scheduler.cnf#/etc/kubernetes/scheduler.conf#' /etc/kubernetes/manifests/kube-scheduler.yaml
+# 2. Kubelet on cka-worker2: restore the client CA path and restart the service
+docker exec cka-worker2 sh -c "sed -i 's#/etc/kubernetes/pki/ca-bundle.crt#/etc/kubernetes/pki/ca.crt#' /var/lib/kubelet/config.yaml && systemctl restart kubelet"
+# 3. CoreDNS: restore the replica count (needs a working scheduler)
+kubectl -n kube-system scale deployment coredns --replicas=2
+# 4. Service: restore the selector so it matches the api pods again
+kubectl -n tracker patch service api -p '{"spec":{"selector":{"app":"api"}}}'
+Step 8.4: Confirm recovery
+kubectl -n kube-system rollout status deploy/coredns --timeout=120s
+kubectl wait --for=condition=Ready node/cka-worker2 --timeout=120s
+kubectl -n default wait --for=condition=Ready pod/sched-test --timeout=60s
+kubectl -n tracker exec deploy/frontend -- wget -qO- -T 3 http://api
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: tracker.local' http://localhost:8080/api
+kubectl -n default delete pod sched-test
+Expected output:
+deployment "coredns" successfully rolled out
+node/cka-worker2 condition met
+pod/sched-test condition met
+tracker-api v1: shipments OK
+200
+pod "sched-test" deleted
+Verification
+kubectl get nodes --no-headers | awk '{print $1, $2}'
+kubectl -n kube-system get pod kube-scheduler-cka-control-plane -o jsonpath='{.status.phase}{"\n"}'
+kubectl -n kube-system get deploy coredns -o jsonpath='{.status.readyReplicas}{"\n"}'
+kubectl -n tracker get svc api -o jsonpath='{.spec.selector.app}{"\n"}'
+docker exec cka-worker2 grep clientCAFile /var/lib/kubelet/config.yaml
+Expected output:
+cka-control-plane Ready
+cka-worker Ready
+cka-worker2 Ready
+Running
+2
+api
+    clientCAFile: /etc/kubernetes/pki/ca.crt
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your user's docker group membership is not active yet	Log out and reconnect over SSH; check with id -nG | grep docker
+kind create cluster fails, or kubelets crash with "too many open files"	inotify limits too low	Re-apply /etc/sysctl.d/99-kind.conf with sudo sysctl --system, then kind delete cluster --name cka and recreate
+Nodes stay NotReady after installing Calico	calico-node not ready because of loose RPF, or images still pulling	kubectl -n kube-system logs ds/calico-node -c calico-node | tail; make sure FELIX_IGNORELOOSERPF=true is set; wait for image pulls
+Pods stuck in ImagePullBackOff with toomanyrequests	Docker Hub anonymous pull rate limit	Wait and retry; avoid deleting and recreating the cluster repeatedly
+kubectl apply -k error Invalid value: "TODO"	A starter TODO was left in a manifest	Finish the TODOs or use the reference solution
+curl localhost:8080 returns "connection refused"	Ingress controller not ready, or the cluster was created without extraPortMappings	kubectl -n ingress-nginx get pods; port mappings can only be set at cluster creation
+Ingress returns 503	Service has no ready endpoints (selector mismatch, failing readiness probes)	kubectl -n tracker get endpointslices; compare the Service selector with the pod labels
+kubectl top reports "metrics not available yet"	metrics-server has not completed a scrape, or kubelet TLS is failing	Wait 60 s; check kubectl -n kube-system logs deploy/metrics-server for x509 errors and confirm the --kubelet-insecure-tls arg
+Test pods time out after Task 4	NetworkPolicies deny ingress into tracker	Expected; test from frontend pods or through the Ingress instead
+PVC stays Pending	WaitForFirstConsumer binding mode, or the PV's node affinity does not match a schedulable node	Create a consuming pod; check kubectl describe pvc and the PV nodeAffinity
+kubectl drain waits with "Cannot evict pod as it would violate the pod's disruption budget"	The PDB has no allowed disruptions because replacement pods cannot schedule	Check for Pending pods and the reasons (taints, cordons); fix capacity or temporarily adjust the PDB
+dana still gets Forbidden after applying RBAC	Binding subject is wrong (User instead of Group, or a typo in tracker-devs)	kubectl auth can-i --list -n tracker --as dana --as-group tracker-devs; check kubectl get rolebinding tracker-developers -o yaml
+API server never returns after the etcd restore	Typo in the edited etcd.yaml, or control-plane manifests not moved back	docker exec cka-control-plane crictl ps -a --name etcd; crictl logs <id>; restore /root/etcd.yaml.bak if needed; make sure /etc/kubernetes/manifests has all four YAML files
+A static pod change has no effect	The manifest was edited somewhere other than /etc/kubernetes/manifests, or a stray copy was left in that directory	Edit only files in staticPodPath; keep backups in /root
+Node NotReady with "Kubelet stopped posting node status"	The kubelet is not running or cannot start	docker exec <node> journalctl -u kubelet --no-pager | tail -n 30; fix the config and run systemctl restart kubelet
+Challenge Extension
+Zero-trust egress for the tracker namespace. Security requires that tracker pods can initiate only the connections they actually need. Without breaking anything you built, implement the following:
+1. A default-deny-egress NetworkPolicy that selects all pods in tracker.
+2. An egress policy allowing every tracker pod to reach CoreDNS: pods labelled k8s-app=kube-dns in namespace kube-system, on UDP and TCP port 53.
+3. An egress policy allowing frontend pods (app=frontend) to reach api pods (app=api) on TCP 5678.
+4. Ingress through the controller must keep working. Responses to allowed ingress connections are permitted automatically, because NetworkPolicy is stateful.
+Success criteria (all must hold):
+kubectl -n tracker exec deploy/frontend -- wget -qO- -T 3 http://api
+kubectl -n tracker exec deploy/frontend -- sh -c 'wget -qO- -T 3 http://example.com >/dev/null 2>&1 && echo OPEN || echo EGRESS-BLOCKED'
+kubectl -n tracker exec redis-0 -- sh -c 'nslookup kubernetes.default >/dev/null 2>&1 && echo DNS-OK || echo DNS-FAIL'
+curl -s -H 'Host: tracker.local' http://localhost:8080/api
+Expected output:
+tracker-api v1: shipments OK
+EGRESS-BLOCKED
+DNS-OK
+tracker-api v1: shipments OK
+For bonus points:
+• Add a HorizontalPodAutoscaler for the frontend (2 to 5 replicas, 60% CPU) and explain why the HPA's minimum and the PDB's minAvailable must be consistent.
+• Change the Kustomize prod overlay so that re-applying it no longer reverts the nginx image to 1.25.
+Validation Checklist
+Save and run this script after completing all tasks. Every line should report [PASS].
+cat <<'EOF' > ~/cka-lab/validate-lab.sh
+#!/usr/bin/env bash
+PASS=0; FAIL=0
+check() {
+  local desc="$1"; shift
+  if bash -c "$*" >/dev/null 2>&1; then
+    echo "[PASS] $desc"; PASS=$((PASS+1))
+  else
+    echo "[FAIL] $desc"; FAIL=$((FAIL+1))
+  fi
+}
+DANA_KC="$HOME/cka-lab/rbac/dana.kubeconfig"
+echo "== Task 1: cluster and CNI =="
+check "3 nodes Ready" '[ "$(kubectl get nodes --no-headers | grep -cw Ready)" -eq 3 ]'
+check "calico-node ready on all nodes" 'kubectl -n kube-system rollout status ds/calico-node --timeout=10s'
+echo "== Task 2: workloads =="
+check "frontend has 3 ready replicas" '[ "$(kubectl -n tracker get deploy frontend -o jsonpath={.status.readyReplicas})" = 3 ]'
+check "frontend runs nginx:1.26-alpine" '[ "$(kubectl -n tracker get deploy frontend -o jsonpath={.spec.template.spec.containers[0].image})" = nginx:1.26-alpine ]'
+check "rolling update maxUnavailable=0" '[ "$(kubectl -n tracker get deploy frontend -o jsonpath={.spec.strategy.rollingUpdate.maxUnavailable})" = 0 ]'
+check "readiness probe on /healthz" '[ "$(kubectl -n tracker get deploy frontend -o jsonpath={.spec.template.spec.containers[0].readinessProbe.httpGet.path})" = /healthz ]'
+check "secret mounted in frontend" 'kubectl -n tracker exec deploy/frontend -- cat /etc/tracker/secret/token | grep -q s3cr3t-dev-token'
+echo "== Task 3: helm, scheduling, quotas =="
+check "metrics-server helm release deployed" 'helm -n kube-system status metrics-server | grep -q "STATUS: deployed"'
+check "kubectl top nodes works" 'kubectl top nodes'
+check "cka-worker2 tainted dedicated=batch" 'kubectl get node cka-worker2 -o jsonpath={.spec.taints[*].key} | grep -q dedicated'
+check "nightly-report job succeeded" '[ "$(kubectl -n batch get job nightly-report -o jsonpath={.status.succeeded})" = 1 ]'
+check "batch quota and limitrange exist" 'kubectl -n batch get resourcequota batch-quota && kubectl -n batch get limitrange batch-defaults'
+check "frontend PDB exists" 'kubectl -n tracker get pdb frontend-pdb'
+echo "== Task 4: networking =="
+check "ingress serves frontend" 'curl -s -H "Host: tracker.local" http://localhost:8080/ | grep -q "Tracker frontend"'
+check "ingress serves api" 'curl -s -H "Host: tracker.local" http://localhost:8080/api | grep -q "tracker-api"'
+check "frontend can reach api" 'kubectl -n tracker exec deploy/frontend -- wget -qO- -T 3 http://api | grep -q tracker-api'
+check "default namespace blocked from api" 'kubectl -n default run np-check-$RANDOM --rm -i --restart=Never --image=busybox:1.36 -- sh -c "wget -qO- -T 3 http://api.tracker >/dev/null 2>&1 && echo REACHABLE || echo BLOCKED" | grep -q BLOCKED'
+echo "== Task 5: storage =="
+check "archive-pvc Bound" '[ "$(kubectl -n tracker get pvc archive-pvc -o jsonpath={.status.phase})" = Bound ]'
+check "data-redis-0 Bound" '[ "$(kubectl -n tracker get pvc data-redis-0 -o jsonpath={.status.phase})" = Bound ]'
+check "redis key persisted" '[ "$(kubectl -n tracker exec redis-0 -- redis-cli GET shipment:1001)" = in-transit ]'
+check "archive log on cka-worker" 'docker exec cka-worker test -s /mnt/archive/log.txt'
+echo "== Task 6: RBAC =="
+check "dana can list pods" "kubectl --kubeconfig=$DANA_KC -n tracker get pods"
+check "dana cannot delete pods" '[ "$(kubectl auth can-i delete pods -n tracker --as dana --as-group tracker-devs)" = no ]'
+check "dana can scale deployments" '[ "$(kubectl auth can-i update deployments --subresource=scale -n tracker --as dana --as-group tracker-devs)" = yes ]'
+check "deploy-bot can list nodes" '[ "$(kubectl auth can-i list nodes --as system:serviceaccount:tracker:deploy-bot)" = yes ]'
+echo "== Task 7: etcd =="
+check "off-node snapshot exists" 'test -s $HOME/cka-lab/etcd/snapshot.db'
+check "etcd uses restored data dir" 'docker exec cka-control-plane grep -q "path: /var/lib/etcd-restored" /etc/kubernetes/manifests/etcd.yaml'
+check "post-backup configmap absent" '! kubectl -n tracker get configmap post-backup'
+echo "== Task 8: troubleshooting =="
+check "scheduler Running with correct kubeconfig" '[ "$(kubectl -n kube-system get pod kube-scheduler-cka-control-plane -o jsonpath={.status.phase})" = Running ] && docker exec cka-control-plane grep -q -- "--kubeconfig=/etc/kubernetes/scheduler.conf" /etc/kubernetes/manifests/kube-scheduler.yaml'
+check "coredns 2 ready replicas" '[ "$(kubectl -n kube-system get deploy coredns -o jsonpath={.status.readyReplicas})" = 2 ]'
+check "api service has endpoints" '[ -n "$(kubectl -n tracker get endpoints api -o jsonpath={.subsets[0].addresses[0].ip})" ]'
+echo
+echo "Result: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/cka-lab/validate-lab.sh
+~/cka-lab/validate-lab.sh
+Expected final lines:
+[PASS] scheduler Running with correct kubeconfig
+[PASS] coredns 2 ready replicas
+[PASS] api service has endpoints
+Result: 31 passed, 0 failed
+Cleanup
+Delete the cluster. This removes all node containers, their volumes and every Kubernetes object:
+kind delete cluster --name cka
+docker ps -a --filter name=cka-
+Expected output:
+Deleting cluster "cka" ...
+Deleted nodes: ["cka-control-plane" "cka-worker2" "cka-worker"]
+CONTAINER ID   IMAGE     COMMAND   CREATED   STATUS    PORTS     NAMES
+Optionally reclaim disk space and remove the lab files and tools:
+docker image prune -a -f
+rm -rf ~/cka-lab
+sudo rm -f /usr/local/bin/kind /usr/local/bin/helm /usr/local/bin/kubectl
+Optionally remove the shell additions: edit ~/.bashrc and delete the three lines added in Setup Step 6.
+Summary and Key Takeaways
+• The control plane is static pods plus the kubelet.
+• The kubelet reads manifests from staticPodPath, so editing /etc/kubernetes/manifests is how you change, stop or repair etcd, the API server, the scheduler and the controller manager.
+• Never leave backup copies in that directory.
+• No CNI means no Ready nodes. Networking is a pluggable add-on. The pod CIDR in the cluster configuration and in the CNI must agree.
+• Declarative delivery scales.
+• Kustomize bases and overlays separate what an app is from how each environment runs it.
+• Helm packages third-party add-ons with pinned chart versions.
+• rollout history/undo together with maxUnavailable: 0 make releases reversible without downtime.
+• Scheduling is a negotiation between pods and nodes:
+• Labels and affinity attract pods to nodes.
+• Taints repel pods; tolerations grant exceptions.
+• Quotas and LimitRanges bound namespace consumption.
+• PDBs keep voluntary disruptions, such as kubectl drain, safe.
+• Networking has layers.
+• Services and EndpointSlices give stable virtual IPs, and CoreDNS gives stable names.
+• Ingress provides HTTP routing.
+• NetworkPolicies are allow-lists that only take effect once a policy selects a pod. Test them from both allowed and denied sources.
+• Storage binding is topology-aware. WaitForFirstConsumer, PV node affinity and StatefulSet volumeClaimTemplates let stateful workloads keep their data across pod restarts.
+• Authentication and authorization are separate steps.
+• Users come from certificates (CN = user, O = groups) or tokens.
+• RBAC grants verbs on resources and subresources.
+• Use kubectl auth can-i with impersonation to prove least privilege.
+• etcd is the cluster. A snapshot plus a tested restore procedure is your disaster recovery plan. A restore returns the cluster to exactly the snapshot's point in time.
+• Troubleshoot systematically:
+1. Start from the symptom.
+2. Check events and conditions.
+3. Read component logs, using kubectl logs or crictl and journalctl on the node.
+4. Fix the root cause.
+5. Re-verify end to end.
+Faults often interact; for example, nothing reschedules while the scheduler is down.
+
