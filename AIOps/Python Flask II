@@ -1,0 +1,1381 @@
+Building and Containerising a Modular Flask REST API with Blueprints, SQLAlchemy, JWT Auth and Pytest
+Overview
+Scenario. You are a platform engineer on an AIOps team. The operations group tracks spare hardware (disks, NICs, PSUs) in a spreadsheet, and their automation scripts need a reliable API for it. Your job is to build a small production-style Inventory API in Flask and ship it as a container stack. The API must have:
+• A modular code layout: an application factory, Blueprints, and separate configuration classes.
+• A relational data model managed by SQLAlchemy, with versioned schema migrations through Flask-Migrate/Alembic.
+• Request validation and serialisation with Marshmallow, plus consistent JSON error responses.
+• JWT authentication with role-based authorisation. Only admins can delete stock.
+• An automated pytest suite running against an in-memory SQLite database.
+• A Gunicorn-served Docker image behind an Nginx reverse proxy, backed by PostgreSQL, orchestrated with docker compose.
+• A realistic schema change rolled out to the running stack, plus a reverse-proxy failure diagnosis.
+What you will build.
+client (curl/httpie) --> nginx:8080 --> gunicorn (2 workers) / Flask app --> PostgreSQL 16
+                                         |
+                                         +-- /health            (liveness + DB check)
+                                         +-- /api/v1/auth/*     (register, login, me)
+                                         +-- /api/v1/items/*    (CRUD, JWT protected)
+Estimated time. 2.5 to 3 hours.
+Task	Topic	Time
+1	Project scaffold, app factory, config, health Blueprint	20 min
+2	SQLAlchemy models and Alembic migrations (SQLite)	20 min
+3	Marshmallow schemas, Items Blueprint, JSON error handling	25 min
+4	JWT authentication, role-based access, custom CLI command	25 min
+5	Automated tests with pytest	20 min
+6	Gunicorn and a Docker image	20 min
+7	Full stack with docker compose: PostgreSQL, API, Nginx	25 min
+8	Schema evolution on the live stack and proxy troubleshooting	20 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Structure a Flask application using the application-factory pattern, Blueprints and environment-specific configuration classes.
+2. Define SQLAlchemy 2.x models with Flask-SQLAlchemy and manage schema versions with Flask-Migrate (init, migrate, upgrade, downgrade).
+3. Validate and serialise request and response payloads with Marshmallow, and return consistent JSON errors (404, 405, 409, 415, 422).
+4. Secure endpoints with Flask-JWT-Extended, including custom claims and a role-based decorator.
+5. Write pytest fixtures and tests that use the Flask test client and an isolated database.
+6. Serve Flask with Gunicorn inside a non-root Docker container.
+7. Compose a multi-container stack (Nginx, API, PostgreSQL) with health checks and ordered start-up.
+8. Roll out a database migration to a running stack and diagnose reverse-proxy (502) failures from logs.
+Prerequisites
+• Comfort with the bash shell, editing files with vim or nano, and basic git.
+• Python fundamentals: functions, decorators, modules and packages.
+• Flask basics from Python Flask I: routes, the request object, JSON responses.
+• Basic HTTP knowledge: methods, status codes and headers.
+• An Ubuntu 22.04 server reached over SSH, with a sudo-capable user and internet access.
+Lab Environment Setup
+Step 1: Install system packages
+sudo apt-get update
+sudo apt-get install -y python3 python3-venv python3-pip git curl jq sqlite3 tree ca-certificates gnupg
+python3 --version
+Expected output (the patch version may differ):
+Python 3.10.12
+Step 2: Install Docker Engine and the compose plugin
+Add Docker's official repository, then install the engine and plugins:
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Group membership only applies to new login sessions. Disconnect, reconnect over SSH, then check Docker:
+docker version --format '{{.Server.Version}}'
+docker compose version
+docker run --rm hello-world | head -n 2
+Expected output (versions may differ):
+27.x.x
+Docker Compose version v2.x.x
+Hello from Docker!
+Step 3: Configure git identity (skip if already set)
+git config --global user.name  >/dev/null || git config --global user.name "AIOps Student"
+git config --global user.email >/dev/null || git config --global user.email "student@example.local"
+git config --global init.defaultBranch main
+Step 4: Pull the container images now to save time later
+docker pull python:3.10-slim
+docker pull postgres:16-alpine
+docker pull nginx:1.27-alpine
+Task 1: Project Scaffold, Application Factory and Health Blueprint
+Goal. Create the project, a virtual environment with pinned dependencies, and an application factory that registers a /health Blueprint.
+Step 1.1: Create the project and the virtual environment
+mkdir -p ~/inventory-api && cd ~/inventory-api
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip==24.0
+Step 1.2: Pin the dependencies
+Production dependencies go in requirements.txt; test tooling goes in a separate dev file.
+cat <<'EOF' > requirements.txt
+Flask==3.0.3
+Werkzeug==3.0.3
+Flask-SQLAlchemy==3.1.1
+SQLAlchemy==2.0.31
+Flask-Migrate==4.0.7
+alembic==1.13.2
+Flask-JWT-Extended==4.6.0
+PyJWT==2.8.0
+marshmallow==3.21.3
+gunicorn==22.0.0
+psycopg2-binary==2.9.9
+EOF
+cat <<'EOF' > requirements-dev.txt
+-r requirements.txt
+pytest==8.2.2
+httpie==3.2.3
+EOF
+pip install -r requirements-dev.txt
+pip show flask flask-sqlalchemy flask-jwt-extended | grep -E '^(Name|Version)'
+Expected output:
+Name: Flask
+Version: 3.0.3
+Name: Flask-SQLAlchemy
+Version: 3.1.1
+Name: Flask-JWT-Extended
+Version: 4.6.0
+Step 1.3: Create the package layout
+mkdir -p app/auth app/items tests nginx
+touch app/auth/__init__.py app/items/__init__.py tests/__init__.py
+Step 1.4: Add configuration classes
+Each environment gets its own class. ProductionConfig deliberately has no default secrets.
+cat <<'EOF' > app/config.py
+import os
+from datetime import timedelta
+class BaseConfig:
+    SQLALCHEMY_TRACK_MODIFICATIONS = False
+    JWT_ACCESS_TOKEN_EXPIRES = timedelta(minutes=30)
+    JSON_SORT_KEYS = True
+class DevelopmentConfig(BaseConfig):
+    DEBUG = True
+    SECRET_KEY = os.environ.get("SECRET_KEY", "dev-secret-key-change-me-0123456789abcdef")
+    JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY", "dev-jwt-secret-change-me-0123456789abcdef")
+    # Relative SQLite paths are resolved inside the Flask instance/ folder
+    SQLALCHEMY_DATABASE_URI = os.environ.get("DATABASE_URL", "sqlite:///inventory.db")
+class TestingConfig(BaseConfig):
+    TESTING = True
+    SECRET_KEY = "testing-secret-key-0123456789abcdef0123456789"
+    JWT_SECRET_KEY = "testing-jwt-secret-0123456789abcdef0123456789"
+    SQLALCHEMY_DATABASE_URI = "sqlite:///:memory:"
+class ProductionConfig(BaseConfig):
+    DEBUG = False
+    SECRET_KEY = os.environ.get("SECRET_KEY")
+    JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY")
+    SQLALCHEMY_DATABASE_URI = os.environ.get("DATABASE_URL")
+    SQLALCHEMY_ENGINE_OPTIONS = {"pool_pre_ping": True}
+config_by_name = {
+    "development": DevelopmentConfig,
+    "testing": TestingConfig,
+    "production": ProductionConfig,
+}
+EOF
+Step 1.5: Create the extension objects, a placeholder models module and the health Blueprint
+cat <<'EOF' > app/extensions.py
+from flask_jwt_extended import JWTManager
+from flask_migrate import Migrate
+from flask_sqlalchemy import SQLAlchemy
+# Created unbound here, bound to an app inside create_app()
+db = SQLAlchemy()
+migrate = Migrate()
+jwt = JWTManager()
+EOF
+cat <<'EOF' > app/models.py
+# Models are added in Task 2
+EOF
+cat <<'EOF' > app/health.py
+from flask import Blueprint
+from .extensions import db
+bp = Blueprint("health", __name__)
+@bp.get("/health")
+def health():
+    try:
+        db.session.execute(db.text("SELECT 1"))
+        return {"status": "ok", "database": "ok"}, 200
+    except Exception as exc:  # report, do not crash
+        return {"status": "degraded", "database": str(exc.__class__.__name__)}, 503
+EOF
+Step 1.6: Write the application factory and WSGI entry point
+cat <<'EOF' > app/__init__.py
+import os
+from flask import Flask
+from .config import config_by_name
+from .extensions import db, jwt, migrate
+def create_app(config_name=None):
+    app = Flask(__name__)
+    config_name = config_name or os.environ.get("APP_ENV", "development")
+    app.config.from_object(config_by_name[config_name])
+db.init_app(app)
+    migrate.init_app(app, db, render_as_batch=True)
+    jwt.init_app(app)
+from . import models  # noqa: F401  (register models with SQLAlchemy metadata)
+    from .health import bp as health_bp
+app.register_blueprint(health_bp)
+    return app
+EOF
+cat <<'EOF' > wsgi.py
+from app import create_app
+app = create_app()
+EOF
+Step 1.7: Initialise git
+cat <<'EOF' > .gitignore
+.venv/
+__pycache__/
+*.pyc
+instance/
+.env
+.pytest_cache/
+EOF
+git init -q
+git add .
+git commit -qm "Task 1: app factory, config classes, health blueprint"
+git log --oneline
+Verification
+export FLASK_APP=wsgi:app
+flask routes
+flask run --port 5000 > /tmp/flask.log 2>&1 &
+sleep 2
+curl -s localhost:5000/health | jq .
+kill %1
+Expected output:
+Endpoint        Methods  Rule
+--------------  -------  -----------------------
+health.health   GET      /health
+static          GET      /static/<path:filename>
+{
+  "database": "ok",
+  "status": "ok"
+}
+Task 2: SQLAlchemy Models and Alembic Migrations
+Goal. Define User and Item models, then version the schema with Flask-Migrate instead of calling db.create_all().
+Step 2.1: Define the models
+cat <<'EOF' > app/models.py
+from datetime import datetime, timezone
+from werkzeug.security import check_password_hash, generate_password_hash
+from .extensions import db
+def utcnow():
+    return datetime.now(timezone.utc)
+class User(db.Model):
+    __tablename__ = "users"
+id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(64), unique=True, nullable=False, index=True)
+    password_hash = db.Column(db.String(256), nullable=False)
+    role = db.Column(db.String(16), nullable=False, default="user")
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=utcnow)
+def set_password(self, password):
+        self.password_hash = generate_password_hash(password)
+def check_password(self, password):
+        return check_password_hash(self.password_hash, password)
+def __repr__(self):
+        return f"<User {self.username} ({self.role})>"
+class Item(db.Model):
+    __tablename__ = "items"
+id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(80), unique=True, nullable=False)
+    quantity = db.Column(db.Integer, nullable=False, default=0)
+    price = db.Column(db.Float, nullable=False, default=0.0)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at = db.Column(db.DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+def __repr__(self):
+        return f"<Item {self.name} x{self.quantity}>"
+EOF
+Step 2.2: Initialise migrations and generate the first revision
+If Task 1 left instance/inventory.db behind, it is empty and harmless. Remove it anyway so you start from scratch:
+rm -f instance/inventory.db
+export FLASK_APP=wsgi:app
+flask db init
+flask db migrate -m "initial schema"
+Expected key lines:
+  Creating directory '/home/<user>/inventory-api/migrations' ...  done
+INFO  [alembic.autogenerate.compare] Detected added table 'items'
+INFO  [alembic.autogenerate.compare] Detected added table 'users'
+INFO  [alembic.autogenerate.compare] Detected added index ''ix_users_username'' on '('username',)'
+  Generating /home/<user>/inventory-api/migrations/versions/xxxxxxxxxxxx_initial_schema.py ...  done
+Step 2.3: Review the migration, then apply it
+Always read an autogenerated migration before applying it. Alembic can miss things such as renames and server defaults.
+grep -nE "create_table|create_index|def (upgrade|downgrade)" migrations/versions/*_initial_schema.py
+flask db upgrade
+flask db current
+Expected output:
+INFO  [alembic.runtime.migration] Running upgrade  -> xxxxxxxxxxxx, initial schema
+xxxxxxxxxxxx (head)
+Step 2.4: Inspect the database and insert test data from a script
+sqlite3 instance/inventory.db ".tables"
+sqlite3 instance/inventory.db ".schema items"
+python - <<'EOF'
+from app import create_app
+from app.extensions import db
+from app.models import Item
+app = create_app()
+with app.app_context():
+    db.session.add(Item(name="seagate-4tb-hdd", quantity=12, price=89.5))
+    db.session.commit()
+    print(db.session.execute(db.select(Item)).scalars().all())
+EOF
+Expected output:
+alembic_version  items            users
+CREATE TABLE items (
+    id INTEGER NOT NULL,
+    name VARCHAR(80) NOT NULL,
+    ...
+    PRIMARY KEY (id),
+    UNIQUE (name)
+);
+[<Item seagate-4tb-hdd x12>]
+Step 2.5: Commit
+git add . && git commit -qm "Task 2: models and initial migration"
+Verification
+flask db current
+sqlite3 instance/inventory.db "SELECT name, quantity FROM items;"
+ls migrations/versions/
+Expected output: one revision marked (head), the row seagate-4tb-hdd|12, and one *_initial_schema.py file.
+Task 3: Marshmallow Schemas, Items Blueprint and JSON Error Handling
+Goal. Expose CRUD endpoints under /api/v1/items. Validate input with Marshmallow, and make every error a JSON body. You will implement the PATCH endpoint yourself.
+Step 3.1: Create the schemas
+cat <<'EOF' > app/schemas.py
+from marshmallow import Schema, fields, validate
+class ItemSchema(Schema):
+    id = fields.Int(dump_only=True)
+    name = fields.Str(required=True, validate=validate.Length(min=1, max=80))
+    quantity = fields.Int(required=True, validate=validate.Range(min=0))
+    price = fields.Float(required=True, validate=validate.Range(min=0))
+    created_at = fields.DateTime(dump_only=True)
+    updated_at = fields.DateTime(dump_only=True)
+class UserSchema(Schema):
+    id = fields.Int(dump_only=True)
+    username = fields.Str(
+        required=True,
+        validate=[validate.Length(min=3, max=64), validate.Regexp(r"^[a-zA-Z0-9_.-]+$")],
+    )
+    password = fields.Str(required=True, load_only=True, validate=validate.Length(min=8))
+    role = fields.Str(dump_only=True)
+    created_at = fields.DateTime(dump_only=True)
+class LoginSchema(Schema):
+    username = fields.Str(required=True)
+    password = fields.Str(required=True, load_only=True)
+item_schema = ItemSchema()
+items_schema = ItemSchema(many=True)
+user_schema = UserSchema()
+login_schema = LoginSchema()
+EOF
+By default, Marshmallow 3 uses unknown=RAISE. Any field not in the schema, including dump_only fields such as id, is rejected with a 422. This matters in Task 8.
+Step 3.2: Create the Items Blueprint (starter with TODO)
+Specification for PATCH /api/v1/items/<id>:
+• Return 404 (JSON) if the item does not exist.
+• Load the body with item_schema.load(..., partial=True) so that any subset of fields is accepted, but each field is still validated.
+• If name changes to a name another item already uses, return 409.
+• Apply the changed fields, commit, and return the dumped item with status 200.
+cat <<'EOF' > app/items/routes.py
+from flask import Blueprint, abort, request
+from ..extensions import db
+from ..models import Item
+from ..schemas import item_schema, items_schema
+bp = Blueprint("items", __name__, url_prefix="/api/v1/items")
+def _payload():
+    # silent=True: a missing or invalid JSON body becomes {} and is then rejected by validation
+    return request.get_json(silent=True) or {}
+def _name_taken(name):
+    return db.session.execute(db.select(Item).filter_by(name=name)).scalar_one_or_none() is not None
+@bp.get("")
+def list_items():
+    page = request.args.get("page", 1, type=int)
+    per_page = request.args.get("per_page", 10, type=int)
+    pagination = db.paginate(
+        db.select(Item).order_by(Item.id),
+        page=page, per_page=per_page, max_per_page=100, error_out=False,
+    )
+    return {
+        "items": items_schema.dump(pagination.items),
+        "page": pagination.page,
+        "per_page": pagination.per_page,
+        "total": pagination.total,
+    }
+@bp.post("")
+def create_item():
+    data = item_schema.load(_payload())
+    if _name_taken(data["name"]):
+        abort(409, description=f"Item '{data['name']}' already exists")
+    item = Item(**data)
+    db.session.add(item)
+    db.session.commit()
+    return item_schema.dump(item), 201, {"Location": f"/api/v1/items/{item.id}"}
+@bp.get("/<int:item_id>")
+def get_item(item_id):
+    item = db.get_or_404(Item, item_id, description=f"Item {item_id} not found")
+    return item_schema.dump(item)
+@bp.patch("/<int:item_id>")
+def update_item(item_id):
+    # TODO 1: fetch the item or return 404 (use db.get_or_404 as in get_item)
+    # TODO 2: data = item_schema.load(_payload(), partial=True)
+    # TODO 3: if "name" is in data, differs from item.name and _name_taken(...) -> abort(409, ...)
+    # TODO 4: setattr() each key/value from data onto item, then db.session.commit()
+    # TODO 5: return item_schema.dump(item)
+    abort(501, description="PATCH not implemented yet")
+@bp.delete("/<int:item_id>")
+def delete_item(item_id):
+    item = db.get_or_404(Item, item_id, description=f"Item {item_id} not found")
+    db.session.delete(item)
+    db.session.commit()
+    return "", 204
+EOF
+Open app/items/routes.py with vim or nano and complete the TODOs. Task 4 replaces this file with a reference version, so you can compare your solution there.
+Step 3.3: Register the Blueprint and the JSON error handlers
+cat <<'EOF' > app/__init__.py
+import os
+from flask import Flask
+from marshmallow import ValidationError
+from werkzeug.exceptions import HTTPException
+from .config import config_by_name
+from .extensions import db, jwt, migrate
+def register_error_handlers(app):
+    @app.errorhandler(ValidationError)
+    def handle_validation(err):
+        return {"error": "Validation failed", "messages": err.messages}, 422
+@app.errorhandler(HTTPException)
+    def handle_http(err):
+        return {"error": err.name, "message": err.description}, err.code
+def create_app(config_name=None):
+    app = Flask(__name__)
+    config_name = config_name or os.environ.get("APP_ENV", "development")
+    app.config.from_object(config_by_name[config_name])
+db.init_app(app)
+    migrate.init_app(app, db, render_as_batch=True)
+    jwt.init_app(app)
+from . import models  # noqa: F401
+    from .health import bp as health_bp
+    from .items.routes import bp as items_bp
+app.register_blueprint(health_bp)
+    app.register_blueprint(items_bp)
+    register_error_handlers(app)
+    return app
+EOF
+Step 3.4: Exercise the API
+export FLASK_APP=wsgi:app
+flask run --port 5000 > /tmp/flask.log 2>&1 &
+sleep 2
+curl -s -X POST localhost:5000/api/v1/items -H 'Content-Type: application/json' \
+  -d '{"name":"intel-x710-nic","quantity":4,"price":310.0}' | jq .
+curl -s -X POST localhost:5000/api/v1/items -H 'Content-Type: application/json' \
+  -d '{"name":"","quantity":-3,"price":"cheap"}' | jq .
+curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:5000/api/v1/items \
+  -H 'Content-Type: application/json' -d '{"name":"intel-x710-nic","quantity":1,"price":1}'
+curl -s localhost:5000/api/v1/items/999 | jq .
+curl -s -X PUT localhost:5000/api/v1/items/1 | jq .
+curl -s 'localhost:5000/api/v1/items?per_page=1&page=2' | jq '{page,per_page,total,names:[.items[].name]}'
+Expected output (timestamps omitted):
+{
+  "created_at": "...",
+  "id": 2,
+  "name": "intel-x710-nic",
+  "price": 310.0,
+  "quantity": 4,
+  "updated_at": "..."
+}
+{
+  "error": "Validation failed",
+  "messages": {
+    "name": ["Shorter than minimum length 1."],
+    "price": ["Not a valid number."],
+    "quantity": ["Must be greater than or equal to 0."]
+  }
+}
+409
+{
+  "error": "Not Found",
+  "message": "Item 999 not found"
+}
+{
+  "error": "Method Not Allowed",
+  "message": "The method is not allowed for the requested URL."
+}
+{
+  "page": 2,
+  "per_page": 1,
+  "total": 2,
+  "names": ["intel-x710-nic"]
+}
+Verification
+Test your PATCH implementation, then stop the server and commit:
+curl -s -X PATCH localhost:5000/api/v1/items/2 -H 'Content-Type: application/json' \
+  -d '{"quantity":3}' | jq '{name,quantity}'
+curl -s -o /dev/null -w '%{http_code}\n' -X PATCH localhost:5000/api/v1/items/2 \
+  -H 'Content-Type: application/json' -d '{"name":"seagate-4tb-hdd"}'
+curl -s -o /dev/null -w '%{http_code}\n' -X PATCH localhost:5000/api/v1/items/2 \
+  -H 'Content-Type: application/json' -d '{"quantity":-1}'
+kill %1
+git add . && git commit -qm "Task 3: items blueprint, schemas, error handlers"
+Expected output:
+{
+  "name": "intel-x710-nic",
+  "quantity": 3
+}
+409
+422
+Task 4: JWT Authentication, Role-Based Access and a Custom CLI Command
+Goal. Add /api/v1/auth/register, /login and /me. Protect all item endpoints with JWT, restrict DELETE to admins, and add a flask create-admin command for bootstrapping.
+Step 4.1: Create a role decorator
+cat <<'EOF' > app/auth/decorators.py
+from functools import wraps
+from flask_jwt_extended import get_jwt, jwt_required
+def admin_required(fn):
+    """Require a valid JWT whose 'role' claim is 'admin'."""
+    @wraps(fn)
+    @jwt_required()
+    def wrapper(*args, **kwargs):
+        if get_jwt().get("role") != "admin":
+            return {"msg": "Admins only"}, 403
+        return fn(*args, **kwargs)
+    return wrapper
+EOF
+Step 4.2: Create the auth Blueprint
+The JWT sub claim must be a string, so the user id is converted with str(). The role is added as a custom claim, which means the decorator does not need a database query.
+cat <<'EOF' > app/auth/routes.py
+from flask import Blueprint, abort, request
+from flask_jwt_extended import create_access_token, get_jwt_identity, jwt_required
+from ..extensions import db
+from ..models import User
+from ..schemas import login_schema, user_schema
+bp = Blueprint("auth", __name__, url_prefix="/api/v1/auth")
+@bp.post("/register")
+def register():
+    data = user_schema.load(request.get_json(silent=True) or {})
+    exists = db.session.execute(
+        db.select(User).filter_by(username=data["username"])
+    ).scalar_one_or_none()
+    if exists:
+        abort(409, description="Username already exists")
+    user = User(username=data["username"], role="user")
+    user.set_password(data["password"])
+    db.session.add(user)
+    db.session.commit()
+    return user_schema.dump(user), 201
+@bp.post("/login")
+def login():
+    data = login_schema.load(request.get_json(silent=True) or {})
+    user = db.session.execute(
+        db.select(User).filter_by(username=data["username"])
+    ).scalar_one_or_none()
+    if user is None or not user.check_password(data["password"]):
+        return {"msg": "Bad username or password"}, 401
+    token = create_access_token(identity=str(user.id), additional_claims={"role": user.role})
+    return {"access_token": token, "token_type": "Bearer"}
+@bp.get("/me")
+@jwt_required()
+def me():
+    user = db.get_or_404(User, int(get_jwt_identity()), description="User no longer exists")
+    return user_schema.dump(user)
+EOF
+Step 4.3: Add the create-admin CLI command
+cat <<'EOF' > app/cli.py
+import click
+from .extensions import db
+from .models import User
+def register_cli(app):
+    @app.cli.command("create-admin")
+    @click.option("--username", required=True)
+    @click.option("--password", required=True)
+    def create_admin(username, password):
+        """Create an admin user, or promote an existing user to admin."""
+        user = db.session.execute(db.select(User).filter_by(username=username)).scalar_one_or_none()
+        if user is None:
+            user = User(username=username)
+            db.session.add(user)
+        user.role = "admin"
+        user.set_password(password)
+        db.session.commit()
+        click.echo(f"Admin '{username}' ready (id={user.id})")
+EOF
+Step 4.4: Protect the Items Blueprint (reference version, including PATCH)
+This replaces your Task 3 file. Compare the update_item function with your own solution.
+cat <<'EOF' > app/items/routes.py
+from flask import Blueprint, abort, request
+from flask_jwt_extended import jwt_required
+from ..auth.decorators import admin_required
+from ..extensions import db
+from ..models import Item
+from ..schemas import item_schema, items_schema
+bp = Blueprint("items", __name__, url_prefix="/api/v1/items")
+def _payload():
+    return request.get_json(silent=True) or {}
+def _name_taken(name):
+    return db.session.execute(db.select(Item).filter_by(name=name)).scalar_one_or_none() is not None
+@bp.get("")
+@jwt_required()
+def list_items():
+    page = request.args.get("page", 1, type=int)
+    per_page = request.args.get("per_page", 10, type=int)
+    pagination = db.paginate(
+        db.select(Item).order_by(Item.id),
+        page=page, per_page=per_page, max_per_page=100, error_out=False,
+    )
+    return {
+        "items": items_schema.dump(pagination.items),
+        "page": pagination.page,
+        "per_page": pagination.per_page,
+        "total": pagination.total,
+    }
+@bp.post("")
+@jwt_required()
+def create_item():
+    data = item_schema.load(_payload())
+    if _name_taken(data["name"]):
+        abort(409, description=f"Item '{data['name']}' already exists")
+    item = Item(**data)
+    db.session.add(item)
+    db.session.commit()
+    return item_schema.dump(item), 201, {"Location": f"/api/v1/items/{item.id}"}
+@bp.get("/<int:item_id>")
+@jwt_required()
+def get_item(item_id):
+    item = db.get_or_404(Item, item_id, description=f"Item {item_id} not found")
+    return item_schema.dump(item)
+@bp.patch("/<int:item_id>")
+@jwt_required()
+def update_item(item_id):
+    item = db.get_or_404(Item, item_id, description=f"Item {item_id} not found")
+    data = item_schema.load(_payload(), partial=True)
+    if "name" in data and data["name"] != item.name and _name_taken(data["name"]):
+        abort(409, description=f"Item '{data['name']}' already exists")
+    for key, value in data.items():
+        setattr(item, key, value)
+    db.session.commit()
+    return item_schema.dump(item)
+@bp.delete("/<int:item_id>")
+@admin_required
+def delete_item(item_id):
+    item = db.get_or_404(Item, item_id, description=f"Item {item_id} not found")
+    db.session.delete(item)
+    db.session.commit()
+    return "", 204
+EOF
+Step 4.5: Final application factory
+This version also adds ProxyFix for production (Nginx will sit in front) and refuses to start if production secrets are missing.
+cat <<'EOF' > app/__init__.py
+import os
+from flask import Flask
+from marshmallow import ValidationError
+from werkzeug.exceptions import HTTPException
+from werkzeug.middleware.proxy_fix import ProxyFix
+from .config import config_by_name
+from .extensions import db, jwt, migrate
+def register_error_handlers(app):
+    @app.errorhandler(ValidationError)
+    def handle_validation(err):
+        return {"error": "Validation failed", "messages": err.messages}, 422
+@app.errorhandler(HTTPException)
+    def handle_http(err):
+        return {"error": err.name, "message": err.description}, err.code
+def create_app(config_name=None):
+    app = Flask(__name__)
+    config_name = config_name or os.environ.get("APP_ENV", "development")
+    app.config.from_object(config_by_name[config_name])
+if config_name == "production":
+        missing = [k for k in ("SECRET_KEY", "JWT_SECRET_KEY", "SQLALCHEMY_DATABASE_URI")
+                   if not app.config.get(k)]
+        if missing:
+            raise RuntimeError(f"Missing required production settings: {', '.join(missing)}")
+        # Trust one proxy hop (Nginx) for client IP and scheme
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+db.init_app(app)
+    migrate.init_app(app, db, render_as_batch=True)
+    jwt.init_app(app)
+from . import models  # noqa: F401
+    from .auth.routes import bp as auth_bp
+    from .cli import register_cli
+    from .health import bp as health_bp
+    from .items.routes import bp as items_bp
+app.register_blueprint(health_bp)
+    app.register_blueprint(auth_bp)
+    app.register_blueprint(items_bp)
+    register_error_handlers(app)
+    register_cli(app)
+    return app
+EOF
+Step 4.6: Exercise the authentication flow with curl and httpie
+export FLASK_APP=wsgi:app
+flask create-admin --username admin --password 'AdminPass123!'
+flask run --port 5000 > /tmp/flask.log 2>&1 &
+sleep 2
+curl -s -X POST localhost:5000/api/v1/auth/register -H 'Content-Type: application/json' \
+  -d '{"username":"alice","password":"alicepass1"}' | jq .
+curl -s localhost:5000/api/v1/items | jq .
+USER_TOKEN=$(curl -s -X POST localhost:5000/api/v1/auth/login -H 'Content-Type: application/json' \
+  -d '{"username":"alice","password":"alicepass1"}' | jq -r .access_token)
+ADMIN_TOKEN=$(http --body POST :5000/api/v1/auth/login username=admin password='AdminPass123!' | jq -r .access_token)
+# Decode the JWT payload (the middle segment) to see the custom claim
+echo "$USER_TOKEN" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+http --body :5000/api/v1/auth/me "Authorization:Bearer $USER_TOKEN"
+Expected output (the user ids depend on your data):
+Admin 'admin' ready (id=1)
+{
+  "created_at": "...",
+  "id": 2,
+  "role": "user",
+  "username": "alice"
+}
+{
+  "msg": "Missing Authorization Header"
+}
+{"fresh":false,"iat":...,"jti":"...","type":"access","sub":"2","nbf":...,"csrf":"...","exp":...,"role":"user"}
+{
+    "created_at": "...",
+    "id": 2,
+    "role": "user",
+    "username": "alice"
+}
+The base64 -d line may print a truncated payload if padding is missing. That is cosmetic.
+Verification
+curl -s -o /dev/null -w 'user delete:  %{http_code}\n' -X DELETE localhost:5000/api/v1/items/1 \
+  -H "Authorization: Bearer $USER_TOKEN"
+curl -s -o /dev/null -w 'admin delete: %{http_code}\n' -X DELETE localhost:5000/api/v1/items/1 \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -s -o /dev/null -w 'bad token:    %{http_code}\n' localhost:5000/api/v1/items \
+  -H "Authorization: Bearer not.a.token"
+curl -s -o /dev/null -w 'bad login:    %{http_code}\n' -X POST localhost:5000/api/v1/auth/login \
+  -H 'Content-Type: application/json' -d '{"username":"alice","password":"wrong"}'
+kill %1
+git add . && git commit -qm "Task 4: JWT auth, admin role, create-admin CLI"
+Expected output:
+user delete:  403
+admin delete: 204
+bad token:    422
+bad login:    401
+Flask-JWT-Extended returns 422 for a malformed token and 401 for a missing or expired one.
+Task 5: Automated Tests with pytest
+Goal. Build an isolated test suite. Every test gets a fresh in-memory database through fixtures. You will write the authorisation test yourself.
+Step 5.1: Configure pytest and the fixtures
+cat <<'EOF' > pytest.ini
+[pytest]
+testpaths = tests
+pythonpath = .
+addopts = -q
+EOF
+cat <<'EOF' > tests/conftest.py
+import pytest
+from app import create_app
+from app.extensions import db
+from app.models import User
+@pytest.fixture
+def app():
+    app = create_app("testing")
+    with app.app_context():
+        db.create_all()          # tests use create_all; real envs use migrations
+        yield app
+        db.session.remove()
+        db.drop_all()
+@pytest.fixture
+def client(app):
+    return app.test_client()
+def _login(client, username, password):
+    resp = client.post("/api/v1/auth/login", json={"username": username, "password": password})
+    assert resp.status_code == 200, resp.get_json()
+    return resp.get_json()["access_token"]
+@pytest.fixture
+def user_token(client):
+    client.post("/api/v1/auth/register", json={"username": "bob", "password": "bobpassword"})
+    return _login(client, "bob", "bobpassword")
+@pytest.fixture
+def admin_token(client):
+    admin = User(username="root", role="admin")
+    admin.set_password("rootpassword")
+    db.session.add(admin)
+    db.session.commit()
+    return _login(client, "root", "rootpassword")
+@pytest.fixture
+def auth():
+    return lambda token: {"Authorization": f"Bearer {token}"}
+EOF
+Step 5.2: Health and auth tests
+cat <<'EOF' > tests/test_health.py
+def test_health_ok(client):
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.get_json() == {"status": "ok", "database": "ok"}
+EOF
+cat <<'EOF' > tests/test_auth.py
+def test_register_success(client):
+    resp = client.post("/api/v1/auth/register", json={"username": "carol", "password": "carolpass1"})
+    body = resp.get_json()
+    assert resp.status_code == 201
+    assert body["role"] == "user"
+    assert "password" not in body and "password_hash" not in body
+def test_register_duplicate_conflict(client):
+    payload = {"username": "dave", "password": "davepass12"}
+    client.post("/api/v1/auth/register", json=payload)
+    assert client.post("/api/v1/auth/register", json=payload).status_code == 409
+def test_register_short_password_rejected(client):
+    resp = client.post("/api/v1/auth/register", json={"username": "erin", "password": "short"})
+    assert resp.status_code == 422
+    assert "password" in resp.get_json()["messages"]
+def test_login_bad_credentials(client):
+    resp = client.post("/api/v1/auth/login", json={"username": "nobody", "password": "whatever1"})
+    assert resp.status_code == 401
+def test_me_with_token(client, user_token, auth):
+    resp = client.get("/api/v1/auth/me", headers=auth(user_token))
+    assert resp.status_code == 200
+    assert resp.get_json()["username"] == "bob"
+def test_me_without_token(client):
+    assert client.get("/api/v1/auth/me").status_code == 401
+EOF
+Step 5.3: Item tests (one TODO for you)
+Specification for test_user_cannot_delete:
+9. Create an item as the normal user (user_token).
+10. Try to DELETE it with the same token and assert the status is 403.
+11. Assert that a GET for the item still returns 200.
+cat <<'EOF' > tests/test_items.py
+import pytest
+ITEM = {"name": "dell-psu-750w", "quantity": 5, "price": 120.0}
+def _create(client, token, auth, **overrides):
+    return client.post("/api/v1/items", json={**ITEM, **overrides}, headers=auth(token))
+def test_create_requires_auth(client):
+    assert client.post("/api/v1/items", json=ITEM).status_code == 401
+def test_create_item(client, user_token, auth):
+    resp = _create(client, user_token, auth)
+    assert resp.status_code == 201
+    assert resp.get_json()["name"] == ITEM["name"]
+    assert resp.headers["Location"].endswith(f"/api/v1/items/{resp.get_json()['id']}")
+def test_create_item_validation(client, user_token, auth):
+    resp = client.post("/api/v1/items", json={"name": "", "quantity": -1, "price": "x"},
+                       headers=auth(user_token))
+    assert resp.status_code == 422
+    assert set(resp.get_json()["messages"]) == {"name", "quantity", "price"}
+def test_list_pagination(client, user_token, auth):
+    for i in range(3):
+        _create(client, user_token, auth, name=f"disk-{i}")
+    body = client.get("/api/v1/items?per_page=2", headers=auth(user_token)).get_json()
+    assert body["total"] == 3
+    assert len(body["items"]) == 2
+def test_get_missing_returns_404(client, user_token, auth):
+    resp = client.get("/api/v1/items/12345", headers=auth(user_token))
+    assert resp.status_code == 404
+    assert resp.get_json()["error"] == "Not Found"
+def test_patch_updates_quantity(client, user_token, auth):
+    item_id = _create(client, user_token, auth).get_json()["id"]
+    resp = client.patch(f"/api/v1/items/{item_id}", json={"quantity": 1}, headers=auth(user_token))
+    assert resp.status_code == 200
+    assert resp.get_json()["quantity"] == 1
+    assert resp.get_json()["price"] == ITEM["price"]
+def test_admin_can_delete(client, user_token, admin_token, auth):
+    item_id = _create(client, user_token, auth).get_json()["id"]
+    assert client.delete(f"/api/v1/items/{item_id}", headers=auth(admin_token)).status_code == 204
+    assert client.get(f"/api/v1/items/{item_id}", headers=auth(admin_token)).status_code == 404
+def test_user_cannot_delete(client, user_token, auth):
+    # TODO: implement according to the specification in the lab guide
+    pytest.fail("TODO: implement test_user_cannot_delete")
+EOF
+Run the suite before you edit anything:
+python -m pytest
+Expected output:
+FAILED tests/test_items.py::test_user_cannot_delete - Failed: TODO: implement test_user_cannot_delete
+1 failed, 14 passed in 2.xxs
+Now implement the TODO. A reference solution, so you can check your work:
+def test_user_cannot_delete(client, user_token, auth):
+    item_id = _create(client, user_token, auth).get_json()["id"]
+    assert client.delete(f"/api/v1/items/{item_id}", headers=auth(user_token)).status_code == 403
+    assert client.get(f"/api/v1/items/{item_id}", headers=auth(user_token)).status_code == 200
+Step 5.4: Prove the test catches a regression
+A test is only useful if it fails when the behaviour breaks. Temporarily weaken the delete endpoint, run the suite, then restore the file:
+sed -i 's/^@admin_required$/@jwt_required()/' app/items/routes.py
+python -m pytest -k cannot_delete
+git checkout app/items/routes.py
+Expected output: 1 failed with assert 204 == 403, then a clean restore.
+Verification
+python -m pytest -v | tail -n 3
+git add . && git commit -qm "Task 5: pytest suite"
+Expected output:
+tests/test_items.py::test_user_cannot_delete PASSED                      [100%]
+15 passed in 2.xxs
+Task 6: Gunicorn and a Docker Image
+Goal. Serve the app with a production WSGI server, then package it in a minimal non-root image whose entrypoint applies migrations before it starts.
+Step 6.1: Run Gunicorn locally first
+APP_ENV=production DATABASE_URL=sqlite:////tmp/gunicorn-test.db \
+SECRET_KEY=local-test-secret-0123456789abcdef JWT_SECRET_KEY=local-test-jwt-0123456789abcdef0123 \
+gunicorn --workers 2 --bind 127.0.0.1:8000 --access-logfile - wsgi:app > /tmp/gunicorn.log 2>&1 &
+sleep 2
+curl -s localhost:8000/health | jq -c .
+grep -E "Listening|Booting worker" /tmp/gunicorn.log
+kill %1
+Expected output:
+{"database":"ok","status":"ok"}
+[INFO] Listening at: http://127.0.0.1:8000 (12345)
+[INFO] Booting worker with pid: 12346
+[INFO] Booting worker with pid: 12347
+Check that the production fail-safe works:
+APP_ENV=production python -c "from app import create_app; create_app()" 2>&1 | tail -n 1
+Expected output:
+RuntimeError: Missing required production settings: SECRET_KEY, JWT_SECRET_KEY, SQLALCHEMY_DATABASE_URI
+Step 6.2: Write the entrypoint, .dockerignore and Dockerfile
+cat <<'EOF' > entrypoint.sh
+#!/bin/sh
+set -e
+echo "Applying database migrations..."
+flask db upgrade
+echo "Starting gunicorn with ${GUNICORN_WORKERS:-2} workers"
+exec gunicorn \
+  --workers "${GUNICORN_WORKERS:-2}" \
+  --bind 0.0.0.0:8000 \
+  --access-logfile - \
+  --error-logfile - \
+  --timeout 30 \
+  wsgi:app
+EOF
+chmod +x entrypoint.sh
+cat <<'EOF' > .dockerignore
+.venv
+.git
+instance
+__pycache__
+*.pyc
+.pytest_cache
+.env
+tests
+nginx
+docker-compose.yml
+EOF
+cat <<'EOF' > Dockerfile
+FROM python:3.10-slim
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    FLASK_APP=wsgi:app \
+    APP_ENV=production
+WORKDIR /app
+RUN useradd --create-home --uid 10001 appuser
+# Copy requirements first so the dependency layer is cached between code changes
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+COPY --chown=appuser:appuser . .
+RUN chmod +x entrypoint.sh
+USER appuser
+EXPOSE 8000
+ENTRYPOINT ["./entrypoint.sh"]
+EOF
+Step 6.3: Build the image and run it standalone
+docker build -t inventory-api:1.0 .
+docker image ls inventory-api
+docker run -d --name api-smoke -p 8001:8000 \
+  -e DATABASE_URL=sqlite:////tmp/smoke.db \
+  -e SECRET_KEY=smoke-secret-0123456789abcdef0123 \
+  -e JWT_SECRET_KEY=smoke-jwt-secret-0123456789abcdef0123 \
+  inventory-api:1.0
+sleep 3
+docker logs api-smoke 2>&1 | head -n 6
+curl -s localhost:8001/health | jq -c .
+docker exec api-smoke id
+Expected output:
+REPOSITORY      TAG   IMAGE ID       CREATED          SIZE
+inventory-api   1.0   ...            ...              2xxMB
+Applying database migrations...
+INFO  [alembic.runtime.migration] Running upgrade  -> xxxxxxxxxxxx, initial schema
+Starting gunicorn with 2 workers
+[...] [INFO] Starting gunicorn 22.0.0
+[...] [INFO] Listening at: http://0.0.0.0:8000 (1)
+{"database":"ok","status":"ok"}
+uid=10001(appuser) gid=10001(appuser) groups=10001(appuser)
+Gunicorn runs as PID 1 because the entrypoint uses exec. That lets it receive SIGTERM directly from docker stop.
+Verification
+time docker stop api-smoke
+docker logs api-smoke 2>&1 | grep -i "shutting down"
+docker rm api-smoke
+git add . && git commit -qm "Task 6: gunicorn, Dockerfile, entrypoint"
+Expected output: docker stop finishes in well under 10 seconds, and the log contains Handling signal: term and Shutting down: Master.
+Task 7: Full Stack with docker compose (PostgreSQL, API, Nginx)
+Goal. Run the API behind Nginx with PostgreSQL. Health checks control the start-up order, secrets come from an .env file, and the database lives in a named volume.
+Step 7.1: Generate the secrets in .env
+The heredoc below is deliberately unquoted (<<EOF) so that bash expands the $(...) secret generators. The file is listed in .gitignore and .dockerignore.
+cat <<EOF > .env
+POSTGRES_USER=inventory
+POSTGRES_PASSWORD=$(python3 -c "import secrets; print(secrets.token_hex(16))")
+POSTGRES_DB=inventory
+SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_hex(32))")
+JWT_SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_hex(32))")
+GUNICORN_WORKERS=2
+EOF
+chmod 600 .env
+cut -d= -f1 .env
+Step 7.2: Configure Nginx
+cat <<'EOF' > nginx/default.conf
+upstream inventory_api {
+    server api:8000;
+}
+server {
+    listen 80;
+    server_name _;
+    client_max_body_size 1m;
+location = /nginx-health {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+location / {
+        proxy_pass         http://inventory_api;
+        proxy_set_header   Host              $host;
+        proxy_set_header   X-Real-IP         $remote_addr;
+        proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout    30s;
+    }
+}
+EOF
+Step 7.3: Write the compose file (starter with TODOs)
+Specification.
+• db must report healthy only when pg_isready succeeds.
+• api must start only after db is healthy.
+• nginx must start only after api is healthy.
+• Only Nginx publishes a host port (8080). The API and database are reachable only on the internal compose network.
+The starter below is valid YAML, but its TODO lines must be completed. A complete reference version follows it. Write the starter, edit it, and compare your result with the reference. If you are short on time, write the reference directly.
+cat <<'EOF' > docker-compose.yml
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # TODO: healthcheck using pg_isready (interval 5s, retries 10)
+api:
+    build: .
+    image: inventory-api:1.0
+    environment:
+      APP_ENV: production
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      SECRET_KEY: ${SECRET_KEY}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY}
+      GUNICORN_WORKERS: ${GUNICORN_WORKERS:-2}
+    expose:
+      - "8000"
+    # TODO: depends_on db with condition service_healthy
+    # TODO: healthcheck that GETs http://127.0.0.1:8000/health with python (no curl in slim image)
+nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    # TODO: depends_on api with condition service_healthy
+volumes:
+  pgdata:
+EOF
+Reference solution:
+cat <<'EOF' > docker-compose.yml
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+api:
+    build: .
+    image: inventory-api:1.0
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      SECRET_KEY: ${SECRET_KEY}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY}
+      GUNICORN_WORKERS: ${GUNICORN_WORKERS:-2}
+    expose:
+      - "8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      api:
+        condition: service_healthy
+volumes:
+  pgdata:
+EOF
+$${POSTGRES_USER} escapes the $, so the variable is expanded inside the container by the shell rather than by compose.
+Step 7.4: Validate and start the stack
+docker compose config --quiet && echo "compose file OK"
+docker run --rm -v "$PWD/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro" \
+  --add-host api:127.0.0.1 nginx:1.27-alpine nginx -t
+docker compose up -d --build
+docker compose ps
+Expected output:
+compose file OK
+nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+...
+NAME                     IMAGE                SERVICE   STATUS                    PORTS
+inventory-api-api-1      inventory-api:1.0    api       Up 20 seconds (healthy)   8000/tcp
+inventory-api-db-1       postgres:16-alpine   db        Up 31 seconds (healthy)   5432/tcp
+inventory-api-nginx-1    nginx:1.27-alpine    nginx     Up 5 seconds              0.0.0.0:8080->80/tcp
+The --add-host flag lets nginx -t resolve the api upstream outside compose.
+Step 7.5: Bootstrap an admin and run an end-to-end flow through Nginx
+docker compose logs api | grep -E "Running upgrade|Listening"
+docker compose exec api flask create-admin --username admin --password 'AdminPass123!'
+BASE=http://localhost:8080
+curl -s $BASE/health | jq -c .
+curl -s -X POST $BASE/api/v1/auth/register -H 'Content-Type: application/json' \
+  -d '{"username":"opsbot","password":"opsbotpass1"}' | jq -c '{username,role}'
+TOKEN=$(curl -s -X POST $BASE/api/v1/auth/login -H 'Content-Type: application/json' \
+  -d '{"username":"opsbot","password":"opsbotpass1"}' | jq -r .access_token)
+for n in samsung-1tb-ssd mellanox-cx5-nic hp-psu-800w; do
+  curl -s -X POST $BASE/api/v1/items -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' -d "{\"name\":\"$n\",\"quantity\":10,\"price\":99.9}" | jq -c '{id,name}'
+done
+curl -s "$BASE/api/v1/items?per_page=2" -H "Authorization: Bearer $TOKEN" | jq -c '{total, per_page}'
+curl -sI $BASE/health | grep -i '^server'
+Expected output:
+api-1  | INFO  [alembic.runtime.migration] Running upgrade  -> xxxxxxxxxxxx, initial schema
+api-1  | [...] [INFO] Listening at: http://0.0.0.0:8000 (1)
+Admin 'admin' ready (id=1)
+{"database":"ok","status":"ok"}
+{"username":"opsbot","role":"user"}
+{"id":1,"name":"samsung-1tb-ssd"}
+{"id":2,"name":"mellanox-cx5-nic"}
+{"id":3,"name":"hp-psu-800w"}
+{"total":3,"per_page":2}
+Server: nginx/1.27.x
+Verification
+Confirm that the data is in PostgreSQL, that it survives a restart, and that only Nginx is exposed:
+docker compose exec db psql -U inventory -d inventory -c "SELECT id, name, quantity FROM items ORDER BY id;"
+docker compose restart api
+sleep 15
+curl -s http://localhost:8080/api/v1/items -H "Authorization: Bearer $TOKEN" | jq '.total'
+curl -s -m 3 localhost:8000/health || echo "port 8000 not exposed on host (correct)"
+docker compose logs nginx | grep '"GET /api/v1/items' | tail -n 1
+git add . && git commit -qm "Task 7: compose stack with postgres and nginx"
+Expected output:
+ id |       name       | quantity
+----+------------------+----------
+  1 | samsung-1tb-ssd  |       10
+  2 | mellanox-cx5-nic |       10
+  3 | hp-psu-800w      |       10
+(3 rows)
+3
+port 8000 not exposed on host (correct)
+nginx-1  | 172.x.x.1 - - [...] "GET /api/v1/items HTTP/1.1" 200 ...
+The JWT still works after the restart because the signing key comes from .env, not from process memory.
+Task 8: Schema Evolution on the Live Stack and Proxy Troubleshooting
+Goal. The operations team wants to record where each part is stored (rack or shelf). Add an optional location column, test it, roll it out to PostgreSQL without losing data, and then diagnose a reverse-proxy outage.
+Step 8.1: Observe the current behaviour
+curl -s -X POST http://localhost:8080/api/v1/items -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"wd-8tb-hdd","quantity":2,"price":150,"location":"rack-A3"}' | jq -c .
+Expected output (Marshmallow unknown=RAISE):
+{"error":"Validation failed","messages":{"location":["Unknown field."]}}
+Step 8.2: Update the model and schema (your work)
+Specification.
+• Item.location: String(64), nullable.
+• ItemSchema.location: an optional string with a maximum length of 64 that also accepts null.
+Make the edits with an editor. If you prefer, the sed one-liners below make exactly these changes:
+sed -i '/price = db.Column(db.Float/a\    location = db.Column(db.String(64), nullable=True)' app/models.py
+sed -i '/price = fields.Float/a\    location = fields.Str(allow_none=True, validate=validate.Length(max=64))' app/schemas.py
+grep -n location app/models.py app/schemas.py
+Expected output:
+app/models.py:41:    location = db.Column(db.String(64), nullable=True)
+app/schemas.py:8:    location = fields.Str(allow_none=True, validate=validate.Length(max=64))
+Add a test for the new field:
+cat <<'EOF' >> tests/test_items.py
+def test_location_roundtrip(client, user_token, auth):
+    resp = _create(client, user_token, auth, name="loc-test", location="rack-B1")
+    assert resp.status_code == 201
+    assert resp.get_json()["location"] == "rack-B1"
+    long = client.patch(f"/api/v1/items/{resp.get_json()['id']}", json={"location": "x" * 65},
+                        headers=auth(user_token))
+    assert long.status_code == 422
+EOF
+python -m pytest
+Expected output:
+16 passed in 2.xxs
+Step 8.3: Generate, review and rehearse the migration locally
+source .venv/bin/activate
+export FLASK_APP=wsgi:app
+unset APP_ENV DATABASE_URL
+flask db upgrade
+flask db migrate -m "add location to items"
+cat migrations/versions/*_add_location_to_items.py | sed -n '/def upgrade/,$p'
+flask db upgrade
+flask db downgrade
+flask db upgrade
+flask db history
+Expected key lines:
+INFO  [alembic.autogenerate.compare] Detected added column 'items.location'
+def upgrade():
+    with op.batch_alter_table('items', schema=None) as batch_op:
+        batch_op.add_column(sa.Column('location', sa.String(length=64), nullable=True))
+...
+def downgrade():
+    with op.batch_alter_table('items', schema=None) as batch_op:
+        batch_op.drop_column('location')
+INFO  [alembic.runtime.migration] Running upgrade xxxxxxxxxxxx -> yyyyyyyyyyyy, add location to items
+INFO  [alembic.runtime.migration] Running downgrade yyyyyyyyyyyy -> xxxxxxxxxxxx, add location to items
+INFO  [alembic.runtime.migration] Running upgrade xxxxxxxxxxxx -> yyyyyyyyyyyy, add location to items
+xxxxxxxxxxxx -> yyyyyyyyyyyy (head), add location to items
+<base> -> xxxxxxxxxxxx, initial schema
+Running upgrade, downgrade and upgrade again proves the migration is reversible before it reaches the shared database. render_as_batch=True produces batch_alter_table, which SQLite needs for drop_column. On PostgreSQL, the batch operations become ordinary ALTER TABLE statements.
+Step 8.4: Roll out to the running stack
+docker compose exec db pg_dump -U inventory -d inventory > /tmp/inventory-pre-location.sql
+ls -lh /tmp/inventory-pre-location.sql
+docker build -t inventory-api:1.1 -t inventory-api:1.0 .
+docker compose up -d api
+sleep 15
+docker compose logs api | grep "Running upgrade"
+docker compose exec db psql -U inventory -d inventory -c "\d items" | grep location
+docker compose exec db psql -U inventory -d inventory -tAc "SELECT version_num FROM alembic_version;"
+Expected output:
+-rw-rw-r-- 1 <user> <user> 5.0K ... /tmp/inventory-pre-location.sql
+api-1  | INFO  [alembic.runtime.migration] Running upgrade  -> xxxxxxxxxxxx, initial schema
+api-1  | INFO  [alembic.runtime.migration] Running upgrade xxxxxxxxxxxx -> yyyyyyyyyyyy, add location to items
+ location   | character varying(64)    |           |          |
+yyyyyyyyyyyy
+The Running upgrade -> xxxx line from the first start may also appear, because logs shows the history of earlier containers only if they still exist. What matters is the new -> yyyy line. The compose file references inventory-api:1.0, so the build tags the new image as both 1.1 and 1.0.
+Repeat the request from Step 8.1:
+curl -s -X POST http://localhost:8080/api/v1/items -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"wd-8tb-hdd","quantity":2,"price":150,"location":"rack-A3"}' | jq -c '{id,name,location}'
+curl -s http://localhost:8080/api/v1/items/1 -H "Authorization: Bearer $TOKEN" | jq -c '{name,location}'
+Expected output: the new item has "location":"rack-A3", and the existing item has "location":null. The old data is intact.
+Step 8.5: Troubleshooting drill (Nginx returns 502)
+Simulate an application outage and diagnose it from the proxy's point of view:
+docker compose stop api
+curl -s -o /dev/null -w 'status: %{http_code}\n' -m 15 http://localhost:8080/health
+docker compose logs nginx --tail 5 | grep -E "error|upstream"
+curl -s http://localhost:8080/nginx-health
+Expected output:
+status: 502
+nginx-1  | ... [error] ... connect() failed (113: Host is unreachable) while connecting to upstream, ... upstream: "http://172.x.x.x:8000/health" ...
+ok
+The error may be 111: Connection refused or a 504 timeout instead. Any of these means Nginx is alive but cannot reach its upstream. Note the diagnostic pattern: /nginx-health still answers, so the fault is behind the proxy.
+Recover the API:
+docker compose start api
+sleep 15
+docker compose ps api
+curl -s -o /dev/null -w 'status: %{http_code}\n' http://localhost:8080/health
+If you still get 502 after the API is (healthy), the API container probably came back with a different IP address. Open-source Nginx resolves server api:8000 only once, at start-up, and caches the IP. Fix it and confirm:
+docker compose restart nginx
+sleep 2
+curl -s -o /dev/null -w 'status: %{http_code}\n' http://localhost:8080/health
+A permanent fix is part of the Challenge Extension.
+Verification
+python -m pytest | tail -n 1
+docker compose exec db psql -U inventory -d inventory -tAc "SELECT count(*) FROM items WHERE location IS NOT NULL;"
+curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8080/health
+git add . && git commit -qm "Task 8: add item location column and migration"
+git tag v1.1
+git log --oneline | head -n 3
+Expected output:
+16 passed in 2.xxs
+1
+200
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	The new docker group membership is not active in this session	Log out and back in over SSH, or run newgrp docker. Check with id -nG.
+Error: Could not locate a Flask application	FLASK_APP is not set in this shell, or you are in the wrong directory	cd ~/inventory-api && source .venv/bin/activate && export FLASK_APP=wsgi:app
+flask db migrate prints No changes in schema detected	The models were never imported, or the database is already at that state	Check from . import models in create_app. Run flask db upgrade before migrate.
+ERROR [flask_migrate] Error: Target database is not up to date.	A pending revision exists that has not been applied	flask db upgrade, then flask db migrate again.
+sqlite3.OperationalError: no such table: users (dev server)	The migrations were not applied to instance/inventory.db	flask db upgrade. Check with sqlite3 instance/inventory.db .tables.
+422 {"msg": "Subject must be a string"}	The token was created with an integer identity	Use create_access_token(identity=str(user.id)).
+422 {"msg": "Not enough segments"} or Invalid header string	The token variable is empty or malformed (for example, the login failed)	echo $TOKEN, then re-run the login and check its status code first.
+415 Unsupported Media Type on POST	The client sent no Content-Type: application/json and the code used get_json() without silent=True	Send the header. The app code uses get_json(silent=True).
+{"location":["Unknown field."]}	Marshmallow unknown=RAISE with a field missing from the schema	Add the field to the schema, or send only the documented fields.
+The api container restarts repeatedly; logs show RuntimeError: Missing required production settings	.env is missing, or a variable is empty	`docker compose config
+The api log shows could not translate host name "db" or Connection refused	The database is not ready, or the service name is wrong in DATABASE_URL	Make sure depends_on.db.condition: service_healthy is set and the host in the URL is db.
+password authentication failed for user "inventory"	.env was regenerated, but the pgdata volume still holds the old password	docker compose down -v (deletes the data), then docker compose up -d.
+dependency failed to start: container ... is unhealthy	The API health check fails, for example because of a migration error	docker compose logs api, and docker inspect --format '{{json .State.Health}}' inventory-api-api-1 | jq
+Nginx returns 502 while the API is healthy	Nginx cached a stale upstream IP	docker compose restart nginx, or add the Docker DNS resolver (see the Challenge Extension).
+bind: address already in use on 8080 or 5000	A previous run or another service holds the port	`sudo ss -ltnp | grep -E ':8080
+pytest reports ModuleNotFoundError: No module named 'app'	Run outside the project root, or pytest.ini is missing	Run python -m pytest from ~/inventory-api. Check pythonpath = . in pytest.ini.
+Challenge Extension
+Refresh tokens, logout (token revocation) and a resilient Nginx upstream.
+Implement all of the following without changing existing endpoint behaviour.
+12. POST /api/v1/auth/login additionally returns a refresh_token created with create_refresh_token(identity=str(user.id)).
+13. POST /api/v1/auth/refresh, protected with @jwt_required(refresh=True), returns a new access token. It must keep the role claim, so look up the user to rebuild it.
+14. DELETE /api/v1/auth/logout revokes the current token. Store its jti in a new token_blocklist table (id, jti as a unique String(36) indexed column, and created_at). Generate and apply an Alembic migration for it.
+15. Register @jwt.token_in_blocklist_loader so that revoked tokens get a 401 with {"msg": "Token has been revoked"}.
+16. Add pytest tests for: refresh works, refreshing with an access token fails (422), and a revoked token gets a 401 on /me.
+17. Make Nginx re-resolve the API container dynamically. Use resolver 127.0.0.11 valid=10s; together with a variable-based proxy_pass (set $api http://api:8000; proxy_pass $api;). Then repeat the Task 8 drill with docker compose up -d --force-recreate api and show that no Nginx restart is needed.
+Acceptance commands:
+python -m pytest | tail -n 1          # all tests pass, at least 19
+flask db history | head -n 1          # shows the token_blocklist revision as head
+docker compose up -d --build && sleep 20
+docker compose up -d --force-recreate api && sleep 20
+curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8080/health   # 200 without restarting nginx
+Validation Checklist
+Run this script from the project root with the stack up. It checks all eight tasks.
+cat <<'EOF' > validate_lab.sh
+#!/usr/bin/env bash
+# Validates the Flask Inventory API lab
+cd ~/inventory-api || exit 1
+source .venv/bin/activate
+export FLASK_APP=wsgi:app
+BASE=http://localhost:8080
+PASS=0; FAIL=0
+check() {  # check "description" command...
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "[PASS] $desc"; PASS=$((PASS+1));
+  else echo "[FAIL] $desc"; FAIL=$((FAIL+1)); fi
+}
+# Task 1
+check "T1 app factory and blueprints present" test -f app/__init__.py -a -f app/health.py -a -f wsgi.py
+check "T1 requirements pinned (Flask==3.0.3)" grep -q '^Flask==3.0.3' requirements.txt
+# Task 2
+check "T2 at least 2 migration revisions"     bash -c '[ $(ls migrations/versions/*.py | wc -l) -ge 2 ]'
+check "T2 local DB at head"                   bash -c 'flask db current 2>/dev/null | grep -q "(head)"'
+# Task 3 and 4
+check "T3 schemas define ItemSchema"          grep -q 'class ItemSchema' app/schemas.py
+check "T4 delete restricted to admins"        grep -q '@admin_required' app/items/routes.py
+check "T4 create-admin CLI registered"        bash -c 'flask --help | grep -q create-admin'
+# Task 5
+check "T5 pytest suite passes (>=16 tests)"   bash -c 'python -m pytest 2>&1 | tail -n1 | grep -Eq "^(1[6-9]|[2-9][0-9]) passed"'
+check "T5 TODO test implemented"              bash -c '! grep -q "pytest.fail(\"TODO" tests/test_items.py'
+# Task 6
+check "T6 image exists"                       docker image inspect inventory-api:1.0
+check "T6 container runs as non-root"         bash -c '[ "$(docker compose exec -T api id -u)" = "10001" ]'
+# Task 7
+check "T7 three services running"             bash -c '[ $(docker compose ps --status running -q | wc -l) -eq 3 ]'
+check "T7 api reports healthy"                bash -c 'docker compose ps api | grep -q "(healthy)"'
+check "T7 health via nginx is 200"            bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" $BASE/health)" = "200" ]'
+check "T7 api port not published on host"     bash -c '! curl -s -m 2 localhost:8000/health'
+docker compose exec -T api flask create-admin --username validator-admin --password 'ValidatorPass1!' >/dev/null 2>&1
+curl -s -X POST $BASE/api/v1/auth/register -H 'Content-Type: application/json' \
+  -d '{"username":"validator","password":"validatorpw1"}' >/dev/null
+UT=$(curl -s -X POST $BASE/api/v1/auth/login -H 'Content-Type: application/json' \
+  -d '{"username":"validator","password":"validatorpw1"}' | jq -r .access_token)
+AT=$(curl -s -X POST $BASE/api/v1/auth/login -H 'Content-Type: application/json' \
+  -d '{"username":"validator-admin","password":"ValidatorPass1!"}' | jq -r .access_token)
+NAME="val-$(date +%s)"
+ID=$(curl -s -X POST $BASE/api/v1/items -H "Authorization: Bearer $UT" -H 'Content-Type: application/json' \
+  -d "{\"name\":\"$NAME\",\"quantity\":1,\"price\":1,\"location\":\"rack-Z9\"}" | jq -r .id)
+check "T4 unauthenticated list is 401"        bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" '$BASE'/api/v1/items)" = "401" ]'
+check "T8 item created with location"         bash -c '[ "'"$ID"'" != "null" ] && [ -n "'"$ID"'" ]'
+check "T4 user delete forbidden (403)"        bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" -X DELETE -H "Authorization: Bearer '"$UT"'" '$BASE'/api/v1/items/'"$ID"')" = "403" ]'
+check "T4 admin delete succeeds (204)"        bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" -X DELETE -H "Authorization: Bearer '"$AT"'" '$BASE'/api/v1/items/'"$ID"')" = "204" ]'
+# Task 8
+check "T8 location column in PostgreSQL"      bash -c 'docker compose exec -T db psql -U inventory -d inventory -c "\d items" | grep -q location'
+check "T8 Postgres alembic version == head"   bash -c '[ "$(docker compose exec -T db psql -U inventory -d inventory -tAc "SELECT version_num FROM alembic_version")" = "$(flask db heads 2>/dev/null | awk "{print \$1}")" ]'
+check "T8 git tag v1.1 exists"                git rev-parse -q --verify refs/tags/v1.1
+echo "----------------------------------------"
+echo "Passed: $PASS   Failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x validate_lab.sh
+./validate_lab.sh
+Expected final lines:
+[PASS] T8 git tag v1.1 exists
+----------------------------------------
+Passed: 22   Failed: 0
+Cleanup
+cd ~/inventory-api
+docker compose down -v                 # stops containers and deletes the pgdata volume
+docker image rm inventory-api:1.0 inventory-api:1.1 2>/dev/null
+docker image prune -f
+deactivate 2>/dev/null || true
+rm -f /tmp/gunicorn-test.db /tmp/flask.log /tmp/gunicorn.log /tmp/inventory-pre-location.sql
+# Optional, removes the whole project including its git history:
+# rm -rf ~/inventory-api
+Check that nothing is left running:
+docker compose ls
+docker volume ls | grep inventory || echo "no inventory volumes left"
+Summary and Key Takeaways
+• The application factory and Blueprints let one codebase run in development, testing and production modes. create_app("testing") gave every test an isolated in-memory database, with no global state.
+• Configuration belongs in the environment. Production deliberately has no default secrets, and fails fast with a clear error when they are missing.
+• Migrations, not create_all(), manage real databases. Read every autogenerated revision, rehearse upgrade and downgrade locally, back up first, and let the container entrypoint apply migrations on deploy. The alembic_version table tells you exactly where each database stands.
+• Marshmallow is the contract at the boundary. It validates types, ranges and lengths, hides load_only fields such as passwords, and rejects unknown fields. Central error handlers make every failure a predictable JSON response.
+• JWTs carry identity and claims. Use a string sub, keep roles in custom claims, and enforce authorisation with small decorators. Know the status codes: 401 for a missing or expired token, 422 for a malformed one, 403 for an authenticated but unauthorised user.
+• Tests prove behaviour, including security rules. Deliberately breaking the admin check and watching the test fail shows that the test protects something real.
+• Production serving uses layers. Gunicorn runs as PID 1 under a non-root user. Nginx terminates client connections and is the only published port. PostgreSQL keeps its data in a named volume. Health checks with depends_on: condition: service_healthy enforce start-up order.
+• Troubleshoot from the edge inward. A 502 with a healthy /nginx-health points behind the proxy. Container logs and docker compose ps health states then identify the failing tier, and DNS caching in reverse proxies is a classic hidden cause.
+
+ 
+
