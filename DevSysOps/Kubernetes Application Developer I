@@ -1,0 +1,1902 @@
+Kubernetes Application Developer I: Build, Configure, Ship and Debug a Cloud-Native Bookstore API
+Overview
+Scenario. You are a developer on the platform team at PageTurner Books. The team is moving a small Python "Bookstore API" from a VM to Kubernetes. Your job is to containerise the service and deploy it securely with proper configuration. You will then expose it, protect it with network policies, roll out new versions safely, package it with Kustomize and Helm, and fix a set of broken workloads handed to you by a colleague.
+What you will build on a local two-node Kubernetes cluster (k3s running inside Docker through k3d):
+• A non-root container image of the Bookstore API, in two versions (1.0 and 2.0).
+• A bookstore namespace with a ResourceQuota, a LimitRange, a ConfigMap, a Secret, and a ServiceAccount with RBAC.
+• A hardened Deployment with probes, resource limits and a security context, plus a ClusterIP Service.
+• A multi-container Pod (init container and log-shipping sidecar), a parallel Job and a CronJob.
+• Traefik Ingress routing and NetworkPolicies that enforce default-deny.
+• A rolling update, a failed rollout with rollback, and a canary release.
+• A Kustomize staging overlay and a Helm chart with upgrade and rollback.
+• A troubleshooting session: config errors, crash loops, failing probes, quota exhaustion, ephemeral debug containers and a deprecated API.
+The tasks follow the CNCF CKAD curriculum domains: Application Design and Build; Application Deployment; Application Observability and Maintenance; Application Environment, Configuration and Security; Services and Networking.
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Build a minimal, non-root container image with build arguments and load it into a local cluster without a registry.
+2. Configure namespaces with ResourceQuota and LimitRange, and explain how they interact when Pods are created.
+3. Inject configuration with ConfigMaps (environment variables and mounted files) and Secrets (mounted files with correct permissions).
+4. Create a ServiceAccount, bind a least-privilege Role and verify permissions with kubectl auth can-i.
+5. Write a production-style Deployment with readiness and liveness probes, requests and limits, and a restrictive securityContext.
+6. Design multi-container Pods (init container and sidecar) and run batch workloads with Jobs and CronJobs.
+7. Expose applications with Services and Ingress, and restrict traffic with NetworkPolicies.
+8. Perform rolling updates, rollbacks and a canary deployment using label selectors.
+9. Package and promote an application with Kustomize overlays and Helm charts.
+10. Diagnose failing workloads using describe, events, logs, kubectl debug, kubectl top and API discovery commands.
+Prerequisites
+• Comfortable with the Linux shell, editing files and reading YAML.
+• Basic Kubernetes knowledge: what Pods, Deployments and Services are, and basic kubectl get/describe/apply usage.
+• Basic Docker knowledge: images, containers, docker build and docker run.
+• The lab VM: Ubuntu 22.04, user with sudo, internet access, about 2 vCPU and 4 GB or more of RAM.
+Lab Environment Setup
+Step 1: Install base packages and Docker Engine
+Skip the Docker part if docker version already works for your user.
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq git
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin
+sudo usermod -aG docker "$USER"
+Raise the inotify limits. Multiple kubelets and tail -F sidecars consume inotify instances.
+cat <<'EOF' | sudo tee /etc/sysctl.d/99-k8s-lab.conf
+fs.inotify.max_user_instances = 512
+fs.inotify.max_user_watches = 524288
+EOF
+sudo sysctl --system | grep inotify
+Your new group membership only applies to new logins, so log out of SSH and reconnect. Then run:
+docker run --rm hello-world | grep "Hello from Docker"
+Hello from Docker!
+Step 2: Install pinned versions of kubectl, k3d and Helm
+cd /tmp
+curl -fsSLO "https://dl.k8s.io/release/v1.30.4/bin/linux/amd64/kubectl"
+sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
+curl -fsSLo k3d "https://github.com/k3d-io/k3d/releases/download/v5.7.4/k3d-linux-amd64"
+sudo install -o root -g root -m 0755 k3d /usr/local/bin/k3d
+curl -fsSLO "https://get.helm.sh/helm-v3.15.4-linux-amd64.tar.gz"
+tar -xzf helm-v3.15.4-linux-amd64.tar.gz
+sudo install -o root -g root -m 0755 linux-amd64/helm /usr/local/bin/helm
+kubectl version --client
+k3d version
+helm version --short
+Client Version: v1.30.4
+Kustomize Version: v5.0.4-0.20230601165947-6ce0bf390ce3
+k3d version v5.7.4
+k3s version v1.30.4-k3s1 (default)
+v3.15.4+gfa9efb0
+(The k3s version ... (default) line may differ slightly. You will pin the k3s image explicitly in the next step.)
+Enable kubectl shell completion and the short alias that CKAD candidates commonly use:
+cat <<'EOF' >> ~/.bashrc
+source <(kubectl completion bash)
+alias k=kubectl
+complete -o default -F __start_kubectl k
+EOF
+source ~/.bashrc
+Step 3: Create the cluster
+The cluster has one server (control plane) and one agent (worker). Port 80 of the k3d load balancer (Traefik Ingress) is published on host port 8080.
+k3d cluster create ckad \
+  --image rancher/k3s:v1.30.4-k3s1 \
+  --agents 1 \
+  -p "8080:80@loadbalancer" \
+  --wait
+...
+INFO[0030] Cluster 'ckad' created successfully!
+INFO[0030] You can now use it like this:
+kubectl cluster-info
+kubectl config current-context
+kubectl get nodes
+k3d-ckad
+NAME                STATUS   ROLES                  AGE   VERSION
+k3d-ckad-agent-0    Ready    <none>                 40s   v1.30.4+k3s1
+k3d-ckad-server-0   Ready    control-plane,master   45s   v1.30.4+k3s1
+Wait until the bundled add-ons are running. Traefik, CoreDNS and metrics-server can take 1 to 2 minutes.
+kubectl -n kube-system rollout status deployment/traefik --timeout=180s
+kubectl -n kube-system get pods
+deployment "traefik" successfully rolled out
+NAME                                      READY   STATUS      RESTARTS   AGE
+coredns-...                               1/1     Running     0          2m
+helm-install-traefik-crd-...              0/1     Completed   0          2m
+helm-install-traefik-...                  0/1     Completed   1          2m
+local-path-provisioner-...                1/1     Running     0          2m
+metrics-server-...                        1/1     Running     0          2m
+svclb-traefik-...                         2/2     Running     0          90s
+traefik-...                               1/1     Running     0          90s
+Step 4: Create the working directory
+mkdir -p ~/ckad-lab/{app,k8s,kustomize/base,kustomize/overlays/staging,helm}
+cd ~/ckad-lab
+Run all later commands from ~/ckad-lab unless a step says otherwise.
+
+Task 1: Build and Load the Application Image
+Goal: Containerise the Bookstore API as a non-root image in two versions and load it into the cluster nodes without a registry.
+Step 1.1: Create the application
+The service uses only the Python standard library, so no pip install is needed. Note these behaviours, because later tasks depend on them:
+• /healthz is used for liveness.
+• /ready returns 503 during STARTUP_DELAY or while /tmp/not-ready exists.
+• /api/info reports the version and the injected configuration.
+• The app handles SIGTERM, so Pods terminate quickly.
+cat <<'EOF' > app/app.py
+#!/usr/bin/env python3
+"""Bookstore API - tiny stdlib-only HTTP service used in the CKAD lab."""
+import json
+import os
+import signal
+import socket
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+VERSION = os.environ.get("APP_VERSION", "dev")
+PORT = int(os.environ.get("APP_PORT", "8000"))
+GREETING = os.environ.get("GREETING", "Hello")
+LOG_LEVEL = os.environ.get("LOG_LEVEL", "info")
+STARTUP_DELAY = int(os.environ.get("STARTUP_DELAY", "0"))
+SECRET_FILE = os.environ.get("API_KEY_FILE", "/etc/bookstore/secret/api-key")
+BOOKS_FILE = os.environ.get("BOOKS_FILE", "/etc/bookstore/config/books.json")
+LOG_FILE = os.environ.get("LOG_FILE", "")
+NOT_READY_FLAG = "/tmp/not-ready"
+START = time.time()
+DEFAULT_BOOKS = [
+    {"id": 1, "title": "The Phoenix Project"},
+    {"id": 2, "title": "Site Reliability Engineering"},
+]
+def log(msg):
+    line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} level={LOG_LEVEL} version={VERSION} {msg}"
+    print(line, flush=True)
+    if LOG_FILE:
+        try:
+            with open(LOG_FILE, "a") as fh:
+                fh.write(line + "\n")
+        except OSError as exc:
+            print(f"cannot write log file: {exc}", file=sys.stderr, flush=True)
+def load_books():
+    try:
+        with open(BOOKS_FILE) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return DEFAULT_BOOKS
+def api_key_length():
+    try:
+        with open(SECRET_FILE) as fh:
+            return len(fh.read().strip())
+    except OSError:
+        return 0
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+def log_message(self, fmt, *args):
+        log(f'client={self.client_address[0]} request="{fmt % args}"')
+def do_GET(self):
+        if self.path == "/healthz":
+            self._send(200, {"status": "ok"})
+        elif self.path == "/ready":
+            warming = (time.time() - START) < STARTUP_DELAY
+            if warming or os.path.exists(NOT_READY_FLAG):
+                self._send(503, {"ready": False})
+            else:
+                self._send(200, {"ready": True})
+        elif self.path in ("/", "/api/info"):
+            self._send(200, {
+                "app": "bookstore-api",
+                "version": VERSION,
+                "hostname": socket.gethostname(),
+                "greeting": GREETING,
+                "log_level": LOG_LEVEL,
+                "api_key_length": api_key_length(),
+            })
+        elif self.path == "/api/books":
+            self._send(200, load_books())
+        else:
+            self._send(404, {"error": "not found"})
+def shutdown(signum, frame):
+    log("received SIGTERM, shutting down")
+    sys.exit(0)
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, shutdown)
+    log(f"starting on port {PORT}")
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+EOF
+Step 1.2: Write the Dockerfile (your work)
+Specification:
+• Base image python:3.12-slim.
+• A build argument APP_VERSION (default 1.0) exported as the environment variable APP_VERSION. Also set PYTHONUNBUFFERED=1.
+• A group and user appuser with UID and GID 10001, no home directory, and shell /usr/sbin/nologin.
+• Copy app.py into /app, run as numeric user 10001, expose port 8000.
+• Start with the exec form: python /app/app.py.
+Starter:
+cat <<'EOF' > app/Dockerfile
+FROM python:3.12-slim
+# TODO: declare build argument APP_VERSION with default 1.0
+# TODO: set ENV APP_VERSION from the build arg, and PYTHONUNBUFFERED=1
+# TODO: create group/user appuser with GID/UID 10001 (groupadd + useradd)
+WORKDIR /app
+# TODO: copy app.py
+# TODO: switch to numeric user 10001
+EXPOSE 8000
+# TODO: CMD in exec (JSON array) form
+EOF
+Reference solution. Compare it with your version, then overwrite the file so that later steps match:
+cat <<'EOF' > app/Dockerfile
+FROM python:3.12-slim
+ARG APP_VERSION=1.0
+ENV APP_VERSION=${APP_VERSION} \
+    PYTHONUNBUFFERED=1
+RUN groupadd --gid 10001 appuser \
+ && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin appuser
+WORKDIR /app
+COPY app.py /app/app.py
+USER 10001
+EXPOSE 8000
+CMD ["python", "/app/app.py"]
+EOF
+A numeric USER matters. Kubernetes can only verify runAsNonRoot: true against a numeric UID. With a user name, the Pod fails with CreateContainerConfigError unless runAsUser is also set.
+Step 1.3: Build both versions and test locally
+docker build -t bookstore-api:1.0 --build-arg APP_VERSION=1.0 app/
+docker build -t bookstore-api:2.0 --build-arg APP_VERSION=2.0 app/
+docker images bookstore-api
+REPOSITORY      TAG       IMAGE ID       CREATED          SIZE
+bookstore-api   2.0       ...            5 seconds ago    ~150MB
+bookstore-api   1.0       ...            20 seconds ago   ~150MB
+docker run -d --rm --name bs-test -p 9000:8000 bookstore-api:1.0
+sleep 2
+curl -s localhost:9000/api/info | jq .
+curl -s -o /dev/null -w '%{http_code}\n' localhost:9000/ready
+docker logs bs-test
+time docker stop bs-test
+{
+  "app": "bookstore-api",
+  "version": "1.0",
+  "hostname": "3f0c2a...",
+  "greeting": "Hello",
+  "log_level": "info",
+  "api_key_length": 0
+}
+200
+2024-...T...  level=info version=1.0 starting on port 8000
+2024-...T...  level=info version=1.0 client=172.17.0.1 request=""GET /api/info HTTP/1.1" 200 -"
+...
+bs-test
+real    0m0.4s
+docker stop returns in well under a second because the app handles SIGTERM. Without the handler, Python running as PID 1 ignores SIGTERM, and Docker (or the kubelet) waits for the full grace period before killing it.
+Step 1.4: Import the images into the cluster
+k3d nodes run their own containerd, so they cannot see your local Docker images. Import the images into every node:
+k3d image import bookstore-api:1.0 bookstore-api:2.0 -c ckad
+INFO[0000] Importing image(s) into cluster 'ckad'
+...
+INFO[0012] Successfully imported 2 image(s) into 1 cluster(s)
+Verification
+docker image inspect -f '{{.Config.User}} {{index .Config.Env 0}}' bookstore-api:2.0
+docker exec k3d-ckad-server-0 crictl images | grep bookstore-api
+docker exec k3d-ckad-agent-0  crictl images | grep bookstore-api
+10001 PATH=/usr/local/bin:...
+docker.io/library/bookstore-api   1.0   ...   ...
+docker.io/library/bookstore-api   2.0   ...   ...
+docker.io/library/bookstore-api   1.0   ...   ...
+docker.io/library/bookstore-api   2.0   ...   ...
+Both nodes must list both tags.
+
+Task 2: Namespace Guardrails, Configuration, Secrets and RBAC
+Goal: Prepare the bookstore namespace with resource guardrails, configuration objects and a least-privilege identity for the app.
+Step 2.1: Namespace, ResourceQuota and LimitRange
+cat <<'EOF' > k8s/00-namespace.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: bookstore
+  labels:
+    team: pageturner
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: bookstore-quota
+  namespace: bookstore
+spec:
+  hard:
+    pods: "10"
+    requests.cpu: "1"
+    requests.memory: 1Gi
+    limits.cpu: "4"
+    limits.memory: 4Gi
+    configmaps: "10"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: bookstore-limits
+  namespace: bookstore
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: 200m
+        memory: 128Mi
+      defaultRequest:
+        cpu: 50m
+        memory: 64Mi
+      max:
+        cpu: 500m
+        memory: 512Mi
+EOF
+kubectl apply -f k8s/00-namespace.yaml
+namespace/bookstore created
+resourcequota/bookstore-quota created
+limitrange/bookstore-limits created
+When a quota covers requests.* or limits.*, the API server rejects any Pod that does not declare those values. The LimitRange fills in defaults so that quick test Pods (kubectl run) are still accepted.
+Prove that the LimitRange injects defaults and enforces the maximum:
+kubectl -n bookstore run lr-test --image=busybox:1.36 --restart=Never -- sleep 20
+kubectl -n bookstore get pod lr-test -o jsonpath='{.spec.containers[0].resources}{"\n"}'
+kubectl -n bookstore delete pod lr-test --now
+kubectl apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: too-big
+  namespace: bookstore
+spec:
+  containers:
+    - name: c
+      image: busybox:1.36
+      command: ["sleep", "20"]
+      resources:
+        limits:
+          cpu: "1"
+          memory: 64Mi
+EOF
+{"limits":{"cpu":"200m","memory":"128Mi"},"requests":{"cpu":"50m","memory":"64Mi"}}
+pod "lr-test" deleted
+Error from server (Forbidden): error when creating "STDIN": pods "too-big" is forbidden: maximum cpu usage per Container is 500m, but limit is 1
+Step 2.2: ConfigMaps (environment and file) and Secret
+Two ConfigMaps are used deliberately:
+• bookstore-config holds keys that are valid environment variable names, for envFrom.
+• bookstore-books holds a file, for a volume mount. books.json is not a valid environment variable name.
+cat <<'EOF' > k8s/10-config.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bookstore-config
+  namespace: bookstore
+data:
+  GREETING: "Welcome to the Bookstore"
+  LOG_LEVEL: "info"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bookstore-books
+  namespace: bookstore
+data:
+  books.json: |
+    [
+      {"id": 1, "title": "The Phoenix Project"},
+      {"id": 2, "title": "Site Reliability Engineering"},
+      {"id": 3, "title": "Kubernetes Patterns"}
+    ]
+EOF
+kubectl apply -f k8s/10-config.yaml
+Generate the Secret manifest imperatively, using the "dry-run to YAML" habit, which is a big time saver in the exam:
+kubectl -n bookstore create secret generic bookstore-secret \
+  --from-literal=api-key='s3cr3t-k8s-lab-key' \
+  --dry-run=client -o yaml > k8s/11-secret.yaml
+cat k8s/11-secret.yaml
+kubectl apply -f k8s/11-secret.yaml
+apiVersion: v1
+data:
+  api-key: czNjcjN0LWs4cy1sYWIta2V5
+kind: Secret
+metadata:
+  creationTimestamp: null
+  name: bookstore-secret
+  namespace: bookstore
+secret/bookstore-secret created
+Secrets are only base64-encoded, not encrypted:
+kubectl -n bookstore get secret bookstore-secret -o jsonpath='{.data.api-key}' | base64 -d; echo
+s3cr3t-k8s-lab-key
+Step 2.3: ServiceAccount and least-privilege RBAC
+The API does not call the Kubernetes API, so token auto-mounting is disabled. You still grant read access to ConfigMaps as an example of a scoped Role.
+cat <<'EOF' > k8s/12-rbac.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: bookstore-sa
+  namespace: bookstore
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: config-reader
+  namespace: bookstore
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bookstore-sa-config-reader
+  namespace: bookstore
+subjects:
+  - kind: ServiceAccount
+    name: bookstore-sa
+    namespace: bookstore
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: config-reader
+EOF
+kubectl apply -f k8s/12-rbac.yaml
+Verification
+kubectl -n bookstore get resourcequota,limitrange,configmap,secret,serviceaccount
+kubectl auth can-i get configmaps -n bookstore --as=system:serviceaccount:bookstore:bookstore-sa
+kubectl auth can-i get secrets    -n bookstore --as=system:serviceaccount:bookstore:bookstore-sa
+kubectl auth can-i list pods      -n default   --as=system:serviceaccount:bookstore:bookstore-sa
+NAME                            AGE   REQUEST                                                 LIMIT
+resourcequota/bookstore-quota   2m    configmaps: 3/10, pods: 0/10, requests.cpu: 0/1, ...    limits.cpu: 0/4, limits.memory: 0/4Gi
+NAME                          CREATED AT
+limitrange/bookstore-limits   ...
+NAME                         DATA   AGE
+configmap/bookstore-books    1      1m
+configmap/bookstore-config   2      1m
+configmap/kube-root-ca.crt   1      2m
+NAME                      TYPE     DATA   AGE
+secret/bookstore-secret   Opaque   1      1m
+NAME                          SECRETS   AGE
+serviceaccount/bookstore-sa   0         1m
+serviceaccount/default        0         2m
+yes
+no
+no
+
+Task 3: A Hardened Deployment with Probes and a Service
+Goal: Deploy the API as a production-style Deployment and expose it inside the cluster.
+Step 3.1: Write the Deployment (your work)
+Specification for k8s/20-deployment.yaml:
+Field	Required value
+Name / namespace	bookstore-api / bookstore
+Replicas	3, revisionHistoryLimit: 5
+Selector and Pod labels	app: bookstore-api, track: stable. Selectors are immutable, and track is needed for the canary in Task 6.
+Strategy	RollingUpdate, maxSurge: 1, maxUnavailable: 0
+ServiceAccount	bookstore-sa
+Pod securityContext	runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001
+Container	name api, image bookstore-api:1.0, imagePullPolicy: IfNotPresent, named port http 8000
+Env	STARTUP_DELAY=5, plus all keys of ConfigMap bookstore-config via envFrom
+Volumes	ConfigMap bookstore-books at /etc/bookstore/config; Secret bookstore-secret at /etc/bookstore/secret (read-only, defaultMode: 0440); emptyDir (sizeLimit 16Mi) at /tmp
+Readiness probe	HTTP GET /ready on port http, initialDelay 2s, period 5s, failureThreshold 2
+Liveness probe	HTTP GET /healthz on port http, initialDelay 5s, period 10s, failureThreshold 3
+Resources	requests 50m CPU / 64Mi; limits 200m CPU / 128Mi
+Container securityContext	allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, drop ALL capabilities
+Starter:
+cat <<'EOF' > k8s/20-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bookstore-api
+  namespace: bookstore
+  labels:
+    app: bookstore-api
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      # TODO: app and track labels
+  strategy:
+    # TODO: RollingUpdate with maxSurge 1, maxUnavailable 0
+  template:
+    metadata:
+      labels:
+        # TODO: same labels as the selector
+    spec:
+      serviceAccountName: bookstore-sa
+      securityContext:
+        # TODO: pod-level non-root settings (runAsNonRoot, runAsUser, runAsGroup, fsGroup)
+      containers:
+        - name: api
+          image: bookstore-api:1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: STARTUP_DELAY
+              value: "5"
+          # TODO: envFrom the bookstore-config ConfigMap
+          # TODO: readinessProbe and livenessProbe
+          # TODO: resources
+          # TODO: container securityContext
+          # TODO: volumeMounts (books config, secret, tmp)
+      # TODO: volumes (configMap, secret with defaultMode 0440, emptyDir)
+EOF
+kubectl explain is allowed in the exam and works offline, so use it while you fill in the TODOs:
+kubectl explain deployment.spec.strategy.rollingUpdate
+kubectl explain pod.spec.containers.readinessProbe.httpGet
+kubectl explain pod.spec.volumes.secret.defaultMode
+Reference solution. Check your version against it, then use it:
+cat <<'EOF' > k8s/20-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bookstore-api
+  namespace: bookstore
+  labels:
+    app: bookstore-api
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: bookstore-api
+      track: stable
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: bookstore-api
+        track: stable
+    spec:
+      serviceAccountName: bookstore-sa
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: api
+          image: bookstore-api:1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: STARTUP_DELAY
+              value: "5"
+          envFrom:
+            - configMapRef:
+                name: bookstore-config
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: books
+              mountPath: /etc/bookstore/config
+              readOnly: true
+            - name: api-secret
+              mountPath: /etc/bookstore/secret
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: books
+          configMap:
+            name: bookstore-books
+        - name: api-secret
+          secret:
+            secretName: bookstore-secret
+            defaultMode: 0440
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+EOF
+Secret files are owned by root with group fsGroup. A mode of 0400 would make them unreadable for UID 10001. 0440 grants read access to the group (10001).
+Step 3.2: Create the Service
+The Service selects only app: bookstore-api and not track. That way a canary Deployment with the same app label automatically receives a share of the traffic later.
+cat <<'EOF' > k8s/21-service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: bookstore-api
+  namespace: bookstore
+  labels:
+    app: bookstore-api
+spec:
+  type: ClusterIP
+  selector:
+    app: bookstore-api
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+EOF
+kubectl apply -f k8s/20-deployment.yaml -f k8s/21-service.yaml
+kubectl -n bookstore rollout status deployment/bookstore-api --timeout=120s
+kubectl -n bookstore get pods -l app=bookstore-api -o wide
+deployment.apps/bookstore-api created
+service/bookstore-api created
+Waiting for deployment "bookstore-api" rollout to finish: 0 of 3 updated replicas are available...
+deployment "bookstore-api" successfully rolled out
+NAME                             READY   STATUS    RESTARTS   AGE   IP          NODE
+bookstore-api-6d8f7c9b5d-2kq9x   1/1     Running   0          20s   10.42.0.9   k3d-ckad-server-0
+bookstore-api-6d8f7c9b5d-7hx4m   1/1     Running   0          20s   10.42.1.5   k3d-ckad-agent-0
+bookstore-api-6d8f7c9b5d-wz8tn   1/1     Running   0          20s   10.42.1.6   k3d-ckad-agent-0
+Step 3.3: Test from inside the cluster
+kubectl -n bookstore run curl-test --rm -i --restart=Never --image=busybox:1.36 -- \
+  wget -qO- http://bookstore-api:8000/api/info
+{"app": "bookstore-api", "version": "1.0", "hostname": "bookstore-api-6d8f7c9b5d-7hx4m", "greeting": "Welcome to the Bookstore", "log_level": "info", "api_key_length": 18}
+pod "curl-test" deleted
+greeting comes from the ConfigMap. api_key_length: 18 proves that the Secret file is mounted and readable.
+Step 3.4: Inspect the security posture
+kubectl -n bookstore exec deploy/bookstore-api -- id
+kubectl -n bookstore exec deploy/bookstore-api -- touch /app/hack
+kubectl -n bookstore exec deploy/bookstore-api -- ls /var/run/secrets/kubernetes.io/serviceaccount
+kubectl -n bookstore exec deploy/bookstore-api -- ls -l /etc/bookstore/secret/
+uid=10001(appuser) gid=10001(appuser) groups=10001(appuser)
+touch: cannot touch '/app/hack': Read-only file system
+command terminated with exit code 1
+ls: cannot access '/var/run/secrets/kubernetes.io/serviceaccount': No such file or directory
+command terminated with exit code 2
+total 0
+lrwxrwxrwx 1 root appuser 14 ... api-key -> ..data/api-key
+Step 3.5: Watch readiness control traffic
+Mark one Pod as not ready, then watch it leave the Service endpoints while it keeps running (no restart):
+POD=$(kubectl -n bookstore get pod -l app=bookstore-api -o jsonpath='{.items[0].metadata.name}')
+kubectl -n bookstore exec "$POD" -- touch /tmp/not-ready
+sleep 15
+kubectl -n bookstore get pod "$POD"
+kubectl -n bookstore get endpoints bookstore-api
+NAME                             READY   STATUS    RESTARTS   AGE
+bookstore-api-6d8f7c9b5d-2kq9x   0/1     Running   0          3m
+NAME            ENDPOINTS                         AGE
+bookstore-api   10.42.1.5:8000,10.42.1.6:8000     3m
+Restore it:
+kubectl -n bookstore exec "$POD" -- rm /tmp/not-ready
+sleep 10
+kubectl -n bookstore get endpoints bookstore-api
+NAME            ENDPOINTS                                       AGE
+bookstore-api   10.42.0.9:8000,10.42.1.5:8000,10.42.1.6:8000    3m
+Step 3.6: Live ConfigMap updates (volume compared with env)
+Add a fourth book and watch the mounted file update without a restart. Propagation can take up to about 60 to 90 seconds.
+cat <<'EOF' > k8s/10-config-books.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bookstore-books
+  namespace: bookstore
+data:
+  books.json: |
+    [
+      {"id": 1, "title": "The Phoenix Project"},
+      {"id": 2, "title": "Site Reliability Engineering"},
+      {"id": 3, "title": "Kubernetes Patterns"},
+      {"id": 4, "title": "Cloud Native DevOps with Kubernetes"}
+    ]
+EOF
+kubectl apply -f k8s/10-config-books.yaml
+for i in $(seq 1 24); do
+  n=$(kubectl -n bookstore exec deploy/bookstore-api -- python -c "import json;print(len(json.load(open('/etc/bookstore/config/books.json'))))")
+  echo "books in mounted file: $n"; [ "$n" = "4" ] && break; sleep 5
+done
+configmap/bookstore-books configured
+books in mounted file: 3
+...
+books in mounted file: 4
+Environment variables from envFrom are read only at container start. Changing GREETING would require a rollout, for example kubectl rollout restart. Files mounted with subPath never update.
+Verification
+kubectl -n bookstore get deploy bookstore-api -o jsonpath='{.status.readyReplicas}/{.spec.replicas}{"\n"}'
+kubectl -n bookstore get deploy bookstore-api -o jsonpath='{.spec.template.spec.securityContext.runAsNonRoot} {.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem}{"\n"}'
+kubectl -n bookstore run v3 --rm -i --restart=Never --image=busybox:1.36 -- wget -qO- http://bookstore-api:8000/api/books
+3/3
+true true
+[{"id": 1, "title": "The Phoenix Project"}, ..., {"id": 4, "title": "Cloud Native DevOps with Kubernetes"}]
+pod "v3" deleted
+
+Task 4: Multi-Container Pods, Jobs and CronJobs
+Goal: Use the init container and sidecar patterns, and run batch workloads against the API.
+Step 4.1: Pod with an init container and a log-shipping sidecar
+The Pod contains three containers:
+• An init container blocks until the bookstore-api Service is ready, then writes a marker file into a shared volume.
+• The app container writes its access log to a shared emptyDir.
+• A sidecar streams that file to its own stdout, which is how log shippers such as Fluent Bit typically work.
+The label access: bookstore is not required yet. It will matter once NetworkPolicies are in place in Task 5.
+cat <<'EOF' > k8s/30-logging-pod.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bookstore-logging
+  namespace: bookstore
+  labels:
+    app: bookstore-logging
+    access: bookstore
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+  initContainers:
+    - name: wait-for-api
+      image: busybox:1.36
+      command:
+        - sh
+        - -c
+        - 'until wget -qO- -T 2 http://bookstore-api:8000/ready; do echo "waiting for bookstore-api"; sleep 2; done; echo "init done at $(date -u)" > /work/init-marker'
+      volumeMounts:
+        - name: work
+          mountPath: /work
+  containers:
+    - name: api
+      image: bookstore-api:1.0
+      env:
+        - name: LOG_FILE
+          value: /var/log/app/access.log
+      ports:
+        - containerPort: 8000
+      readinessProbe:
+        httpGet:
+          path: /ready
+          port: 8000
+        periodSeconds: 5
+      volumeMounts:
+        - name: logs
+          mountPath: /var/log/app
+        - name: work
+          mountPath: /work
+          readOnly: true
+    - name: log-shipper
+      image: busybox:1.36
+      command: ["sh", "-c", "touch /var/log/app/access.log; tail -n +1 -F /var/log/app/access.log"]
+      volumeMounts:
+        - name: logs
+          mountPath: /var/log/app
+          readOnly: false
+  volumes:
+    - name: logs
+      emptyDir: {}
+    - name: work
+      emptyDir: {}
+EOF
+kubectl apply -f k8s/30-logging-pod.yaml
+kubectl -n bookstore get pod bookstore-logging -w
+Press Ctrl+C once the Pod shows 2/2 Running.
+NAME                READY   STATUS     RESTARTS   AGE
+bookstore-logging   0/2     Init:0/1   0          2s
+bookstore-logging   0/2     PodInitializing   0   5s
+bookstore-logging   1/2     Running    0          7s
+bookstore-logging   2/2     Running    0          12s
+Generate traffic from inside the Pod and read the shipped logs:
+kubectl -n bookstore exec bookstore-logging -c log-shipper -- wget -qO- http://localhost:8000/api/books > /dev/null
+kubectl -n bookstore logs bookstore-logging -c wait-for-api
+kubectl -n bookstore exec bookstore-logging -c api -- cat /work/init-marker
+kubectl -n bookstore logs bookstore-logging -c log-shipper --tail=3
+{"ready": true}
+init done at ...
+...level=info version=1.0 client=10.42.x.x request=""GET /ready HTTP/1.1" 200 -"
+...level=info version=1.0 client=127.0.0.1 request=""GET /api/books HTTP/1.1" 200 -"
+Containers in a Pod share the network namespace, which is why localhost:8000 reaches the api container from log-shipper. They also share any volumes that both of them mount.
+	Kubernetes 1.29 and later also support native sidecars: an entry in initContainers with restartPolicy: Always. The Challenge Extension asks you to convert this Pod to that form.
+Step 4.2: A parallel Job
+cat <<'EOF' > k8s/31-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: inventory-check
+  namespace: bookstore
+spec:
+  completions: 3
+  parallelism: 2
+  backoffLimit: 2
+  activeDeadlineSeconds: 120
+  template:
+    metadata:
+      labels:
+        app: inventory-check
+        access: bookstore
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: check
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - 'COUNT=$(wget -qO- -T 5 http://bookstore-api:8000/api/books | grep -o "\"id\"" | wc -l | tr -d " "); echo "$(hostname) found $COUNT books"; [ "$COUNT" -gt 0 ]'
+EOF
+kubectl apply -f k8s/31-job.yaml
+kubectl -n bookstore wait --for=condition=complete job/inventory-check --timeout=120s
+kubectl -n bookstore get job inventory-check
+kubectl -n bookstore logs -l job-name=inventory-check
+job.batch/inventory-check created
+job.batch/inventory-check condition met
+NAME              STATUS     COMPLETIONS   DURATION   AGE
+inventory-check   Complete   3/3           8s         10s
+inventory-check-4xk2p found 4 books
+inventory-check-9wq7d found 4 books
+inventory-check-lm2rz found 4 books
+(Older kubectl versions omit the STATUS column.) The container exits non-zero if no books are found, so the Job retries up to backoffLimit times. activeDeadlineSeconds caps the total runtime. In production you would usually also set ttlSecondsAfterFinished to garbage-collect finished Jobs.
+Step 4.3: Write a CronJob (your work)
+Specification for k8s/32-cronjob.yaml:
+• Name books-report, namespace bookstore, runs every minute.
+• concurrencyPolicy: Forbid, startingDeadlineSeconds: 30, keep 2 successful and 1 failed Job.
+• The Job has backoffLimit: 1 and activeDeadlineSeconds: 30.
+• Pod labels app: books-report, access: bookstore, restartPolicy: OnFailure.
+• Container report, image busybox:1.36, prints report at HH:MM:SS and then the output of /api/info.
+Starter:
+cat <<'EOF' > k8s/32-cronjob.yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: books-report
+  namespace: bookstore
+spec:
+  schedule: # TODO every minute
+  # TODO concurrencyPolicy, startingDeadlineSeconds, history limits
+  jobTemplate:
+    spec:
+      # TODO backoffLimit, activeDeadlineSeconds
+      template:
+        metadata:
+          labels:
+            # TODO
+        spec:
+          restartPolicy: # TODO
+          containers:
+            - name: report
+              image: busybox:1.36
+              command:
+                - sh
+                - -c
+                - # TODO print timestamp and call /api/info
+EOF
+Reference solution:
+cat <<'EOF' > k8s/32-cronjob.yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: books-report
+  namespace: bookstore
+spec:
+  schedule: "*/1 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 30
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 30
+      template:
+        metadata:
+          labels:
+            app: books-report
+            access: bookstore
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: report
+              image: busybox:1.36
+              command:
+                - sh
+                - -c
+                - 'echo "report at $(date -u +%H:%M:%S)"; wget -qO- -T 5 http://bookstore-api:8000/api/info'
+EOF
+kubectl apply -f k8s/32-cronjob.yaml
+Do not wait for the schedule. Trigger a run immediately from the CronJob template, which is an important exam skill:
+kubectl -n bookstore create job books-report-manual --from=cronjob/books-report
+kubectl -n bookstore wait --for=condition=complete job/books-report-manual --timeout=60s
+kubectl -n bookstore logs job/books-report-manual
+job.batch/books-report-manual created
+job.batch/books-report-manual condition met
+report at 10:42:07
+{"app": "bookstore-api", "version": "1.0", ...}
+Wait about 70 seconds so the scheduler creates at least one Job, then suspend the CronJob to keep the namespace quiet and save quota for the following tasks:
+sleep 70
+kubectl -n bookstore get cronjob,jobs
+kubectl -n bookstore patch cronjob books-report -p '{"spec":{"suspend":true}}'
+NAME                         SCHEDULE      TIMEZONE   SUSPEND   ACTIVE   LAST SCHEDULE   AGE
+cronjob.batch/books-report   */1 * * * *   <none>     False     0        15s             80s
+NAME                              STATUS     COMPLETIONS   DURATION   AGE
+job.batch/books-report-28771234   Complete   1/1           4s         15s
+job.batch/books-report-manual     Complete   1/1           4s         75s
+job.batch/inventory-check         Complete   3/3           8s         4m
+cronjob.batch/books-report patched
+Verification
+kubectl -n bookstore get pod bookstore-logging -o jsonpath='{.status.containerStatuses[*].ready}{"\n"}'
+kubectl -n bookstore get job inventory-check -o jsonpath='{.status.succeeded}{"\n"}'
+kubectl -n bookstore get cronjob books-report -o jsonpath='{.spec.schedule} suspend={.spec.suspend}{"\n"}'
+true true
+3
+*/1 * * * * suspend=true
+
+Task 5: Ingress and NetworkPolicies
+Goal: Expose the API to the host through Traefik Ingress, then lock down Pod-to-Pod traffic with NetworkPolicies. k3s enforces NetworkPolicies with its embedded kube-router controller.
+Step 5.1: Create the Ingress
+cat <<'EOF' > k8s/40-ingress.yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bookstore
+  namespace: bookstore
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: bookstore.local
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: bookstore-api
+                port:
+                  number: 8000
+EOF
+kubectl apply -f k8s/40-ingress.yaml
+kubectl get ingressclass
+kubectl -n bookstore get ingress
+sleep 5
+curl -s -H 'Host: bookstore.local' http://localhost:8080/api/info | jq -r '.hostname + " " + .version'
+curl -s -o /dev/null -w 'no host header -> %{http_code}\n' http://localhost:8080/api/info
+NAME      CONTROLLER                      PARAMETERS   AGE
+traefik   traefik.io/ingress-controller   <none>       30m
+NAME        CLASS     HOSTS             ADDRESS                 PORTS   AGE
+bookstore   traefik   bookstore.local   172.18.0.3,172.18.0.4   80      5s
+bookstore-api-6d8f7c9b5d-wz8tn 1.0
+no host header -> 404
+There is no DNS for bookstore.local, so you route by sending the Host header explicitly. This is equivalent to an /etc/hosts entry.
+Step 5.2: Baseline before any policy
+kubectl -n bookstore run np-test --rm -i --restart=Never --image=busybox:1.36 -- \
+  wget -qO- -T 3 http://bookstore-api:8000/healthz
+{"status": "ok"}
+pod "np-test" deleted
+Step 5.3: Default-deny all ingress traffic in the namespace
+cat <<'EOF' > k8s/41-netpol-default-deny.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: bookstore
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+EOF
+kubectl apply -f k8s/41-netpol-default-deny.yaml
+sleep 5
+kubectl -n bookstore run np-test --rm -i --restart=Never --image=busybox:1.36 -- \
+  wget -qO- -T 3 http://bookstore-api:8000/healthz
+curl -s -o /dev/null -m 5 -w 'ingress -> %{http_code}\n' -H 'Host: bookstore.local' http://localhost:8080/api/info
+wget: download timed out
+pod "np-test" deleted
+pod bookstore/np-test terminated (Error)
+ingress -> 000
+The Ingress path is broken too, because Traefik runs in kube-system and its traffic to the Pods is now denied. Kubelet probes still work: traffic from the Pod's own node is allowed by the policy implementation.
+Step 5.4: Write the allow policy (your work)
+First, find the labels that identify the Traefik Pods:
+kubectl -n kube-system get pods -l app.kubernetes.io/name=traefik --show-labels
+kubectl get ns kube-system --show-labels
+NAME                       READY   STATUS    RESTARTS   AGE   LABELS
+traefik-...                1/1     Running   0          35m   app.kubernetes.io/instance=traefik-kube-system,app.kubernetes.io/name=traefik,...
+NAME          STATUS   AGE   LABELS
+kube-system   Active   36m   kubernetes.io/metadata.name=kube-system
+Specification for allow-bookstore-api:
+• Applies to Pods with label app: bookstore-api. This also covers the canary in Task 6.
+• Allows ingress on TCP 8000 only, from:
+1. Pods in the same namespace with label access: bookstore, or
+2. Pods labelled app.kubernetes.io/name: traefik in the kube-system namespace. Both selectors must sit in the same from element so that they combine with AND.
+Starter:
+cat <<'EOF' > k8s/42-netpol-allow-api.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-bookstore-api
+  namespace: bookstore
+spec:
+  podSelector:
+    matchLabels:
+      # TODO
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # TODO peer 1: podSelector access=bookstore
+        # TODO peer 2: namespaceSelector kube-system AND podSelector traefik (one list item)
+      ports:
+        # TODO TCP 8000
+EOF
+Reference solution:
+cat <<'EOF' > k8s/42-netpol-allow-api.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-bookstore-api
+  namespace: bookstore
+spec:
+  podSelector:
+    matchLabels:
+      app: bookstore-api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              access: bookstore
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8000
+EOF
+kubectl apply -f k8s/42-netpol-allow-api.yaml
+A common mistake is to put a - in front of podSelector in peer 2. That turns it into two separate peers combined with OR, which would allow every Pod in kube-system and every Pod in this namespace.
+Verification
+sleep 5
+echo "--- unlabelled client (expect timeout)"
+kubectl -n bookstore run np-deny --rm -i --restart=Never --image=busybox:1.36 -- \
+  wget -qO- -T 3 http://bookstore-api:8000/healthz
+echo "--- labelled client (expect ok)"
+kubectl -n bookstore run np-allow --rm -i --restart=Never --labels=access=bookstore --image=busybox:1.36 -- \
+  wget -qO- -T 3 http://bookstore-api:8000/healthz
+echo "--- ingress (expect 200)"
+curl -s -o /dev/null -m 5 -w '%{http_code}\n' -H 'Host: bookstore.local' http://localhost:8080/api/info
+kubectl -n bookstore get networkpolicy
+--- unlabelled client (expect timeout)
+wget: download timed out
+pod "np-deny" deleted
+pod bookstore/np-deny terminated (Error)
+--- labelled client (expect ok)
+{"status": "ok"}
+pod "np-allow" deleted
+--- ingress (expect 200)
+200
+NAME                   POD-SELECTOR        AGE
+allow-bookstore-api    app=bookstore-api   20s
+default-deny-ingress   <none>              2m
+
+Task 6: Rolling Updates, Rollback and a Canary Release
+Goal: Ship version 2.0 safely, survive a bad release, and run a canary with label selectors.
+Step 6.1: A traffic sampler
+Define a shell helper that sends N requests through the Ingress and counts the versions returned:
+hits() { for i in $(seq 1 "${1:-20}"); do curl -s -m 3 -H 'Host: bookstore.local' http://localhost:8080/api/info | jq -r '.version'; done | sort | uniq -c; }
+hits 12
+     12 1.0
+Step 6.2: Record the current revision and roll out 2.0
+kubectl -n bookstore annotate deployment bookstore-api kubernetes.io/change-cause="v1.0 initial release" --overwrite
+kubectl -n bookstore set image deployment/bookstore-api api=bookstore-api:2.0
+kubectl -n bookstore annotate deployment bookstore-api kubernetes.io/change-cause="v2.0 upgrade" --overwrite
+kubectl -n bookstore rollout status deployment/bookstore-api --timeout=120s
+hits 12
+deployment.apps/bookstore-api image updated
+Waiting for deployment "bookstore-api" rollout to finish: 1 out of 3 new replicas have been updated...
+...
+deployment "bookstore-api" successfully rolled out
+     12 2.0
+Because the strategy uses maxSurge: 1 and maxUnavailable: 0, a new Pod must become Ready (pass its readiness probe) before an old Pod is removed. Capacity never drops below 3 during the update.
+Step 6.3: A bad release
+Deploy a tag that does not exist:
+kubectl -n bookstore set image deployment/bookstore-api api=bookstore-api:2.1
+kubectl -n bookstore annotate deployment bookstore-api kubernetes.io/change-cause="v2.1 broken tag" --overwrite
+kubectl -n bookstore rollout status deployment/bookstore-api --timeout=60s
+kubectl -n bookstore get pods -l app=bookstore-api
+hits 12
+Waiting for deployment "bookstore-api" rollout to finish: 1 out of 3 new replicas have been updated...
+error: timed out waiting for the condition
+NAME                             READY   STATUS             RESTARTS   AGE
+bookstore-api-5b9d8c7f6-abcde    0/1     ImagePullBackOff   0          60s
+bookstore-api-7c4f9d6b8-h2k9p    1/1     Running            0          3m
+bookstore-api-7c4f9d6b8-q8w4z    1/1     Running            0          3m
+bookstore-api-7c4f9d6b8-x7m2n    1/1     Running            0          3m
+     12 2.0
+Users are not affected: the three 2.0 Pods keep serving. Find the root cause:
+BAD=$(kubectl -n bookstore get pods -l app=bookstore-api --field-selector=status.phase=Pending -o jsonpath='{.items[0].metadata.name}')
+kubectl -n bookstore describe pod "$BAD" | sed -n '/Events:/,$p' | tail -5
+  Warning  Failed     ...  kubelet  Failed to pull image "bookstore-api:2.1": ... pull access denied, repository does not exist or may require authorization ...
+  Warning  Failed     ...  kubelet  Error: ErrImagePull
+  Normal   BackOff    ...  kubelet  Back-off pulling image "bookstore-api:2.1"
+  Warning  Failed     ...  kubelet  Error: ImagePullBackOff
+Step 6.4: Roll back
+kubectl -n bookstore rollout history deployment/bookstore-api
+kubectl -n bookstore rollout undo deployment/bookstore-api
+kubectl -n bookstore rollout status deployment/bookstore-api --timeout=120s
+kubectl -n bookstore rollout undo deployment/bookstore-api --to-revision=1
+kubectl -n bookstore rollout status deployment/bookstore-api --timeout=120s
+kubectl -n bookstore rollout history deployment/bookstore-api
+hits 12
+REVISION  CHANGE-CAUSE
+1         v1.0 initial release
+2         v2.0 upgrade
+3         v2.1 broken tag
+deployment.apps/bookstore-api rolled back
+deployment "bookstore-api" successfully rolled out
+deployment.apps/bookstore-api rolled back
+deployment "bookstore-api" successfully rolled out
+REVISION  CHANGE-CAUSE
+3         v2.1 broken tag
+4         v2.0 upgrade
+5         v1.0 initial release
+     12 1.0
+A rollback re-uses the old ReplicaSet and gives it a new revision number, so revisions 1 and 2 become 5 and 4. You are back on 1.0 so that you can practise a more careful release next.
+Step 6.5: Canary release of 2.0
+The canary is a second Deployment. Its Pods carry app: bookstore-api (so the Service and the NetworkPolicy include them) and track: canary (so its selector does not overlap the stable Deployment). With 3 stable replicas and 1 canary replica, roughly 25% of requests reach 2.0.
+cat <<'EOF' > k8s/50-canary.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bookstore-api-canary
+  namespace: bookstore
+  labels:
+    app: bookstore-api
+    track: canary
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bookstore-api
+      track: canary
+  template:
+    metadata:
+      labels:
+        app: bookstore-api
+        track: canary
+    spec:
+      serviceAccountName: bookstore-sa
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: api
+          image: bookstore-api:2.0
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: bookstore-config
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: books
+              mountPath: /etc/bookstore/config
+              readOnly: true
+            - name: api-secret
+              mountPath: /etc/bookstore/secret
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: books
+          configMap:
+            name: bookstore-books
+        - name: api-secret
+          secret:
+            secretName: bookstore-secret
+            defaultMode: 0440
+        - name: tmp
+          emptyDir: {}
+EOF
+kubectl apply -f k8s/50-canary.yaml
+kubectl -n bookstore rollout status deployment/bookstore-api-canary --timeout=90s
+kubectl -n bookstore get pods -l app=bookstore-api -L track
+hits 40
+NAME                                    READY   STATUS    RESTARTS   AGE   TRACK
+bookstore-api-6d8f7c9b5d-...            1/1     Running   0          2m    stable
+bookstore-api-6d8f7c9b5d-...            1/1     Running   0          2m    stable
+bookstore-api-6d8f7c9b5d-...            1/1     Running   0          2m    stable
+bookstore-api-canary-7f9b6c8d4-...      1/1     Running   0          15s   canary
+     30 1.0
+     10 2.0
+The split is approximately 3:1, and the exact counts vary.
+Step 6.6: Promote the canary
+kubectl -n bookstore set image deployment/bookstore-api api=bookstore-api:2.0
+kubectl -n bookstore annotate deployment bookstore-api kubernetes.io/change-cause="v2.0 promoted after canary" --overwrite
+kubectl -n bookstore rollout status deployment/bookstore-api --timeout=120s
+kubectl -n bookstore delete deployment bookstore-api-canary
+hits 20
+deployment "bookstore-api" successfully rolled out
+deployment.apps "bookstore-api-canary" deleted
+     20 2.0
+Verification
+kubectl -n bookstore get deploy bookstore-api -o jsonpath='{.spec.template.spec.containers[0].image} ready={.status.readyReplicas}{"\n"}'
+kubectl -n bookstore get deploy bookstore-api-canary 2>&1 | head -1
+kubectl -n bookstore rollout history deployment/bookstore-api | tail -2
+bookstore-api:2.0 ready=3
+Error from server (NotFound): deployments.apps "bookstore-api-canary" not found
+6         v2.0 promoted after canary
+
+Task 7: Packaging with Kustomize and Helm
+Goal: Produce a staging environment with a Kustomize overlay, and manage a release lifecycle with a Helm chart.
+Step 7.1: Kustomize base
+cat <<'EOF' > kustomize/base/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bookstore-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bookstore-api
+  template:
+    metadata:
+      labels:
+        app: bookstore-api
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: api
+          image: bookstore-api:1.0
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: bookstore-config
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+EOF
+cat <<'EOF' > kustomize/base/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: bookstore-api
+spec:
+  selector:
+    app: bookstore-api
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+EOF
+cat <<'EOF' > kustomize/base/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - service.yaml
+configMapGenerator:
+  - name: bookstore-config
+    literals:
+      - GREETING=Hello from base
+      - LOG_LEVEL=info
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: bookstore
+EOF
+Step 7.2: Staging overlay
+cat <<'EOF' > kustomize/overlays/staging/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: bookstore-staging
+resources:
+  - ../../base
+labels:
+  - pairs:
+      env: staging
+    includeSelectors: true
+images:
+  - name: bookstore-api
+    newTag: "2.0"
+replicas:
+  - name: bookstore-api
+    count: 2
+configMapGenerator:
+  - name: bookstore-config
+    behavior: merge
+    literals:
+      - GREETING=Hello from staging
+      - LOG_LEVEL=debug
+EOF
+Render the overlay before applying it. Always review what you are about to ship.
+kubectl kustomize kustomize/overlays/staging | grep -E '^kind:|namespace:|replicas:|image:|name: bookstore-config|GREETING'
+kind: ConfigMap
+  GREETING: Hello from staging
+  name: bookstore-config-<hash>
+  namespace: bookstore-staging
+kind: Service
+  namespace: bookstore-staging
+kind: Deployment
+  namespace: bookstore-staging
+  replicas: 2
+                name: bookstore-config-<hash>
+        image: bookstore-api:2.0
+The generated ConfigMap name includes a content hash, and Kustomize rewrites the envFrom reference to match. Any configuration change therefore produces a new name, which triggers a rolling update automatically.
+kubectl create namespace bookstore-staging
+kubectl apply -k kustomize/overlays/staging
+kubectl -n bookstore-staging rollout status deployment/bookstore-api --timeout=120s
+kubectl -n bookstore-staging run t --rm -i --restart=Never --image=busybox:1.36 -- \
+  wget -qO- http://bookstore-api:8000/api/info
+namespace/bookstore-staging created
+configmap/bookstore-config-<hash> created
+service/bookstore-api created
+deployment.apps/bookstore-api created
+deployment "bookstore-api" successfully rolled out
+{"app": "bookstore-api", "version": "2.0", "hostname": "bookstore-api-...", "greeting": "Hello from staging", "log_level": "debug", "api_key_length": 0}
+pod "t" deleted
+Step 7.3: Build a Helm chart
+mkdir -p helm/bookstore-chart/templates
+cat <<'EOF' > helm/bookstore-chart/Chart.yaml
+apiVersion: v2
+name: bookstore-chart
+description: Bookstore API packaged for the CKAD lab
+type: application
+version: 0.1.0
+appVersion: "1.0"
+EOF
+cat <<'EOF' > helm/bookstore-chart/values.yaml
+replicaCount: 2
+image:
+  repository: bookstore-api
+  tag: "1.0"
+  pullPolicy: IfNotPresent
+greeting: "Hello from Helm"
+logLevel: info
+service:
+  type: ClusterIP
+  port: 8000
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
+EOF
+cat <<'EOF' > helm/bookstore-chart/templates/_helpers.tpl
+{{- define "bookstore.fullname" -}}
+{{- printf "%s-bookstore" .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- define "bookstore.selectorLabels" -}}
+app.kubernetes.io/name: bookstore
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+{{- define "bookstore.labels" -}}
+{{ include "bookstore.selectorLabels" . }}
+app.kubernetes.io/version: {{ .Values.image.tag | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
+{{- end -}}
+EOF
+cat <<'EOF' > helm/bookstore-chart/templates/configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "bookstore.fullname" . }}
+  labels:
+    {{- include "bookstore.labels" . | nindent 4 }}
+data:
+  GREETING: {{ .Values.greeting | quote }}
+  LOG_LEVEL: {{ .Values.logLevel | quote }}
+EOF
+cat <<'EOF' > helm/bookstore-chart/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "bookstore.fullname" . }}
+  labels:
+    {{- include "bookstore.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "bookstore.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "bookstore.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: api
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: {{ include "bookstore.fullname" . }}
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+EOF
+cat <<'EOF' > helm/bookstore-chart/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "bookstore.fullname" . }}
+  labels:
+    {{- include "bookstore.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "bookstore.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+EOF
+The checksum/config annotation changes whenever the ConfigMap content changes. As a result, helm upgrade --set greeting=... restarts the Pods even though the image is unchanged.
+Step 7.4: Lint, render, install
+helm lint helm/bookstore-chart
+helm template shop helm/bookstore-chart | grep -E 'kind:|image:|replicas:'
+helm install shop helm/bookstore-chart -n bookstore-helm --create-namespace --wait --timeout 2m
+helm list -n bookstore-helm
+==> Linting helm/bookstore-chart
+[INFO] Chart.yaml: icon is recommended
+1 chart(s) linted, 0 chart(s) failed
+kind: ConfigMap
+kind: Service
+kind: Deployment
+  replicas: 2
+          image: "bookstore-api:1.0"
+NAME    NAMESPACE        REVISION   UPDATED   STATUS     CHART                   APP VERSION
+shop    bookstore-helm   1          ...       deployed   bookstore-chart-0.1.0   1.0
+kubectl -n bookstore-helm run t --rm -i --restart=Never --image=busybox:1.36 -- \
+  wget -qO- http://shop-bookstore:8000/api/info
+{"app": "bookstore-api", "version": "1.0", ..., "greeting": "Hello from Helm", ...}
+pod "t" deleted
+Step 7.5: Upgrade, inspect, roll back
+helm upgrade shop helm/bookstore-chart -n bookstore-helm \
+  --set image.tag=2.0 --set greeting="Hello v2" --wait --timeout 2m
+helm get values shop -n bookstore-helm
+kubectl -n bookstore-helm get deploy shop-bookstore -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+helm rollback shop 1 -n bookstore-helm --wait
+helm history shop -n bookstore-helm
+kubectl -n bookstore-helm get deploy shop-bookstore -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+Release "shop" has been upgraded. Happy Helming!
+...
+USER-SUPPLIED VALUES:
+greeting: Hello v2
+image:
+  tag: "2.0"
+bookstore-api:2.0
+Rollback was a success! Happy Helming!
+REVISION  UPDATED  STATUS      CHART                  APP VERSION  DESCRIPTION
+1         ...      superseded  bookstore-chart-0.1.0  1.0          Install complete
+2         ...      superseded  bookstore-chart-0.1.0  1.0          Upgrade complete
+3         ...      deployed    bookstore-chart-0.1.0  1.0          Rollback to 1
+bookstore-api:1.0
+--set image.tag=2.0 is typed as a number by --set but rendered as 2.0 in the image string. The USER-SUPPLIED VALUES output may therefore show tag: 2 or tag: "2.0", depending on the parser. Use --set-string image.tag=2.0 when a value must stay a string.
+Verification
+kubectl -n bookstore-staging get deploy bookstore-api -o jsonpath='{.status.readyReplicas} {.spec.template.spec.containers[0].image}{"\n"}'
+helm status shop -n bookstore-helm -o json | jq -r '"revision=\(.version) status=\(.info.status)"'
+2 bookstore-api:2.0
+revision=3 status=deployed
+
+Task 8: Troubleshooting and Maintenance
+Goal: Diagnose and fix a broken workload handed over by a colleague, hit and resolve a quota limit, debug a live Pod with an ephemeral container, and migrate a manifest that uses a removed API.
+Step 8.1: Deploy the broken worker
+This manifest contains three independent faults. Do not read the YAML for answers. Use the cluster's own signals.
+cat <<'EOF' > k8s/60-worker-broken.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bookstore-worker
+  namespace: bookstore
+  labels:
+    app: bookstore-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bookstore-worker
+  template:
+    metadata:
+      labels:
+        app: bookstore-worker
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: worker
+          image: bookstore-api:2.0
+          command: ["python", "/app/worker.py"]
+          env:
+            - name: WORKER_MODE
+              valueFrom:
+                configMapKeyRef:
+                  name: bookstore-config
+                  key: WORKER_MODE
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8080
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+EOF
+kubectl apply -f k8s/60-worker-broken.yaml
+sleep 10
+kubectl -n bookstore get pods -l app=bookstore-worker
+NAME                                READY   STATUS                       RESTARTS   AGE
+bookstore-worker-5f7c8d9b6-k2x8p    0/1     CreateContainerConfigError   0          10s
+Step 8.2: Diagnose and fix fault 1
+Use this standard investigation sequence:
+kubectl -n bookstore describe pod -l app=bookstore-worker | sed -n '/Events:/,$p'
+kubectl -n bookstore get events --sort-by=.lastTimestamp | tail -5
+  Warning  Failed     ...  kubelet  Error: couldn't find key WORKER_MODE in ConfigMap bookstore/bookstore-config
+Fix it by adding the missing key. (An alternative is optional: true on the configMapKeyRef.)
+kubectl -n bookstore patch configmap bookstore-config --type merge -p '{"data":{"WORKER_MODE":"batch"}}'
+sleep 20
+kubectl -n bookstore get pods -l app=bookstore-worker
+configmap/bookstore-config patched
+NAME                                READY   STATUS             RESTARTS     AGE
+bookstore-worker-5f7c8d9b6-k2x8p    0/1     CrashLoopBackOff   2 (15s ago)  1m
+The kubelet retried container creation on its own, and the Pod now reveals the next fault.
+Step 8.3: Diagnose and fix fault 2
+kubectl -n bookstore logs deploy/bookstore-worker --previous
+kubectl -n bookstore get pod -l app=bookstore-worker -o jsonpath='{.items[0].status.containerStatuses[0].lastState.terminated.exitCode}{"\n"}'
+python: can't open file '/app/worker.py': [Errno 2] No such file or directory
+2
+The command override replaces the image CMD and points to a file that does not exist. Remove the override so the image default applies:
+kubectl -n bookstore patch deployment bookstore-worker --type json \
+  -p '[{"op":"remove","path":"/spec/template/spec/containers/0/command"}]'
+sleep 20
+kubectl -n bookstore get pods -l app=bookstore-worker
+deployment.apps/bookstore-worker patched
+NAME                                READY   STATUS    RESTARTS   AGE
+bookstore-worker-6c9d7f8b4-p9t2q    0/1     Running   0          18s
+Step 8.4: Diagnose and fix fault 3 (your work)
+The container is Running but never becomes Ready. Find the cause yourself with kubectl describe pod and look for the probe warning. Then fix it with a JSON patch that targets /spec/template/spec/containers/0/readinessProbe/httpGet/port.
+Expected diagnostic line:
+  Warning  Unhealthy  ...  kubelet  Readiness probe failed: Get "http://10.42.x.x:8080/ready": dial tcp 10.42.x.x:8080: connect: connection refused
+Reference fix:
+kubectl -n bookstore patch deployment bookstore-worker --type json \
+  -p '[{"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/port","value":8000}]'
+kubectl -n bookstore rollout status deployment/bookstore-worker --timeout=90s
+deployment.apps/bookstore-worker patched
+deployment "bookstore-worker" successfully rolled out
+Back-port all three fixes into k8s/60-worker-broken.yaml with kubectl get deploy bookstore-worker -o yaml or by editing the file. In a real team, the Git manifest is the source of truth.
+Step 8.5: Quota exhaustion
+kubectl -n bookstore scale deployment bookstore-api --replicas=12
+sleep 15
+kubectl -n bookstore get deploy bookstore-api
+kubectl -n bookstore describe resourcequota bookstore-quota | grep -E 'Resource|pods'
+kubectl -n bookstore get events --field-selector reason=FailedCreate --sort-by=.lastTimestamp | tail -2
+NAME            READY   UP-TO-DATE   AVAILABLE   AGE
+bookstore-api   8/12    8            8           50m
+Resource         Used   Hard
+pods             10     10
+...  Warning  FailedCreate  replicaset/bookstore-api-...  Error creating: pods "bookstore-api-..." is forbidden: exceeded quota: bookstore-quota, requested: pods=1, used: pods=10, limited: pods=10
+The Deployment does not fail visibly. The ReplicaSet silently stops at the quota limit, which is why you must look at events and the ReplicaSet itself. The exact READY count depends on how many other Pods exist in the namespace (bookstore-logging and bookstore-worker). Scale back:
+kubectl -n bookstore scale deployment bookstore-api --replicas=3
+kubectl -n bookstore rollout status deployment/bookstore-api --timeout=60s
+Step 8.6: Live debugging with an ephemeral container and metrics
+The app image has no ps, netstat or similar tools, and you must not rebuild it to debug. Attach a temporary BusyBox container that shares the process namespace of the api container:
+POD=$(kubectl -n bookstore get pod -l app=bookstore-api -o jsonpath='{.items[0].metadata.name}')
+kubectl -n bookstore debug "$POD" -c debugger --image=busybox:1.36 --target=api --profile=general -- \
+  sh -c 'ps; echo; wget -qO- http://localhost:8000/healthz; echo'
+sleep 10
+kubectl -n bookstore logs "$POD" -c debugger
+PID   USER     TIME  COMMAND
+    1 10001     0:01 python /app/app.py
+   14 10001     0:00 sh -c ps; echo; wget -qO- http://localhost:8000/healthz; echo
+   20 10001     0:00 ps
+{"status": "ok"}
+The debugger runs as UID 10001 because it inherits the Pod-level securityContext. Ephemeral containers cannot be removed from a Pod; they disappear when the Pod is replaced.
+Resource usage requires metrics-server, which is bundled with k3s:
+kubectl top nodes
+kubectl -n bookstore top pods
+kubectl -n bookstore logs -l app=bookstore-api --prefix --tail=2
+NAME                CPU(cores)   CPU%   MEMORY(bytes)   MEMORY%
+k3d-ckad-agent-0    60m          3%     450Mi           11%
+k3d-ckad-server-0   180m         9%     900Mi           23%
+NAME                               CPU(cores)   MEMORY(bytes)
+bookstore-api-...                  1m           14Mi
+...
+[pod/bookstore-api-.../api] ...level=info version=2.0 client=10.42.x.x request=""GET /ready HTTP/1.1" 200 -"
+Step 8.7: Migrate a removed API version (your work)
+A colleague's old manifest no longer applies:
+cat <<'EOF' > k8s/70-legacy-ingress.yaml
+apiVersion: extensions/v1beta1
+kind: Ingress
+metadata:
+  name: legacy-bookstore
+  namespace: bookstore
+  annotations:
+    kubernetes.io/ingress.class: traefik
+spec:
+  rules:
+    - host: legacy.bookstore.local
+      http:
+        paths:
+          - path: /
+            backend:
+              serviceName: bookstore-api
+              servicePort: 8000
+EOF
+kubectl apply -f k8s/70-legacy-ingress.yaml
+error: resource mapping not found for name: "legacy-bookstore" namespace: "bookstore" from "k8s/70-legacy-ingress.yaml": no matches for kind "Ingress" in version "extensions/v1beta1"
+ensure CRDs are installed first
+Use API discovery to find the supported version and schema:
+kubectl api-resources | grep -i ingress
+kubectl explain ingress --api-version=networking.k8s.io/v1 | head -3
+kubectl explain ingress.spec.rules.http.paths.backend.service
+ingressclasses                      networking.k8s.io/v1   false   IngressClass
+ingresses              ing          networking.k8s.io/v1   true    Ingress
+GROUP:      networking.k8s.io
+KIND:       Ingress
+VERSION:    v1
+...
+FIELDS:
+  name  <string> -required-
+  port  <ServiceBackendPort>
+Specification: rewrite the file as networking.k8s.io/v1. Replace the deprecated class annotation with ingressClassName: traefik, add pathType: Prefix, and use the backend.service.name / backend.service.port.number structure. Keep the name, host and path.
+Reference solution:
+cat <<'EOF' > k8s/70-legacy-ingress.yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: legacy-bookstore
+  namespace: bookstore
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: legacy.bookstore.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: bookstore-api
+                port:
+                  number: 8000
+EOF
+kubectl apply -f k8s/70-legacy-ingress.yaml
+Verification
+kubectl -n bookstore get deploy bookstore-worker -o jsonpath='ready={.status.readyReplicas}{"\n"}'
+kubectl -n bookstore get deploy bookstore-api -o jsonpath='replicas={.spec.replicas}{"\n"}'
+sleep 3
+curl -s -o /dev/null -w 'legacy ingress -> %{http_code}\n' -H 'Host: legacy.bookstore.local' http://localhost:8080/api/info
+ready=1
+replicas=3
+legacy ingress -> 200
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your shell predates the docker group membership	Log out of SSH and back in, then run id and check that docker is listed
+k3d cluster create fails with port is already allocated	Something on the host already uses 8080	Delete the cluster and recreate it with -p "8081:80@loadbalancer", then use port 8081 in all curl commands
+Pod shows ErrImagePull for bookstore-api:1.0	Image not imported into the k3d nodes, tag typo, or imagePullPolicy: Always	k3d image import bookstore-api:1.0 -c ckad; keep IfNotPresent; check with docker exec k3d-ckad-agent-0 crictl images
+pods "x" is forbidden: failed quota: bookstore-quota: must specify limits.cpu...	LimitRange missing or deleted while the quota is active	Re-apply k8s/00-namespace.yaml, or add resources to the Pod
+CreateContainerConfigError	A referenced ConfigMap/Secret or key is missing, or runAsNonRoot with an image user that is not numeric/root	Read kubectl describe pod events; create the key or mark it optional: true; set a numeric USER or runAsUser
+container has runAsNonRoot and image will run as root	BusyBox (root image) in a Pod with runAsNonRoot but no runAsUser	Add runAsUser: 10001 at Pod level
+/api/info shows api_key_length: 0 in the main Deployment	Secret mounted with mode 0400, or wrong mount path	Use defaultMode: 0440 with fsGroup: 10001; mount at /etc/bookstore/secret
+curl to the Ingress returns 404 page not found	Missing or wrong Host header, wrong path prefix, or no ingressClassName	Send -H 'Host: bookstore.local'; check with kubectl describe ingress
+Ingress curl hangs or returns 000 after Task 5	NetworkPolicy does not allow Traefik	Check that the Traefik peer has namespaceSelector and podSelector in one list item, with correct labels
+Job or CronJob Pods fail with wget: download timed out	Pod template lacks access: bookstore after default-deny	Add the label to the Pod template, not only to the Job metadata
+wget: bad address 'bookstore-api'	Client Pod is in a different namespace	Use the -n bookstore client, or bookstore-api.bookstore.svc.cluster.local
+rollout status times out	New Pods never become Ready (bad image, failing probe, quota)	Run kubectl describe pod, check the ReplicaSet events, then kubectl rollout undo
+error: Metrics API not available from kubectl top	metrics-server still starting	Wait 1 to 2 minutes; check kubectl -n kube-system get pods -l k8s-app=metrics-server
+Error: INSTALLATION FAILED: cannot re-use a name that is still in use	Helm release already exists	Use helm upgrade --install, or helm uninstall shop -n bookstore-helm
+namespaces "bookstore-staging" not found on kubectl apply -k	Namespace not created	kubectl create namespace bookstore-staging
+Pod stuck Terminating for 30 s	Process ignores SIGTERM (PID 1 without a handler)	Handle SIGTERM in the app (as app.py does), or tune terminationGracePeriodSeconds
+Challenge Extension
+Blue/green deployment with a zero-error cut-over and a native sidecar.
+Implement this in a new namespace bookstore-bg, with no quota or NetworkPolicy, so that you can focus on the pattern.
+Requirements:
+1. Two Deployments, bookstore-blue (image bookstore-api:1.0) and bookstore-green (image bookstore-api:2.0). Each has 2 replicas, probes, and Pod labels app: bookstore-bg and color: blue|green.
+2. A Service bookstore-bg whose selector includes color: blue. Add an Ingress for host bg.bookstore.local on the existing Traefik class.
+3. Each Pod includes a native sidecar log shipper. Declare it under initContainers with restartPolicy: Always, tailing a shared emptyDir log file as in Task 4. Prove with kubectl get pod that each Pod shows 2/2 and that the sidecar keeps running.
+4. Write a script bg-switch.sh that:
+• verifies that all green Pods are Ready (kubectl wait --for=condition=available);
+• switches the Service selector to green with a single kubectl patch service ... --type merge -p '{"spec":{"selector":{"app":"bookstore-bg","color":"green"}}}';
+• supports ./bg-switch.sh blue for an instant rollback.
+5. While the script runs, a background loop sends 200 requests (curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: bg.bookstore.local' ...) to a file. Success criterion: the file contains only 200 responses, and the versions returned change from 1.0 to 2.0 at a single point in time.
+Hints: kubectl explain pod.spec.initContainers.restartPolicy. Compare the trade-offs with the canary in Task 6. Blue/green needs double capacity but gives an atomic switch and an atomic rollback.
+Validation Checklist
+Run this script after completing all tasks. Every line should report PASS.
+cat <<'EOF' > ~/ckad-lab/validate.sh
+#!/usr/bin/env bash
+# Final validation for the Kubernetes Application Developer I lab
+NS=bookstore
+PASS=0
+FAIL=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    printf 'PASS  %s\n' "$desc"; PASS=$((PASS+1))
+  else
+    printf 'FAIL  %s\n' "$desc"; FAIL=$((FAIL+1))
+  fi
+}
+jp() { kubectl -n "$1" get "$2" -o jsonpath="$3" 2>/dev/null; }
+ingress_code() { curl -s -o /dev/null -m 5 -w '%{http_code}' -H "Host: $1" http://localhost:8080/api/info; }
+t1_user()      { [ "$(docker image inspect -f '{{.Config.User}}' bookstore-api:1.0)" = "10001" ]; }
+t1_import()    { docker exec k3d-ckad-agent-0 crictl images | grep -q 'bookstore-api *2\.0'; }
+t2_quota()     { [ "$(jp $NS resourcequota/bookstore-quota '{.spec.hard.pods}')" = "10" ]; }
+t2_limits()    { [ "$(jp $NS limitrange/bookstore-limits '{.spec.limits[0].default.cpu}')" = "200m" ]; }
+t2_rbac_yes()  { [ "$(kubectl auth can-i get configmaps -n $NS --as=system:serviceaccount:$NS:bookstore-sa)" = "yes" ]; }
+t2_rbac_no()   { [ "$(kubectl auth can-i get secrets -n $NS --as=system:serviceaccount:$NS:bookstore-sa)" = "no" ]; }
+t3_ready()     { [ "$(jp $NS deploy/bookstore-api '{.status.readyReplicas}')" = "3" ]; }
+t3_secctx()    { [ "$(jp $NS deploy/bookstore-api '{.spec.template.spec.securityContext.runAsNonRoot}/{.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem}')" = "true/true" ]; }
+t3_probes()    { [ "$(jp $NS deploy/bookstore-api '{.spec.template.spec.containers[0].readinessProbe.httpGet.path}')" = "/ready" ]; }
+t3_secret()    { kubectl -n $NS exec deploy/bookstore-api -- python -c "import sys;sys.exit(0 if len(open('/etc/bookstore/secret/api-key').read())==18 else 1)"; }
+t4_sidecar()   { [ "$(jp $NS pod/bookstore-logging '{.status.containerStatuses[*].ready}')" = "true true" ]; }
+t4_job()       { [ "$(jp $NS job/inventory-check '{.status.succeeded}')" = "3" ]; }
+t4_cron()      { [ "$(jp $NS cronjob/books-report '{.spec.suspend}')" = "true" ]; }
+t5_netpols()   { kubectl -n $NS get networkpolicy default-deny-ingress allow-bookstore-api; }
+t5_ingress()   { [ "$(ingress_code bookstore.local)" = "200" ]; }
+t5_denied()    { kubectl -n $NS delete pod val-deny --ignore-not-found --now >/dev/null 2>&1
+                 ! kubectl -n $NS run val-deny --rm -i --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://bookstore-api:8000/healthz; }
+t5_allowed()   { kubectl -n $NS delete pod val-allow --ignore-not-found --now >/dev/null 2>&1
+                 kubectl -n $NS run val-allow --rm -i --restart=Never --labels=access=bookstore --image=busybox:1.36 -- wget -qO- -T 3 http://bookstore-api:8000/healthz; }
+t6_image()     { [ "$(jp $NS deploy/bookstore-api '{.spec.template.spec.containers[0].image}')" = "bookstore-api:2.0" ]; }
+t6_nocanary()  { ! kubectl -n $NS get deploy bookstore-api-canary; }
+t7_kustomize() { [ "$(jp bookstore-staging deploy/bookstore-api '{.status.readyReplicas} {.spec.template.spec.containers[0].image}')" = "2 bookstore-api:2.0" ]; }
+t7_helm()      { [ "$(helm status shop -n bookstore-helm -o json | jq -r '"\(.version) \(.info.status)"')" = "3 deployed" ]; }
+t8_worker()    { [ "$(jp $NS deploy/bookstore-worker '{.status.readyReplicas}')" = "1" ]; }
+t8_scaled()    { [ "$(jp $NS deploy/bookstore-api '{.spec.replicas}')" = "3" ]; }
+t8_legacy()    { [ "$(jp $NS ingress/legacy-bookstore '{.apiVersion}')" = "networking.k8s.io/v1" ] && [ "$(ingress_code legacy.bookstore.local)" = "200" ]; }
+check "T1 image runs as UID 10001"                t1_user
+check "T1 images imported into k3d nodes"         t1_import
+check "T2 ResourceQuota pods=10"                  t2_quota
+check "T2 LimitRange default cpu 200m"            t2_limits
+check "T2 SA can read configmaps"                 t2_rbac_yes
+check "T2 SA cannot read secrets"                 t2_rbac_no
+check "T3 Deployment 3/3 ready"                   t3_ready
+check "T3 securityContext hardened"               t3_secctx
+check "T3 readiness probe on /ready"              t3_probes
+check "T3 secret mounted and readable"            t3_secret
+check "T4 init+sidecar pod 2/2 ready"             t4_sidecar
+check "T4 Job completed 3/3"                      t4_job
+check "T4 CronJob exists and is suspended"        t4_cron
+check "T5 NetworkPolicies present"                t5_netpols
+check "T5 Ingress returns 200"                    t5_ingress
+check "T5 unlabelled pod is blocked"              t5_denied
+check "T5 labelled pod is allowed"                t5_allowed
+check "T6 stable runs bookstore-api:2.0"          t6_image
+check "T6 canary removed after promotion"         t6_nocanary
+check "T7 Kustomize staging 2 replicas on 2.0"    t7_kustomize
+check "T7 Helm release at revision 3 (rollback)"  t7_helm
+check "T8 worker fixed and ready"                 t8_worker
+check "T8 api scaled back to 3"                   t8_scaled
+check "T8 legacy ingress migrated and serving"    t8_legacy
+echo "----------------------------------------"
+echo "Passed: $PASS   Failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/ckad-lab/validate.sh
+~/ckad-lab/validate.sh
+PASS  T1 image runs as UID 10001
+PASS  T1 images imported into k3d nodes
+...
+PASS  T8 legacy ingress migrated and serving
+----------------------------------------
+Passed: 24   Failed: 0
+Cleanup
+Delete the cluster, which removes all Kubernetes objects, the k3d node containers and the load balancer. Then remove the local images and the lab files:
+k3d cluster delete ckad
+docker rmi bookstore-api:1.0 bookstore-api:2.0
+docker image prune -f
+rm -rf ~/ckad-lab
+INFO[0000] Deleting cluster 'ckad'
+...
+INFO[0003] Successfully deleted cluster ckad!
+Optionally, remove the tool binaries and the sysctl file:
+sudo rm -f /usr/local/bin/kubectl /usr/local/bin/k3d /usr/local/bin/helm /etc/sysctl.d/99-k8s-lab.conf
+Summary and Key Takeaways
+• Image design matters for Kubernetes. Use a numeric non-root USER, the exec-form CMD and SIGTERM handling. These let runAsNonRoot work and keep shutdown fast.
+• Guardrails interact. A ResourceQuota on CPU and memory forces every Pod to declare resources, and a LimitRange supplies defaults. Quota exhaustion appears only as ReplicaSet events, never as a failed Deployment.
+• Configuration has two delivery modes. Environment variables are fixed at container start. Mounted ConfigMaps and Secrets update in place, unless they use subPath. Secret file permissions must match the running UID or GID (fsGroup together with defaultMode).
+• Least privilege applies everywhere. It covers ServiceAccounts without auto-mounted tokens, scoped Roles verified with kubectl auth can-i, read-only root filesystems, dropped capabilities and default-deny NetworkPolicies.
+• Probes drive traffic and healing. Readiness gates Service endpoints and rollouts. Liveness restarts hung containers. With maxUnavailable: 0, a bad release never removes healthy capacity.
+• Label design enables deployment strategies. Immutable selectors with a track label, combined with a Service that selects only app, make canaries a matter of adding replicas. Blue/green is a selector switch.
+• Packaging tools solve different problems. Kustomize patches plain YAML per environment and hash-suffixes generated config. Helm templates, versions and rolls back whole releases.
+• Troubleshoot methodically. Read get for status, describe and events for scheduling, configuration and probe failures, and logs --previous for crashes. Use kubectl debug with ephemeral containers for minimal images, and api-resources or explain to migrate removed API versions.
+
+ 
