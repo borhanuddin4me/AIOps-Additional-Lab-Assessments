@@ -1,0 +1,1633 @@
+Analysing a Public Dataset with Elasticsearch Aggregations and Kibana APIs in Docker
+Overview
+Scenario. You have joined the analytics team of a city transport consultancy. The client wants a repeatable analytics platform for New York City taxi trip data. The platform must answer questions such as "Which boroughs generate the most revenue?", "When do passengers tip most?" and "What does a normal day look like?". You will build it on Elasticsearch and Kibana. The client's security policy has two requirements. First, the cluster runs with authentication enabled. Second, analysts get read-only access.
+You will work only in an SSH terminal. Kibana is driven through its REST APIs, not its web UI.
+What you will build:
+• A single-node Elasticsearch 8.15.3 cluster and a Kibana 8.15.3 instance. Both run in Docker Compose with security enabled and a Basic licence.
+• A cleaning and conversion workflow in Python and pandas. It turns the public seaborn taxis dataset (NYC TLC trips, March 2019) into Bulk API NDJSON.
+• An index template with an explicit strict mapping, an alias, and an ingest pipeline that derives analytics fields with Painless.
+• A bulk-loaded index, plus troubleshooting practice on rejected documents.
+• Query DSL searches, plus metric, bucket and pipeline aggregations.
+• The same questions answered with Elasticsearch SQL and ES|QL, cross-checked against the DSL results.
+• A Python report built with elasticsearch-py, validated against pandas.
+• Kibana data views, a runtime field, a saved search, a saved-object export/import, and a read-only analyst role. All of these are created through the APIs.
+Estimated time: 2.5 to 3 hours. The optional Challenge Extension adds about 30 minutes.
+Task	Topic	Time
+1	Deploy a secured Elasticsearch + Kibana stack with Docker Compose	25 min
+2	Acquire, profile and clean the dataset with pandas	20 min
+3	Index template, strict mapping, alias and ingest pipeline	25 min
+4	Bulk ingestion, idempotency and rejected-document troubleshooting	20 min
+5	Query DSL and aggregations	30 min
+6	Elasticsearch SQL and ES|QL	20 min
+7	Python analytics with elasticsearch-py and pandas cross-checks	20 min
+8	Kibana Data Views, Saved Objects and role-based access via APIs	25 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Deploy a secured single-node Elasticsearch and Kibana stack with Docker Compose. You will also be able to explain the purpose of vm.max_map_count, the JVM heap setting and the kibana_system user.
+2. Profile and clean a tabular public dataset with pandas, then serialise it to Bulk API NDJSON with deterministic document IDs.
+3. Design an index template with explicit field types (keyword, text multi-fields, date with custom formats, scaled_float) and dynamic: strict.
+4. Write and test an ingest pipeline that derives fields with Painless and handles failures with on_failure.
+5. Load data with the Bulk API, interpret per-item errors, fix rejected documents and clean up with _delete_by_query.
+6. Combine Query DSL full-text and filter queries with terms, range, date_histogram, percentiles, cardinality, moving_fn and max_bucket aggregations.
+7. Express the same analytics in Elasticsearch SQL and ES|QL, and translate SQL to DSL.
+8. Automate analytics in Python with elasticsearch-py and validate the results against pandas.
+9. Manage Kibana Data Views, runtime fields and saved objects (create, find, export, import), and define read-only analyst access, all through the REST APIs.
+Prerequisites
+• Comfortable with bash, curl, editing files and reading JSON.
+• Basic understanding of Elasticsearch concepts: index, document, mapping, shard.
+• Basic Python, including virtual environments and running scripts.
+• An Ubuntu 22.04 server with at least 4 GB RAM, about 8 GB of free disk, sudo rights and Internet access.
+Check your resources before you start:
+free -h
+df -h /
+nproc
+               total        used        free      shared  buff/cache   available
+Mem:           7.8Gi       ...
+/dev/...        29G   ...   20G+ ...  /
+2
+Make sure available memory is at least 3 GiB and free disk space is at least 8 GB.
+Lab Environment Setup
+1. Install base packages
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq python3-venv python3-pip openssl
+jq --version
+python3 --version
+jq-1.6
+Python 3.10.12
+2. Install Docker Engine and the Compose plugin
+Skip this step if docker compose version already works for your user.
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Log out of the SSH session and log back in so the docker group membership takes effect. Then check:
+docker version --format '{{.Server.Version}}'
+docker compose version
+docker run --rm hello-world | grep -m1 Hello
+27.x.x
+Docker Compose version v2.x.x
+Hello from Docker!
+3. Kernel setting required by Elasticsearch
+Elasticsearch uses memory-mapped files. Its bootstrap checks fail if vm.max_map_count is below 262144.
+echo 'vm.max_map_count=262144' | sudo tee /etc/sysctl.d/99-elasticsearch.conf
+sudo sysctl --system | grep max_map_count
+vm.max_map_count = 262144
+4. Create the lab directory and Python virtual environment
+mkdir -p ~/es-lab/{data/chunks,queries,kibana,reports}
+cd ~/es-lab
+python3 -m venv .venv
+.venv/bin/pip install --quiet --upgrade pip
+.venv/bin/pip install --quiet pandas==2.2.3 elasticsearch==8.15.1
+.venv/bin/pip list 2>/dev/null | grep -Ei '^(pandas|elasticsearch|elastic-transport) '
+elastic-transport 8.15.x
+elasticsearch     8.15.1
+pandas            2.2.3
+The client major version must match the server major version. An elasticsearch 9.x client sends version-9 compatibility headers, and an 8.x server rejects them. That is why the client is pinned to 8.15.1.
+5. Pre-pull the container images
+The images total about 2.5 GB, so this can take a few minutes:
+docker pull docker.elastic.co/elasticsearch/elasticsearch:8.15.3
+docker pull docker.elastic.co/kibana/kibana:8.15.3
+docker images | grep -E 'elasticsearch|kibana'
+docker.elastic.co/kibana/kibana                 8.15.3   ...
+docker.elastic.co/elasticsearch/elasticsearch   8.15.3   ...
+
+Task 1: Deploy a Secured Elasticsearch and Kibana Stack
+You will run Elasticsearch with security enabled, using HTTP Basic authentication. TLS on HTTP is disabled to keep the lab simple; production clusters must use TLS.
+Kibana 8 refuses to connect as the elastic superuser. It must use the built-in kibana_system user, which you will give a password through the Security API.
+Step 1.1: Create the environment file
+cd ~/es-lab
+KEY=$(openssl rand -hex 32)
+cat <<EOF > .env
+STACK_VERSION=8.15.3
+ELASTIC_PASSWORD=ElasticLab2024
+KIBANA_PASSWORD=KibanaLab2024
+ANALYST_PASSWORD=AnalystLab2024
+KIBANA_ENCRYPTION_KEY=${KEY}
+EOF
+chmod 600 .env
+grep -c '=' .env
+5
+Step 1.2: Create a shell helper file
+You will source this file in every new terminal. It provides the following short-cut functions:
+Function	Purpose
+esc	Elasticsearch JSON requests
+esbulk	Bulk NDJSON uploads
+kbc	Kibana API requests
+essql	Run an SQL file
+esql	Run an ES|QL file
+cat <<'EOF' > ~/es-lab/lab.env
+# Source with:  source ~/es-lab/lab.env
+export LAB_DIR="$HOME/es-lab"
+set -a; . "$LAB_DIR/.env"; set +a
+export ES_URL="http://localhost:9200"
+export KB_URL="http://localhost:5601"
+# Elasticsearch JSON request as the elastic superuser
+esc() { curl -s -u "elastic:${ELASTIC_PASSWORD}" -H 'Content-Type: application/json' "$@"; }
+# Bulk upload of an NDJSON file: esbulk <file> [extra query string]
+esbulk() { curl -s -u "elastic:${ELASTIC_PASSWORD}" -H 'Content-Type: application/x-ndjson' \
+             -X POST "${ES_URL}/_bulk${2:+?$2}" --data-binary "@$1"; }
+# Kibana API request (kbn-xsrf header is mandatory for write requests)
+kbc() { curl -s -u "elastic:${ELASTIC_PASSWORD}" -H 'kbn-xsrf: true' -H 'Content-Type: application/json' "$@"; }
+# Run an SQL file:   essql <file> [txt|csv|json]
+essql() { jq -Rs '{query: .}' "$1" | esc -X POST "${ES_URL}/_sql?format=${2:-txt}" -d @-; }
+# Run an ES|QL file: esql <file> [txt|csv|json]
+esql() { jq -Rs '{query: .}' "$1" | esc -X POST "${ES_URL}/_query?format=${2:-txt}" -d @-; }
+EOF
+source ~/es-lab/lab.env
+type esc | head -1
+esc is a function
+Step 1.3: Write the Compose file
+cat <<'EOF' > ~/es-lab/docker-compose.yml
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    container_name: es01
+    environment:
+      - node.name=es01
+      - cluster.name=dccs-lab
+      - discovery.type=single-node
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - xpack.security.enabled=true
+      - xpack.security.http.ssl.enabled=false
+      - xpack.security.transport.ssl.enabled=false
+      - xpack.license.self_generated.type=basic
+      - ES_JAVA_OPTS=-Xms1g -Xmx1g
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    ports:
+      - "127.0.0.1:9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs -u elastic:${ELASTIC_PASSWORD} 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' > /dev/null || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+kibana:
+    image: docker.elastic.co/kibana/kibana:${STACK_VERSION}
+    container_name: kib01
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    environment:
+      - SERVER_NAME=kib01
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+      - ELASTICSEARCH_USERNAME=kibana_system
+      - ELASTICSEARCH_PASSWORD=${KIBANA_PASSWORD}
+      - XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - XPACK_SECURITY_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - XPACK_REPORTING_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+    ports:
+      - "127.0.0.1:5601:5601"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -I http://localhost:5601 | grep -q 'HTTP/1.1 302 Found'"]
+      interval: 10s
+      timeout: 10s
+      retries: 60
+      start_period: 60s
+volumes:
+  esdata:
+EOF
+cd ~/es-lab && docker compose config --quiet && echo "compose file OK"
+compose file OK
+Both ports are bound to 127.0.0.1, so the services are not exposed to the network.
+Step 1.4: Start Elasticsearch and wait for it to become healthy
+cd ~/es-lab
+docker compose up -d elasticsearch
+for i in $(seq 1 60); do
+  st=$(docker inspect -f '{{.State.Health.Status}}' es01 2>/dev/null)
+  [ "$st" = "healthy" ] && break
+  sleep 5
+done
+echo "es01: $st"
+[+] Running 3/3
+ ✔ Network es-lab_default      Created
+ ✔ Volume "es-lab_esdata"      Created
+ ✔ Container es01              Started
+es01: healthy
+If the status stays starting or the container exits, see Troubleshooting. The usual causes are vm.max_map_count and memory.
+Step 1.5: Prove security is enforced, then authenticate
+First, send a request without credentials:
+curl -s "$ES_URL" | jq '{status, type: .error.type}'
+{
+  "status": 401,
+  "type": "security_exception"
+}
+Now authenticate as elastic:
+esc "$ES_URL" | jq '{cluster_name, version: .version.number}'
+esc "$ES_URL/_license" | jq -r '.license.type'
+{
+  "cluster_name": "dccs-lab",
+  "version": "8.15.3"
+}
+basic
+Step 1.6: Set the kibana_system password and start Kibana
+jq -n --arg p "$KIBANA_PASSWORD" '{password: $p}' \
+  | esc -X POST "$ES_URL/_security/user/kibana_system/_password" -d @-
+echo
+docker compose up -d kibana
+for i in $(seq 1 60); do
+  s=$(curl -s -u "elastic:$ELASTIC_PASSWORD" "$KB_URL/api/status" 2>/dev/null | jq -r '.status.overall.level // empty' 2>/dev/null)
+  [ "$s" = "available" ] && break
+  sleep 5
+done
+echo "Kibana: ${s:-not ready}"
+{}
+[+] Running 2/2
+ ✔ Container es01   Healthy
+ ✔ Container kib01  Started
+Kibana: available
+Kibana typically needs 60 to 120 seconds to start on 2 vCPUs.
+Verification
+source ~/es-lab/lab.env
+docker compose -f ~/es-lab/docker-compose.yml ps --format 'table {{.Name}}\t{{.Status}}'
+esc "$ES_URL/_cluster/health" | jq '{status, number_of_nodes}'
+kbc "$KB_URL/api/status" | jq '{version: .version.number, level: .status.overall.level}'
+NAME    STATUS
+es01    Up 4 minutes (healthy)
+kib01   Up 2 minutes (healthy)
+{
+  "status": "green",
+  "number_of_nodes": 1
+}
+{
+  "version": "8.15.3",
+  "level": "available"
+}
+
+Task 2: Acquire, Profile and Clean the Dataset with pandas
+The dataset is the public taxis.csv from the seaborn-data repository. It is a 6,433-row sample of NYC TLC yellow and green taxi trips from March 2019, with these columns:
+pickup, dropoff, passengers, distance, fare, tip, tolls, total, color, payment, pickup_zone, dropoff_zone, pickup_borough, dropoff_borough
+Step 2.1: Download the dataset
+cd ~/es-lab
+curl -fsSL -o data/taxis.csv https://raw.githubusercontent.com/mwaskom/seaborn-data/master/taxis.csv
+wc -l data/taxis.csv
+head -3 data/taxis.csv
+6434 data/taxis.csv
+pickup,dropoff,passengers,distance,fare,tip,tolls,total,color,payment,pickup_zone,dropoff_zone,pickup_borough,dropoff_borough
+2019-03-23 20:21:09,2019-03-23 20:27:24,1,1.6,7.0,2.15,0.0,12.95,yellow,credit card,Lenox Hill West,UN/Turtle Bay South,Manhattan,Manhattan
+2019-03-29 13:47:42,2019-03-29 13:58:33,1,0.79,5.0,1.0,0.0,9.3,yellow,cash,Upper West Side South,Upper West Side South,Manhattan,Manhattan
+There are 6,434 lines: one header line plus 6,433 trips.
+Offline fallback. Use this only if the download fails, for example because a proxy blocks GitHub. The script generates a synthetic file with the same schema, so every later step still works, although your numbers will differ.
+cat <<'EOF' > ~/es-lab/gen_taxis.py
+#!/usr/bin/env python3
+"""Generate a synthetic taxis.csv with the seaborn schema (fallback only)."""
+import numpy as np
+import pandas as pd
+rng = np.random.default_rng(42)
+n = 6433
+zones = {
+    "Manhattan": ["Midtown Center", "Upper East Side North", "Lenox Hill West",
+                  "Murray Hill", "Clinton East", "Penn Station/Madison Sq West"],
+    "Queens": ["JFK Airport", "LaGuardia Airport", "Astoria", "Long Island City/Hunters Point"],
+    "Brooklyn": ["Williamsburg (North Side)", "Park Slope", "Downtown Brooklyn/MetroTech"],
+    "Bronx": ["Mott Haven/Port Morris", "Fordham South"],
+}
+pb = rng.choice(list(zones), size=n, p=[0.80, 0.10, 0.07, 0.03])
+db = rng.choice(list(zones), size=n, p=[0.80, 0.10, 0.07, 0.03])
+pz = [rng.choice(zones[b]) for b in pb]
+dz = [rng.choice(zones[b]) for b in db]
+pickup = pd.Timestamp("2019-03-01") + pd.to_timedelta(rng.integers(0, 31 * 86400, n), unit="s")
+dist = np.round(rng.gamma(2.0, 1.5, n), 2)
+dropoff = pickup + pd.to_timedelta((dist * 240 + rng.integers(60, 600, n)).astype(int), unit="s")
+fare = np.round(2.5 + dist * 2.5, 1)
+payment = rng.choice(["credit card", "cash"], size=n, p=[0.72, 0.28])
+tip = np.where(payment == "credit card", np.round(fare * rng.uniform(0.1, 0.3, n), 2), 0.0)
+tolls = np.where(np.isin(pz, ["JFK Airport", "LaGuardia Airport"]), 5.76, 0.0)
+total = np.round(fare + tip + tolls + 3.3, 2)
+df = pd.DataFrame({
+    "pickup": pickup.strftime("%Y-%m-%d %H:%M:%S"), "dropoff": dropoff.strftime("%Y-%m-%d %H:%M:%S"),
+    "passengers": rng.integers(1, 5, n), "distance": dist, "fare": fare, "tip": tip,
+    "tolls": tolls, "total": total, "color": rng.choice(["yellow", "green"], size=n, p=[0.85, 0.15]),
+    "payment": payment, "pickup_zone": pz, "dropoff_zone": dz,
+    "pickup_borough": pb, "dropoff_borough": db,
+})
+df.to_csv("data/taxis.csv", index=False)
+print(f"Wrote synthetic data/taxis.csv with {len(df)} rows")
+EOF
+# Only if the download failed:
+# cd ~/es-lab && .venv/bin/python gen_taxis.py
+Step 2.2: Write the preparation script
+The script performs these steps:
+1. Profiles the data.
+2. Applies explicit cleaning rules.
+3. Assigns deterministic IDs. Re-loading the same IDs updates documents instead of duplicating them.
+4. Converts timestamps to ISO 8601.
+5. Omits missing values instead of sending NaN. NaN is not valid JSON.
+6. Writes the NDJSON file, a cleaned CSV for cross-checks, and the expected document count.
+cat <<'EOF' > ~/es-lab/prepare.py
+#!/usr/bin/env python3
+"""Profile and clean the NYC taxi CSV, then produce Elasticsearch Bulk NDJSON."""
+import json
+from pathlib import Path
+import pandas as pd
+SRC = Path("data/taxis.csv")
+CLEAN_CSV = Path("data/taxis_clean.csv")
+NDJSON = Path("data/taxis.ndjson")
+COUNT_FILE = Path("data/expected_count.txt")
+INDEX = "taxi-trips-2019.03"
+TS_FMT = "%Y-%m-%dT%H:%M:%S"
+TEXT_COLS = ["color", "payment", "pickup_zone", "dropoff_zone", "pickup_borough", "dropoff_borough"]
+df = pd.read_csv(SRC)
+print(f"Loaded {len(df)} rows x {df.shape[1]} columns from {SRC}")
+print("\nColumn types:")
+print(df.dtypes.to_string())
+missing = df.isna().sum()
+print("\nMissing values (non-zero only):")
+print(missing[missing > 0].to_string())
+print("\nNumeric summary:")
+print(df[["passengers", "distance", "fare", "tip", "tolls", "total"]].describe().round(2).to_string())
+print("\nTrips by colour:")
+print(df["color"].value_counts().to_string())
+# ---- Cleaning ---------------------------------------------------------------
+df["pickup"] = pd.to_datetime(df["pickup"], format="%Y-%m-%d %H:%M:%S")
+df["dropoff"] = pd.to_datetime(df["dropoff"], format="%Y-%m-%d %H:%M:%S")
+for col in TEXT_COLS:
+    df[col] = df[col].str.strip()
+rules = {
+    "dropoff before pickup": df["dropoff"] < df["pickup"],
+    "negative fare or total": (df["fare"] < 0) | (df["total"] < 0),
+    "trip longer than 6 hours": (df["dropoff"] - df["pickup"]) > pd.Timedelta(hours=6),
+}
+bad = pd.Series(False, index=df.index)
+print()
+for name, mask in rules.items():
+    print(f"Rule '{name}': {int(mask.sum())} rows flagged")
+    bad |= mask
+df = df[~bad].sort_values("pickup", kind="stable").reset_index(drop=True)
+df.insert(0, "trip_id", [f"trip-{i:05d}" for i in range(1, len(df) + 1)])
+print(f"\nKept {len(df)} rows after cleaning")
+def to_native(value):
+    """Convert pandas/numpy scalars to JSON-serialisable Python values."""
+    if isinstance(value, pd.Timestamp):
+        return value.strftime(TS_FMT)
+    if hasattr(value, "item"):
+        return value.item()
+    return value
+with NDJSON.open("w") as fh:
+    for rec in df.to_dict(orient="records"):
+        doc = {k: to_native(v) for k, v in rec.items() if not pd.isna(v)}
+        fh.write(json.dumps({"index": {"_index": INDEX, "_id": doc["trip_id"]}}) + "\n")
+        fh.write(json.dumps(doc) + "\n")
+out = df.copy()
+out["pickup"] = out["pickup"].dt.strftime(TS_FMT)
+out["dropoff"] = out["dropoff"].dt.strftime(TS_FMT)
+out.to_csv(CLEAN_CSV, index=False)
+COUNT_FILE.write_text(f"{len(df)}\n")
+print(f"Wrote {NDJSON} ({2 * len(df)} lines), {CLEAN_CSV} and {COUNT_FILE}")
+EOF
+cd ~/es-lab && .venv/bin/python prepare.py
+Loaded 6433 rows x 14 columns from data/taxis.csv
+Column types:
+pickup              object
+dropoff             object
+passengers           int64
+distance           float64
+fare               float64
+...
+Missing values (non-zero only):
+payment            <n>
+pickup_zone        <n>
+dropoff_zone       <n>
+pickup_borough     <n>
+dropoff_borough    <n>
+...
+Trips by colour:
+color
+yellow    <n>
+green     <n>
+Rule 'dropoff before pickup': <n> rows flagged
+Rule 'negative fare or total': <n> rows flagged
+Rule 'trip longer than 6 hours': <n> rows flagged
+Kept <N> rows after cleaning
+Wrote data/taxis.ndjson (<2N> lines), data/taxis_clean.csv and data/expected_count.txt
+<n> and <N> stand for values that depend on the dataset. With the real seaborn file, <N> is at or very close to 6433, because the dataset is already quite clean. From now on, data/expected_count.txt is the authoritative document count.
+Step 2.3: Inspect the NDJSON and split it into bulk chunks
+Real pipelines send bulk requests in batches. A good starting size is 5 to 15 MB, or a few thousand documents, per request. Each document uses two lines (action plus source), so the split size must be an even number of lines.
+cd ~/es-lab
+head -2 data/taxis.ndjson | jq -c .
+rm -f data/chunks/part-*
+split -l 4000 -d --additional-suffix=.ndjson data/taxis.ndjson data/chunks/part-
+wc -l data/chunks/part-*.ndjson
+{"index":{"_index":"taxi-trips-2019.03","_id":"trip-00001"}}
+{"trip_id":"trip-00001","pickup":"2019-03-01T00:...","dropoff":"2019-03-01T00:...","passengers":1,"distance":...,"fare":...,"tip":...,"tolls":0.0,"total":...,"color":"...","payment":"...","pickup_zone":"...","dropoff_zone":"...","pickup_borough":"...","dropoff_borough":"..."}
+   4000 data/chunks/part-00.ndjson
+   4000 data/chunks/part-01.ndjson
+   4000 data/chunks/part-02.ndjson
+    866 data/chunks/part-03.ndjson
+  12866 total
+The last line counts assume 6,433 kept rows. Your totals will match 2 x expected_count.
+Verification
+cd ~/es-lab
+N=$(cat data/expected_count.txt)
+echo "expected docs: $N"
+[ "$(wc -l < data/taxis.ndjson)" -eq $((2*N)) ] && echo "PASS ndjson line count"
+jq -e . data/taxis.ndjson > /dev/null && echo "PASS every NDJSON line is valid JSON"
+grep -c 'NaN' data/taxis.ndjson
+expected docs: 6433
+PASS ndjson line count
+PASS every NDJSON line is valid JSON
+0
+
+Task 3: Index Template, Strict Mapping, Alias and Ingest Pipeline
+Relying on dynamic mapping in analytics work is a common source of bad results. For example, zones mapped as text cannot be aggregated, and money stored as float produces rounding noise. In this task you define the index structure explicitly before any data arrives.
+Step 3.1: Write the ingest pipeline (contains a TODO)
+The pipeline taxi-enrich must do the following:
+Processor	Behaviour
+set	Write ingested_at = ingest timestamp.
+script (tag time_features)	Parse pickup and dropoff (ISO local datetime). Compute duration_min (one decimal), pickup_hour (0-23) and day_of_week (e.g. SATURDAY). Provided.
+script (tag tip_pct)	TODO. If fare and tip exist and fare > 0, set tip_pct = tip / fare * 100 rounded to 2 decimals. Otherwise leave the field absent.
+lowercase	Normalise payment, ignoring documents where it is missing.
+on_failure	Do not drop the document. Set ingest_error to "<tag>: <message>".
+Painless strings inside JSON should use single quotes, which avoids escaping. Write the starter file:
+cat <<'EOF' > ~/es-lab/pipeline-taxi-enrich.json
+{
+  "description": "Enrich NYC taxi trips with derived analytics fields",
+  "processors": [
+    { "set": { "field": "ingested_at", "value": "{{{_ingest.timestamp}}}" } },
+    {
+      "script": {
+        "tag": "time_features",
+        "lang": "painless",
+        "source": "if (ctx.pickup != null && ctx.dropoff != null) { LocalDateTime p = LocalDateTime.parse(ctx.pickup); LocalDateTime d = LocalDateTime.parse(ctx.dropoff); ctx.duration_min = Math.round(ChronoUnit.SECONDS.between(p, d) / 6.0) / 10.0; ctx.pickup_hour = p.getHour(); ctx.day_of_week = p.getDayOfWeek().toString(); }"
+      }
+    },
+    {
+      "script": {
+        "tag": "tip_pct",
+        "lang": "painless",
+        "source": "TODO: compute ctx.tip_pct = tip / fare * 100 rounded to 2 decimals, only when fare > 0"
+      }
+    },
+    { "lowercase": { "field": "payment", "ignore_missing": true } }
+  ],
+  "on_failure": [
+    { "set": { "field": "ingest_error", "value": "{{ _ingest.on_failure_processor_tag }}: {{ _ingest.on_failure_message }}" } }
+  ]
+}
+EOF
+Replace the TODO source with your own Painless code.
+Hints:
+• ctx.fare and ctx.tip hold the document values.
+• Math.round(x * 10000.0) / 100.0 rounds a ratio to a percentage with 2 decimals.
+• Guard against null and against fare == 0.
+Reference solution (try it yourself first):
+"source": "if (ctx.fare != null && ctx.tip != null && ctx.fare > 0) { ctx.tip_pct = Math.round(ctx.tip / ctx.fare * 10000.0) / 100.0; }"
+To apply the reference solution non-interactively:
+cd ~/es-lab
+jq '(.processors[] | select(.script.tag == "tip_pct") | .script.source) =
+    "if (ctx.fare != null && ctx.tip != null && ctx.fare > 0) { ctx.tip_pct = Math.round(ctx.tip / ctx.fare * 10000.0) / 100.0; }"' \
+  pipeline-taxi-enrich.json > /tmp/p.json && mv /tmp/p.json pipeline-taxi-enrich.json
+Upload the pipeline:
+esc -X PUT "$ES_URL/_ingest/pipeline/taxi-enrich" -d @pipeline-taxi-enrich.json | jq .
+{
+  "acknowledged": true
+}
+Step 3.2: Test the pipeline with _simulate before indexing anything
+The first document is the first trip from the CSV. The second document has a broken date format, to prove that on_failure works.
+cat <<'EOF' > ~/es-lab/simulate.json
+{
+  "docs": [
+    { "_source": { "trip_id": "sim-1", "pickup": "2019-03-23T20:21:09", "dropoff": "2019-03-23T20:27:24",
+                   "passengers": 1, "distance": 1.6, "fare": 7.0, "tip": 2.15, "tolls": 0.0, "total": 12.95,
+                   "color": "yellow", "payment": "Credit Card" } },
+    { "_source": { "trip_id": "sim-2", "pickup": "23/03/2019 20:21", "dropoff": "23/03/2019 20:40",
+                   "fare": 10.0, "tip": 0.0 } }
+  ]
+}
+EOF
+cd ~/es-lab
+esc -X POST "$ES_URL/_ingest/pipeline/taxi-enrich/_simulate" -d @simulate.json \
+  | jq '.docs[]._source | {trip_id, duration_min, pickup_hour, day_of_week, tip_pct, payment, ingest_error}'
+{
+  "trip_id": "sim-1",
+  "duration_min": 6.3,
+  "pickup_hour": 20,
+  "day_of_week": "SATURDAY",
+  "tip_pct": 30.71,
+  "payment": "credit card",
+  "ingest_error": null
+}
+{
+  "trip_id": "sim-2",
+  "duration_min": null,
+  "pickup_hour": null,
+  "day_of_week": null,
+  "tip_pct": null,
+  "payment": null,
+  "ingest_error": "time_features: <parse error message>"
+}
+Here is how the first document's values are derived:
+• 6 min 15 s = 375 s. 375 / 6.0 = 62.5, which Math.round rounds to 63, giving 6.3 minutes.
+• 2.15 / 7.0 x 100 = 30.71 %.
+• 23 March 2019 was a Saturday.
+For the second document, the first failing processor stops the pipeline and on_failure records why. The exact message text varies; it often reads runtime error or a Text '23/03/2019 20:21' could not be parsed message.
+Step 3.3: Create the index template with a strict mapping and alias
+The template applies these design decisions:
+• dynamic: strict. Unknown fields cause the document to be rejected, so schema drift is caught early.
+• keyword for categorical fields. These fields support aggregations and exact filters.
+• Zones as keyword with a text sub-field. You can aggregate on pickup_zone and full-text search on pickup_zone.text.
+• Money as scaled_float with scaling_factor: 100. Values are stored internally as cent-precision longs, which is compact and exact.
+• A date format that accepts ISO and the raw CSV format.
+• number_of_replicas: 0. A single node cannot host replicas, so this keeps the cluster green.
+• index.default_pipeline. Every write is enriched automatically.
+• Alias taxi-trips. Queries never depend on the physical index name.
+cat <<'EOF' > ~/es-lab/template-taxi-trips.json
+{
+  "index_patterns": ["taxi-trips-*"],
+  "priority": 200,
+  "_meta": { "description": "NYC taxi trips analytics indices", "owner": "dccs-l3-lab" },
+  "template": {
+    "settings": {
+      "number_of_shards": 1,
+      "number_of_replicas": 0,
+      "index.default_pipeline": "taxi-enrich",
+      "index.refresh_interval": "5s"
+    },
+    "aliases": { "taxi-trips": {} },
+    "mappings": {
+      "dynamic": "strict",
+      "properties": {
+        "trip_id":         { "type": "keyword" },
+        "pickup":          { "type": "date", "format": "strict_date_optional_time||yyyy-MM-dd HH:mm:ss" },
+        "dropoff":         { "type": "date", "format": "strict_date_optional_time||yyyy-MM-dd HH:mm:ss" },
+        "passengers":      { "type": "integer" },
+        "distance":        { "type": "float" },
+        "fare":            { "type": "scaled_float", "scaling_factor": 100 },
+        "tip":             { "type": "scaled_float", "scaling_factor": 100 },
+        "tolls":           { "type": "scaled_float", "scaling_factor": 100 },
+        "total":           { "type": "scaled_float", "scaling_factor": 100 },
+        "color":           { "type": "keyword" },
+        "payment":         { "type": "keyword" },
+        "pickup_zone":     { "type": "keyword", "fields": { "text": { "type": "text" } } },
+        "dropoff_zone":    { "type": "keyword", "fields": { "text": { "type": "text" } } },
+        "pickup_borough":  { "type": "keyword" },
+        "dropoff_borough": { "type": "keyword" },
+        "duration_min":    { "type": "float" },
+        "tip_pct":         { "type": "float" },
+        "pickup_hour":     { "type": "integer" },
+        "day_of_week":     { "type": "keyword" },
+        "ingested_at":     { "type": "date" },
+        "ingest_error":    { "type": "keyword" }
+      }
+    }
+  }
+}
+EOF
+cd ~/es-lab
+esc -X PUT "$ES_URL/_index_template/taxi-trips-template" -d @template-taxi-trips.json | jq .
+{
+  "acknowledged": true
+}
+Step 3.4: Simulate which settings a new index would receive, then create it
+esc -X POST "$ES_URL/_index_template/_simulate_index/taxi-trips-2019.03" \
+  | jq '{pipeline: .template.settings.index.default_pipeline, replicas: .template.settings.index.number_of_replicas, aliases: .template.aliases, overlapping}'
+esc -X PUT "$ES_URL/taxi-trips-2019.03" | jq .
+{
+  "pipeline": "taxi-enrich",
+  "replicas": "0",
+  "aliases": {
+    "taxi-trips": {}
+  },
+  "overlapping": []
+}
+{
+  "acknowledged": true,
+  "shards_acknowledged": true,
+  "index": "taxi-trips-2019.03"
+}
+An empty overlapping list means no other template competes for this index name.
+Verification
+esc "$ES_URL/taxi-trips/_mapping" | jq '.[].mappings | {dynamic, fare: .properties.fare, zone: .properties.pickup_zone}'
+esc "$ES_URL/_cat/aliases/taxi-trips?v&h=alias,index"
+esc -X POST "$ES_URL/_ingest/pipeline/taxi-enrich/_simulate" -d @$HOME/es-lab/simulate.json | jq '.docs[0]._source.tip_pct'
+{
+  "dynamic": "strict",
+  "fare": {
+    "type": "scaled_float",
+    "scaling_factor": 100
+  },
+  "zone": {
+    "type": "keyword",
+    "fields": {
+      "text": {
+        "type": "text"
+      }
+    }
+  }
+}
+alias      index
+taxi-trips taxi-trips-2019.03
+30.71
+
+Task 4: Bulk Ingestion, Idempotency and Rejected-Document Troubleshooting
+Step 4.1: Load all chunks with the Bulk API
+A bulk response returns HTTP 200 even when individual documents fail. Always inspect the errors flag and the per-item results.
+cd ~/es-lab
+for f in data/chunks/part-*.ndjson; do
+  printf '%s  ' "$f"
+  esbulk "$f" | jq -c '{took, errors, items: (.items | length),
+                        results: ([.items[].index.result] | group_by(.) | map({(.[0]): length}) | add)}'
+done
+esc -X POST "$ES_URL/taxi-trips/_refresh" | jq -c '._shards'
+data/chunks/part-00.ndjson  {"took":<ms>,"errors":false,"items":2000,"results":{"created":2000}}
+data/chunks/part-01.ndjson  {"took":<ms>,"errors":false,"items":2000,"results":{"created":2000}}
+data/chunks/part-02.ndjson  {"took":<ms>,"errors":false,"items":2000,"results":{"created":2000}}
+data/chunks/part-03.ndjson  {"took":<ms>,"errors":false,"items":433,"results":{"created":433}}
+{"total":1,"successful":1,"failed":0}
+Step 4.2: Confirm counts, enrichment and pipeline health
+N=$(cat ~/es-lab/data/expected_count.txt)
+echo "expected: $N  indexed: $(esc "$ES_URL/taxi-trips/_count" | jq .count)"
+esc -X POST "$ES_URL/taxi-trips/_count" -d '{"query":{"exists":{"field":"ingest_error"}}}' | jq '{docs_with_ingest_error: .count}'
+esc -X POST "$ES_URL/taxi-trips/_count" -d '{"query":{"exists":{"field":"tip_pct"}}}' | jq '{docs_with_tip_pct: .count}'
+esc "$ES_URL/_cat/indices/taxi-trips-*?v&h=index,health,docs.count,store.size"
+expected: 6433  indexed: 6433
+{
+  "docs_with_ingest_error": 0
+}
+{
+  "docs_with_tip_pct": <slightly fewer than total: trips with fare 0 have no tip_pct>
+}
+index              health docs.count store.size
+taxi-trips-2019.03 green        6433      <~1-2mb>
+Step 4.3: Prove the load is idempotent
+Re-run the first chunk. Because every document has a fixed _id, Elasticsearch overwrites the existing documents instead of creating new ones.
+cd ~/es-lab
+esbulk data/chunks/part-00.ndjson "refresh=wait_for" \
+  | jq -c '{errors, results: ([.items[].index.result] | group_by(.) | map({(.[0]): length}) | add), version_of_first: .items[0].index._version}'
+esc "$ES_URL/taxi-trips/_count" | jq .count
+{"errors":false,"results":{"updated":2000},"version_of_first":2}
+6433
+Step 4.4: Troubleshoot rejected documents
+A partner system sends three malformed records. Load them and diagnose each failure.
+cat <<'EOF' > ~/es-lab/data/bad.ndjson
+{"index":{"_index":"taxi-trips-2019.03","_id":"bad-001"}}
+{"trip_id":"bad-001","pickup":"2019-03-10T10:00:00","dropoff":"2019-03-10T10:15:00","passengers":"two","distance":2.1,"fare":10.0,"tip":1.0,"tolls":0.0,"total":12.3,"color":"yellow","payment":"cash"}
+{"index":{"_index":"taxi-trips-2019.03","_id":"bad-002"}}
+{"trip_id":"bad-002","pickup":"2019-03-10T11:00:00","dropoff":"2019-03-10T11:20:00","passengers":1,"distance":3.4,"fare":15.0,"tip":3.0,"tolls":0.0,"total":19.3,"color":"yellow","payment":"credit card","driver_name":"J. Smith"}
+{"index":{"_index":"taxi-trips-2019.03","_id":"bad-003"}}
+{"trip_id":"bad-003","pickup":"10/03/2019 12:00","dropoff":"10/03/2019 12:30","passengers":1,"distance":5.0,"fare":20.0,"tip":0.0,"tolls":0.0,"total":21.3,"color":"green","payment":"cash"}
+EOF
+cd ~/es-lab
+esbulk data/bad.ndjson "refresh=wait_for" \
+  | jq '{errors, failures: [.items[] | select(.index.error) | {id: .index._id, status: .index.status, type: .index.error.type, reason: (.index.error.reason | .[0:110])}]}'
+{
+  "errors": true,
+  "failures": [
+    {
+      "id": "bad-001",
+      "status": 400,
+      "type": "document_parsing_exception",
+      "reason": "[1:...] failed to parse field [passengers] of type [integer] in document with id 'bad-001'..."
+    },
+    {
+      "id": "bad-002",
+      "status": 400,
+      "type": "strict_dynamic_mapping_exception",
+      "reason": "[1:...] mapping set to strict, dynamic introduction of [driver_name] within [_doc] is not allowed"
+    },
+    {
+      "id": "bad-003",
+      "status": 400,
+      "type": "document_parsing_exception",
+      "reason": "[1:...] failed to parse field [pickup] of type [date] in document with id 'bad-003'..."
+    }
+  ]
+}
+Depending on the exact 8.x patch release, the type may be reported as mapper_parsing_exception or document_parsing_exception. The reason text is what matters.
+For bad-003, two things happen in sequence:
+1. The pipeline fails first and on_failure records the failure.
+2. The mapping then rejects the date that cannot be parsed.
+In other words, on_failure protects the pipeline, but it cannot override the mapping.
+Step 4.5: Fix the records yourself
+Create data/fixed.ndjson containing corrected versions of all three records, keeping the same _id values. Apply these fixes:
+Record	Fix
+bad-001	passengers must be the integer 2.
+bad-002	Remove driver_name. It is not part of the agreed schema.
+bad-003	Convert both timestamps to ISO format: 2019-03-10T12:00:00 and 2019-03-10T12:30:00.
+Expected result when you load the file: errors:false and three created results.
+Reference solution:
+cat <<'EOF' > ~/es-lab/data/fixed.ndjson
+{"index":{"_index":"taxi-trips-2019.03","_id":"bad-001"}}
+{"trip_id":"bad-001","pickup":"2019-03-10T10:00:00","dropoff":"2019-03-10T10:15:00","passengers":2,"distance":2.1,"fare":10.0,"tip":1.0,"tolls":0.0,"total":12.3,"color":"yellow","payment":"cash"}
+{"index":{"_index":"taxi-trips-2019.03","_id":"bad-002"}}
+{"trip_id":"bad-002","pickup":"2019-03-10T11:00:00","dropoff":"2019-03-10T11:20:00","passengers":1,"distance":3.4,"fare":15.0,"tip":3.0,"tolls":0.0,"total":19.3,"color":"yellow","payment":"credit card"}
+{"index":{"_index":"taxi-trips-2019.03","_id":"bad-003"}}
+{"trip_id":"bad-003","pickup":"2019-03-10T12:00:00","dropoff":"2019-03-10T12:30:00","passengers":1,"distance":5.0,"fare":20.0,"tip":0.0,"tolls":0.0,"total":21.3,"color":"green","payment":"cash"}
+EOF
+cd ~/es-lab
+esbulk data/fixed.ndjson "refresh=wait_for" | jq -c '{errors, results: [.items[].index.result]}'
+esc "$ES_URL/taxi-trips/_doc/bad-003" | jq -c '._source | {duration_min, pickup_hour, day_of_week, tip_pct}'
+{"errors":false,"results":["created","created","created"]}
+{"duration_min":30.0,"pickup_hour":12,"day_of_week":"SUNDAY","tip_pct":0.0}
+Step 4.6: Remove the test records with _delete_by_query
+The test records must not distort the real analysis.
+esc -X POST "$ES_URL/taxi-trips/_delete_by_query?refresh=true" \
+  -d '{"query":{"prefix":{"trip_id":"bad-"}}}' | jq '{deleted, failures}'
+{
+  "deleted": 3,
+  "failures": []
+}
+Verification
+N=$(cat ~/es-lab/data/expected_count.txt)
+C=$(esc "$ES_URL/taxi-trips/_count" | jq .count)
+[ "$C" -eq "$N" ] && echo "PASS count $C equals expected $N" || echo "FAIL count $C vs $N"
+esc -X POST "$ES_URL/taxi-trips/_count" -d '{"query":{"prefix":{"trip_id":"bad-"}}}' | jq '{bad_docs_left: .count}'
+esc "$ES_URL/taxi-trips/_doc/trip-00001" | jq -c '._source | {trip_id, pickup, duration_min, pickup_hour, day_of_week, tip_pct}'
+PASS count 6433 equals expected 6433
+{
+  "bad_docs_left": 0
+}
+{"trip_id":"trip-00001","pickup":"2019-03-01T00:...","duration_min":...,"pickup_hour":0,"day_of_week":"FRIDAY","tip_pct":...}
+
+Task 5: Query DSL and Aggregations
+In this task, all queries are stored as files in ~/es-lab/queries/. That makes them reviewable, reusable and runnable from scripts.
+Step 5.1: Full-text search combined with a bucket aggregation
+Which pickup zones mention "airport"? The query runs against pickup_zone.text, which is analysed (tokenised and lowercased). The aggregation runs on the keyword field, which holds exact values.
+cat <<'EOF' > ~/es-lab/queries/q1_airport_fulltext.json
+{
+  "size": 2,
+  "_source": ["trip_id", "pickup", "pickup_zone", "dropoff_zone", "fare", "tip_pct"],
+  "query": { "match": { "pickup_zone.text": "airport" } },
+  "aggs": {
+    "zones": { "terms": { "field": "pickup_zone", "size": 10 } },
+    "avg_fare": { "avg": { "field": "fare" } }
+  }
+}
+EOF
+cd ~/es-lab
+esc -X POST "$ES_URL/taxi-trips/_search" -d @queries/q1_airport_fulltext.json \
+  | jq '{total: .hits.total.value, zones: [.aggregations.zones.buckets[] | {(.key): .doc_count}] | add, avg_airport_fare: (.aggregations.avg_fare.value*100|round/100), sample: .hits.hits[0]._source}'
+{
+  "total": <n>,
+  "zones": {
+    "JFK Airport": <n>,
+    "LaGuardia Airport": <n>
+  },
+  "avg_airport_fare": <roughly 3x the overall average fare>,
+  "sample": { "trip_id": "...", "pickup_zone": "LaGuardia Airport", ... }
+}
+If you run the same query against the keyword field ("pickup_zone": "airport"), you get zero hits. Try it, and make sure you can explain why.
+Step 5.2: Filter context with bool
+Find Manhattan pickups, paid by credit card, with tips of at least 25 % and a drop-off outside Manhattan. The clauses are placed in filter and must_not, so they are not scored and their results are cacheable.
+cat <<'EOF' > ~/es-lab/queries/q2_bool_filter.json
+{
+  "size": 3,
+  "track_total_hits": true,
+  "_source": ["trip_id", "pickup_zone", "dropoff_zone", "dropoff_borough", "fare", "tip", "tip_pct"],
+  "query": {
+    "bool": {
+      "filter": [
+        { "term":  { "pickup_borough": "Manhattan" } },
+        { "term":  { "payment": "credit card" } },
+        { "range": { "tip_pct": { "gte": 25 } } }
+      ],
+      "must_not": [
+        { "term": { "dropoff_borough": "Manhattan" } }
+      ]
+    }
+  },
+  "sort": [ { "tip_pct": "desc" }, { "trip_id": "asc" } ]
+}
+EOF
+cd ~/es-lab
+esc -X POST "$ES_URL/taxi-trips/_search" -d @queries/q2_bool_filter.json \
+  | jq '{total: .hits.total.value, max_score: .hits.max_score, top: [.hits.hits[]._source | {trip_id, dropoff_borough, tip_pct}]}'
+{
+  "total": <n>,
+  "max_score": null,
+  "top": [
+    { "trip_id": "trip-....", "dropoff_borough": "Brooklyn", "tip_pct": <highest> },
+    ...
+  ]
+}
+max_score is null because the query is sorted by a field and uses only filter context.
+Step 5.3: Borough profile with nested metric aggregations
+cat <<'EOF' > ~/es-lab/queries/q3_borough_stats.json
+{
+  "size": 0,
+  "track_total_hits": true,
+  "aggs": {
+    "distinct_pickup_zones": { "cardinality": { "field": "pickup_zone" } },
+    "by_borough": {
+      "terms": { "field": "pickup_borough", "size": 10, "missing": "UNKNOWN" },
+      "aggs": {
+        "avg_fare":     { "avg": { "field": "fare" } },
+        "avg_distance": { "avg": { "field": "distance" } },
+        "revenue":      { "sum": { "field": "total" } },
+        "tip_pct_pct":  { "percentiles": { "field": "tip_pct", "percents": [50, 90] } },
+        "payment_mix":  { "terms": { "field": "payment", "size": 3 } }
+      }
+    },
+    "distance_bands": {
+      "range": {
+        "field": "distance",
+        "ranges": [
+          { "key": "short (<2 mi)",  "to": 2 },
+          { "key": "medium (2-5)",   "from": 2, "to": 5 },
+          { "key": "long (5-10)",    "from": 5, "to": 10 },
+          { "key": "very long (10+)","from": 10 }
+        ]
+      },
+      "aggs": { "avg_tip_pct": { "avg": { "field": "tip_pct" } } }
+    }
+  }
+}
+EOF
+cd ~/es-lab
+esc -X POST "$ES_URL/taxi-trips/_search" -d @queries/q3_borough_stats.json > /tmp/q3.json
+jq -r '"distinct pickup zones: \(.aggregations.distinct_pickup_zones.value)"' /tmp/q3.json
+jq -r '.aggregations.by_borough.buckets[] |
+  [.key, .doc_count, (.avg_fare.value*100|round/100), (.avg_distance.value*100|round/100),
+   (.revenue.value|round), .tip_pct_pct.values["50.0"], .tip_pct_pct.values["90.0"]] | @tsv' /tmp/q3.json \
+  | column -t -s $'\t' -N BOROUGH,TRIPS,AVG_FARE,AVG_MILES,REVENUE,TIP_P50,TIP_P90
+jq -r '.aggregations.distance_bands.buckets[] | "\(.key)\t\(.doc_count)\t\(.avg_tip_pct.value // 0 | .*100|round/100)"' /tmp/q3.json | column -t -s $'\t'
+distinct pickup zones: <n, roughly 190-200>
+BOROUGH        TRIPS  AVG_FARE  AVG_MILES  REVENUE  TIP_P50  TIP_P90
+Manhattan      <n>    <n>       <n>        <n>      <n>      <n>
+Queens         <n>    <n>       <n>        <n>      <n>      <n>
+Brooklyn       <n>    ...
+Bronx          <n>    ...
+UNKNOWN        <n>    ...
+...
+short (<2 mi)     <n>  <n>
+medium (2-5)      <n>  <n>
+long (5-10)       <n>  <n>
+very long (10+)   <n>  <n>
+How to read the output:
+• Manhattan dominates the trip count, at roughly four in five trips.
+• Queens has the highest average fare and distance because it contains both airports.
+• The median tip percentage is 0 for any group dominated by cash payments. Cash tips are not recorded in TLC data, which is a real data-quality caveat worth reporting.
+• percentiles results are approximate (TDigest), whereas avg and sum are exact.
+Step 5.4: Daily trend with pipeline aggregations
+A date_histogram with extended_bounds and min_doc_count: 0 guarantees a bucket for every day of March, even days with no trips. moving_fn smooths revenue over 7 days. max_bucket is a sibling pipeline aggregation; here it finds the busiest day and the highest-revenue day.
+cat <<'EOF' > ~/es-lab/queries/q4_daily_trend.json
+{
+  "size": 0,
+  "query": { "range": { "pickup": { "gte": "2019-03-01", "lt": "2019-04-01" } } },
+  "aggs": {
+    "per_day": {
+      "date_histogram": {
+        "field": "pickup",
+        "calendar_interval": "day",
+        "format": "yyyy-MM-dd",
+        "min_doc_count": 0,
+        "extended_bounds": { "min": "2019-03-01", "max": "2019-03-31" }
+      },
+      "aggs": {
+        "revenue": { "sum": { "field": "total" } },
+        "revenue_7d_avg": {
+          "moving_fn": { "buckets_path": "revenue", "window": 7, "script": "MovingFunctions.unweightedAvg(values)" }
+        }
+      }
+    },
+    "busiest_day":     { "max_bucket": { "buckets_path": "per_day>_count" } },
+    "top_revenue_day": { "max_bucket": { "buckets_path": "per_day>revenue" } }
+  }
+}
+EOF
+cd ~/es-lab
+esc -X POST "$ES_URL/taxi-trips/_search" -d @queries/q4_daily_trend.json > /tmp/q4.json
+jq -r '.aggregations.per_day.buckets[:7][] | "\(.key_as_string)\t\(.doc_count)\t\(.revenue.value|round)\t\(.revenue_7d_avg.value // "n/a")"' /tmp/q4.json \
+  | column -t -s $'\t' -N DAY,TRIPS,REVENUE,REV_7D_AVG
+jq '{days: (.aggregations.per_day.buckets|length), busiest_day: .aggregations.busiest_day, top_revenue_day: .aggregations.top_revenue_day}' /tmp/q4.json
+DAY         TRIPS  REVENUE  REV_7D_AVG
+2019-03-01  <n>    <n>      n/a
+2019-03-02  <n>    <n>      <n>
+...
+{
+  "days": 31,
+  "busiest_day": { "value": <n>, "keys": ["2019-03-xx"] },
+  "top_revenue_day": { "value": <n>, "keys": ["2019-03-xx"] }
+}
+The first moving_fn value is empty because the 7-day window covers only previous buckets, and the first day has none.
+Step 5.5: Your turn: hourly credit-card tipping (TODO)
+The business question is: at which hour of the day do credit-card passengers tip the highest percentage, and how far do they travel at that hour?
+Specification for queries/q5_hourly_tips.json:
+• size: 0.
+• A bool.filter that keeps only payment = credit card.
+• A terms aggregation named by_hour on pickup_hour, with size: 24 and ordered by key ascending.
+• Two sub-aggregations: avg_tip (average tip_pct) and avg_distance (average distance).
+• A sibling max_bucket aggregation named best_hour with buckets path by_hour>avg_tip.
+Starter file (it will fail until every TODO is replaced):
+cat <<'EOF' > ~/es-lab/queries/q5_hourly_tips.json
+{
+  "size": 0,
+  "query": {
+    "bool": {
+      "filter": [
+        { "TODO_term_query": "payment must equal 'credit card'" }
+      ]
+    }
+  },
+  "aggs": {
+    "by_hour": {
+      "terms": { "field": "TODO", "size": 24, "order": { "TODO": "asc" } },
+      "aggs": {
+        "avg_tip":      { "TODO_metric": "average of tip_pct" },
+        "avg_distance": { "TODO_metric": "average of distance" }
+      }
+    },
+    "best_hour": { "TODO_pipeline_agg": { "buckets_path": "TODO" } }
+  }
+}
+EOF
+Edit the file with nano ~/es-lab/queries/q5_hourly_tips.json or vi, then run:
+cd ~/es-lab
+esc -X POST "$ES_URL/taxi-trips/_search" -d @queries/q5_hourly_tips.json \
+  | jq '{hours: (.aggregations.by_hour.buckets|length), best_hour: .aggregations.best_hour,
+         first3: [.aggregations.by_hour.buckets[:3][] | {hour: .key, trips: .doc_count, avg_tip: (.avg_tip.value*100|round/100)}]}'
+Expected shape of the result:
+{
+  "hours": 24,
+  "best_hour": { "value": <n>, "keys": ["<hour>"] },
+  "first3": [
+    { "hour": 0, "trips": <n>, "avg_tip": <n> },
+    { "hour": 1, "trips": <n>, "avg_tip": <n> },
+    { "hour": 2, "trips": <n>, "avg_tip": <n> }
+  ]
+}
+max_bucket always returns its keys as strings, even for numeric terms. Note the value of best_hour.keys[0]; you will cross-check it in Task 6.
+Reference solution:
+cat <<'EOF' > ~/es-lab/queries/q5_hourly_tips.json
+{
+  "size": 0,
+  "query": { "bool": { "filter": [ { "term": { "payment": "credit card" } } ] } },
+  "aggs": {
+    "by_hour": {
+      "terms": { "field": "pickup_hour", "size": 24, "order": { "_key": "asc" } },
+      "aggs": {
+        "avg_tip":      { "avg": { "field": "tip_pct" } },
+        "avg_distance": { "avg": { "field": "distance" } }
+      }
+    },
+    "best_hour": { "max_bucket": { "buckets_path": "by_hour>avg_tip" } }
+  }
+}
+EOF
+Verification
+cd ~/es-lab
+T=$(jq .hits.total.value /tmp/q3.json); S=$(jq '[.aggregations.by_borough.buckets[].doc_count]|add' /tmp/q3.json)
+[ "$T" -eq "$S" ] && echo "PASS borough buckets (incl. UNKNOWN) sum to total: $S" || echo "FAIL $S vs $T"
+jq -e '.aggregations.by_borough.sum_other_doc_count == 0' /tmp/q3.json > /dev/null && echo "PASS no docs hidden in sum_other_doc_count"
+jq -e '.aggregations.per_day.buckets | length == 31' /tmp/q4.json > /dev/null && echo "PASS 31 daily buckets"
+esc -X POST "$ES_URL/taxi-trips/_search" -d @queries/q5_hourly_tips.json | jq -e '.aggregations.by_hour.buckets | length == 24' > /dev/null && echo "PASS q5 returns 24 hour buckets"
+PASS borough buckets (incl. UNKNOWN) sum to total: 6433
+PASS no docs hidden in sum_other_doc_count
+PASS 31 daily buckets
+PASS q5 returns 24 hour buckets
+
+Task 6: Elasticsearch SQL and ES|QL
+Many analysts already think in SQL. Elasticsearch offers two options:
+• Elasticsearch SQL (_sql) translates SQL into Query DSL and aggregations.
+• ES|QL (_query) is a piped query language with its own compute engine. It became generally available in 8.14.
+Both are included in the free Basic licence.
+Step 6.1: Elasticsearch SQL
+Index names containing - must be double-quoted in SQL. String literals use single quotes.
+cat <<'EOF' > ~/es-lab/queries/sql_borough.sql
+SELECT pickup_borough AS borough,
+       COUNT(*) AS trips,
+       ROUND(AVG(fare), 2) AS avg_fare,
+       ROUND(SUM(total), 0) AS revenue
+FROM "taxi-trips"
+WHERE pickup_borough IS NOT NULL
+GROUP BY pickup_borough
+ORDER BY trips DESC
+LIMIT 10
+EOF
+cat <<'EOF' > ~/es-lab/queries/sql_daily.sql
+SELECT HISTOGRAM(pickup, INTERVAL 1 DAY) AS day, COUNT(*) AS trips, ROUND(SUM(total), 2) AS revenue
+FROM "taxi-trips"
+GROUP BY day
+ORDER BY day
+LIMIT 5
+EOF
+cat <<'EOF' > ~/es-lab/queries/sql_best_hour.sql
+SELECT pickup_hour AS hour, COUNT(*) AS trips, ROUND(AVG(tip_pct), 2) AS avg_tip
+FROM "taxi-trips"
+WHERE payment = 'credit card'
+GROUP BY pickup_hour
+ORDER BY avg_tip DESC
+LIMIT 5
+EOF
+cd ~/es-lab
+essql queries/sql_borough.sql
+essql queries/sql_daily.sql
+essql queries/sql_best_hour.sql
+    borough    |     trips     |   avg_fare    |    revenue
+---------------+---------------+---------------+---------------
+Manhattan      |<n>            |<n>            |<n>
+Queens         |<n>            |<n>            |<n>
+Brooklyn       |<n>            |<n>            |<n>
+...
+          day           |     trips     |    revenue
+------------------------+---------------+---------------
+2019-03-01T00:00:00.000Z|<n>            |<n>
+...
+     hour      |     trips     |    avg_tip
+---------------+---------------+---------------
+<best hour>    |<n>            |<n>
+...
+Compare the borough figures with the output from Step 5.3. They must be identical.
+Step 6.2: See what SQL becomes, then export results as CSV
+_sql/translate shows the DSL that a query generates. GROUP BY queries are translated into a composite aggregation named groupby. Composite aggregations are also the right tool when you need to page through very many buckets.
+cd ~/es-lab
+jq -Rs '{query: .}' queries/sql_borough.sql | esc -X POST "$ES_URL/_sql/translate" -d @- \
+  | jq '{size, agg_type: (.aggregations.groupby | keys), sources: [.aggregations.groupby.composite.sources[] | keys[0]]}'
+essql queries/sql_borough.sql csv > reports/sql_borough.csv
+head -3 reports/sql_borough.csv
+{
+  "size": 0,
+  "agg_type": [
+    "aggregations",
+    "composite"
+  ],
+  "sources": [
+    "<generated id>"
+  ]
+}
+borough,trips,avg_fare,revenue
+Manhattan,<n>,<n>,<n>
+Queens,<n>,<n>,<n>
+Step 6.3: ES|QL
+An ES|QL query starts with FROM and passes rows through | commands. These include WHERE, EVAL, STATS ... BY, SORT, KEEP and LIMIT. Results are capped at 1000 rows unless you set LIMIT.
+cat <<'EOF' > ~/es-lab/queries/esql_borough.esql
+FROM taxi-trips-*
+| WHERE pickup_borough IS NOT NULL
+| STATS trips = COUNT(*), avg_fare = AVG(fare), med_duration = MEDIAN(duration_min) BY pickup_borough
+| EVAL avg_fare_r = ROUND(avg_fare, 2)
+| KEEP pickup_borough, trips, avg_fare_r, med_duration
+| SORT trips DESC
+EOF
+cat <<'EOF' > ~/es-lab/queries/esql_daily.esql
+FROM taxi-trips-*
+| EVAL day = DATE_TRUNC(1 day, pickup)
+| STATS trips = COUNT(*), revenue = SUM(total) BY day
+| EVAL revenue_r = ROUND(revenue, 0)
+| KEEP day, trips, revenue_r
+| SORT day
+| LIMIT 5
+EOF
+cat <<'EOF' > ~/es-lab/queries/esql_routes.esql
+FROM taxi-trips-*
+| WHERE pickup_zone IS NOT NULL AND dropoff_zone IS NOT NULL AND pickup_zone != dropoff_zone
+| STATS trips = COUNT(*), avg_fare = AVG(fare) BY pickup_zone, dropoff_zone
+| EVAL avg_fare_r = ROUND(avg_fare, 2)
+| KEEP pickup_zone, dropoff_zone, trips, avg_fare_r
+| SORT trips DESC
+| LIMIT 5
+EOF
+cd ~/es-lab
+esql queries/esql_borough.esql
+esql queries/esql_daily.esql
+esql queries/esql_routes.esql
+pickup_borough |     trips     |  avg_fare_r   | med_duration
+---------------+---------------+---------------+---------------
+Manhattan      |<n>            |<n>            |<n>
+Queens         |<n>            |<n>            |<n>
+...
+          day           |     trips     |   revenue_r
+------------------------+---------------+---------------
+2019-03-01T00:00:00.000Z|<n>            |<n>
+...
+     pickup_zone      |     dropoff_zone     |     trips     |  avg_fare_r
+----------------------+----------------------+---------------+---------------
+<busiest zone pair>   |...                   |<n>            |<n>
+...
+Step 6.4: Your turn: best tipping hour in ES|QL (TODO)
+Create queries/esql_best_hour.esql to this specification:
+• Keep only credit-card trips.
+• Do not use pickup_hour. Derive hour from pickup with DATE_EXTRACT("hour_of_day", pickup); this proves the pipeline computed the hour correctly.
+• Compute trips = COUNT(*) and avg_tip = AVG(tip_pct) by hour.
+• Sort by avg_tip descending before rounding, so that ties in the rounded value cannot reorder the rows.
+• Output only the columns hour, trips and avg_tip_r (rounded to 2 decimals), in that order, with LIMIT 5.
+Starter:
+cat <<'EOF' > ~/es-lab/queries/esql_best_hour.esql
+FROM taxi-trips-*
+| WHERE TODO
+| EVAL hour = TODO
+| STATS TODO BY hour
+| SORT TODO
+| EVAL avg_tip_r = TODO
+| KEEP TODO
+| LIMIT 5
+EOF
+Reference solution:
+cat <<'EOF' > ~/es-lab/queries/esql_best_hour.esql
+FROM taxi-trips-*
+| WHERE payment == "credit card"
+| EVAL hour = DATE_EXTRACT("hour_of_day", pickup)
+| STATS trips = COUNT(*), avg_tip = AVG(tip_pct) BY hour
+| SORT avg_tip DESC
+| EVAL avg_tip_r = ROUND(avg_tip, 2)
+| KEEP hour, trips, avg_tip_r
+| LIMIT 5
+EOF
+cd ~/es-lab && esql queries/esql_best_hour.esql
+     hour      |     trips     |   avg_tip_r
+---------------+---------------+---------------
+<best hour>    |<n>            |<n>
+...
+Verification
+The same question has now been answered three ways. The three answers must agree.
+cd ~/es-lab
+DSL=$(esc -X POST "$ES_URL/taxi-trips/_search" -d @queries/q5_hourly_tips.json | jq -r '.aggregations.best_hour.keys[0]')
+ESQL=$(esql queries/esql_best_hour.esql json | jq -r '.values[0][0]')
+SQL=$(essql queries/sql_best_hour.sql json | jq -r '.rows[0][0]')
+echo "DSL=$DSL  ES|QL=$ESQL  SQL=$SQL"
+[ "$DSL" = "$ESQL" ] && echo "PASS DSL and ES|QL agree on best tipping hour"
+ES_MAN=$(esql queries/esql_borough.esql json | jq -r '.values[] | select(.[0]=="Manhattan") | .[1]')
+SQL_MAN=$(essql queries/sql_borough.sql json | jq -r '.rows[] | select(.[0]=="Manhattan") | .[1]')
+[ "$ES_MAN" = "$SQL_MAN" ] && echo "PASS SQL and ES|QL agree on Manhattan trips: $ES_MAN"
+DSL=<h>  ES|QL=<h>  SQL=<h>
+PASS DSL and ES|QL agree on best tipping hour
+PASS SQL and ES|QL agree on Manhattan trips: <n>
+The SQL variant sorts by the rounded average. In the rare case of a tie at 2 decimals, its first row may differ. That is exactly why the specification asked you to sort before rounding in ES|QL.
+
+Task 7: Python Analytics with elasticsearch-py and pandas Cross-Checks
+A credible analytics deliverable is validated against an independent computation. In this task you will:
+• Compute borough statistics in Elasticsearch.
+• Recompute them in pandas from the cleaned CSV.
+• Fail loudly if the two disagree.
+• Export a scrolling extract of airport trips.
+Step 7.1: Create the starter script (three TODOs)
+cat <<'EOF' > ~/es-lab/analytics.py
+#!/usr/bin/env python3
+"""Borough analytics: Elasticsearch aggregations cross-checked against pandas."""
+import os
+import sys
+from pathlib import Path
+import pandas as pd
+from elasticsearch import Elasticsearch, helpers
+ES_URL = os.environ.get("ES_URL", "http://localhost:9200")
+es = Elasticsearch(ES_URL, basic_auth=("elastic", os.environ["ELASTIC_PASSWORD"]), request_timeout=30)
+REPORTS = Path("reports")
+REPORTS.mkdir(exist_ok=True)
+def es_borough_stats() -> pd.DataFrame:
+    """Return a DataFrame indexed by pickup_borough with columns trips, avg_fare, avg_distance."""
+    # TODO 1: build an aggregation named "by_borough": terms on pickup_borough (size 20)
+    #         with sub-aggregations "avg_fare" (avg of fare) and "avg_distance" (avg of distance).
+    aggs = {}
+    resp = es.search(index="taxi-trips", size=0, aggs=aggs)
+    rows = []
+    for bucket in resp["aggregations"]["by_borough"]["buckets"]:
+        # TODO 2: append a dict with keys pickup_borough, trips, avg_fare, avg_distance
+        pass
+    return pd.DataFrame(rows).set_index("pickup_borough").sort_index()
+def pandas_borough_stats() -> pd.DataFrame:
+    """Same statistics computed independently from the cleaned CSV."""
+    df = pd.read_csv("data/taxis_clean.csv")
+    # TODO 3: group by pickup_borough and compute trips (count of trip_id),
+    #         avg_fare (mean of fare) and avg_distance (mean of distance).
+    stats = pd.DataFrame()
+    return stats.sort_index()
+def airport_trips() -> pd.DataFrame:
+    """Pull every airport pickup with the scroll helper (works beyond 10,000 hits)."""
+    body = {
+        "query": {"match": {"pickup_zone.text": "airport"}},
+        "_source": ["trip_id", "pickup", "pickup_zone", "dropoff_borough", "distance", "fare", "tip_pct", "duration_min"],
+    }
+    docs = [hit["_source"] for hit in helpers.scan(es, index="taxi-trips", query=body, size=1000)]
+    return pd.DataFrame(docs).sort_values("trip_id")
+def main() -> int:
+    info = es.info()
+    print(f"Connected to {info['cluster_name']} (Elasticsearch {info['version']['number']})")
+es_df = es_borough_stats()
+    pd_df = pandas_borough_stats()
+    cmp = es_df.join(pd_df, how="outer", lsuffix="_es", rsuffix="_pd")
+    pd.set_option("display.width", 140)
+    print("\nBorough comparison (Elasticsearch vs pandas):")
+    print(cmp.round(3).to_string())
+counts_ok = bool((cmp["trips_es"] == cmp["trips_pd"]).all())
+    fare_diff = float((cmp["avg_fare_es"] - cmp["avg_fare_pd"]).abs().max())
+    dist_diff = float((cmp["avg_distance_es"] - cmp["avg_distance_pd"]).abs().max())
+    cmp.round(4).to_csv(REPORTS / "borough_report.csv")
+air = airport_trips()
+    air.to_csv(REPORTS / "airport_trips.csv", index=False)
+    print(f"\nAirport pickups exported: {len(air)} rows -> {REPORTS / 'airport_trips.csv'}")
+if counts_ok and fare_diff < 0.01 and dist_diff < 0.01:
+        print(f"CROSS-CHECK PASSED: {len(cmp)} boroughs, counts identical, "
+              f"max avg_fare diff {fare_diff:.4f}, max avg_distance diff {dist_diff:.4f}")
+        return 0
+    print(f"CROSS-CHECK FAILED: counts_ok={counts_ok}, fare_diff={fare_diff}, dist_diff={dist_diff}")
+    return 1
+if __name__ == "__main__":
+    sys.exit(main())
+EOF
+Step 7.2: Complete the TODOs
+Specification:
+• TODO 1. aggs must be a dict using the same JSON structure as Query DSL.
+• TODO 2. Read bucket["key"], bucket["doc_count"], bucket["avg_fare"]["value"] and bucket["avg_distance"]["value"].
+• TODO 3. Use pandas named aggregation: df.groupby("pickup_borough").agg(trips=(...), ...).
+Reference solutions for each TODO (try first):
+# TODO 1
+aggs = {
+    "by_borough": {
+        "terms": {"field": "pickup_borough", "size": 20},
+        "aggs": {
+            "avg_fare": {"avg": {"field": "fare"}},
+            "avg_distance": {"avg": {"field": "distance"}},
+        },
+    }
+}
+# TODO 2  (replace 'pass')
+rows.append({
+    "pickup_borough": bucket["key"],
+    "trips": bucket["doc_count"],
+    "avg_fare": bucket["avg_fare"]["value"],
+    "avg_distance": bucket["avg_distance"]["value"],
+})
+# TODO 3
+stats = df.groupby("pickup_borough").agg(
+    trips=("trip_id", "count"),
+    avg_fare=("fare", "mean"),
+    avg_distance=("distance", "mean"),
+)
+Step 7.3: Run the analysis
+cd ~/es-lab && source lab.env
+.venv/bin/python analytics.py; echo "exit code: $?"
+Connected to dccs-lab (Elasticsearch 8.15.3)
+Borough comparison (Elasticsearch vs pandas):
+                trips_es  avg_fare_es  avg_distance_es  trips_pd  avg_fare_pd  avg_distance_pd
+pickup_borough
+Bronx                <n>          <n>              <n>       <n>          <n>              <n>
+Brooklyn             <n>          ...
+Manhattan            <n>          ...
+Queens               <n>          ...
+...
+Airport pickups exported: <n> rows -> reports/airport_trips.csv
+CROSS-CHECK PASSED: <k> boroughs, counts identical, max avg_fare diff 0.0000, max avg_distance diff 0.0000
+exit code: 0
+Why is the distance difference not exactly zero? distance is mapped as a 32-bit float, while pandas uses 64-bit doubles. That is why the check uses a tolerance. The fare field, stored as scaled_float with 2 decimals, matches exactly.
+helpers.scan uses the scroll API internally. Use it, or search_after with a point-in-time, whenever you need more than index.max_result_window (10,000) hits. A plain from/size search cannot go beyond that limit.
+Verification
+cd ~/es-lab
+.venv/bin/python analytics.py > /tmp/analytics.out 2>&1 && grep -q 'CROSS-CHECK PASSED' /tmp/analytics.out && echo "PASS analytics cross-check"
+head -2 reports/borough_report.csv
+AIR_CSV=$(( $(wc -l < reports/airport_trips.csv) - 1 ))
+AIR_ES=$(esc -X POST "$ES_URL/taxi-trips/_count" -d '{"query":{"match":{"pickup_zone.text":"airport"}}}' | jq .count)
+[ "$AIR_CSV" -eq "$AIR_ES" ] && echo "PASS airport extract complete: $AIR_CSV rows"
+PASS analytics cross-check
+pickup_borough,trips_es,avg_fare_es,avg_distance_es,trips_pd,avg_fare_pd,avg_distance_pd
+Bronx,<n>,...
+PASS airport extract complete: <n> rows
+
+Task 8: Kibana Data Views, Saved Objects and Role-Based Access via APIs
+Without a browser, Kibana is managed exactly as an automation pipeline would manage it: through its REST APIs. Every write request needs the kbn-xsrf header.
+Step 8.1: Create a data view with a time field
+cat <<'EOF' > ~/es-lab/kibana/dataview.json
+{
+  "data_view": {
+    "id": "taxi-trips-dv",
+    "name": "NYC Taxi Trips (March 2019)",
+    "title": "taxi-trips",
+    "timeFieldName": "pickup"
+  },
+  "override": true
+}
+EOF
+cd ~/es-lab
+kbc -X POST "$KB_URL/api/data_views/data_view" -d @kibana/dataview.json \
+  | jq '.data_view | {id, name, title, timeFieldName}'
+kbc -X POST "$KB_URL/api/data_views/default" -d '{"data_view_id":"taxi-trips-dv","force":true}' | jq .
+{
+  "id": "taxi-trips-dv",
+  "name": "NYC Taxi Trips (March 2019)",
+  "title": "taxi-trips",
+  "timeFieldName": "pickup"
+}
+{
+  "acknowledged": true
+}
+The title is the index pattern. It points at the alias, so a future taxi-trips-2019.04 index can be added to the alias without touching Kibana.
+Step 8.2: Add a runtime field to the data view
+A runtime field is computed at query time from doc values; nothing is re-indexed. Fields defined in a data view exist only for Kibana. To use the same field in raw Elasticsearch queries, declare it in runtime_mappings, as shown below.
+cat <<'EOF' > ~/es-lab/kibana/runtime-field.json
+{
+  "name": "cost_per_mile",
+  "runtimeField": {
+    "type": "double",
+    "script": {
+      "source": "if (doc['distance'].size() > 0 && doc['total'].size() > 0 && doc['distance'].value > 0.5) { emit(doc['total'].value / doc['distance'].value); }"
+    }
+  }
+}
+EOF
+cd ~/es-lab
+kbc -X POST "$KB_URL/api/data_views/data_view/taxi-trips-dv/runtime_field" -d @kibana/runtime-field.json \
+  | jq '.data_view.runtimeFieldMap | keys'
+[
+  "cost_per_mile"
+]
+Run the same logic directly in Elasticsearch to compare boroughs:
+cat <<'EOF' > ~/es-lab/queries/q6_runtime_cost_per_mile.json
+{
+  "size": 0,
+  "runtime_mappings": {
+    "cost_per_mile": {
+      "type": "double",
+      "script": { "source": "if (doc['distance'].size() > 0 && doc['total'].size() > 0 && doc['distance'].value > 0.5) { emit(doc['total'].value / doc['distance'].value); }" }
+    }
+  },
+  "aggs": {
+    "by_borough": {
+      "terms": { "field": "pickup_borough", "size": 10 },
+      "aggs": { "avg_cpm": { "avg": { "field": "cost_per_mile" } } }
+    }
+  }
+}
+EOF
+cd ~/es-lab
+esc -X POST "$ES_URL/taxi-trips/_search" -d @queries/q6_runtime_cost_per_mile.json \
+  | jq -r '.aggregations.by_borough.buckets[] | "\(.key)\t\(.avg_cpm.value // 0 | .*100|round/100)"' | column -t
+Manhattan  <n>
+Queens     <n>
+Brooklyn   <n>
+...
+Trips under 0.5 miles are excluded from this calculation. Very short trips produce extreme cost-per-mile values that would dominate the averages.
+Step 8.3: Create a saved search that references the data view
+Saved objects reference each other through the references array. The searchSourceJSON attribute is a JSON string, so build it with jq rather than escaping it by hand.
+cd ~/es-lab
+SSJ=$(jq -cn '{query: {query: "pickup_zone.text : airport", language: "kuery"}, filter: [],
+              indexRefName: "kibanaSavedObjectMeta.searchSourceJSON.index"}')
+jq -n --arg ssj "$SSJ" '{
+  attributes: {
+    title: "Airport pickups",
+    description: "All trips picked up at JFK or LaGuardia",
+    columns: ["pickup_zone", "dropoff_borough", "fare", "tip_pct", "duration_min"],
+    sort: [["pickup", "desc"]],
+    kibanaSavedObjectMeta: { searchSourceJSON: $ssj }
+  },
+  references: [ { name: "kibanaSavedObjectMeta.searchSourceJSON.index", type: "index-pattern", id: "taxi-trips-dv" } ]
+}' > kibana/airport-search.json
+kbc -X POST "$KB_URL/api/saved_objects/search/airport-trips?overwrite=true" -d @kibana/airport-search.json \
+  | jq '{id, type, title: .attributes.title, refs: [.references[].id]}'
+{
+  "id": "airport-trips",
+  "type": "search",
+  "title": "Airport pickups",
+  "refs": [
+    "taxi-trips-dv"
+  ]
+}
+Find it with the Find API:
+kbc "$KB_URL/api/saved_objects/_find?type=search&search_fields=title&search=Airport*" \
+  | jq '{total, titles: [.saved_objects[].attributes.title]}'
+{
+  "total": 1,
+  "titles": [
+    "Airport pickups"
+  ]
+}
+Step 8.4: Export, delete and re-import, as you would to promote content between environments
+cd ~/es-lab
+kbc -X POST "$KB_URL/api/saved_objects/_export" \
+  -d '{"objects":[{"type":"search","id":"airport-trips"}],"includeReferencesDeep":true}' > kibana/export.ndjson
+wc -l < kibana/export.ndjson
+jq -c '{type, id, exportedCount, missingRefCount}' kibana/export.ndjson
+3
+{"type":"index-pattern","id":"taxi-trips-dv","exportedCount":null,"missingRefCount":null}
+{"type":"search","id":"airport-trips","exportedCount":null,"missingRefCount":null}
+{"type":null,"id":null,"exportedCount":2,"missingRefCount":0}
+includeReferencesDeep pulled in the data view automatically. The last line is the export summary.
+Delete the saved search, prove it is gone, then import it back. The import uses multipart form data, so do not use kbc here: its Content-Type: application/json header would break the upload.
+cd ~/es-lab
+kbc -X DELETE "$KB_URL/api/saved_objects/search/airport-trips" | jq -c .
+kbc "$KB_URL/api/saved_objects/search/airport-trips" | jq -c '{statusCode}'
+curl -s -u "elastic:$ELASTIC_PASSWORD" -H 'kbn-xsrf: true' \
+  -X POST "$KB_URL/api/saved_objects/_import?overwrite=true" \
+  --form file=@kibana/export.ndjson | jq '{success, successCount, ids: [.successResults[].id]}'
+{}
+{"statusCode":404}
+{
+  "success": true,
+  "successCount": 2,
+  "ids": [
+    "taxi-trips-dv",
+    "airport-trips"
+  ]
+}
+Step 8.5: Create a read-only analyst role and user
+The taxi_analyst role grants two kinds of privilege:
+• Elasticsearch: read and view_index_metadata on taxi-trips*.
+• Kibana: the read base privilege in all spaces. This allows viewing data views and saved objects, but not changing them.
+Kibana roles are defined through the Kibana role API, because the role must carry the Kibana privileges. The user is then created through Elasticsearch.
+cat <<'EOF' > ~/es-lab/kibana/role-taxi-analyst.json
+{
+  "elasticsearch": {
+    "cluster": [],
+    "indices": [ { "names": ["taxi-trips*"], "privileges": ["read", "view_index_metadata"] } ]
+  },
+  "kibana": [ { "base": ["read"], "spaces": ["*"] } ]
+}
+EOF
+cd ~/es-lab
+kbc -X PUT "$KB_URL/api/security/role/taxi_analyst" -d @kibana/role-taxi-analyst.json -o /dev/null -w 'role HTTP %{http_code}\n'
+jq -n --arg p "$ANALYST_PASSWORD" '{password: $p, roles: ["taxi_analyst"], full_name: "Taxi Analyst One"}' \
+  | esc -X POST "$ES_URL/_security/user/analyst1" -d @- | jq -c .
+esc "$ES_URL/_security/role/taxi_analyst" | jq -c '.taxi_analyst | {indices: [.indices[].names[]], apps: [.applications[].privileges[]]}'
+role HTTP 204
+{"created":true}
+{"indices":["taxi-trips*"],"apps":["read"]}
+Test what the analyst can and cannot do:
+A="analyst1:$ANALYST_PASSWORD"
+echo "count as analyst: $(curl -s -u "$A" "$ES_URL/taxi-trips/_count" | jq .count)"
+curl -s -u "$A" -X DELETE "$ES_URL/taxi-trips-2019.03/_doc/trip-00001" | jq -c '{status, type: .error.type}'
+curl -s -u "$A" -o /dev/null -w 'kibana GET data view: HTTP %{http_code}\n' "$KB_URL/api/data_views/data_view/taxi-trips-dv"
+curl -s -u "$A" -H 'kbn-xsrf: true' -H 'Content-Type: application/json' -o /dev/null \
+  -w 'kibana CREATE data view: HTTP %{http_code}\n' -X POST "$KB_URL/api/data_views/data_view" \
+  -d '{"data_view":{"title":"taxi-*","name":"analyst attempt"}}'
+count as analyst: 6433
+{"status":403,"type":"security_exception"}
+kibana GET data view: HTTP 200
+kibana CREATE data view: HTTP 403
+Verification
+kbc "$KB_URL/api/data_views/data_view/taxi-trips-dv" | jq -c '.data_view | {title, timeFieldName, runtime: (.runtimeFieldMap|keys)}'
+kbc "$KB_URL/api/saved_objects/search/airport-trips" | jq -c '{id, title: .attributes.title}'
+curl -s -u "analyst1:$ANALYST_PASSWORD" -o /dev/null -w '%{http_code}\n' -X DELETE "$ES_URL/taxi-trips-2019.03/_doc/trip-00001"
+{"title":"taxi-trips","timeFieldName":"pickup","runtime":["cost_per_mile"]}
+{"id":"airport-trips","title":"Airport pickups"}
+403
+
+Troubleshooting
+Symptom	Likely cause	Fix
+es01 exits; docker logs es01 shows max virtual memory areas vm.max_map_count [65530] is too low	Kernel setting not applied	sudo sysctl -w vm.max_map_count=262144, check the file in /etc/sysctl.d/, then docker compose up -d elasticsearch.
+es01 exits with code 137, or the host becomes unresponsive	Out of memory	Run free -h. Lower the heap to -Xms768m -Xmx768m in the compose file, stop other containers and retry.
+curl: (56) Recv failure or (52) Empty reply from server on port 9200	Elasticsearch is still starting, or TLS is enabled while you call http://	Wait until docker inspect -f '{{.State.Health.Status}}' es01 shows healthy. Confirm xpack.security.http.ssl.enabled=false is in the compose file.
+401 security_exception on every request	Wrong password, or helper variables not loaded in this shell	Run source ~/es-lab/lab.env and echo $ELASTIC_PASSWORD. If the volume was created with a different password, run docker compose down -v and start again.
+permission denied ... /var/run/docker.sock	Group membership not active in the current session	Log out of SSH and back in. Check with id -nG | grep docker.
+Kibana returns Kibana server is not ready yet for more than 3 minutes	kibana_system password not set or wrong	Run docker logs kib01 2>&1 | grep -i -E 'authenticat|error' | tail. Repeat Step 1.6, then docker compose restart kibana.
+Kibana logs: value of "elastic" is forbidden	Kibana was configured with the elastic superuser	Use ELASTICSEARCH_USERNAME=kibana_system, as in the provided compose file.
+Bulk returns The bulk request must be terminated by a newline [\n]	Last line missing \n, or curl -d used, which strips newlines	Always use --data-binary @file. Ensure the file ends with a newline (tail -c1 file | xxd).
+Bulk errors:true with strict_dynamic_mapping_exception	A document contains a field not in the mapping	Remove or rename the field, or deliberately add it to the template and the existing index mapping (PUT taxi-trips-2019.03/_mapping).
+Bulk error pipeline with id [taxi-enrich] does not exist	Index settings reference a pipeline that was never created or was deleted	Re-run Step 3.1 (PUT _ingest/pipeline/taxi-enrich).
+Documents have ingest_error set	A pipeline processor failed (often a date format) and on_failure caught it	Query {"exists":{"field":"ingest_error"}} and fix the source data. Test fixes with _simulate first.
+Need to change a field type after loading	Field types of existing indices cannot be changed	Update the template, create taxi-trips-2019.03-v2, POST _reindex, then move the alias with POST _aliases (remove plus add in one request).
+Cluster or index health is yellow	An index has replicas but there is only one node	PUT <index>/_settings {"index.number_of_replicas":0}.
+Writes fail with index [...] blocked by: [TOO_MANY_REQUESTS/12/disk usage exceeded flood-stage watermark]	Disk usage above 95 %	Free disk space (docker system prune, delete old files). The block lifts automatically once usage drops below the high watermark.
+SQL error Unknown index [taxi] or a parse error near -	Hyphenated index name not quoted	Write FROM "taxi-trips" with double quotes. Use single quotes for string literals.
+ES|QL verification_exception: Unknown column [...]	Typo or wrong case; ES|QL names are case-sensitive	Check the mapping with esc "$ES_URL/taxi-trips/_mapping" | jq.
+ES|QL returns at most 1000 rows	Default result limit	Add an explicit LIMIT n, up to the configured maximum.
+Kibana 400 ... Request must contain a kbn-xsrf header	Header missing on POST, PUT or DELETE	Use kbc or add -H 'kbn-xsrf: true'.
+Kibana import returns 415 Unsupported Media Type	Content-Type: application/json sent with --form	Use plain curl with --form file=@... and no explicit Content-Type.
+Python: BadRequestError(400, 'media_type_header_exception', ...)	elasticsearch 9.x client talking to an 8.x server	Run .venv/bin/pip install 'elasticsearch==8.15.1'.
+Python: KeyError: 'ELASTIC_PASSWORD'	Environment not loaded	source ~/es-lab/lab.env before running the script.
+Challenge Extension
+Build an entity-centric zone index with a Transform, then expose it in Kibana.
+Per-trip documents are ideal for drill-down. For questions about each zone, an entity-centric index with one document per pickup zone is faster and simpler. Transforms are included in the Basic licence.
+Requirements:
+1. Write transform-zone-stats.json for a batch transform named taxi-zone-stats.
+• Source: taxi-trips.
+• Destination index: taxi-zone-stats.
+• Pivot grouped by pickup_zone with these aggregations:
+• trips: value_count of trip_id.
+• avg_fare: avg of fare.
+• avg_tip_pct: avg of tip_pct.
+• revenue: sum of total.
+• p90_duration: percentiles of duration_min at 90.
+2. Check the output with POST _transform/_preview before creating anything.
+3. Create the transform with PUT _transform/taxi-zone-stats, start it, and poll GET _transform/taxi-zone-stats/_stats until state is stopped (batch transforms stop when finished).
+4. Write an ES|QL query against taxi-zone-stats listing the 10 zones with the highest revenue that have at least 20 trips, including avg_tip_pct rounded to 2 decimals.
+5. Create a second Kibana data view, taxi-zone-stats-dv, through the API. It has no time field.
+6. Add it to the export from Step 8.4, re-export both data views and the saved search into kibana/full-export.ndjson, and confirm that the summary line reports exportedCount: 3.
+Skeleton for step 1:
+cat <<'EOF' > ~/es-lab/transform-zone-stats.json
+{
+  "source": { "index": ["taxi-trips"] },
+  "dest":   { "index": "taxi-zone-stats" },
+  "pivot": {
+    "group_by": {
+      "pickup_zone": { "terms": { "field": "pickup_zone" } }
+    },
+    "aggregations": {
+      "trips":        { "value_count": { "field": "trip_id" } },
+      "TODO_avg_fare": {},
+      "TODO_avg_tip_pct": {},
+      "TODO_revenue": {},
+      "TODO_p90_duration": {}
+    }
+  },
+  "description": "One document per pickup zone"
+}
+EOF
+Success criteria:
+esc "$ES_URL/_transform/taxi-zone-stats/_stats" | jq -c '.transforms[0] | {state, docs_indexed: .stats.documents_indexed}'
+esc "$ES_URL/taxi-zone-stats/_count" | jq .count
+esc -X POST "$ES_URL/taxi-trips/_search" -d '{"size":0,"aggs":{"z":{"cardinality":{"field":"pickup_zone","precision_threshold":1000}}}}' | jq '.aggregations.z.value'
+{"state":"stopped","docs_indexed":<z>}
+<z>
+<z>
+All three numbers must be equal. The transform produces one document per distinct pickup zone. With precision_threshold set to 1000, the cardinality count is exact at this small number of zones.
+Validation Checklist
+Run this script at the end. It re-checks every task and prints PASS or FAIL for each item.
+cat <<'EOF' > ~/es-lab/validate.sh
+#!/usr/bin/env bash
+# Final validation for the Elasticsearch / Kibana analytics lab
+cd "$HOME/es-lab" || exit 1
+source ./lab.env
+PASS=0; FAIL=0
+check() {
+  if eval "$2" > /dev/null 2>&1; then printf 'PASS  %s\n' "$1"; PASS=$((PASS+1))
+  else printf 'FAIL  %s\n' "$1"; FAIL=$((FAIL+1)); fi
+}
+N=$(cat data/expected_count.txt 2>/dev/null || echo -1)
+# Task 1
+check "T1 Elasticsearch healthy (green/yellow)"   '[[ "$(esc "$ES_URL/_cluster/health" | jq -r .status)" =~ ^(green|yellow)$ ]]'
+check "T1 security enforced (anonymous = 401)"    '[ "$(curl -s -o /dev/null -w "%{http_code}" "$ES_URL")" = 401 ]'
+check "T1 Basic licence active"                   '[ "$(esc "$ES_URL/_license" | jq -r .license.type)" = basic ]'
+check "T1 Kibana available"                       '[ "$(kbc "$KB_URL/api/status" | jq -r .status.overall.level)" = available ]'
+# Task 2
+check "T2 NDJSON has 2 x expected lines"          '[ "$(wc -l < data/taxis.ndjson)" -eq $((2*N)) ]'
+check "T2 cleaned CSV row count matches"          '[ $(( $(wc -l < data/taxis_clean.csv) - 1 )) -eq "$N" ]'
+# Task 3
+check "T3 index template exists"                  'esc "$ES_URL/_index_template/taxi-trips-template" | jq -e ".index_templates | length == 1"'
+check "T3 mapping is strict"                      'esc "$ES_URL/taxi-trips/_mapping" | jq -e "[.[].mappings.dynamic][0] == \"strict\""'
+check "T3 pipeline computes tip_pct = 30.71"      'esc -X POST "$ES_URL/_ingest/pipeline/taxi-enrich/_simulate" -d @simulate.json | jq -e ".docs[0]._source.tip_pct == 30.71"'
+check "T3 alias taxi-trips exists"                '[ "$(esc -o /dev/null -w "%{http_code}" "$ES_URL/_alias/taxi-trips")" = 200 ]'
+# Task 4
+check "T4 document count equals expected"         '[ "$(esc "$ES_URL/taxi-trips/_count" | jq .count)" -eq "$N" ]'
+check "T4 no ingest errors"                       'esc -X POST "$ES_URL/taxi-trips/_count" -d "{\"query\":{\"exists\":{\"field\":\"ingest_error\"}}}" | jq -e ".count == 0"'
+check "T4 test records removed"                   'esc -X POST "$ES_URL/taxi-trips/_count" -d "{\"query\":{\"prefix\":{\"trip_id\":\"bad-\"}}}" | jq -e ".count == 0"'
+# Task 5
+check "T5 daily histogram has 31 buckets"         'esc -X POST "$ES_URL/taxi-trips/_search" -d @queries/q4_daily_trend.json | jq -e ".aggregations.per_day.buckets | length == 31"'
+check "T5 q5 hourly aggregation has 24 buckets"   'esc -X POST "$ES_URL/taxi-trips/_search" -d @queries/q5_hourly_tips.json | jq -e ".aggregations.by_hour.buckets | length == 24"'
+# Task 6
+check "T6 SQL query runs"                         'essql queries/sql_borough.sql json | jq -e ".rows | length > 0"'
+check "T6 ES|QL best hour equals DSL best hour"   '[ "$(esql queries/esql_best_hour.esql json | jq -r ".values[0][0]")" = "$(esc -X POST "$ES_URL/taxi-trips/_search" -d @queries/q5_hourly_tips.json | jq -r ".aggregations.best_hour.keys[0]")" ]'
+# Task 7
+check "T7 Python cross-check passes"              '.venv/bin/python analytics.py | grep -q "CROSS-CHECK PASSED"'
+check "T7 borough report written"                 '[ -s reports/borough_report.csv ]'
+# Task 8
+check "T8 data view with runtime field"           'kbc "$KB_URL/api/data_views/data_view/taxi-trips-dv" | jq -e ".data_view.runtimeFieldMap.cost_per_mile"'
+check "T8 saved search exists"                    'kbc "$KB_URL/api/saved_objects/search/airport-trips" | jq -e ".id == \"airport-trips\""'
+check "T8 export file has 2 objects"              'tail -1 kibana/export.ndjson | jq -e ".exportedCount == 2"'
+check "T8 analyst can read"                       '[ "$(curl -s -u "analyst1:$ANALYST_PASSWORD" "$ES_URL/taxi-trips/_count" | jq .count)" -eq "$N" ]'
+check "T8 analyst cannot delete (403)"            '[ "$(curl -s -o /dev/null -w "%{http_code}" -u "analyst1:$ANALYST_PASSWORD" -X DELETE "$ES_URL/taxi-trips-2019.03/_doc/trip-00001")" = 403 ]'
+echo
+echo "Result: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/es-lab/validate.sh
+~/es-lab/validate.sh
+PASS  T1 Elasticsearch healthy (green/yellow)
+PASS  T1 security enforced (anonymous = 401)
+PASS  T1 Basic licence active
+PASS  T1 Kibana available
+PASS  T2 NDJSON has 2 x expected lines
+PASS  T2 cleaned CSV row count matches
+PASS  T3 index template exists
+PASS  T3 mapping is strict
+PASS  T3 pipeline computes tip_pct = 30.71
+PASS  T3 alias taxi-trips exists
+PASS  T4 document count equals expected
+PASS  T4 no ingest errors
+PASS  T4 test records removed
+PASS  T5 daily histogram has 31 buckets
+PASS  T5 q5 hourly aggregation has 24 buckets
+PASS  T6 SQL query runs
+PASS  T6 ES|QL best hour equals DSL best hour
+PASS  T7 Python cross-check passes
+PASS  T7 borough report written
+PASS  T8 data view with runtime field
+PASS  T8 saved search exists
+PASS  T8 export file has 2 objects
+PASS  T8 analyst can read
+PASS  T8 analyst cannot delete (403)
+Result: 24 passed, 0 failed
+Cleanup
+Stop the stack and delete the Elasticsearch data volume. Indices, Kibana saved objects, users and roles all live in that volume, so they are removed with it.
+cd ~/es-lab
+docker compose down -v
+docker ps -a --filter name=es01 --filter name=kib01 --format '{{.Names}}' | wc -l
+docker volume ls | grep -c esdata
+[+] Running 4/4
+ ✔ Container kib01           Removed
+ ✔ Container es01            Removed
+ ✔ Volume es-lab_esdata      Removed
+ ✔ Network es-lab_default    Removed
+0
+0
+Optional steps to reclaim disk space and revert the host:
+docker image rm docker.elastic.co/kibana/kibana:8.15.3 docker.elastic.co/elasticsearch/elasticsearch:8.15.3
+rm -rf ~/es-lab/.venv
+# Keep your scripts and queries for revision; delete everything with:  rm -rf ~/es-lab
+# Revert the kernel setting (only if nothing else on this host needs it):
+# sudo rm /etc/sysctl.d/99-elasticsearch.conf && sudo sysctl -w vm.max_map_count=65530
+Summary and Key Takeaways
+• Security is on by default in Elasticsearch 8. Even a lab cluster runs with authentication. Kibana connects as kibana_system, never as elastic, and access for people is granted through roles that combine index privileges and Kibana feature privileges.
+• Design the mapping before loading data. keyword fields support aggregations and filters, while text sub-fields support full-text search. scaled_float stores money exactly and compactly. dynamic: strict turns schema drift into visible errors instead of silently corrupting analytics. Index templates plus aliases decouple consumers from physical index names.
+• Ingest pipelines are where you derive analytics fields. Always test with _simulate, and use on_failure so that a bad value is flagged rather than lost. Remember that the mapping still rejects documents it cannot parse.
+• The Bulk API returns per-item results. Always check errors and inspect failed items. Deterministic _ids make loads idempotent, so re-runs update documents instead of duplicating them.
+• Choose the aggregation type to fit the question:
+• Bucket aggregations (terms, range, date_histogram) segment the data.
+• Metric aggregations (avg, sum, percentiles, cardinality) summarise each segment.
+• Pipeline aggregations (moving_fn, max_bucket) compute over the buckets themselves.
+• Approximate metrics (percentiles, cardinality) trade exactness for scale.
+• SQL and ES|QL are front-ends for analysts. _sql/translate reveals the underlying DSL. ES|QL's piped WHERE | EVAL | STATS | SORT model is concise for ad-hoc analysis.
+• Cross-validate your numbers. Agreement between DSL, SQL, ES|QL and an independent pandas computation is what makes an analytics result trustworthy. Watch for type effects, such as 32-bit float against 64-bit pandas doubles.
+• Kibana is fully automatable without a browser. Data views, runtime fields and saved objects can be created, found, exported and imported through REST APIs. This is the basis for version-controlling dashboards and promoting them between environments.
+
+ 
