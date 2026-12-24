@@ -1,0 +1,1323 @@
+
+Vagrant I: Reproducible Multi-Machine Development Environments with the Docker Provider
+Overview
+Scenario. You are a junior DevSysOps engineer at Acme Corp. Developers keep reporting "works on my machine" problems because each person builds their own environment by hand. Your team lead wants every project to ship a Vagrantfile so that one command (vagrant up) builds a consistent, provisioned environment.
+Your lab server is itself a virtual machine and does not offer nested hardware virtualisation, so VirtualBox and libvirt guests are not available. Vagrant is provider-agnostic, so you will use its built-in Docker provider. Containers become your "machines". They are SSH-capable, provisioned by Vagrant, networked by Vagrant, and managed through the normal Vagrant lifecycle. Everything you learn here about Vagrantfiles, boxes, provisioners, networking, synced folders, multi-machine setups and triggers applies unchanged when you later switch to VirtualBox, libvirt or Hyper-V.
+What you will build:
+1. A Vagrant-compatible base image with SSH, a vagrant user, passwordless sudo and the Vagrant insecure key.
+2. A versioned, locally hosted Vagrant box (acme/ubuntu-ssh) with a box catalog.
+3. A single-machine Nginx web environment. It uses shell and file provisioners, a synced folder, a forwarded port, and a YAML-driven configuration with input validation.
+4. A three-tier multi-machine stack: web (Nginx reverse proxy), api (Python service) and cache (Redis). The tiers sit on a Vagrant private network and have host-side and guest-side triggers.
+5. Hands-on troubleshooting of realistic failures.
+Estimated time: 2.5 to 3 hours.
+Task	Topic	Time
+1	Install and configure Docker and Vagrant	15 min
+2	Build a Vagrant-ready base image and explore the machine lifecycle	25 min
+3	Package and publish a versioned local box	20 min
+4	Provisioning: shell inline, shell path, file, run-always, named provisioners	25 min
+5	Parameterised Vagrantfiles, port forwarding and synced folders	20 min
+6	Multi-machine environment with a private network	30 min
+7	Triggers and targeted multi-machine operations	20 min
+8	Troubleshooting drills	25 min
+Learning Objectives
+By the end of this lab you will be able to:
+• Install Vagrant from the official HashiCorp repository, pin its version, and select a provider.
+• Explain what a Vagrant base box must contain (user, SSH key, sudo) and build one.
+• Package a box, write a versioned box catalog, and add, list and reference boxes by name and version.
+• Use the machine lifecycle commands: up, status, ssh, ssh-config, halt, reload, provision, destroy, global-status, validate.
+• Write idempotent provisioners. This covers inline and path shell provisioners with args, file provisioners, named provisioners, run: "always" and --provision-with.
+• Configure forwarded ports, synced folders and private networks.
+• Drive a Vagrantfile from external YAML settings, with validation written in Ruby.
+• Define multi-machine environments with loops, a primary machine and machine-name regular expressions.
+• Use host-side (run) and guest-side (run_remote) triggers.
+• Diagnose syntax errors, provisioning failures, state drift, port collisions and SSH problems.
+Prerequisites
+• Comfortable with the Linux shell, apt, systemctl and editing files.
+• Basic Docker knowledge: images, containers, docker ps.
+• Basic reading knowledge of Ruby syntax. Vagrantfiles are Ruby.
+• An SSH session to the Ubuntu 22.04 lab server as a non-root user with sudo.
+Lab Environment Setup
+6. Check the resources available on the server.
+lsb_release -ds
+nproc
+free -h | awk 'NR<=2'
+df -h / | tail -1
+Ubuntu 22.04.x LTS
+2
+               total        used        free      shared  buff/cache   available
+Mem:           3.8Gi       ...
+/dev/sda1        29G  ...
+7. Create the lab directory layout.
+mkdir -p ~/vagrant-lab/{base-image,boxes/build,hello,web-single,acme-stack}
+tree -d ~/vagrant-lab 2>/dev/null || find ~/vagrant-lab -type d | sort
+/home/student/vagrant-lab
+/home/student/vagrant-lab/acme-stack
+/home/student/vagrant-lab/base-image
+/home/student/vagrant-lab/boxes
+/home/student/vagrant-lab/boxes/build
+/home/student/vagrant-lab/hello
+/home/student/vagrant-lab/web-single
+8. Set Vagrant environment variables for every future shell:
+• VAGRANT_DEFAULT_PROVIDER=docker makes Docker the default provider.
+• VAGRANT_CHECKPOINT_DISABLE=1 disables update checks.
+• VAGRANT_NO_PARALLEL=1 brings multi-machine environments up in definition order, which gives deterministic output.
+cat <<'EOF' >> ~/.bashrc
+# --- Vagrant lab settings ---
+export VAGRANT_DEFAULT_PROVIDER=docker
+export VAGRANT_CHECKPOINT_DISABLE=1
+export VAGRANT_NO_PARALLEL=1
+EOF
+source ~/.bashrc
+env | grep ^VAGRANT_ | sort
+VAGRANT_CHECKPOINT_DISABLE=1
+VAGRANT_DEFAULT_PROVIDER=docker
+VAGRANT_NO_PARALLEL=1
+
+Task 1: Install and Configure Docker and Vagrant
+Goal: a working Docker Engine usable without sudo, and a pinned Vagrant release from the HashiCorp repository.
+Steps
+9. Install Docker Engine and helper tools from the Ubuntu repositories.
+sudo apt-get update
+sudo apt-get install -y docker.io curl wget gnupg lsb-release jq tree
+sudo systemctl enable --now docker
+docker --version
+Docker version 24.0.x, build ...
+10. Allow your user to run Docker without sudo. Vagrant calls the docker CLI as your user, so this step is mandatory.
+sudo usermod -aG docker "$USER"
+Log out of the SSH session and reconnect. Group membership is only applied at login. Then confirm it:
+id -nG | tr ' ' '\n' | grep -x docker
+docker run --rm ubuntu:22.04 grep PRETTY_NAME /etc/os-release
+docker
+...
+PRETTY_NAME="Ubuntu 22.04.x LTS"
+11. Add the HashiCorp APT repository.
+wget -qO- https://apt.releases.hashicorp.com/gpg | \
+  sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | \
+  sudo tee /etc/apt/sources.list.d/hashicorp.list
+sudo apt-get update
+apt-cache madison vagrant | head -5
+   vagrant |    2.4.x-1 | https://apt.releases.hashicorp.com jammy/main amd64 Packages
+   vagrant |    2.4.1-1 | https://apt.releases.hashicorp.com jammy/main amd64 Packages
+   ...
+12. Install a pinned version and hold it, so that a later apt upgrade cannot change the behaviour of your Vagrantfiles.
+VAGRANT_VERSION=2.4.1-1     # must match a line from apt-cache madison
+sudo apt-get install -y "vagrant=${VAGRANT_VERSION}"
+sudo apt-mark hold vagrant
+vagrant --version
+vagrant set on hold.
+Vagrant 2.4.1
+13. Explore the CLI and confirm a clean starting state.
+vagrant --help | sed -n '1,12p'
+vagrant plugin list
+vagrant box list
+vagrant global-status
+No plugins installed.
+There are no installed boxes! Use `vagrant box add` to add some.
+...
+There are no active Vagrant environments on this computer! Or,
+you haven't destroyed and recreated Vagrant environments that were
+started with an older version of Vagrant.
+The Docker provider is built into Vagrant, so no plugin is needed.
+Verification
+docker info --format '{{.ServerVersion}}' && \
+vagrant --version && \
+apt-mark showhold | grep -x vagrant && \
+echo "TASK 1 OK"
+24.0.x
+Vagrant 2.4.1
+vagrant
+TASK 1 OK
+
+Task 2: Build a Vagrant-Ready Base Image and Explore the Machine Lifecycle
+Goal: understand what Vagrant expects of a guest, build one, and drive a machine through its full lifecycle.
+A Vagrant base machine conventionally provides the following:
+• A user named vagrant.
+• Passwordless sudo for that user.
+• An SSH server.
+• The publicly known Vagrant insecure public key in ~vagrant/.ssh/authorized_keys. On first boot, Vagrant replaces this key with a freshly generated per-machine key pair.
+Steps
+14. Locate the insecure public key(s) shipped inside the Vagrant package and collect them into one file.
+cd ~/vagrant-lab/base-image
+find /opt/vagrant -type f -path '*/keys/vagrant.pub*'
+cat $(find /opt/vagrant -type f -path '*/keys/vagrant.pub*') | sort -u > vagrant_authorized_keys
+cut -d' ' -f1,3 vagrant_authorized_keys
+/opt/vagrant/embedded/gems/gems/vagrant-2.4.1/keys/vagrant.pub
+...
+ssh-rsa vagrant insecure public key
+ssh-ed25519 vagrant insecure public key
+You must see at least one ssh-rsa or ssh-ed25519 line. The exact file list depends on the Vagrant release.
+15. Write the Dockerfile for the base image.
+cat <<'EOF' > ~/vagrant-lab/base-image/Dockerfile
+# Acme Vagrant base image: behaves like a minimal Vagrant base box
+FROM ubuntu:22.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      openssh-server sudo ca-certificates curl iproute2 procps less \
+ && rm -rf /var/lib/apt/lists/*
+# Vagrant conventions: user "vagrant", password "vagrant", passwordless sudo
+RUN useradd -m -s /bin/bash vagrant \
+ && echo 'vagrant:vagrant' | chpasswd \
+ && echo 'vagrant ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/vagrant \
+ && chmod 0440 /etc/sudoers.d/vagrant
+# Vagrant insecure public key (replaced by Vagrant on first boot)
+COPY vagrant_authorized_keys /home/vagrant/.ssh/authorized_keys
+RUN chmod 700 /home/vagrant/.ssh \
+ && chmod 600 /home/vagrant/.ssh/authorized_keys \
+ && chown -R vagrant:vagrant /home/vagrant/.ssh
+# sshd needs its privilege-separation dir and host keys
+RUN mkdir -p /run/sshd \
+ && ssh-keygen -A \
+ && sed -i 's/^#\?UseDNS.*/UseDNS no/' /etc/ssh/sshd_config
+LABEL org.acme.box="acme/ubuntu-ssh" org.acme.version="1.0.0"
+EXPOSE 22
+CMD ["/usr/sbin/sshd", "-D", "-e"]
+EOF
+16. Build the image and smoke-test it with plain Docker.
+cd ~/vagrant-lab/base-image
+docker build -t acme/ubuntu-ssh:1.0.0 .
+docker images acme/ubuntu-ssh
+docker run -d --name sshtest acme/ubuntu-ssh:1.0.0
+sleep 2
+docker exec sshtest pgrep -a sshd
+docker exec sshtest sudo -u vagrant sudo -n true && echo "passwordless sudo OK"
+docker rm -f sshtest
+REPOSITORY        TAG       IMAGE ID       CREATED          SIZE
+acme/ubuntu-ssh   1.0.0     ...            ...              ~180MB
+1 sshd: /usr/sbin/sshd -D -e [listener] 0 of 10-100 startups
+passwordless sudo OK
+sshtest
+17. Write your first Vagrantfile. It uses the image directly without a box.
+cat <<'EOF' > ~/vagrant-lab/hello/Vagrantfile
+# -*- mode: ruby -*-
+# First Vagrantfile: Docker provider using a local image directly
+Vagrant.configure("2") do |config|
+  config.vm.provider "docker" do |d|
+    d.image           = "acme/ubuntu-ssh:1.0.0"
+    d.name            = "acme-hello"
+    d.has_ssh         = true   # Vagrant talks to the guest over SSH
+    d.remains_running = true   # the container must keep running (sshd -D)
+  end
+end
+EOF
+cd ~/vagrant-lab/hello
+vagrant validate
+Vagrantfile validated successfully.
+18. Bring the machine up.
+vagrant up
+Bringing machine 'default' up with 'docker' provider...
+==> default: Creating and configuring docker networks...
+==> default: Creating the container...
+    default:   Name: acme-hello
+    default:  Image: acme/ubuntu-ssh:1.0.0
+    default: Volume: /home/student/vagrant-lab/hello:/vagrant
+...
+==> default: Waiting for machine to boot. This may take a few minutes...
+    default: SSH address: 172.17.0.2:22
+    default: SSH username: vagrant
+    default: SSH auth method: private key
+    default: Vagrant insecure key detected. Vagrant will automatically replace
+    default: this with a newly generated keypair for better security.
+    default: Inserting generated public key within guest...
+    default: Removing insecure key from the guest if it's present...
+    default: Key inserted! Disconnecting and reconnecting using new SSH key...
+==> default: Machine booted and ready!
+19. Inspect the machine through Vagrant and through Docker.
+vagrant status
+vagrant ssh-config
+vagrant ssh -c 'id; hostname; ls /vagrant; sudo whoami'
+docker ps --filter name=acme-hello --format '{{.Names}}  {{.Image}}  {{.Status}}'
+ls .vagrant/machines/default/docker/
+Current machine states:
+default                   running (docker)
+...
+Host default
+  HostName 172.17.0.2
+  User vagrant
+  Port 22
+  ...
+  IdentityFile /home/student/vagrant-lab/hello/.vagrant/machines/default/docker/private_key
+...
+uid=1000(vagrant) gid=1000(vagrant) groups=1000(vagrant)
+<container-id>
+Vagrantfile
+root
+acme-hello  acme/ubuntu-ssh:1.0.0  Up ...
+...  id  index_uuid  private_key  synced_folders ...
+Notes:
+• The project directory is synced to /vagrant automatically.
+• .vagrant/ holds the per-machine state: the container ID and the generated private key. Never commit .vagrant/ to Git.
+20. Walk through the rest of the lifecycle.
+vagrant halt
+vagrant status | grep default
+vagrant up
+vagrant global-status
+vagrant destroy -f
+vagrant status | grep default
+docker ps -a --filter name=acme-hello --format '{{.Names}}' | wc -l
+==> default: Stopping container...
+default                   stopped (docker)
+...
+==> default: Machine booted and ready!
+id       name    provider state   directory
+-----------------------------------------------------------------------
+abc1234  default docker   running /home/student/vagrant-lab/hello
+...
+==> default: Stopping container...
+==> default: Deleting the container...
+default                   not created (docker)
+0
+Verification
+cd ~/vagrant-lab/hello
+docker image inspect acme/ubuntu-ssh:1.0.0 --format '{{index .Config.Labels "org.acme.box"}}' && \
+vagrant status --machine-readable | awk -F, '$3=="state"{print $4}' && \
+vagrant global-status --prune | grep -c acme-hello || echo "TASK 2 OK"
+acme/ubuntu-ssh
+not_created
+0
+TASK 2 OK
+
+Task 3: Package and Publish a Versioned Local Box
+Goal: distribute the base environment as a named, versioned Vagrant box instead of a raw image reference.
+A box is a tar archive that contains metadata.json (declaring the provider) and, optionally, an embedded Vagrantfile with defaults. For the Docker provider, the embedded Vagrantfile tells the provider which image to run.
+A box catalog is a JSON document that lists versions, providers, download URLs and checksums. It is what makes box_version constraints and vagrant box outdated work. Vagrant Cloud and HCP serve these catalogs. Here you will host one on the local filesystem.
+Steps
+21. Create the box contents.
+cd ~/vagrant-lab/boxes/build
+cat <<'EOF' > metadata.json
+{
+  "provider": "docker"
+}
+EOF
+cat <<'EOF' > Vagrantfile
+# Embedded box Vagrantfile: defaults merged into every project using this box
+Vagrant.configure("2") do |config|
+  config.vm.provider "docker" do |d|
+    d.image           = "acme/ubuntu-ssh:1.0.0"
+    d.has_ssh         = true
+    d.remains_running = true
+  end
+end
+EOF
+22. Package the box and compute its checksum.
+cd ~/vagrant-lab/boxes/build
+tar -czf ../acme-ubuntu-ssh-1.0.0.box metadata.json Vagrantfile
+tar -tzf ../acme-ubuntu-ssh-1.0.0.box
+CHECKSUM=$(sha256sum ../acme-ubuntu-ssh-1.0.0.box | cut -d' ' -f1)
+echo "$CHECKSUM"
+metadata.json
+Vagrantfile
+3f0c...<64 hex chars>
+23. Write the box catalog. This heredoc is deliberately unquoted so that $HOME and $CHECKSUM are expanded.
+cat <<EOF > ~/vagrant-lab/boxes/catalog.json
+{
+  "name": "acme/ubuntu-ssh",
+  "description": "Acme Ubuntu 22.04 SSH-ready base (docker provider)",
+  "versions": [
+    {
+      "version": "1.0.0",
+      "providers": [
+        {
+          "name": "docker",
+          "architecture": "amd64",
+          "default_architecture": true,
+          "url": "file://${HOME}/vagrant-lab/boxes/acme-ubuntu-ssh-1.0.0.box",
+          "checksum_type": "sha256",
+          "checksum": "${CHECKSUM}"
+        }
+      ]
+    }
+  ]
+}
+EOF
+jq . ~/vagrant-lab/boxes/catalog.json >/dev/null && echo "catalog is valid JSON"
+catalog is valid JSON
+24. Add the box from the catalog.
+vagrant box add ~/vagrant-lab/boxes/catalog.json
+vagrant box list
+ls ~/.vagrant.d/boxes/
+==> box: Loading metadata for box 'file:///home/student/vagrant-lab/boxes/catalog.json'
+==> box: Adding box 'acme/ubuntu-ssh' (v1.0.0) for provider: docker (amd64)
+    box: Unpacking necessary files from: file:///home/student/vagrant-lab/boxes/acme-ubuntu-ssh-1.0.0.box
+    box: Calculating and comparing box checksum...
+==> box: Successfully added box 'acme/ubuntu-ssh' (v1.0.0) for 'docker (amd64)'!
+acme/ubuntu-ssh (docker, 1.0.0, (amd64))
+acme-VAGRANTSLASH-ubuntu-ssh
+The exact wording varies slightly between 2.4.x releases. The key facts are the name, the provider docker and the version 1.0.0.
+25. Initialise a project from the box and test it.
+cd ~/vagrant-lab/web-single
+vagrant init -m acme/ubuntu-ssh
+cat Vagrantfile
+vagrant up
+vagrant ssh -c 'echo "box works on $(grep VERSION_ID /etc/os-release)"'
+vagrant destroy -f
+A `Vagrantfile` has been placed in this directory. ...
+Vagrant.configure("2") do |config|
+  config.vm.box = "acme/ubuntu-ssh"
+end
+...
+==> default: Machine booted and ready!
+box works on VERSION_ID="22.04"
+...
+==> default: Deleting the container...
+The project Vagrantfile contains no provider settings. The image name, has_ssh and remains_running all came from the box's embedded Vagrantfile. Vagrant merges configuration in this order: box Vagrantfile, then ~/.vagrant.d/Vagrantfile, then the project Vagrantfile, then multi-machine overrides.
+Verification
+vagrant box list | grep -E '^acme/ubuntu-ssh \(docker, 1\.0\.0' && \
+sha256sum -c <(echo "$(jq -r '.versions[0].providers[0].checksum' ~/vagrant-lab/boxes/catalog.json)  $HOME/vagrant-lab/boxes/acme-ubuntu-ssh-1.0.0.box") && \
+echo "TASK 3 OK"
+acme/ubuntu-ssh (docker, 1.0.0, (amd64))
+/home/student/vagrant-lab/boxes/acme-ubuntu-ssh-1.0.0.box: OK
+TASK 3 OK
+
+Task 4: Provisioning a Single Web Machine
+Goal: turn the bare box into an Nginx web server with a combination of provisioner types, all idempotent.
+Specification:
+Provisioner name	Type	When it runs	Purpose
+base	shell, inline	first up (and on demand)	install Nginx only if it is missing
+site-config	file	first up	upload files/acme-site.conf to /tmp/acme-site.conf
+configure	shell, path, args: ["dev"]	first up	render the template, enable the site, validate the configuration
+start	shell, inline, run: "always"	every up and reload	start Nginx, or reload it if already running
+Containers do not run systemd. Services therefore have to be (re)started by a provisioner that runs on every boot, which is exactly what run: "always" is for.
+Steps
+26. Create the site content and the Nginx template.
+cd ~/vagrant-lab/web-single
+mkdir -p site files scripts
+cat <<'EOF' > site/index.html
+<!DOCTYPE html>
+<html><head><title>Acme Portal</title></head>
+<body><h1>Acme Corp internal portal</h1><p>Served from a Vagrant synced folder.</p></body>
+</html>
+EOF
+cat <<'EOF' > files/acme-site.conf
+server {
+    listen 80 default_server;
+    server_name _;
+    root /var/www/acme;
+    index index.html;
+add_header X-Acme-Env "__ACME_ENV__" always;
+location = /health {
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+}
+EOF
+27. Write the configure script yourself. Starter:
+cat <<'EOF' > ~/vagrant-lab/web-single/scripts/configure-web.sh
+#!/usr/bin/env bash
+# Usage: configure-web.sh <environment-name>
+# Runs as root inside the guest (Vagrant shell provisioners use sudo by default).
+set -euo pipefail
+ENV_NAME="${1:?environment name required as first argument}"
+SITE_SRC=/tmp/acme-site.conf
+SITE_DST=/etc/nginx/sites-available/acme
+# TODO 1: render SITE_SRC into SITE_DST, replacing __ACME_ENV__ with $ENV_NAME
+# TODO 2: enable the site with an idempotent symlink in /etc/nginx/sites-enabled/
+# TODO 3: remove the default site from /etc/nginx/sites-enabled/ (must not fail if already gone)
+# TODO 4: validate the configuration with nginx -t (the script must fail if invalid)
+echo "configure-web: site rendered for environment '${ENV_NAME}'"
+EOF
+Requirements:
+• Running the script twice in a row must succeed both times.
+• The script must exit non-zero if nginx -t fails.
+Expected result: after provisioning, curl -i against the forwarded port shows X-Acme-Env: dev.
+Reference solution. Compare with it only after you have attempted the script yourself.
+cat <<'EOF' > ~/vagrant-lab/web-single/scripts/configure-web.sh
+#!/usr/bin/env bash
+# Usage: configure-web.sh <environment-name>
+# Runs as root inside the guest (Vagrant shell provisioners use sudo by default).
+set -euo pipefail
+ENV_NAME="${1:?environment name required as first argument}"
+SITE_SRC=/tmp/acme-site.conf
+SITE_DST=/etc/nginx/sites-available/acme
+sed "s/__ACME_ENV__/${ENV_NAME}/g" "$SITE_SRC" > "$SITE_DST"
+ln -sf "$SITE_DST" /etc/nginx/sites-enabled/acme
+rm -f /etc/nginx/sites-enabled/default
+nginx -t
+echo "configure-web: site rendered for environment '${ENV_NAME}'"
+EOF
+28. Write the Vagrantfile.
+cat <<'EOF' > ~/vagrant-lab/web-single/Vagrantfile
+# -*- mode: ruby -*-
+Vagrant.configure("2") do |config|
+  config.vm.box         = "acme/ubuntu-ssh"
+  config.vm.box_version = "1.0.0"
+  config.vm.box_url     = "file://#{ENV['HOME']}/vagrant-lab/boxes/catalog.json"
+config.vm.provider "docker" do |d|
+    d.name        = "acme-web-single"
+    d.create_args = ["--hostname", "web-single"]
+  end
+# Host 127.0.0.1:8080 -> guest :80
+  config.vm.network "forwarded_port", guest: 80, host: 8080, host_ip: "127.0.0.1"
+# Host ./site -> guest /var/www/acme (live, no re-provisioning needed)
+  config.vm.synced_folder "./site", "/var/www/acme"
+config.vm.provision "base", type: "shell", inline: <<-SHELL
+    set -e
+    if ! command -v nginx >/dev/null 2>&1; then
+      apt-get update -qq
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx >/dev/null
+      echo "base: nginx installed"
+    else
+      echo "base: nginx already present, skipping"
+    fi
+  SHELL
+config.vm.provision "site-config", type: "file",
+    source: "files/acme-site.conf", destination: "/tmp/acme-site.conf"
+config.vm.provision "configure", type: "shell",
+    path: "scripts/configure-web.sh", args: ["dev"]
+config.vm.provision "start", type: "shell", run: "always", inline: <<-SHELL
+    if pgrep -x nginx >/dev/null; then
+      nginx -s reload && echo "start: nginx reloaded"
+    else
+      nginx && echo "start: nginx started"
+    fi
+  SHELL
+end
+EOF
+cd ~/vagrant-lab/web-single
+vagrant validate
+Vagrantfile validated successfully.
+29. Bring the machine up. All four provisioners run on the first boot.
+vagrant up
+==> default: Creating the container...
+    default:   Name: acme-web-single
+...
+==> default: Running provisioner: base (shell)...
+    default: base: nginx installed
+==> default: Running provisioner: site-config (file)...
+    default: /home/student/vagrant-lab/web-single/files/acme-site.conf => /tmp/acme-site.conf
+==> default: Running provisioner: configure (shell)...
+    default: nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+    default: nginx: configuration file /etc/nginx/nginx.conf test is successful
+    default: configure-web: site rendered for environment 'dev'
+==> default: Running provisioner: start (shell)...
+    default: start: nginx started
+The last line may read nginx reloaded if the package's post-install step already started Nginx.
+30. Test the site from the host.
+curl -si http://127.0.0.1:8080/ | grep -E '^HTTP|^X-Acme-Env|<h1>'
+curl -s http://127.0.0.1:8080/health
+HTTP/1.1 200 OK
+X-Acme-Env: dev
+<html>...<h1>Acme Corp internal portal</h1>...
+ok
+31. Prove the provisioners are idempotent and selectively runnable.
+vagrant provision --provision-with base,configure
+==> default: Running provisioner: base (shell)...
+    default: base: nginx already present, skipping
+==> default: Running provisioner: configure (shell)...
+    default: configure-web: site rendered for environment 'dev'
+32. Prove that run: "always" provisioners survive a restart and that one-time provisioners do not re-run.
+vagrant halt
+vagrant up 2>&1 | grep -E 'Running provisioner|start:'
+==> default: Running provisioner: start (shell)...
+    default: start: nginx started
+Verification
+cd ~/vagrant-lab/web-single
+curl -sI http://127.0.0.1:8080/ | grep -i '^X-Acme-Env: dev' && \
+vagrant ssh -c 'test -L /etc/nginx/sites-enabled/acme && ! test -e /etc/nginx/sites-enabled/default && echo links-ok' && \
+echo "TASK 4 OK"
+X-Acme-Env: dev
+links-ok
+TASK 4 OK
+
+Task 5: Parameterised Vagrantfiles, Port Forwarding and Synced Folders
+Goal: move environment-specific values out of the Vagrantfile into settings.yaml, validate them, and apply a port change correctly.
+Docker containers cannot have their port bindings changed after creation. A port or volume change therefore requires recreating the container. vagrant destroy -f && vagrant up is the reliable, explicit way to do that, and it re-runs every provisioner.
+Steps
+33. Create the settings file and a deliberately invalid copy for testing.
+cd ~/vagrant-lab/web-single
+cat <<'EOF' > settings.yaml
+# Acme web-single environment settings
+env_name: staging
+web_port: 8081
+site_dir: ./site
+EOF
+cat <<'EOF' > bad-settings.yaml
+env_name: Staging Env
+web_port: 80
+site_dir: ./site
+EOF
+34. Starter Vagrantfile with TODO markers for the validation logic.
+Specification:
+• env_name must match /\A[a-z0-9-]+\z/.
+• web_port must be an Integer between 1024 and 65535. Ports below 1024 are privileged.
+• On invalid input, raise a message that starts with settings: and names the offending key and value.
+• ACME_SETTINGS may override the settings filename. The default is settings.yaml.
+cat <<'EOF' > ~/vagrant-lab/web-single/Vagrantfile
+# -*- mode: ruby -*-
+require "yaml"
+HERE          = File.dirname(File.expand_path(__FILE__))
+SETTINGS_FILE = File.join(HERE, ENV.fetch("ACME_SETTINGS", "settings.yaml"))
+SETTINGS      = YAML.load_file(SETTINGS_FILE)
+# TODO 1: raise "settings: env_name ..." unless env_name matches /\A[a-z0-9-]+\z/
+# TODO 2: raise "settings: web_port ..." unless web_port is an Integer in 1024..65535
+Vagrant.configure("2") do |config|
+  config.vm.box         = "acme/ubuntu-ssh"
+  config.vm.box_version = "1.0.0"
+  config.vm.box_url     = "file://#{ENV['HOME']}/vagrant-lab/boxes/catalog.json"
+config.vm.provider "docker" do |d|
+    d.name        = "acme-web-single"
+    d.create_args = ["--hostname", "web-single"]
+  end
+config.vm.network "forwarded_port", guest: 80, host: SETTINGS["web_port"], host_ip: "127.0.0.1"
+  config.vm.synced_folder SETTINGS["site_dir"], "/var/www/acme"
+config.vm.provision "base", type: "shell", inline: <<-SHELL
+    set -e
+    if ! command -v nginx >/dev/null 2>&1; then
+      apt-get update -qq
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx >/dev/null
+      echo "base: nginx installed"
+    else
+      echo "base: nginx already present, skipping"
+    fi
+  SHELL
+config.vm.provision "site-config", type: "file",
+    source: "files/acme-site.conf", destination: "/tmp/acme-site.conf"
+config.vm.provision "configure", type: "shell",
+    path: "scripts/configure-web.sh", args: [SETTINGS["env_name"]]
+config.vm.provision "start", type: "shell", run: "always", inline: <<-SHELL
+    if pgrep -x nginx >/dev/null; then
+      nginx -s reload && echo "start: nginx reloaded"
+    else
+      nginx && echo "start: nginx started"
+    fi
+  SHELL
+end
+EOF
+Expected result: vagrant validate succeeds with settings.yaml, and fails with a settings: message when using bad-settings.yaml.
+Reference solution: replace the two TODO lines with the following. This version writes the complete file.
+cd ~/vagrant-lab/web-single
+python3 - <<'PY'
+import pathlib
+p = pathlib.Path("Vagrantfile")
+s = p.read_text()
+old = '''# TODO 1: raise "settings: env_name ..." unless env_name matches /\\A[a-z0-9-]+\\z/
+# TODO 2: raise "settings: web_port ..." unless web_port is an Integer in 1024..65535
+'''
+new = '''unless SETTINGS["env_name"].to_s.match?(/\\A[a-z0-9-]+\\z/)
+  raise "settings: env_name must be lowercase letters, digits or '-' (got #{SETTINGS['env_name'].inspect})"
+end
+unless SETTINGS["web_port"].is_a?(Integer) && (1024..65535).cover?(SETTINGS["web_port"])
+  raise "settings: web_port must be an Integer in 1024..65535 (got #{SETTINGS['web_port'].inspect})"
+end
+'''
+assert old in s, "TODO block not found (already edited?)"
+p.write_text(s.replace(old, new))
+PY
+grep -n 'raise "settings' Vagrantfile
+13:  raise "settings: env_name must be lowercase letters, digits or '-' (got ...)"
+16:  raise "settings: web_port must be an Integer in 1024..65535 (got ...)"
+35. Test the validation.
+cd ~/vagrant-lab/web-single
+vagrant validate
+ACME_SETTINGS=bad-settings.yaml vagrant validate 2>&1 | grep -o 'settings: .*' | head -1
+Vagrantfile validated successfully.
+settings: env_name must be lowercase letters, digits or '-' (got "Staging Env")
+Vagrant wraps the exception in "There was an error loading a Vagrantfile", but your own message is visible inside it.
+36. Apply the new port and environment name by recreating the container.
+vagrant destroy -f
+vagrant up 2>&1 | grep -E 'Name:|Port:|Volume:|configure-web|start:'
+    default:   Name: acme-web-single
+    default: Volume: /home/student/vagrant-lab/web-single/site:/var/www/acme
+    default:   Port: 127.0.0.1:8081:80
+    default: configure-web: site rendered for environment 'staging'
+    default: start: nginx started
+37. Confirm that the old port is gone and the new one is live.
+curl -s -o /dev/null -w 'port 8080 -> %{http_code}\n' http://127.0.0.1:8080/ || true
+curl -s -o /dev/null -w 'port 8081 -> %{http_code}\n' http://127.0.0.1:8081/
+curl -sI http://127.0.0.1:8081/ | grep -i x-acme-env
+port 8080 -> 000
+port 8081 -> 200
+X-Acme-Env: staging
+38. Demonstrate live synchronisation. Edit the file on the host only; no provisioning is needed.
+sed -i 's#</h1>#</h1><p>Release 2025.1 deployed via synced folder</p>#' site/index.html
+curl -s http://127.0.0.1:8081/ | grep -o 'Release [0-9.]* deployed'
+vagrant ssh -c 'mount | grep /var/www/acme; ls -l /var/www/acme'
+Release 2025.1 deployed
+/dev/... on /var/www/acme type ext4 (rw,...)
+-rw-rw-r-- 1 vagrant vagrant ... index.html
+Verification
+cd ~/vagrant-lab/web-single
+vagrant validate >/dev/null && \
+! ACME_SETTINGS=bad-settings.yaml vagrant validate >/dev/null 2>&1 && \
+curl -sI http://127.0.0.1:8081/ | grep -qi 'X-Acme-Env: staging' && \
+curl -s http://127.0.0.1:8081/ | grep -q 'Release 2025.1' && \
+echo "TASK 5 OK"
+TASK 5 OK
+Leave this environment running. The final validation script checks it.
+
+Task 6: Multi-Machine Environment on a Private Network
+Goal: build the Acme three-tier stack from one Vagrantfile.
+Machine	Container	Private IP	Role	Host access
+cache	acme-cache	172.28.10.12	Redis 6 on port 6379	none
+api	acme-api	172.28.10.11	Python HTTP API on port 5000, increments a Redis counter	none
+web	acme-web	172.28.10.10	Nginx: / static content, /api/* proxied to api:5000	127.0.0.1:8090 (primary machine)
+The machines resolve each other by name through --add-host entries injected with the provider's create_args.
+Steps
+39. Create the application code. It uses only the Python standard library, so nothing is installed with pip.
+cd ~/vagrant-lab/acme-stack
+mkdir -p app web scripts logs
+cat <<'EOF' > app/api.py
+#!/usr/bin/env python3
+"""Acme hit-counter API. Talks RESP to Redis directly (stdlib only)."""
+import json
+import os
+import socket
+from http.server import BaseHTTPRequestHandler, HTTPServer
+REDIS_HOST = os.environ.get("REDIS_HOST", "cache")
+REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
+HOSTNAME = socket.gethostname()
+def redis_incr(key):
+    with socket.create_connection((REDIS_HOST, REDIS_PORT), timeout=2) as s:
+        s.sendall(f"*2\r\n$4\r\nINCR\r\n${len(key)}\r\n{key}\r\n".encode())
+        reply = s.recv(64).decode().strip()
+    if not reply.startswith(":"):
+        raise RuntimeError(f"unexpected redis reply {reply!r}")
+    return int(reply[1:])
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, payload):
+        body = (json.dumps(payload) + "\n").encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+def do_GET(self):
+        if self.path == "/health":
+            self._send(200, {"status": "ok", "host": HOSTNAME})
+        elif self.path == "/hits":
+            try:
+                self._send(200, {"hits": redis_incr("acme:hits"), "served_by": HOSTNAME})
+            except Exception as exc:  # noqa: BLE001
+                self.log_error("redis error: %s", exc)
+                self._send(503, {"error": f"cache unavailable: {exc}"})
+        else:
+            self._send(404, {"error": "not found"})
+if __name__ == "__main__":
+    print(f"acme-api listening on 0.0.0.0:5000, redis={REDIS_HOST}:{REDIS_PORT}", flush=True)
+    HTTPServer(("0.0.0.0", 5000), Handler).serve_forever()
+EOF
+cat <<'EOF' > web/index.html
+<!DOCTYPE html>
+<html><head><title>Acme Stack</title></head>
+<body><h1>Acme Stack</h1><p>Try /api/hits</p></body>
+</html>
+EOF
+40. Create the provisioning scripts. Every script receives the machine's own private IP as $1 and is idempotent.
+cd ~/vagrant-lab/acme-stack
+cat <<'EOF' > scripts/common.sh
+#!/usr/bin/env bash
+# Runs on every machine before role-specific provisioners.
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+if [ ! -f /var/lib/acme/common.done ]; then
+  apt-get update -qq
+  apt-get install -y -qq netcat-openbsd >/dev/null
+  mkdir -p /var/lib/acme && touch /var/lib/acme/common.done
+fi
+echo "common: $(hostname) ready"
+EOF
+cat <<'EOF' > scripts/cache-setup.sh
+#!/usr/bin/env bash
+# Usage: cache-setup.sh <own-ip>
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+command -v redis-server >/dev/null || apt-get install -y -qq redis-server >/dev/null
+sed -i -e 's/^bind .*/bind 0.0.0.0/' \
+       -e 's/^protected-mode .*/protected-mode no/' /etc/redis/redis.conf
+grep -E '^(bind|protected-mode) ' /etc/redis/redis.conf | sed 's/^/cache-setup: /'
+EOF
+cat <<'EOF' > scripts/cache-start.sh
+#!/usr/bin/env bash
+# Usage: cache-start.sh <own-ip>
+set -euo pipefail
+IP="${1:?own ip required}"
+if redis-cli -h "$IP" ping 2>/dev/null | grep -q PONG; then
+  echo "cache-start: redis already answering on ${IP}:6379"; exit 0
+fi
+# A redis started by the package install may be bound to localhost only.
+redis-cli shutdown nosave >/dev/null 2>&1 || true
+redis-server /etc/redis/redis.conf --daemonize yes
+for _ in $(seq 1 15); do
+  if redis-cli -h "$IP" ping 2>/dev/null | grep -q PONG; then
+    echo "cache-start: redis started on ${IP}:6379"; exit 0
+  fi
+  sleep 1
+done
+echo "cache-start: redis failed to start" >&2; exit 1
+EOF
+cat <<'EOF' > scripts/api-setup.sh
+#!/usr/bin/env bash
+# Usage: api-setup.sh <own-ip>
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+command -v python3 >/dev/null || apt-get install -y -qq python3 >/dev/null
+install -D -m 0755 /vagrant/app/api.py /opt/acme/api.py
+echo "api-setup: deployed $(sha256sum /opt/acme/api.py | cut -c1-12) to /opt/acme/api.py"
+EOF
+cat <<'EOF' > scripts/api-start.sh
+#!/usr/bin/env bash
+# Usage: api-start.sh <own-ip>
+set -euo pipefail
+if curl -fsS --max-time 2 http://127.0.0.1:5000/health >/dev/null 2>&1; then
+  echo "api-start: already running"; exit 0
+fi
+REDIS_HOST=cache setsid nohup python3 -u /opt/acme/api.py \
+  >>/var/log/acme-api.log 2>&1 </dev/null &
+for _ in $(seq 1 15); do
+  if curl -fsS --max-time 2 http://127.0.0.1:5000/health >/dev/null 2>&1; then
+    echo "api-start: started on ${1:-?}:5000"; exit 0
+  fi
+  sleep 1
+done
+echo "api-start: failed, last log lines:" >&2; tail -5 /var/log/acme-api.log >&2; exit 1
+EOF
+cat <<'EOF' > scripts/web-setup.sh
+#!/usr/bin/env bash
+# Usage: web-setup.sh <own-ip>
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+command -v nginx >/dev/null || apt-get install -y -qq nginx >/dev/null
+cat > /etc/nginx/sites-available/acme-proxy <<'NGINX'
+upstream acme_api {
+    server api:5000;
+}
+server {
+    listen 80 default_server;
+    server_name _;
+    root /vagrant/web;
+    index index.html;
+location = /health {
+        default_type text/plain;
+        return 200 "web ok\n";
+    }
+location /api/ {
+        proxy_pass http://acme_api/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 2s;
+    }
+}
+NGINX
+ln -sf /etc/nginx/sites-available/acme-proxy /etc/nginx/sites-enabled/acme-proxy
+rm -f /etc/nginx/sites-enabled/default
+nginx -t 2>&1 | sed 's/^/web-setup: /'
+EOF
+cat <<'EOF' > scripts/web-start.sh
+#!/usr/bin/env bash
+# Usage: web-start.sh <own-ip>
+set -euo pipefail
+nginx -t >/dev/null 2>&1
+if pgrep -x nginx >/dev/null; then
+  nginx -s reload && echo "web-start: nginx reloaded"
+else
+  nginx && echo "web-start: nginx started"
+fi
+EOF
+chmod +x scripts/*.sh
+ls scripts
+api-setup.sh  api-start.sh  cache-setup.sh  cache-start.sh  common.sh  web-setup.sh  web-start.sh
+41. Write the multi-machine Vagrantfile yourself. Starter:
+cat <<'EOF' > ~/vagrant-lab/acme-stack/Vagrantfile
+# -*- mode: ruby -*-
+HERE = File.dirname(File.expand_path(__FILE__))
+# Definition order matters: cache -> api -> web
+NODES = {
+  "cache" => { ip: "172.28.10.12" },
+  "api"   => { ip: "172.28.10.11" },
+  "web"   => { ip: "172.28.10.10", ports: { 80 => 8090 } },
+}
+# TODO 1: build HOST_ENTRIES, an Array of "--add-host=<name>:<ip>" strings for every node
+Vagrant.configure("2") do |config|
+  config.vm.box         = "acme/ubuntu-ssh"
+  config.vm.box_version = "1.0.0"
+  config.vm.box_url     = "file://#{ENV['HOME']}/vagrant-lab/boxes/catalog.json"
+# Outer-scope provisioner: runs on every machine BEFORE the inner ones
+  config.vm.provision "common", type: "shell", path: "scripts/common.sh"
+NODES.each do |name, opts|
+    # TODO 2: define the machine `name`; make "web" the primary machine
+    #   - docker provider: d.name = "acme-<name>",
+    #     d.create_args = ["--hostname", name] + HOST_ENTRIES
+    #   - private_network with opts[:ip] and netmask 24
+    #   - one forwarded_port per entry in opts[:ports] (guest => host), bound to 127.0.0.1
+    #   - provisioner "setup": shell, path scripts/<name>-setup.sh, args [opts[:ip]]
+    #   - provisioner "start": shell, path scripts/<name>-start.sh, args [opts[:ip]], run always
+  end
+end
+EOF
+Expected result: vagrant status lists cache, api and web. After vagrant up, curl http://127.0.0.1:8090/api/hits returns JSON with an increasing hits value.
+Reference solution. Compare with it after your own attempt.
+cat <<'EOF' > ~/vagrant-lab/acme-stack/Vagrantfile
+# -*- mode: ruby -*-
+HERE = File.dirname(File.expand_path(__FILE__))
+# Definition order matters: cache -> api -> web
+NODES = {
+  "cache" => { ip: "172.28.10.12" },
+  "api"   => { ip: "172.28.10.11" },
+  "web"   => { ip: "172.28.10.10", ports: { 80 => 8090 } },
+}
+HOST_ENTRIES = NODES.map { |n, o| "--add-host=#{n}:#{o[:ip]}" }
+Vagrant.configure("2") do |config|
+  config.vm.box         = "acme/ubuntu-ssh"
+  config.vm.box_version = "1.0.0"
+  config.vm.box_url     = "file://#{ENV['HOME']}/vagrant-lab/boxes/catalog.json"
+# Outer-scope provisioner: runs on every machine BEFORE the inner ones
+  config.vm.provision "common", type: "shell", path: "scripts/common.sh"
+NODES.each do |name, opts|
+    config.vm.define name, primary: (name == "web") do |node|
+      node.vm.provider "docker" do |d|
+        d.name        = "acme-#{name}"
+        d.create_args = ["--hostname", name] + HOST_ENTRIES
+      end
+node.vm.network "private_network", ip: opts[:ip], netmask: 24
+opts.fetch(:ports, {}).each do |guest, host|
+        node.vm.network "forwarded_port", guest: guest, host: host, host_ip: "127.0.0.1"
+      end
+node.vm.provision "setup", type: "shell",
+        path: "scripts/#{name}-setup.sh", args: [opts[:ip]]
+      node.vm.provision "start", type: "shell", run: "always",
+        path: "scripts/#{name}-start.sh", args: [opts[:ip]]
+    end
+  end
+end
+EOF
+42. Validate the file and bring the stack up.
+cd ~/vagrant-lab/acme-stack
+vagrant validate
+vagrant status
+vagrant up 2>&1 | grep -E "Bringing|common:|setup:|start:|Machine booted"
+Vagrantfile validated successfully.
+Current machine states:
+cache                     not created (docker)
+api                       not created (docker)
+web                       not created (docker)
+...
+Bringing machine 'cache' up with 'docker' provider...
+Bringing machine 'api' up with 'docker' provider...
+Bringing machine 'web' up with 'docker' provider...
+==> cache: Machine booted and ready!
+    cache: common: cache ready
+    cache: cache-setup: bind 0.0.0.0
+    cache: cache-setup: protected-mode no
+    cache: cache-start: redis started on 172.28.10.12:6379
+==> api: Machine booted and ready!
+    api: common: api ready
+    api: api-setup: deployed 1a2b3c4d5e6f to /opt/acme/api.py
+    api: api-start: started on 172.28.10.11:5000
+==> web: Machine booted and ready!
+    web: common: web ready
+    web: web-setup: nginx: configuration file /etc/nginx/nginx.conf test is successful
+    web: web-start: nginx started
+43. Inspect the network that Vagrant created.
+docker network ls --filter name=vagrant
+docker inspect acme-api --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}={{$v.IPAddress}} {{end}}'
+NETWORK ID     NAME                             DRIVER    SCOPE
+...            vagrant_network_172.28.10.0/24   bridge    local
+bridge=172.17.0.x vagrant_network_172.28.10.0/24=172.28.10.11
+The network name may differ slightly between Vagrant versions. What matters is a bridge network for 172.28.10.0/24 with the API attached at .11. The default bridge network carries Vagrant's SSH traffic.
+44. Test name resolution and connectivity between tiers.
+vagrant ssh api -c 'getent hosts cache web'
+vagrant ssh api -c 'nc -zv cache 6379'
+vagrant ssh web -c 'curl -s http://api:5000/health'
+ssh_target=$(vagrant ssh-config web | awk '/HostName/{print $2}'); echo "web SSH endpoint: $ssh_target"
+172.28.10.12    cache
+172.28.10.10    web
+Connection to cache (172.28.10.12) 6379 port [tcp/redis] succeeded!
+{"status": "ok", "host": "api"}
+web SSH endpoint: 172.17.0.x
+45. Test end to end from the host.
+curl -s http://127.0.0.1:8090/ | grep -o '<h1>.*</h1>'
+curl -s http://127.0.0.1:8090/api/hits
+curl -s http://127.0.0.1:8090/api/hits
+vagrant ssh 2>/dev/null -c hostname
+<h1>Acme Stack</h1>
+{"hits": 1, "served_by": "api"}
+{"hits": 2, "served_by": "api"}
+web
+vagrant ssh without a name connects to web because web is the primary machine.
+Verification
+cd ~/vagrant-lab/acme-stack
+vagrant status --machine-readable | awk -F, '$3=="state"{print $2"="$4}' | sort
+A=$(curl -s http://127.0.0.1:8090/api/hits | jq .hits); B=$(curl -s http://127.0.0.1:8090/api/hits | jq .hits)
+[ "$B" -gt "$A" ] && echo "counter increments: $A -> $B" && echo "TASK 6 OK"
+api=running
+cache=running
+web=running
+counter increments: 3 -> 4
+TASK 6 OK
+
+Task 7: Triggers and Targeted Multi-Machine Operations
+Goal: automate host-side smoke tests and guest-side data protection with triggers, and operate on subsets of machines.
+Trigger	Machine	Event	Runs where	Action
+smoke test	web	after :up	host (run)	scripts/smoke-test.sh curls /api/hits with retries and appends to logs/smoke.log
+cache snapshot	cache	before :halt, :destroy	guest (run_remote)	redis-cli SAVE, so the counter survives a restart; continue on error
+Steps
+46. Create the host-side smoke test.
+cat <<'EOF' > ~/vagrant-lab/acme-stack/scripts/smoke-test.sh
+#!/usr/bin/env bash
+# Host-side end-to-end check, executed by a Vagrant trigger.
+set -uo pipefail
+PORT="${ACME_WEB_PORT:-8090}"
+LOG_DIR="$(cd "$(dirname "$0")/.." && pwd)/logs"
+mkdir -p "$LOG_DIR"
+for attempt in $(seq 1 30); do
+  if body=$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/hits"); then
+    echo "$(date -Is) SMOKE TEST PASSED (attempt ${attempt}) ${body}" | tee -a "$LOG_DIR/smoke.log"
+    exit 0
+  fi
+  sleep 2
+done
+echo "$(date -Is) SMOKE TEST FAILED after 30 attempts" | tee -a "$LOG_DIR/smoke.log"
+exit 1
+EOF
+chmod +x ~/vagrant-lab/acme-stack/scripts/smoke-test.sh
+47. Extend the Vagrantfile with the triggers. This writes the full file.
+cat <<'EOF' > ~/vagrant-lab/acme-stack/Vagrantfile
+# -*- mode: ruby -*-
+HERE = File.dirname(File.expand_path(__FILE__))
+# Definition order matters: cache -> api -> web
+NODES = {
+  "cache" => { ip: "172.28.10.12" },
+  "api"   => { ip: "172.28.10.11" },
+  "web"   => { ip: "172.28.10.10", ports: { 80 => 8090 } },
+}
+HOST_ENTRIES = NODES.map { |n, o| "--add-host=#{n}:#{o[:ip]}" }
+Vagrant.configure("2") do |config|
+  config.vm.box         = "acme/ubuntu-ssh"
+  config.vm.box_version = "1.0.0"
+  config.vm.box_url     = "file://#{ENV['HOME']}/vagrant-lab/boxes/catalog.json"
+config.vm.provision "common", type: "shell", path: "scripts/common.sh"
+NODES.each do |name, opts|
+    config.vm.define name, primary: (name == "web") do |node|
+      node.vm.provider "docker" do |d|
+        d.name        = "acme-#{name}"
+        d.create_args = ["--hostname", name] + HOST_ENTRIES
+      end
+node.vm.network "private_network", ip: opts[:ip], netmask: 24
+opts.fetch(:ports, {}).each do |guest, host|
+        node.vm.network "forwarded_port", guest: guest, host: host, host_ip: "127.0.0.1"
+      end
+node.vm.provision "setup", type: "shell",
+        path: "scripts/#{name}-setup.sh", args: [opts[:ip]]
+      node.vm.provision "start", type: "shell", run: "always",
+        path: "scripts/#{name}-start.sh", args: [opts[:ip]]
+if name == "web"
+        node.trigger.after :up do |t|
+          t.name = "smoke test"
+          t.info = "Running end-to-end smoke test from the host"
+          t.run  = { path: File.join(HERE, "scripts", "smoke-test.sh") }
+        end
+      end
+if name == "cache"
+        node.trigger.before [:halt, :destroy] do |t|
+          t.name       = "cache snapshot"
+          t.warn       = "Saving Redis data before the cache container stops"
+          t.run_remote = { inline: "redis-cli -h #{opts[:ip]} SAVE" }
+          t.on_error   = :continue
+        end
+      end
+    end
+  end
+end
+EOF
+cd ~/vagrant-lab/acme-stack
+vagrant validate
+Vagrantfile validated successfully.
+48. Fire the after :up trigger. Running up on an already running machine only re-runs the triggers and the run: "always" provisioners.
+vagrant up web 2>&1 | grep -Ei 'trigger|smoke|web-start'
+cat logs/smoke.log
+    web: web-start: nginx reloaded
+==> web: Running action triggers after up ...
+==> web: Running trigger: smoke test...
+==> web: Running end-to-end smoke test from the host
+    web: Running local script: /home/student/vagrant-lab/acme-stack/scripts/smoke-test.sh
+    web: 2025-..T..:..:..+00:00 SMOKE TEST PASSED (attempt 1) {"hits": 5, "served_by": "api"}
+2025-... SMOKE TEST PASSED (attempt 1) {"hits": 5, "served_by": "api"}
+49. Operate on a subset of machines with a regular expression.
+BEFORE=$(curl -s http://127.0.0.1:8090/api/hits | jq .hits); echo "before: $BEFORE"
+vagrant status '/^(api|cache)$/'
+vagrant halt '/^(api|cache)$/' 2>&1 | grep -Ei 'trigger|saving|OK|Stopping'
+curl -s -o /dev/null -w 'web -> /api/hits while backends are down: %{http_code}\n' http://127.0.0.1:8090/api/hits
+before: 6
+cache                     running (docker)
+api                       running (docker)
+==> cache: Running action triggers before halt ...
+==> cache: Running trigger: cache snapshot...
+==> cache: Saving Redis data before the cache container stops
+    cache: OK
+==> cache: Stopping container...
+==> api: Stopping container...
+web -> /api/hits while backends are down: 502
+502 Bad Gateway is Nginx telling you that its upstream (api) is unreachable.
+50. Restart the backends. The start provisioners run again, and the hit counter continues because of the snapshot.
+vagrant up '/^(api|cache)$/' 2>&1 | grep -E 'start:'
+AFTER=$(curl -s http://127.0.0.1:8090/api/hits | jq .hits); echo "after: $AFTER"
+[ "$AFTER" -gt "$BEFORE" ] && echo "data survived the restart"
+    cache: cache-start: redis started on 172.28.10.12:6379
+    api: api-start: started on 172.28.10.11:5000
+after: 7
+data survived the restart
+Redis restarted from the dump.rdb written by the trigger. Without the trigger, the container stop would kill Redis without saving. The sshd process is PID 1, and Redis never receives a clean shutdown.
+51. Re-run one provisioner on one machine after a code change. This is a typical developer loop.
+sed -i 's/"status": "ok"/"status": "ok", "version": "1.1"/' app/api.py
+vagrant provision api --provision-with setup
+vagrant ssh api -c 'pkill -f /opt/acme/api.py; sleep 1'
+vagrant provision api --provision-with start
+curl -s http://127.0.0.1:8090/api/health
+    api: api-setup: deployed 9f8e7d6c5b4a to /opt/acme/api.py
+    api: api-start: started on 172.28.10.11:5000
+{"status": "ok", "version": "1.1", "host": "api"}
+Verification
+cd ~/vagrant-lab/acme-stack
+grep -c 'SMOKE TEST PASSED' logs/smoke.log && \
+curl -s http://127.0.0.1:8090/api/health | jq -e '.version == "1.1"' >/dev/null && \
+vagrant ssh cache -c 'ls -l /var/lib/redis/dump.rdb' && \
+echo "TASK 7 OK"
+1
+-rw-rw---- 1 redis redis ... /var/lib/redis/dump.rdb
+TASK 7 OK
+The ownership of dump.rdb may be root root, because Redis runs as root in this lab.
+
+Task 8: Troubleshooting Drills
+Goal: practise a diagnose, fix, verify loop on four realistic failures. For each drill, work out the cause yourself from the evidence before you read the fix.
+Drill 8.1: Broken Vagrantfiles caught by vagrant validate
+52. Create two broken copies: a Ruby syntax error and a semantic error.
+cd ~/vagrant-lab/acme-stack
+sed 's/netmask: 24/netmask 24/' Vagrantfile > Vagrantfile.syntax
+sed 's/type: "shell", run: "always"/type: "shel", run: "always"/' Vagrantfile > Vagrantfile.semantic
+VAGRANT_VAGRANTFILE=Vagrantfile.syntax   vagrant validate 2>&1 | head -4
+VAGRANT_VAGRANTFILE=Vagrantfile.semantic vagrant validate 2>&1 | grep -i 'shel' | head -3
+There is a syntax error in the following Vagrantfile. The syntax error
+message is reproduced below for convenience:
+/home/student/vagrant-lab/acme-stack/Vagrantfile.syntax:...: syntax error, ...
+...
+* The 'shel' provisioner could not be found.
+53. Fix: there is nothing to repair in the real file. The lesson is to run vagrant validate in CI and before every commit. Remove the broken copies.
+rm -f Vagrantfile.syntax Vagrantfile.semantic
+vagrant validate
+Drill 8.2: The API returns 503
+54. Simulate the failure.
+vagrant ssh cache -c 'redis-cli -h 172.28.10.12 shutdown nosave' || true
+curl -s -w '  HTTP %{http_code}\n' http://127.0.0.1:8090/api/hits
+{"error": "cache unavailable: [Errno 111] Connection refused"}  HTTP 503
+55. Diagnose layer by layer: web, then api, then cache.
+curl -s http://127.0.0.1:8090/api/health
+vagrant ssh api -c 'tail -3 /var/log/acme-api.log'
+vagrant ssh api -c 'nc -zv -w2 cache 6379' || echo "cache port closed"
+vagrant ssh cache -c 'pgrep -a redis-server || echo "redis not running"'
+{"status": "ok", "version": "1.1", "host": "api"}
+... "GET /hits HTTP/1.0" ... redis error: [Errno 111] Connection refused
+nc: connect to cache port 6379 (tcp) failed: Connection refused
+cache port closed
+redis not running
+The web and api tiers are healthy and the cache process is gone.
+56. Fix: re-run only the cache start provisioner.
+vagrant provision cache --provision-with start
+curl -s -w '  HTTP %{http_code}\n' http://127.0.0.1:8090/api/hits
+    cache: cache-start: redis started on 172.28.10.12:6379
+{"hits": 8, "served_by": "api"}  HTTP 200
+The counter value depends on the last SAVE. shutdown nosave discards unsaved increments.
+Drill 8.3: State drift (container deleted behind Vagrant's back)
+57. Delete the container directly with Docker.
+docker rm -f acme-api
+vagrant status api
+curl -s -o /dev/null -w 'HTTP %{http_code}\n' http://127.0.0.1:8090/api/hits
+acme-api
+api                       not created (docker)
+HTTP 502
+58. Fix: reconcile Vagrant's record of the machine, then rebuild it. Because this is a brand-new container, all provisioners run.
+vagrant destroy -f api
+vagrant up api 2>&1 | grep -E 'common:|setup:|start:|booted'
+curl -s -w '  HTTP %{http_code}\n' http://127.0.0.1:8090/api/hits
+vagrant global-status --prune | grep acme-stack
+==> api: Machine booted and ready!
+    api: common: api ready
+    api: api-setup: deployed ... to /opt/acme/api.py
+    api: api-start: started on 172.28.10.11:5000
+{"hits": 9, "served_by": "api"}  HTTP 200
+...  cache  docker running /home/student/vagrant-lab/acme-stack
+...  api    docker running /home/student/vagrant-lab/acme-stack
+...  web    docker running /home/student/vagrant-lab/acme-stack
+If vagrant up api loops on Warning: Authentication failure. Retrying..., Vagrant is still offering the per-machine key that belonged to the deleted container. Press Ctrl+C, run rm -rf .vagrant/machines/api, then run vagrant up api again.
+Drill 8.4: Forwarded-port collision
+59. Stop web and let another process grab its host port.
+vagrant halt web
+python3 -m http.server 8090 --bind 127.0.0.1 >/dev/null 2>&1 &
+echo $! > /tmp/squatter.pid
+sleep 1
+vagrant up web 2>&1 | grep -Ei 'collide|in use|already|address' | head -3
+Vagrant cannot forward the specified ports on this VM, since they
+would collide with some other application that is already listening
+on these ports. The forwarded port to 8090 is already in use
+Depending on the release, you may instead see Docker's own error text containing bind: address already in use.
+60. Diagnose who owns the port.
+ss -ltnp 'sport = :8090'
+State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process
+LISTEN 0      5          127.0.0.1:8090       0.0.0.0:*     users:(("python3",pid=12345,fd=3))
+61. Fix: free the port. In a real team you would either stop the conflicting process or change ports in the NODES hash.
+kill "$(cat /tmp/squatter.pid)" && rm -f /tmp/squatter.pid
+vagrant up web 2>&1 | grep -E 'web-start|SMOKE'
+    web: web-start: nginx started
+    web: ... SMOKE TEST PASSED (attempt 1) {"hits": 10, "served_by": "api"}
+Drill 8.5: See what Vagrant actually executes
+Debug logging reveals the provider's underlying docker calls. This is invaluable when an error message is vague.
+VAGRANT_LOG=info vagrant status web 2>&1 | grep -Eo 'docker (ps|inspect)[^"]*' | sort -u | head -5
+docker ps -a -q --no-trunc
+docker inspect <container-id>
+Verification
+cd ~/vagrant-lab/acme-stack
+vagrant validate >/dev/null && \
+[ "$(vagrant status --machine-readable | awk -F, '$3=="state" && $4=="running"' | wc -l)" -eq 3 ] && \
+! ss -ltn 'sport = :8090' | grep -q python3 && \
+curl -fs http://127.0.0.1:8090/api/hits >/dev/null && \
+[ "$(grep -c 'SMOKE TEST PASSED' logs/smoke.log)" -ge 2 ] && \
+echo "TASK 8 OK"
+TASK 8 OK
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket or "provider 'docker' ... isn't usable"	User not in the docker group, or the session started before the group was added	sudo usermod -aG docker $USER, then log out and reconnect over SSH; check with id -nG
+No usable default provider could be found	Default provider not set and no hypervisor installed	export VAGRANT_DEFAULT_PROVIDER=docker, or run vagrant up --provider=docker
+Stuck at Waiting for machine to boot with Connection refused	sshd not running in the container (wrong CMD, missing /run/sshd or host keys)	docker logs <container>; rebuild the image with mkdir -p /run/sshd && ssh-keygen -A
+Endless Warning: Authentication failure. Retrying...	Image lacks the insecure key, or a stale .vagrant/machines/<name>/docker/private_key from an old container	Rebuild the image with the correct authorized_keys; or Ctrl+C, rm -rf .vagrant/machines/<name>, then vagrant up <name>
+The box 'acme/ubuntu-ssh' could not be found	Box not added and box_url wrong	vagrant box list; vagrant box add ~/vagrant-lab/boxes/catalog.json
+The checksum of the downloaded box did not match	Box re-packed without updating the catalog	Recompute sha256sum and update catalog.json
+Unable to find image 'acme/ubuntu-ssh:1.0.0' / pull access denied	Box references an image that was removed locally	docker build -t acme/ubuntu-ssh:1.0.0 ~/vagrant-lab/base-image
+Port change in the Vagrantfile has no effect	Docker port bindings are fixed at container creation	vagrant destroy -f && vagrant up (or vagrant reload --provision, which recreates the container for the Docker provider)
+Service not running after vagrant halt / up	No systemd in containers; the service is only started by a provisioner	Make the start step run: "always"; run vagrant provision <m> --provision-with start
+Changed script not applied	One-time provisioners do not re-run on up	vagrant provision <m> --provision-with <name>, or vagrant up --provision
+Pool overlaps with other one on this address space	Another Docker network already uses 172.28.10.0/24	docker network ls; remove the stale network or change the subnet in NODES
+502 Bad Gateway from web	The api machine or process is down	vagrant status api; vagrant provision api --provision-with start
+503 with cache unavailable	Redis down or bound to 127.0.0.1	vagrant provision cache --provision-with setup,start; check bind 0.0.0.0
+Vagrant can't use the requested machine because it is locked	Another Vagrant process is acting on the same machine	Wait, or find it with pgrep -af vagrant and stop it
+apt-get fails inside a guest with Temporary failure resolving	Docker DNS cannot reach the upstream resolvers	docker run --rm ubuntu:22.04 getent hosts archive.ubuntu.com; set "dns": ["1.1.1.1"] in /etc/docker/daemon.json and restart Docker
+Challenge Extension
+Release and roll out box version 1.1.0 without breaking existing projects.
+Requirements:
+62. Build acme/ubuntu-ssh:1.1.0 from the same Dockerfile. Add the vim-tiny and htop packages, and write the file /etc/acme-box-release containing 1.1.0. Update the org.acme.version label.
+63. Create acme-ubuntu-ssh-1.1.0.box. Its embedded Vagrantfile must point at the 1.1.0 image.
+64. Add a second version entry to catalog.json, with its own URL and checksum, without removing 1.0.0.
+65. In web-single, change the constraint to config.vm.box_version = ">= 1.0, < 2.0".
+66. Use vagrant box outdated to detect the release, vagrant box update to fetch it, and recreate the machine so that it runs on 1.1.0.
+67. Keep acme-stack, which is pinned to 1.0.0, untouched and still working. Then try vagrant box prune --dry-run and explain why 1.0.0 is kept.
+Hint: Vagrant chooses the highest version in the catalog that satisfies the constraint.
+Check your work:
+cd ~/vagrant-lab/web-single
+vagrant box list | grep acme/ubuntu-ssh
+vagrant box outdated
+vagrant ssh -c 'cat /etc/acme-box-release; command -v htop'
+cd ~/vagrant-lab/acme-stack && vagrant ssh api -c 'test ! -f /etc/acme-box-release && echo "stack still on 1.0.0"'
+acme/ubuntu-ssh (docker, 1.0.0, (amd64))
+acme/ubuntu-ssh (docker, 1.1.0, (amd64))
+Box 'acme/ubuntu-ssh' (v1.1.0) is running the latest version.
+1.1.0
+/usr/bin/htop
+stack still on 1.0.0
+Validation Checklist
+Run this script once all tasks are complete. Both environments must be running.
+cat <<'EOF' > ~/vagrant-lab/validate.sh
+#!/usr/bin/env bash
+# Final validation for the Vagrant I lab
+set -u
+PASS=0; FAIL=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "[PASS] $desc"; PASS=$((PASS+1))
+  else echo "[FAIL] $desc"; FAIL=$((FAIL+1)); fi
+}
+state_of() { (cd "$1" && vagrant status --machine-readable | awk -F, -v m="$2" '$2==m && $3=="state"{print $4}'); }
+LAB=~/vagrant-lab
+# Task 1
+check "docker usable without sudo"            docker info
+check "vagrant 2.4.x installed and held"      bash -c "vagrant --version | grep -q 'Vagrant 2\.4' && apt-mark showhold | grep -qx vagrant"
+# Task 2
+check "base image acme/ubuntu-ssh:1.0.0"      docker image inspect acme/ubuntu-ssh:1.0.0
+check "hello environment destroyed"           bash -c "[ \"\$(cd $LAB/hello && vagrant status --machine-readable | awk -F, '\$3==\"state\"{print \$4}')\" = not_created ]"
+# Task 3
+check "box acme/ubuntu-ssh v1.0.0 installed"  bash -c "vagrant box list | grep -q '^acme/ubuntu-ssh (docker, 1\.0\.0'"
+check "catalog checksum matches box"          bash -c "echo \"\$(jq -r '.versions[] | select(.version==\"1.0.0\") | .providers[0].checksum' $LAB/boxes/catalog.json)  $LAB/boxes/acme-ubuntu-ssh-1.0.0.box\" | sha256sum -c -"
+# Tasks 4-5
+check "web-single running"                    bash -c "[ \"\$(state_of $LAB/web-single default)\" = running ]"
+check "web-single serves on 8081 (staging)"   bash -c "curl -sI http://127.0.0.1:8081/ | grep -qi 'X-Acme-Env: staging'"
+check "web-single synced content live"        bash -c "curl -s http://127.0.0.1:8081/ | grep -q 'Release 2025.1'"
+check "settings validation rejects bad file"  bash -c "cd $LAB/web-single && ! ACME_SETTINGS=bad-settings.yaml vagrant validate"
+# Task 6
+for m in cache api web; do
+  check "acme-stack $m running"               bash -c "[ \"\$(state_of $LAB/acme-stack $m)\" = running ]"
+done
+check "api resolves cache by name"            bash -c "cd $LAB/acme-stack && vagrant ssh api -c 'getent hosts cache' | grep -q 172.28.10.12"
+check "hit counter increments via web"        bash -c "a=\$(curl -s http://127.0.0.1:8090/api/hits | jq .hits); b=\$(curl -s http://127.0.0.1:8090/api/hits | jq .hits); [ \"\$b\" -gt \"\$a\" ]"
+# Task 7
+check "smoke-test trigger has logged a pass"  grep -q 'SMOKE TEST PASSED' $LAB/acme-stack/logs/smoke.log
+check "redis snapshot exists"                 bash -c "cd $LAB/acme-stack && vagrant ssh cache -c 'test -s /var/lib/redis/dump.rdb'"
+check "api v1.1 deployed"                     bash -c "curl -s http://127.0.0.1:8090/api/health | jq -e '.version==\"1.1\"'"
+# Task 8
+check "acme-stack Vagrantfile validates"      bash -c "cd $LAB/acme-stack && vagrant validate"
+check "port 8090 owned by docker, not python" bash -c "! ss -ltnp 'sport = :8090' | grep -q python3"
+echo "----------------------------------------"
+echo "PASSED: $PASS   FAILED: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+sed -i 's/^state_of() {/export -f state_of 2>\/dev\/null; state_of() {/' ~/vagrant-lab/validate.sh
+sed -i '/^state_of() {.*}$/a export -f state_of' ~/vagrant-lab/validate.sh
+chmod +x ~/vagrant-lab/validate.sh
+~/vagrant-lab/validate.sh
+[PASS] docker usable without sudo
+[PASS] vagrant 2.4.x installed and held
+[PASS] base image acme/ubuntu-ssh:1.0.0
+[PASS] hello environment destroyed
+[PASS] box acme/ubuntu-ssh v1.0.0 installed
+[PASS] catalog checksum matches box
+[PASS] web-single running
+[PASS] web-single serves on 8081 (staging)
+[PASS] web-single synced content live
+[PASS] settings validation rejects bad file
+[PASS] acme-stack cache running
+[PASS] acme-stack api running
+[PASS] acme-stack web running
+[PASS] api resolves cache by name
+[PASS] hit counter increments via web
+[PASS] smoke-test trigger has logged a pass
+[PASS] redis snapshot exists
+[PASS] api v1.1 deployed
+[PASS] acme-stack Vagrantfile validates
+[PASS] port 8090 owned by docker, not python
+----------------------------------------
+PASSED: 20   FAILED: 0
+The two sed lines export the state_of helper so that the bash -c sub-shells can use it.
+Cleanup
+68. Destroy all environments. The cache trigger saves Redis data one last time; this is harmless.
+cd ~/vagrant-lab/acme-stack && vagrant destroy -f
+cd ~/vagrant-lab/web-single && vagrant destroy -f
+cd ~/vagrant-lab/hello      && vagrant destroy -f 2>/dev/null || true
+vagrant global-status --prune
+==> web: Deleting the container...
+==> api: Deleting the container...
+==> cache: Running trigger: cache snapshot...
+==> cache: Deleting the container...
+...
+There are no active Vagrant environments on this computer! ...
+69. Remove the boxes, images and networks.
+vagrant box list | awk '/^acme\/ubuntu-ssh/{gsub(/[(),]/,"",$3); print $3}' | sort -u | \
+  xargs -r -I{} vagrant box remove acme/ubuntu-ssh --box-version {} --provider docker --force
+docker rmi acme/ubuntu-ssh:1.0.0 acme/ubuntu-ssh:1.1.0 2>/dev/null || true
+docker network ls --filter name=vagrant_network -q | xargs -r docker network rm
+vagrant box list; docker images acme/ubuntu-ssh
+There are no installed boxes! Use `vagrant box add` to add some.
+REPOSITORY   TAG       IMAGE ID   CREATED   SIZE
+70. Optionally remove the lab files and tools.
+rm -rf ~/vagrant-lab
+sed -i '/# --- Vagrant lab settings ---/,+3d' ~/.bashrc
+sudo apt-mark unhold vagrant && sudo apt-get purge -y vagrant
+Summary and Key Takeaways
+• Vagrant is a workflow tool, not a hypervisor. The same Vagrantfile concepts (boxes, provisioners, networks, synced folders, multi-machine, triggers) apply to VirtualBox, libvirt, Hyper-V and Docker. You used the Docker provider because nested virtualisation was unavailable, and the skills transfer directly.
+• A base box has a contract. It needs a vagrant user, passwordless sudo, SSH and the insecure key, which Vagrant swaps for a per-machine key on first boot. Boxes are tar archives with metadata.json and an optional embedded Vagrantfile that is merged before the project's own file.
+• Version boxes through a catalog. Checksums and box_version constraints make environments reproducible, and box outdated, box update and box prune manage the lifecycle.
+• Provisioners must be idempotent. Name them, separate one-time setup from run: "always" start steps, and target them with --provision-with.
+• Keep Vagrantfiles declarative and data-driven. Use external YAML, Ruby loops over a node hash, and early validation with clear error messages. Run vagrant validate before every commit.
+• Know your provider's limits. Docker containers cannot change port bindings in place and have no systemd. Recreate machines for structural changes, and start services from provisioners.
+• Triggers add automation around lifecycle events. Use host-side smoke tests after up and guest-side data protection before halt and destroy. Use on_error deliberately.
+• Troubleshoot layer by layer. Work through syntax (validate), Vagrant state (status, global-status --prune), provider (docker ps, VAGRANT_LOG=info), network (ss, nc, getent) and application logs. When Vagrant's state and reality disagree, reconcile the state before rebuilding.
+
+ 
+
