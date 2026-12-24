@@ -1,0 +1,1350 @@
+Docker Deep Dive II: Building, Hardening and Operating a Containerised AIOps Anomaly-Detection Service
+Overview
+Scenario. You are a platform engineer on an AIOps team. The data-science group has handed you a small anomaly-detection service. It is a Python FastAPI application that loads a scikit-learn IsolationForest model and classifies telemetry samples (CPU %, memory %, latency in ms) as normal or anomaly. Their "Dockerfile" builds an image that works, but it has several problems:
+• The image is over 1 GB.
+• It runs as root.
+• It bakes junk data into the image.
+• It is rebuilt from scratch on every code change.
+Your job is to turn this into a production-grade containerised stack and operate it from the terminal:
+1. Profile the naive image and understand why it is bad.
+2. Rebuild it with a multi-stage BuildKit Dockerfile that uses cache mounts, build secrets, OCI labels, a non-root user and a healthcheck.
+3. Run it hardened: read-only root filesystem, dropped capabilities, no-new-privileges, resource limits.
+4. Design user-defined and internal networks with DNS service discovery for a Redis cache.
+5. Persist, back up and restore data with named volumes.
+6. Compose the full stack (API, Redis, Prometheus, optional load generator) with healthchecks, dependency ordering, profiles and log rotation.
+7. Ship the image to a local OCI registry, pull by digest, scan it with Trivy, generate an SBOM and apply a security gate.
+8. Diagnose crash loops and OOM kills, then close the AIOps loop: feed live container metrics back into the anomaly detector and catch an injected CPU incident.
+What you will build. A self-contained stack running on one Ubuntu 22.04 server, exercised only through docker, curl and jq.
+Estimated time. 2.5 to 3 hours.
+Part	Time
+Setup	15 min
+Task 1	20 min
+Task 2	25 min
+Task 3	20 min
+Task 4	20 min
+Task 5	15 min
+Task 6	25 min
+Task 7	20 min
+Task 8	25 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Analyse image size and layer composition with docker history and docker image inspect, and explain build-cache invalidation.
+2. Write a multi-stage Dockerfile that uses BuildKit features (--mount=type=cache, --mount=type=secret), .dockerignore, OCI labels, a non-root USER, an exec-form CMD and a HEALTHCHECK.
+3. Apply runtime hardening controls and verify them from inside the container:
+• read-only rootfs and tmpfs
+• --cap-drop ALL and no-new-privileges
+• memory, CPU and PID limits
+4. Build user-defined bridge and internal networks, use embedded DNS and network aliases, and prove network isolation.
+5. Distinguish named, anonymous and bind-mount storage, and perform a volume backup and restore.
+6. Author a Compose application with:
+• healthchecks and depends_on: condition: service_healthy
+• profiles, YAML anchors and external volumes
+• resource limits and logging options
+7. Operate a local registry, reference images by immutable digest, and run vulnerability scanning, SBOM generation and a CI-style gate with Trivy.
+8. Troubleshoot exit codes (3, 137), restart policies, OOM kills and events, and integrate container telemetry into an ML-based anomaly detector.
+Prerequisites
+• Comfortable with the Linux shell, editing files and basic networking (ports, DNS).
+• Docker basics: run, ps, logs, exec, build, simple Dockerfiles.
+• Basic YAML and JSON reading skills.
+• Lab server: Ubuntu 22.04 x86_64, a sudo-capable user, Internet access, about 10 GB of free disk.
+Lab Environment Setup
+Step 1: Install Docker Engine, Buildx and Compose from the official Docker repository
+Skip this step if docker version and docker compose version already work for your user.
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Membership of the docker group is equivalent to root on this host. That is acceptable on a lab VM, but treat it seriously in production.
+Log out of SSH and reconnect so the group membership takes effect.
+exit
+Step 2: Confirm the toolchain after reconnecting
+docker version --format 'client={{.Client.Version}} server={{.Server.Version}}'
+docker buildx version
+docker compose version
+jq --version
+client=2x.x.x server=2x.x.x
+github.com/docker/buildx v0.x.x ...
+Docker Compose version v2.x.x
+jq-1.6
+Any Docker Engine 24 or newer and Compose v2.20 or newer will work.
+Step 3: Create the project skeleton and pre-pull the images used in the lab
+mkdir -p ~/docker-deep-dive-2/{app,prometheus,scripts,backups,reports,data/raw,.secrets}
+cd ~/docker-deep-dive-2
+for img in python:3.11-bookworm python:3.11-slim-bookworm redis:7.2-alpine busybox:1.36 \
+           prom/prometheus:v2.51.2 registry:2.8.3 curlimages/curl:8.7.1 aquasec/trivy:0.58.1; do
+  docker pull -q "$img"
+done
+docker.io/library/python:3.11-bookworm
+docker.io/library/python:3.11-slim-bookworm
+docker.io/library/redis:7.2-alpine
+...
+docker.io/aquasec/trivy:0.58.1
+Step 4: Create the application source code
+These files are provided by the "data-science team". You do not need to modify them.
+cat <<'EOF' > ~/docker-deep-dive-2/requirements.txt
+fastapi==0.110.0
+uvicorn==0.29.0
+pydantic==2.6.4
+scikit-learn==1.4.2
+scipy==1.13.0
+numpy==1.26.4
+joblib==1.4.0
+prometheus-client==0.20.0
+redis==5.0.3
+EOF
+cat <<'EOF' > ~/docker-deep-dive-2/app/__init__.py
+EOF
+cat <<'EOF' > ~/docker-deep-dive-2/app/train.py
+"""Train an IsolationForest on synthetic 'healthy' container telemetry."""
+import argparse
+import datetime
+import hashlib
+from pathlib import Path
+import joblib
+import numpy as np
+import sklearn
+from sklearn.ensemble import IsolationForest
+p = argparse.ArgumentParser()
+p.add_argument("--out", required=True)
+p.add_argument("--samples", type=int, default=5000)
+p.add_argument("--token-file", default="/run/secrets/model_token")
+a = p.parse_args()
+rng = np.random.default_rng(42)
+X = np.column_stack([
+    rng.normal(5, 10, a.samples).clip(0, None),    # cpu %
+    rng.normal(30, 8, a.samples).clip(0, 100),     # mem % of limit
+    rng.normal(10, 6, a.samples).clip(1, None),    # latency ms
+])
+model = IsolationForest(n_estimators=100, contamination=0.01, random_state=42).fit(X)
+# The token is only used to derive a fingerprint; the token itself is never stored.
+token_fp = "none"
+tf = Path(a.token_file)
+if tf.is_file():
+    token_fp = hashlib.sha256(tf.read_bytes().strip()).hexdigest()[:12]
+meta = {
+    "algorithm": "IsolationForest",
+    "sklearn": sklearn.__version__,
+    "samples": a.samples,
+    "trained_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    "signed_by": token_fp,
+}
+out = Path(a.out)
+out.parent.mkdir(parents=True, exist_ok=True)
+joblib.dump({"model": model, "meta": meta}, out)
+print(f"model written to {out} meta={meta}")
+EOF
+cat <<'EOF' > ~/docker-deep-dive-2/app/main.py
+import hashlib
+import json
+import os
+import socket
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+import joblib
+import numpy as np
+import redis
+from fastapi import FastAPI
+from fastapi.responses import Response
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from pydantic import BaseModel, Field
+MODEL_PATH = os.getenv("MODEL_PATH", "/opt/model/model.joblib")
+DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
+REDIS_HOST = os.getenv("REDIS_HOST", "")
+APP_VERSION = os.getenv("APP_VERSION", "dev")
+PREDICTIONS = Counter("anomaly_predictions_total", "Predictions served", ["result"])
+LATENCY = Histogram("anomaly_predict_latency_seconds", "Prediction latency in seconds")
+state = {}
+class Sample(BaseModel):
+    cpu: float = Field(..., ge=0, le=1000)
+    mem: float = Field(..., ge=0, le=100)
+    latency_ms: float = Field(..., ge=0)
+@asynccontextmanager
+async def lifespan(app):
+    bundle = joblib.load(MODEL_PATH)              # fails loudly if the model is missing
+    state["model"] = bundle["model"]
+    state["meta"] = bundle["meta"]
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    state["audit"] = open(DATA_DIR / "predictions.jsonl", "a", buffering=1)
+    state["redis"] = (
+        redis.Redis(host=REDIS_HOST, port=6379, socket_timeout=1, socket_connect_timeout=1)
+        if REDIS_HOST else None
+    )
+    yield
+    state["audit"].close()
+app = FastAPI(title="anomaly-api", lifespan=lifespan)
+@app.get("/healthz")
+def healthz():
+    return {"status": "ok"}
+@app.get("/info")
+def info():
+    status = "disabled"
+    r = state["redis"]
+    if r is not None:
+        try:
+            r.ping()
+            status = "ok"
+        except redis.RedisError:
+            status = "unreachable"
+    return {"version": APP_VERSION, "hostname": socket.gethostname(), "uid": os.getuid(),
+            "model": state["meta"], "redis": status}
+@app.post("/predict")
+def predict(s: Sample):
+    start = time.perf_counter()
+    features = [s.cpu, s.mem, s.latency_ms]
+    key = "pred:" + hashlib.sha256(json.dumps(features).encode()).hexdigest()[:16]
+    r = state["redis"]
+    cached = None
+    if r is not None:
+        try:
+            cached = r.get(key)
+        except redis.RedisError:
+            r = None
+    if cached:
+        result = json.loads(cached)
+        result["cached"] = True
+    else:
+        X = np.array([features])
+        score = float(state["model"].decision_function(X)[0])
+        label = "anomaly" if state["model"].predict(X)[0] == -1 else "normal"
+        result = {"label": label, "score": round(score, 4), "cached": False}
+        if r is not None:
+            try:
+                r.setex(key, 300, json.dumps(result))
+            except redis.RedisError:
+                pass
+    if r is not None:
+        try:
+            r.incr("stats:predictions")
+        except redis.RedisError:
+            pass
+    PREDICTIONS.labels(result=result["label"]).inc()
+    LATENCY.observe(time.perf_counter() - start)
+    state["audit"].write(json.dumps({"ts": time.time(), "features": features, **result}) + "\n")
+    return result
+@app.get("/metrics")
+def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+EOF
+Simulate the junk the data scientists left in the repository: a 50 MB raw telemetry dump and a token file.
+cd ~/docker-deep-dive-2
+head -c 50M /dev/urandom > data/raw/telemetry-dump.bin
+printf 's3cr3t-model-registry-token\n' > .secrets/model_token
+chmod 600 .secrets/model_token
+find . -type f | sort
+./.secrets/model_token
+./app/__init__.py
+./app/main.py
+./app/train.py
+./data/raw/telemetry-dump.bin
+./requirements.txt
+
+Task 1: Profile the Naive Image and Understand Layer Caching
+Goal: Build the team's original image, measure it, and identify why it is large, slow to rebuild and insecure.
+Step 1.1: Create the naive Dockerfile exactly as delivered
+cd ~/docker-deep-dive-2
+cat <<'EOF' > Dockerfile.naive
+FROM python:3.11-bookworm
+WORKDIR /app
+COPY . .
+RUN apt-get update && apt-get install -y build-essential curl
+RUN pip install -r requirements.txt
+RUN python app/train.py --out /app/model.joblib
+ENV MODEL_PATH=/app/model.joblib
+EXPOSE 8000
+CMD uvicorn app.main:app --host 0.0.0.0 --port 8000
+EOF
+Step 1.2: Build it and note the build-context size
+time docker build -f Dockerfile.naive -t anomaly-api:naive . 2>&1 | grep -E 'transferring context|naming to|DONE' | tail -5
+#5 transferring context: 52.44MB 0.5s done
+...
+#11 naming to docker.io/library/anomaly-api:naive done
+real    2m30s
+The context is over 50 MB because COPY . . and the absence of a .dockerignore send the telemetry dump and the .secrets directory to the daemon. Build time varies from 1 to 4 minutes.
+Step 1.3: Measure size, layers and history
+docker image ls anomaly-api --format 'table {{.Repository}}\t{{.Tag}}\t{{.Size}}'
+docker image inspect anomaly-api:naive -f 'layers={{len .RootFS.Layers}} user="{{.Config.User}}" cmd={{json .Config.Cmd}}'
+docker history anomaly-api:naive --format 'table {{.Size}}\t{{.CreatedBy}}' | head -8
+REPOSITORY    TAG     SIZE
+anomaly-api   naive   1.4GB
+layers=12 user="" cmd=["/bin/sh","-c","uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+SIZE      CREATED BY
+0B        CMD ["/bin/sh" "-c" "uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+0B        EXPOSE map[8000/tcp:{}]
+0B        ENV MODEL_PATH=/app/model.joblib
+1.5MB     RUN /bin/sh -c python app/train.py --out /app/model.joblib
+2xxMB     RUN /bin/sh -c pip install -r requirements.txt
+2xMB      RUN /bin/sh -c apt-get update && apt-get install -y build-essential curl
+52.4MB    COPY . . # buildkit
+Your exact sizes will differ. Three things matter here:
+• user="" means the image runs as root.
+• CMD is in shell form, so /bin/sh sits between Docker and uvicorn.
+• COPY . . added about 52 MB, and it also copied your secret token into a layer.
+Step 1.4: Prove the secret leaked into the image
+docker run --rm anomaly-api:naive cat /app/.secrets/model_token
+s3cr3t-model-registry-token
+Step 1.5: Run the naive container and test the API
+docker run -d --name naive -p 127.0.0.1:8001:8000 anomaly-api:naive
+sleep 8
+curl -s -X POST http://127.0.0.1:8001/predict -H 'Content-Type: application/json' \
+  -d '{"cpu":12,"mem":28,"latency_ms":9}'; echo
+curl -s -X POST http://127.0.0.1:8001/predict -H 'Content-Type: application/json' \
+  -d '{"cpu":97,"mem":92,"latency_ms":850}'; echo
+docker exec naive id
+{"label":"normal","score":0.1...,"cached":false}
+{"label":"anomaly","score":-0.2...,"cached":false}
+uid=0(root) gid=0(root) groups=0(root)
+The score values may differ slightly. The labels must match.
+Step 1.6: Observe cache invalidation
+Make a one-line code change and rebuild.
+echo "# trivial change" >> app/main.py
+time docker build -f Dockerfile.naive -t anomaly-api:naive . 2>&1 | grep -cE 'CACHED'
+1
+real    2m20s
+Only the WORKDIR step is cached. Because COPY . . comes before apt-get and pip install, any source change invalidates every later layer, so the whole build runs again.
+Revert the change and clean up.
+sed -i '/# trivial change/d' app/main.py
+docker rm -f naive
+Verification
+docker image inspect anomaly-api:naive -f '{{.Size}}' | awk '{printf "naive size: %.0f MB\n", $1/1024/1024}'
+docker run --rm anomaly-api:naive sh -c 'ls /app/data/raw /app/.secrets'
+naive size: 13xx MB
+/app/.secrets:
+model_token
+/app/data/raw:
+telemetry-dump.bin
+Record the naive size. You will compare against it in Task 2.
+
+Task 2: Multi-Stage BuildKit Build with Cache Mounts, Secrets and Labels
+Goal: Produce a small, non-root, labelled image with a healthcheck. Train the model in a dedicated stage using a build secret that never lands in any layer. Rebuilds after code changes must take seconds.
+Step 2.1: Create a .dockerignore
+cd ~/docker-deep-dive-2
+cat <<'EOF' > .dockerignore
+.git
+.secrets
+data/
+backups/
+reports/
+scripts/
+Dockerfile*
+compose.yaml
+**/__pycache__
+**/*.pyc
+*.tar
+EOF
+Step 2.2: Write the multi-stage Dockerfile
+Specification. Your Dockerfile must meet all of the following:
+1. Begin with # syntax=docker/dockerfile:1.7 and an ARG PYTHON_IMAGE=python:3.11-slim-bookworm used by every FROM.
+2. Stage builder:
+• Create a venv in /opt/venv and put it first on PATH.
+• Copy only requirements.txt first.
+• Install with pip using --mount=type=cache,target=/root/.cache/pip.
+3. Stage trainer (FROM builder):
+• Copy app/train.py.
+• Run training to /opt/model/model.joblib with --mount=type=secret,id=model_token,required=true.
+4. Stage runtime (fresh slim base):
+• ARG APP_VERSION=dev.
+• OCI labels org.opencontainers.image.title, .version (from APP_VERSION), .description and .licenses.
+• Environment variables: PYTHONDONTWRITEBYTECODE=1, PYTHONUNBUFFERED=1, APP_VERSION, MODEL_PATH, DATA_DIR=/data.
+• System user and group appuser with UID/GID 10001, and /data owned by that user.
+• Copy the venv from builder and the model from trainer.
+• Copy app/ into /srv/app.
+• USER 10001:10001.
+• Exec-form HEALTHCHECK that calls http://127.0.0.1:8000/healthz with Python's urllib. Use interval 10s, timeout 3s, start period 20s, retries 3.
+• Exec-form CMD running uvicorn on 0.0.0.0:8000.
+Starter. Complete the TODOs.
+cat <<'EOF' > Dockerfile
+# syntax=docker/dockerfile:1.7
+ARG PYTHON_IMAGE=python:3.11-slim-bookworm
+FROM ${PYTHON_IMAGE} AS builder
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1
+# TODO 1: create venv at /opt/venv and prepend it to PATH
+WORKDIR /build
+# TODO 2: copy ONLY requirements.txt, then pip install it using a BuildKit cache mount
+FROM builder AS trainer
+COPY app/train.py .
+# TODO 3: run "python train.py --out /opt/model/model.joblib" with a REQUIRED secret mount id=model_token
+FROM ${PYTHON_IMAGE} AS runtime
+ARG APP_VERSION=dev
+# TODO 4: OCI labels (title, version, description, licenses)
+# TODO 5: ENV block (PATH, PYTHONDONTWRITEBYTECODE, PYTHONUNBUFFERED, APP_VERSION, MODEL_PATH, DATA_DIR)
+# TODO 6: create system group/user appuser 10001, create /data owned by appuser
+# TODO 7: COPY venv from builder and model from trainer
+WORKDIR /srv
+COPY app/ ./app/
+# TODO 8: switch to the non-root user
+EXPOSE 8000
+# TODO 9: exec-form HEALTHCHECK using python urllib against /healthz
+# TODO 10: exec-form CMD for uvicorn
+EOF
+Reference solution. Compare it with your work. If your version fails verification, overwrite the file with this one.
+cat <<'EOF' > Dockerfile
+# syntax=docker/dockerfile:1.7
+ARG PYTHON_IMAGE=python:3.11-slim-bookworm
+FROM ${PYTHON_IMAGE} AS builder
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+WORKDIR /build
+COPY requirements.txt .
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -r requirements.txt
+FROM builder AS trainer
+COPY app/train.py .
+RUN --mount=type=secret,id=model_token,required=true \
+    python train.py --out /opt/model/model.joblib
+FROM ${PYTHON_IMAGE} AS runtime
+ARG APP_VERSION=dev
+LABEL org.opencontainers.image.title="anomaly-api" \
+      org.opencontainers.image.version="${APP_VERSION}" \
+      org.opencontainers.image.description="IsolationForest anomaly detection API for AIOps telemetry" \
+      org.opencontainers.image.licenses="MIT"
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    APP_VERSION=${APP_VERSION} \
+    MODEL_PATH=/opt/model/model.joblib \
+    DATA_DIR=/data
+RUN groupadd --system --gid 10001 appuser \
+ && useradd --system --uid 10001 --gid appuser --no-create-home --shell /usr/sbin/nologin appuser \
+ && mkdir -p /data && chown appuser:appuser /data
+COPY --from=builder /opt/venv /opt/venv
+COPY --from=trainer /opt/model /opt/model
+WORKDIR /srv
+COPY app/ ./app/
+USER 10001:10001
+EXPOSE 8000
+HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=3 \
+  CMD ["python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else 1)"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+EOF
+Step 2.3: Troubleshoot first by building without the secret (expected to fail)
+docker build --build-arg APP_VERSION=1.0 -t anomaly-api:1.0 . 2>&1 | grep -iE 'secret|error' | head -3
+ERROR: failed to solve: ... secret model_token: not found
+required=true makes a missing secret a hard build failure. Without it, the model would silently be built with signed_by: none.
+Step 2.4: Build properly with the secret and inspect the context size
+time docker build --secret id=model_token,src=.secrets/model_token \
+  --build-arg APP_VERSION=1.0 -t anomaly-api:1.0 . 2>&1 | grep -E 'transferring context|naming to'
+#x transferring context: 9.xxkB done
+#x naming to docker.io/library/anomaly-api:1.0 done
+real    1m30s
+The context dropped from about 52 MB to a few kB.
+Step 2.5: Prove the cache works
+Change application code, rebuild and time it.
+echo "# trivial change" >> app/main.py
+time docker build --secret id=model_token,src=.secrets/model_token \
+  --build-arg APP_VERSION=1.0 -t anomaly-api:1.0 . 2>&1 | grep -E 'CACHED' | head -5
+sed -i '/# trivial change/d' app/main.py
+docker build -q --secret id=model_token,src=.secrets/model_token --build-arg APP_VERSION=1.0 -t anomaly-api:1.0 .
+#x CACHED [builder 4/4] RUN --mount=type=cache,target=/root/.cache/pip     pip install -r requirements.txt
+#x CACHED [trainer 2/2] RUN --mount=type=secret,id=model_token,required=true ...
+#x CACHED [runtime 3/6] COPY --from=builder /opt/venv /opt/venv
+...
+real    0m4s
+Only the final COPY app/ layer was rebuilt.
+Step 2.6: Build a single stage with --target
+docker build -q --target trainer --secret id=model_token,src=.secrets/model_token -t anomaly-api:trainer .
+docker image ls anomaly-api --format 'table {{.Repository}}\t{{.Tag}}\t{{.Size}}'
+REPOSITORY    TAG       SIZE
+anomaly-api   1.0       4xxMB
+anomaly-api   trainer   4xxMB
+anomaly-api   naive     1.4GB
+Step 2.7: Inspect the metadata
+docker image inspect anomaly-api:1.0 -f 'user={{.Config.User}}'
+docker image inspect anomaly-api:1.0 -f '{{json .Config.Labels}}' | jq .
+docker image inspect anomaly-api:1.0 -f '{{json .Config.Healthcheck}}' | jq -c .
+user=10001:10001
+{
+  "org.opencontainers.image.description": "IsolationForest anomaly detection API for AIOps telemetry",
+  "org.opencontainers.image.licenses": "MIT",
+  "org.opencontainers.image.title": "anomaly-api",
+  "org.opencontainers.image.version": "1.0"
+}
+{"Test":["CMD","python","-c","import urllib.request,sys; ..."],"Interval":10000000000,"Timeout":3000000000,"StartPeriod":20000000000,"Retries":3}
+Verification
+cd ~/docker-deep-dive-2
+N=$(docker image inspect -f '{{.Size}}' anomaly-api:naive); O=$(docker image inspect -f '{{.Size}}' anomaly-api:1.0)
+echo "naive=$((N/1024/1024))MB optimized=$((O/1024/1024))MB saved=$(( (N-O)*100/N ))%"
+docker history --no-trunc anomaly-api:1.0 | grep -c 's3cr3t' || true
+docker run --rm anomaly-api:1.0 sh -c 'ls /run/secrets 2>&1; ls /srv; id'
+echo "expected fingerprint: $(printf 's3cr3t-model-registry-token' | sha256sum | cut -c1-12)"
+docker run --rm anomaly-api:1.0 python -c "import joblib;print(joblib.load('/opt/model/model.joblib')['meta']['signed_by'])"
+naive=13xxMB optimized=4xxMB saved=6x%
+0
+ls: cannot access '/run/secrets': No such file or directory
+app
+uid=10001(appuser) gid=10001(appuser) groups=10001(appuser)
+expected fingerprint: <12 hex chars>
+<the same 12 hex chars>
+
+Task 3: Hardened Runtime and Troubleshooting a Read-Only Root Filesystem
+Goal: Run the API with defence-in-depth runtime controls, diagnose the failure this causes, and fix it correctly.
+Step 3.1: Attempt a hardened run (this will fail)
+docker run -d --name anomaly-api \
+  -p 127.0.0.1:8000:8000 \
+  --read-only --tmpfs /tmp \
+  --cap-drop ALL --security-opt no-new-privileges:true \
+  --memory 512m --memory-swap 512m --cpus 1.0 --pids-limit 128 \
+  anomaly-api:1.0
+sleep 8
+docker ps -a --filter name=anomaly-api --format '{{.Names}} {{.Status}}'
+anomaly-api Exited (3) 3 seconds ago
+Step 3.2: Diagnose the failure
+Read the exit code and the logs.
+docker inspect anomaly-api -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}'
+docker logs anomaly-api 2>&1 | tail -4
+status=exited exit=3 oom=false
+    state["audit"] = open(DATA_DIR / "predictions.jsonl", "a", buffering=1)
+OSError: [Errno 30] Read-only file system: '/data/predictions.jsonl'
+ERROR:    Application startup failed. Exiting.
+Exit code 3 is uvicorn's "startup failure" code. The application needs exactly one writable path, /data. Do not drop --read-only to fix this. Give the container a writable volume at that path instead.
+Step 3.3: Fix it with a named volume and add a restart policy
+When a new named volume is first mounted at /data, Docker copies the directory contents and ownership from the image into the volume. That means appuser can write to it.
+docker rm anomaly-api
+docker run -d --name anomaly-api \
+  -p 127.0.0.1:8000:8000 \
+  --read-only --tmpfs /tmp \
+  --mount type=volume,src=api-data,dst=/data \
+  --cap-drop ALL --security-opt no-new-privileges:true \
+  --memory 512m --memory-swap 512m --cpus 1.0 --pids-limit 128 \
+  --restart unless-stopped \
+  anomaly-api:1.0
+until [ "$(docker inspect -f '{{.State.Health.Status}}' anomaly-api)" = "healthy" ]; do sleep 2; done; echo healthy
+curl -s http://127.0.0.1:8000/info | jq .
+healthy
+{
+  "version": "1.0",
+  "hostname": "3f2a...",
+  "uid": 10001,
+  "model": {
+    "algorithm": "IsolationForest",
+    "sklearn": "1.4.2",
+    "samples": 5000,
+    "trained_at": "20xx-xx-xxTxx:xx:xx+00:00",
+    "signed_by": "<12 hex>"
+  },
+  "redis": "disabled"
+}
+Step 3.4: Prove each control from inside and outside the container
+docker exec anomaly-api touch /srv/hack
+docker exec anomaly-api sh -c 'touch /tmp/ok && echo tmp-writable'
+docker exec anomaly-api grep -E 'CapEff|NoNewPrivs' /proc/1/status
+docker inspect anomaly-api -f 'ro={{.HostConfig.ReadonlyRootfs}} mem={{.HostConfig.Memory}} cpus={{.HostConfig.NanoCpus}} pids={{.HostConfig.PidsLimit}} capdrop={{.HostConfig.CapDrop}} secopt={{.HostConfig.SecurityOpt}} restart={{.HostConfig.RestartPolicy.Name}}'
+touch: cannot touch '/srv/hack': Read-only file system
+tmp-writable
+CapEff: 0000000000000000
+NoNewPrivs:     1
+ro=true mem=536870912 cpus=1000000000 pids=128 capdrop=[ALL] secopt=[no-new-privileges:true] restart=unless-stopped
+Step 3.5: Prove the PID limit works
+Fork processes until the limit is hit.
+docker exec anomaly-api python -c "
+import subprocess
+procs=[]
+try:
+    for i in range(300): procs.append(subprocess.Popen(['sleep','30']))
+except OSError as e: print('stopped at', len(procs), 'children:', e)
+"
+stopped at 1xx children: [Errno 11] Resource temporarily unavailable
+The extra sleep processes exit after 30 seconds on their own.
+Verification
+curl -s -X POST http://127.0.0.1:8000/predict -H 'Content-Type: application/json' -d '{"cpu":97,"mem":92,"latency_ms":850}'; echo
+docker exec anomaly-api tail -1 /data/predictions.jsonl
+docker inspect anomaly-api -f '{{.State.Health.Status}} {{.Config.User}} {{.HostConfig.ReadonlyRootfs}}'
+{"label":"anomaly","score":-0.2...,"cached":false}
+{"ts": 17..., "features": [97.0, 92.0, 850.0], "label": "anomaly", "score": -0.2..., "cached": false}
+healthy 10001:10001 true
+
+Task 4: Network Design with User-Defined, Internal Networks and DNS
+Goal: Put Redis on an internal back-end network that has no outbound access. Attach the API to both the front-end and back-end networks. Prove name resolution and isolation, and troubleshoot a "cache unreachable" situation.
+Step 4.1: Troubleshoot first: the default bridge has no service DNS
+docker run -d --name probe-target busybox:1.36 sleep 300
+docker run --rm busybox:1.36 ping -c1 -W2 probe-target
+docker rm -f probe-target
+ping: bad address 'probe-target'
+Containers on the default bridge network cannot resolve each other by name. Embedded DNS (127.0.0.11) is only provided on user-defined networks.
+Step 4.2: Create the networks
+docker network create frontend
+docker network create --internal backend
+docker network ls --filter name=end --format 'table {{.Name}}\t{{.Driver}}\t{{.Internal}}'
+NAME       DRIVER    INTERNAL
+backend    bridge    true
+frontend   bridge    false
+Step 4.3: Start Redis on the internal network
+Use a named volume (it is reused in Task 5) and a network alias.
+docker run -d --name redis --network backend --network-alias cache \
+  -v redis-data:/data --restart unless-stopped \
+  redis:7.2-alpine redis-server --appendonly yes
+docker exec redis redis-cli ping
+PONG
+Step 4.4: Recreate the API on frontend only, with REDIS_HOST=redis
+This reproduces a realistic misconfiguration.
+docker rm -f anomaly-api
+docker run -d --name anomaly-api --network frontend \
+  -p 127.0.0.1:8000:8000 -e REDIS_HOST=redis \
+  --read-only --tmpfs /tmp --mount type=volume,src=api-data,dst=/data \
+  --cap-drop ALL --security-opt no-new-privileges:true \
+  --memory 512m --memory-swap 512m --cpus 1.0 --pids-limit 128 \
+  --restart unless-stopped anomaly-api:1.0
+until [ "$(docker inspect -f '{{.State.Health.Status}}' anomaly-api)" = "healthy" ]; do sleep 2; done
+curl -s http://127.0.0.1:8000/info | jq -r .redis
+docker exec anomaly-api python -c "import socket; socket.gethostbyname('redis')"
+unreachable
+...
+socket.gaierror: [Errno -2] Name or service not known
+The API degrades gracefully (predictions still work without the cache), but the cache is unreachable. The name redis cannot be resolved because the two containers share no network.
+Step 4.5: Fix it by connecting the API to the back-end network as well
+docker network connect backend anomaly-api
+curl -s http://127.0.0.1:8000/info | jq -r .redis
+docker inspect anomaly-api -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}={{$v.IPAddress}} {{end}}'
+ok
+backend=172.x.0.3 frontend=172.y.0.2
+Step 4.6: Exercise the cache
+for i in 1 2; do curl -s -X POST http://127.0.0.1:8000/predict -H 'Content-Type: application/json' -d '{"cpu":12,"mem":28,"latency_ms":9}'; echo; done
+docker exec redis redis-cli GET stats:predictions
+{"label":"normal","score":0.1...,"cached":false}
+{"label":"normal","score":0.1...,"cached":true}
+"2"
+Step 4.7: Prove isolation with throwaway clients
+echo "--- frontend client -> api (should work)"
+docker run --rm --network frontend busybox:1.36 wget -qO- http://anomaly-api:8000/healthz; echo
+echo "--- frontend client -> redis (should fail)"
+docker run --rm --network frontend busybox:1.36 ping -c1 -W2 redis
+echo "--- backend client -> alias 'cache' (should resolve)"
+docker run --rm --network backend busybox:1.36 ping -c1 -W2 cache | head -2
+echo "--- backend client -> Internet (should fail)"
+docker run --rm --network backend busybox:1.36 wget -q -T 3 -O- http://example.com
+--- frontend client -> api (should work)
+{"status":"ok"}
+--- frontend client -> redis (should fail)
+ping: bad address 'redis'
+--- backend client -> alias 'cache' (should resolve)
+PING cache (172.x.0.2): 56 data bytes
+64 bytes from 172.x.0.2: seq=0 ttl=64 time=0.1 ms
+--- backend client -> Internet (should fail)
+wget: bad address 'example.com'
+On some Docker versions the last test fails with Network is unreachable instead. Both results prove that the network has no egress.
+Verification
+docker network inspect backend -f 'internal={{.Internal}} members={{range .Containers}}{{.Name}} {{end}}'
+docker network inspect frontend -f 'members={{range .Containers}}{{.Name}} {{end}}'
+curl -s http://127.0.0.1:8000/info | jq -r .redis
+internal=true members=redis anomaly-api
+members=anomaly-api
+ok
+The member order may vary.
+
+Task 5: Persistence, Anonymous Volumes, Backup and Restore
+Goal: Understand where container data lives, avoid anonymous-volume leaks, and run a full disaster-recovery drill on the Redis volume.
+Step 5.1: Write operational state into Redis and locate it on disk
+docker exec redis redis-cli SET ops:last_incident "INC-1042 disk pressure on node-3"
+docker exec redis redis-cli SAVE
+docker volume inspect redis-data -f '{{.Driver}} {{.Mountpoint}}'
+sudo ls -l "$(docker volume inspect redis-data -f '{{.Mountpoint}}')"
+OK
+OK
+local /var/lib/docker/volumes/redis-data/_data
+total 8
+drwx------ 2 999 1000 4096 ... appendonlydir
+-rw------- 1 999 1000  2xx ... dump.rdb
+Step 5.2: Show that the data outlives the container
+docker rm -f redis
+docker run -d --name redis --network backend --network-alias cache \
+  -v redis-data:/data --restart unless-stopped redis:7.2-alpine redis-server --appendonly yes
+sleep 2
+docker exec redis redis-cli GET ops:last_incident
+"INC-1042 disk pressure on node-3"
+Step 5.3: Troubleshoot an anonymous-volume leak
+The Redis image declares VOLUME /data. If you forget -v, Docker silently creates an anonymous volume with a random name.
+docker run -d --name redis-anon redis:7.2-alpine
+docker inspect redis-anon -f '{{range .Mounts}}{{.Type}} name={{.Name}} -> {{.Destination}}{{end}}'
+docker rm -f -v redis-anon
+docker volume ls -qf dangling=true | wc -l
+volume name=8c1f...e2 (64 hex chars) -> /data
+0
+docker rm -v removes anonymous volumes together with the container. Without -v they accumulate. You can remove leftover ones later with docker volume prune.
+Step 5.4: Back up the volume with a throwaway container
+Stop Redis first so the files are consistent.
+cd ~/docker-deep-dive-2
+docker stop redis
+docker run --rm -v redis-data:/data:ro -v "$PWD/backups":/backup busybox:1.36 \
+  tar czf /backup/redis-data.tgz -C /data .
+docker start redis
+tar tzf backups/redis-data.tgz
+./
+./dump.rdb
+./appendonlydir/
+./appendonlydir/appendonly.aof.1.base.rdb
+./appendonlydir/appendonly.aof.1.incr.aof
+./appendonlydir/appendonly.aof.manifest
+The archive is owned by root, because the busybox container ran as root.
+Step 5.5: Simulate a disaster, then restore
+docker rm -f redis
+docker volume rm redis-data
+docker volume create redis-data
+docker run --rm -v redis-data:/data -v "$PWD/backups":/backup:ro busybox:1.36 \
+  tar xzf /backup/redis-data.tgz -C /data
+docker run -d --name redis --network backend --network-alias cache \
+  -v redis-data:/data --restart unless-stopped redis:7.2-alpine redis-server --appendonly yes
+sleep 2
+docker exec redis redis-cli GET ops:last_incident
+redis-data
+redis-data
+"INC-1042 disk pressure on node-3"
+Verification
+test -s ~/docker-deep-dive-2/backups/redis-data.tgz && echo "backup present"
+docker exec redis redis-cli GET ops:last_incident
+curl -s http://127.0.0.1:8000/info | jq -r .redis
+backup present
+"INC-1042 disk pressure on node-3"
+ok
+The API reconnects automatically after Redis is restored, because redis-py reconnects lazily.
+
+Task 6: Compose the Full Stack
+Goal: Replace the hand-run containers with a declarative Compose application that includes:
+• healthcheck-gated startup ordering
+• a hardened API
+• Prometheus scraping
+• a load generator behind a profile
+• log rotation
+• the restored Redis volume, reused as an external volume
+Step 6.1: Remove the manual containers and networks
+Keep the volumes.
+docker rm -f anomaly-api redis
+docker network rm frontend backend
+docker volume ls --format '{{.Name}}' | grep -E '^(redis-data|api-data)$'
+api-data
+redis-data
+Step 6.2: Create the Prometheus configuration
+It will be bind-mounted read-only.
+cd ~/docker-deep-dive-2
+cat <<'EOF' > prometheus/prometheus.yml
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+scrape_configs:
+  - job_name: anomaly-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:8000"]
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+EOF
+Step 6.3: Write compose.yaml
+Specification.
+1. Set the project name to anomalyops.
+2. Define YAML anchors:
+• x-api-hardening: read_only, cap_drop: [ALL], no-new-privileges, tmpfs: [/tmp].
+• x-logging: json-file with max-size: 1m and max-file: 3.
+3. Service redis:
+• redis:7.2-alpine with append-only persistence.
+• On backend only, with alias cache.
+• Volume redis-data:/data.
+• Healthcheck redis-cli ping.
+• Restart unless-stopped and the logging anchor.
+4. Service api:
+• Image anomaly-api:1.0, merged with the hardening anchor.
+• REDIS_HOST=redis.
+• Port 127.0.0.1:8000:8000.
+• Volume api-data:/data.
+• Networks frontend and backend.
+• depends_on redis with condition: service_healthy.
+• Limits: CPU 1.0, memory 512M, memswap_limit 512M, pids_limit 128.
+• Restart unless-stopped and the logging anchor.
+• The healthcheck is inherited from the image, so do not redefine it.
+5. Service prometheus:
+• prom/prometheus:v2.51.2.
+• Config bind-mounted read-only.
+• Port 127.0.0.1:9090:9090.
+• On frontend.
+• Healthcheck wget against /-/ready.
+• depends_on api healthy.
+6. Service loadgen:
+• curlimages/curl:8.7.1.
+• Only in profile loadgen.
+• Sends one normal and one anomalous request per second to api.
+• On frontend.
+7. Networks: frontend, and backend with internal: true.
+8. Volumes: redis-data as an external volume named redis-data, and api-data managed by Compose.
+Starter. Complete the TODOs.
+cat <<'EOF' > compose.yaml
+name: anomalyops
+x-api-hardening: &api-hardening
+  # TODO: read_only, cap_drop ALL, security_opt no-new-privileges:true, tmpfs /tmp
+x-logging: &default-logging
+  # TODO: json-file driver with max-size 1m and max-file 3
+services:
+  redis:
+    image: redis:7.2-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    # TODO: volume, backend network with alias "cache", healthcheck, restart, logging
+api:
+    image: anomaly-api:1.0
+    <<: *api-hardening
+    # TODO: environment, ports, volume, networks, depends_on (service_healthy),
+    #       deploy.resources.limits, memswap_limit, pids_limit, restart, logging
+prometheus:
+    image: prom/prometheus:v2.51.2
+    # TODO: command flags, read-only bind mount, port, network, healthcheck, depends_on
+loadgen:
+    image: curlimages/curl:8.7.1
+    # TODO: profile, entrypoint/command loop, network, depends_on
+networks:
+  # TODO
+volumes:
+  # TODO
+EOF
+Reference solution.
+cat <<'EOF' > compose.yaml
+name: anomalyops
+x-api-hardening: &api-hardening
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "1m"
+    max-file: "3"
+services:
+  redis:
+    image: redis:7.2-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    networks:
+      backend:
+        aliases:
+          - cache
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+    logging: *default-logging
+api:
+    image: anomaly-api:1.0
+    <<: *api-hardening
+    environment:
+      REDIS_HOST: redis
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - api-data:/data
+    networks:
+      - frontend
+      - backend
+    depends_on:
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    memswap_limit: 512M
+    pids_limit: 128
+    restart: unless-stopped
+    logging: *default-logging
+prometheus:
+    image: prom/prometheus:v2.51.2
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=1d
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks:
+      - frontend
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    logging: *default-logging
+loadgen:
+    image: curlimages/curl:8.7.1
+    profiles: ["loadgen"]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        while true; do
+          curl -s -o /dev/null -X POST -H 'Content-Type: application/json' -d '{"cpu":12,"mem":28,"latency_ms":9}' http://api:8000/predict
+          curl -s -o /dev/null -X POST -H 'Content-Type: application/json' -d '{"cpu":97,"mem":92,"latency_ms":850}' http://api:8000/predict
+          sleep 1
+        done
+    networks:
+      - frontend
+    depends_on:
+      api:
+        condition: service_healthy
+networks:
+  frontend: {}
+  backend:
+    internal: true
+volumes:
+  redis-data:
+    external: true
+    name: redis-data
+  api-data: {}
+EOF
+Step 6.4: Validate the file and look at the rendered model
+docker compose config --quiet && echo "compose file valid"
+docker compose config --services
+docker compose --profile loadgen config --services
+docker compose config | grep -A3 'cap_drop'
+compose file valid
+redis
+api
+prometheus
+api
+loadgen
+prometheus
+redis
+cap_drop:
+      - ALL
+    deploy:
+The order of service names may vary. loadgen appears only when its profile is enabled.
+Step 6.5: Start the stack and wait for healthchecks
+docker compose up -d --wait
+docker compose ps --format 'table {{.Service}}\t{{.Status}}\t{{.Ports}}'
+ Container anomalyops-redis-1  Healthy
+ Container anomalyops-api-1  Healthy
+ Container anomalyops-prometheus-1  Healthy
+SERVICE      STATUS                    PORTS
+api          Up 30 seconds (healthy)   127.0.0.1:8000->8000/tcp
+prometheus   Up 10 seconds (healthy)   127.0.0.1:9090->9090/tcp
+redis        Up 36 seconds (healthy)   6379/tcp
+Notice the start order. Redis comes first, the API starts only after Redis is healthy, and Prometheus starts only after the API is healthy.
+Step 6.6: Confirm the restored data and the Prometheus scrape target
+docker compose exec -T redis redis-cli GET ops:last_incident
+sleep 10
+curl -s http://127.0.0.1:9090/api/v1/targets | jq -r '.data.activeTargets[] | "\(.labels.job) \(.health)"'
+"INC-1042 disk pressure on node-3"
+anomaly-api up
+prometheus up
+Step 6.7: Enable the load-generator profile and query metrics through the Prometheus API
+docker compose --profile loadgen up -d loadgen
+sleep 30
+curl -sG http://127.0.0.1:9090/api/v1/query \
+  --data-urlencode 'query=sum by (result) (anomaly_predictions_total)' \
+  | jq -r '.data.result[] | "\(.metric.result) \(.value[1])"'
+curl -sG http://127.0.0.1:9090/api/v1/query \
+  --data-urlencode 'query=sum(rate(anomaly_predictions_total[1m]))' | jq -r '.data.result[0].value[1]'
+docker compose --profile loadgen stop loadgen
+anomaly 3x
+normal 3x
+1.xx
+Step 6.8: Troubleshoot a scaling attempt
+docker compose up -d --scale api=2 2>&1 | grep -iE 'error|allocated' | head -2
+Error response from daemon: driver failed programming external connectivity on endpoint anomalyops-api-2 (...): Bind for 127.0.0.1:8000 failed: port is already allocated
+Two replicas cannot both bind the same host port. Production options are:
+• remove the fixed host port and put a reverse proxy in front, or
+• publish a port range.
+Return to a single replica.
+docker compose up -d --scale api=1 --wait
+docker compose ps --format '{{.Service}} {{.Status}}' | sort
+api Up ... (healthy)
+prometheus Up ... (healthy)
+redis Up ... (healthy)
+loadgen appears in this list only if it is still running. You stopped it in Step 6.7.
+Verification
+API=$(docker compose ps -q api)
+docker inspect "$API" -f 'ro={{.HostConfig.ReadonlyRootfs}} capdrop={{.HostConfig.CapDrop}} mem={{.HostConfig.Memory}} pids={{.HostConfig.PidsLimit}} log={{json .HostConfig.LogConfig}}'
+docker network inspect anomalyops_backend -f 'internal={{.Internal}}'
+docker inspect "$(docker compose ps -q redis)" -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}'
+ro=true capdrop=[ALL] mem=536870912 pids=128 log={"Type":"json-file","Config":{"max-file":"3","max-size":"1m"}}
+internal=true
+anomalyops_backend
+
+Task 7: Supply Chain with a Local Registry, Digests, Scanning, SBOM and a Gate
+Goal: Publish the image to a local OCI registry, reference it immutably by digest, scan it for vulnerabilities, produce a CycloneDX SBOM and simulate a CI security gate.
+Step 7.1: Run a local registry bound to localhost
+Docker treats localhost registries as allowed over plain HTTP.
+docker run -d --name registry -p 127.0.0.1:5000:5000 \
+  -v registry-data:/var/lib/registry --restart unless-stopped registry:2.8.3
+sleep 2
+curl -s http://127.0.0.1:5000/v2/ ; echo "HTTP $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5000/v2/)"
+{}
+HTTP 200
+Step 7.2: Tag, push and list the repository
+Push two versions.
+cd ~/docker-deep-dive-2
+docker tag anomaly-api:1.0 localhost:5000/anomalyops/anomaly-api:1.0
+docker push -q localhost:5000/anomalyops/anomaly-api:1.0
+docker build -q --secret id=model_token,src=.secrets/model_token --build-arg APP_VERSION=1.1 \
+  -t localhost:5000/anomalyops/anomaly-api:1.1 .
+docker push -q localhost:5000/anomalyops/anomaly-api:1.1
+curl -s http://127.0.0.1:5000/v2/_catalog | jq -c .
+curl -s http://127.0.0.1:5000/v2/anomalyops/anomaly-api/tags/list | jq -c .
+localhost:5000/anomalyops/anomaly-api:1.0
+...
+localhost:5000/anomalyops/anomaly-api:1.1
+{"repositories":["anomalyops/anomaly-api"]}
+{"name":"anomalyops/anomaly-api","tags":["1.0","1.1"]}
+Step 7.3: Resolve the immutable digest
+Do this two ways and confirm they match.
+DIGEST_LOCAL=$(docker inspect -f '{{index .RepoDigests 0}}' localhost:5000/anomalyops/anomaly-api:1.0 | cut -d@ -f2)
+DIGEST_REG=$(curl -sI \
+  -H 'Accept: application/vnd.oci.image.index.v1+json' \
+  -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+  -H 'Accept: application/vnd.docker.distribution.manifest.list.v2+json' \
+  -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+  http://127.0.0.1:5000/v2/anomalyops/anomaly-api/manifests/1.0 \
+  | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}' | tr -d '\r')
+echo "local:    $DIGEST_LOCAL"; echo "registry: $DIGEST_REG"
+echo "$DIGEST_REG" > reports/anomaly-api-1.0.digest
+local:    sha256:4b1e...
+registry: sha256:4b1e...
+Step 7.4: Pull by digest
+A tag can be moved; a digest cannot. Remove the local tag and pull by digest.
+docker rmi localhost:5000/anomalyops/anomaly-api:1.0
+docker pull "localhost:5000/anomalyops/anomaly-api@$(cat reports/anomaly-api-1.0.digest)"
+docker run --rm "localhost:5000/anomalyops/anomaly-api@$(cat reports/anomaly-api-1.0.digest)" \
+  python -c "import os;print(os.environ['APP_VERSION'])"
+Untagged: localhost:5000/anomalyops/anomaly-api:1.0
+...
+Status: Downloaded newer image for localhost:5000/anomalyops/anomaly-api@sha256:4b1e...
+1.0
+Step 7.5: Scan the image from the registry with Trivy
+Use a persistent cache volume for the vulnerability database.
+docker volume create trivy-cache
+docker run --rm --network host -v trivy-cache:/root/.cache/ aquasec/trivy:0.58.1 \
+  image --image-src remote --severity HIGH,CRITICAL --ignore-unfixed \
+  localhost:5000/anomalyops/anomaly-api:1.0 2>/dev/null | grep -E '^(localhost|Python|Total)|\(debian'
+localhost:5000/anomalyops/anomaly-api:1.0 (debian 12.x)
+Total: N (HIGH: n, CRITICAL: m)
+Python (python-pkg)
+Total: N (HIGH: n, CRITICAL: m)
+The counts change daily as new CVEs are published. Zero is also a valid result. The first run downloads the vulnerability database, which takes about one minute.
+Step 7.6: Produce machine-readable reports
+Write a JSON vulnerability report and a CycloneDX SBOM.
+docker run --rm --network host -v trivy-cache:/root/.cache/ -v "$PWD/reports":/reports aquasec/trivy:0.58.1 \
+  image --image-src remote --quiet --format json --output /reports/trivy-1.0.json \
+  localhost:5000/anomalyops/anomaly-api:1.0
+docker run --rm --network host -v trivy-cache:/root/.cache/ -v "$PWD/reports":/reports aquasec/trivy:0.58.1 \
+  image --image-src remote --quiet --format cyclonedx --output /reports/sbom-1.0.cdx.json \
+  localhost:5000/anomalyops/anomaly-api:1.0
+jq -r '[.Results[].Vulnerabilities[]?] | group_by(.Severity) | map("\(.[0].Severity)=\(length)") | join(" ")' reports/trivy-1.0.json
+jq -r '.bomFormat + " " + .specVersion + " components=" + (.components|length|tostring)' reports/sbom-1.0.cdx.json
+jq -r '.components[] | select(.name=="scikit-learn" or .name=="numpy" or .name=="fastapi") | "\(.name) \(.version)"' reports/sbom-1.0.cdx.json
+CRITICAL=x HIGH=x LOW=xx MEDIUM=xx UNKNOWN=x
+CycloneDX 1.5 components=1xx
+fastapi 0.110.0
+numpy 1.26.4
+scikit-learn 1.4.2
+Step 7.7: Simulate a CI security gate
+The gate fails when fixable CRITICAL findings exist.
+docker run --rm --network host -v trivy-cache:/root/.cache/ aquasec/trivy:0.58.1 \
+  image --image-src remote --quiet --exit-code 1 --severity CRITICAL --ignore-unfixed \
+  --format table localhost:5000/anomalyops/anomaly-api:1.0 > reports/gate-1.0.txt
+echo "gate exit code: $?"
+gate exit code: 0     (no fixable CRITICAL findings, the pipeline proceeds)
+or
+gate exit code: 1     (fixable CRITICAL findings exist, the pipeline must stop)
+Interpret your own result. If the code is 1:
+1. Open reports/gate-1.0.txt.
+2. Identify whether the package comes from Debian or from pip.
+3. State the remediation: rebuild on a refreshed base image, or bump the pinned Python package.
+Verification
+curl -s http://127.0.0.1:5000/v2/anomalyops/anomaly-api/tags/list | jq -c .tags
+test -s ~/docker-deep-dive-2/reports/sbom-1.0.cdx.json && jq -e '.components|length>0' ~/docker-deep-dive-2/reports/sbom-1.0.cdx.json
+test -s ~/docker-deep-dive-2/reports/trivy-1.0.json && echo "vuln report present"
+["1.0","1.1"]
+true
+vuln report present
+
+Task 8: Operational Troubleshooting and Closing the AIOps Loop
+Goal: Use Docker's operational signals (logs, events, exit codes, restart counts, OOM flags, stats) to diagnose failures. Then build a monitor that feeds live container telemetry into the anomaly-detection API and detects an injected incident.
+Step 8.1: Logs and rotation
+cd ~/docker-deep-dive-2
+API=$(docker compose ps -q api)
+docker compose logs --tail 3 api
+docker inspect "$API" -f '{{json .HostConfig.LogConfig}}'
+sudo ls -lh "$(docker inspect -f '{{.LogPath}}' "$API")"
+api-1  | INFO:     127.0.0.1:xxxxx - "GET /healthz HTTP/1.1" 200 OK
+...
+{"Type":"json-file","Config":{"max-file":"3","max-size":"1m"}}
+-rw-r----- 1 root root 1xxK ... /var/lib/docker/containers/<id>/<id>-json.log
+With these options a single container can never use more than about 3 MB of log disk.
+Step 8.2: Diagnose a crash loop using events, exit code and restart count
+Capture events in the background, then start a container with a broken model path.
+timeout 25 docker events --filter type=container --filter container=crashy --format '{{.Action}}' > /tmp/crashy-events.txt &
+sleep 1
+docker run -d --name crashy --restart on-failure:3 -e MODEL_PATH=/opt/model/missing.joblib anomaly-api:1.0
+sleep 22; wait
+docker inspect crashy -f 'status={{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}}'
+docker logs crashy 2>&1 | grep -E 'FileNotFoundError|startup failed' | sort | uniq -c
+sort /tmp/crashy-events.txt | uniq -c
+docker rm crashy
+status=exited exit=3 restarts=3
+      4 ERROR:    Application startup failed. Exiting.
+      4 FileNotFoundError: [Errno 2] No such file or directory: '/opt/model/missing.joblib'
+      1 create
+      4 die
+      4 start
+The restart policy gave up after 3 restarts (4 runs in total). The logs persist across restarts and point straight at the root cause.
+Step 8.3: Diagnose an OOM kill
+docker run --name oomtest --memory 64m --memory-swap 64m python:3.11-slim-bookworm \
+  python -c "s = 'x' * (256 * 1024 * 1024)"; echo "exit=$?"
+docker inspect oomtest -f 'oom={{.State.OOMKilled}} exit={{.State.ExitCode}}'
+docker rm oomtest
+exit=137
+oom=true exit=137
+Exit code 137 is 128 + 9 (SIGKILL). Combined with OOMKilled=true, it shows that the kernel OOM killer stopped the process at the cgroup memory limit.
+Step 8.4: Take a resource snapshot of the stack
+docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.PIDs}}' \
+  $(docker compose ps -q)
+docker system df
+NAME                      CPU %     MEM USAGE / LIMIT     MEM %     PIDS
+anomalyops-api-1          0.2x%     1xxMiB / 512MiB       2x.xx%    x
+anomalyops-redis-1        0.3x%     3.xMiB / 7.xGiB       0.0x%     5
+anomalyops-prometheus-1   0.0x%     3xMiB / 7.xGiB        0.xx%     x
+TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE
+Images          ...
+The API's MEM % is relative to its 512 MiB limit. The training data was modelled on exactly this signal.
+Step 8.5: Write the AIOps monitor
+Specification. The script scripts/monitor.sh must:
+1. Take an optional argument N (default 5) for the number of samples, with 2 seconds between samples.
+2. Find the API container ID with docker compose -f ~/docker-deep-dive-2/compose.yaml ps -q api.
+3. For each sample, collect:
+• CPU % and MEM % from docker stats --no-stream, with the % sign stripped;
+• /healthz latency in ms from curl -w '%{time_total}'.
+4. POST the sample to /predict.
+5. Print one line per sample in the form HH:MM:SS cpu=X% mem=Y% latency=Zms -> {"label":"...","score":...}.
+6. Exit with code 2 if any sample was labelled anomaly, otherwise 0. This lets the script drive alerting.
+Starter.
+cat <<'EOF' > scripts/monitor.sh
+#!/usr/bin/env bash
+set -euo pipefail
+SAMPLES="${1:-5}"
+API_URL="http://127.0.0.1:8000"
+CID=$(docker compose -f "$HOME/docker-deep-dive-2/compose.yaml" ps -q api)
+anomalies=0
+for i in $(seq 1 "$SAMPLES"); do
+  # TODO 1: read CPU and MEM (numbers only) from docker stats for $CID
+  # TODO 2: measure /healthz latency in milliseconds (2 decimals)
+  # TODO 3: POST {"cpu":..,"mem":..,"latency_ms":..} to /predict and store the JSON in RES
+  # TODO 4: print the line in the required format; increment anomalies if label == anomaly
+  sleep 2
+done
+# TODO 5: exit 2 if anomalies > 0, else 0
+EOF
+chmod +x scripts/monitor.sh
+Reference solution.
+cat <<'EOF' > scripts/monitor.sh
+#!/usr/bin/env bash
+set -euo pipefail
+SAMPLES="${1:-5}"
+API_URL="http://127.0.0.1:8000"
+CID=$(docker compose -f "$HOME/docker-deep-dive-2/compose.yaml" ps -q api)
+anomalies=0
+for i in $(seq 1 "$SAMPLES"); do
+  read -r CPU MEM < <(docker stats --no-stream --format '{{.CPUPerc}} {{.MemPerc}}' "$CID" | tr -d '%')
+  LAT=$(curl -s -o /dev/null -w '%{time_total}' "$API_URL/healthz" | awk '{printf "%.2f", $1*1000}')
+  RES=$(curl -s -X POST "$API_URL/predict" -H 'Content-Type: application/json' \
+        -d "{\"cpu\":$CPU,\"mem\":$MEM,\"latency_ms\":$LAT}")
+  LABEL=$(echo "$RES" | jq -r .label)
+  echo "$(date +%T) cpu=${CPU}% mem=${MEM}% latency=${LAT}ms -> $(echo "$RES" | jq -c '{label,score}')"
+  if [ "$LABEL" = "anomaly" ]; then anomalies=$((anomalies+1)); fi
+  sleep 2
+done
+if [ "$anomalies" -gt 0 ]; then exit 2; fi
+exit 0
+EOF
+chmod +x scripts/monitor.sh
+Step 8.6: Establish a baseline
+The idle stack should be classified as normal.
+./scripts/monitor.sh 3; echo "monitor exit=$?"
+10:41:02 cpu=0.25% mem=24.10% latency=2.84ms -> {"label":"normal","score":0.0...}
+10:41:05 cpu=0.31% mem=24.10% latency=2.51ms -> {"label":"normal","score":0.0...}
+10:41:08 cpu=0.22% mem=24.11% latency=2.60ms -> {"label":"normal","score":0.0...}
+monitor exit=0
+Step 8.7: Inject an incident and detect it
+Start a CPU burner inside the API container, then run the monitor again.
+docker compose exec -d api python -c "while True: pass"
+sleep 3
+./scripts/monitor.sh 3; echo "monitor exit=$?"
+10:42:11 cpu=99.8x% mem=2x.xx% latency=x.xxms -> {"label":"anomaly","score":-0.1...}
+10:42:14 cpu=100.0x% mem=2x.xx% latency=x.xxms -> {"label":"anomaly","score":-0.1...}
+10:42:17 cpu=99.9x% mem=2x.xx% latency=x.xxms -> {"label":"anomaly","score":-0.1...}
+monitor exit=2
+CPU stays at about 100% rather than 200% because of cpus: 1.0. The cgroup limit contains the noisy process, which is exactly what you want from a resource limit.
+Step 8.8: Remediate and confirm recovery
+Restart the service (this kills the burner) and check that telemetry returns to normal.
+docker compose restart api
+until [ "$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q api)")" = "healthy" ]; do sleep 2; done
+./scripts/monitor.sh 2; echo "monitor exit=$?"
+ Container anomalyops-api-1  Started
+10:43:40 cpu=0.2x% mem=2x.xx% latency=2.xxms -> {"label":"normal","score":0.0...}
+10:43:43 cpu=0.2x% mem=2x.xx% latency=2.xxms -> {"label":"normal","score":0.0...}
+monitor exit=0
+Verification
+docker ps -a --format '{{.Names}}' | grep -E '^(crashy|oomtest)$' || echo "temporary containers removed"
+docker compose ps --format '{{.Service}} {{.Status}}' | grep api
+curl -sG http://127.0.0.1:9090/api/v1/query --data-urlencode 'query=anomaly_predictions_total{result="anomaly"}' \
+  | jq -r '.data.result[0].value[1]'
+temporary containers removed
+api Up ... (healthy)
+x
+The counter value will be small, or the query may return an empty result. The API restart reset the in-process Prometheus counter. This is an important observability detail: counters are per process, which is why PromQL functions such as rate() handle counter resets.
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your user is not yet in the docker group in the current session	Log out of SSH and back in. Check with id -nG | grep docker
+toomanyrequests: You have reached your pull rate limit	Anonymous Docker Hub pull limit reached	Wait and retry. The images were pre-pulled in setup, so avoid docker rmi on base images
+secret model_token: not found during build	--secret id=model_token,src=... is missing and the mount is required=true	Add --secret id=model_token,src=.secrets/model_token
+Build context is still about 52 MB	.dockerignore is missing or in the wrong directory	It must sit in the build-context root, ~/docker-deep-dive-2/.dockerignore
+Container exits with code 3 and Read-only file system	--read-only is set but nothing is writable at /data	Mount a named volume (--mount type=volume,src=api-data,dst=/data) or a tmpfs at /data
+/data is mounted but you get Permission denied	A bind mount of a host directory owned by root was used instead of a named volume	Use a named volume (it inherits image ownership), or chown 10001:10001 the host directory
+/info shows "redis":"unreachable"	API and Redis share no network, or there is a typo in REDIS_HOST	docker network connect backend <api>. Check the setting with docker inspect -f '{{.Config.Env}}'
+ping: bad address between containers	They are on the default bridge or on different user-defined networks	Put both on the same user-defined network
+dependency failed to start: container ... is unhealthy	A dependency's healthcheck never passed	docker inspect -f '{{json .State.Health}}' <ctr> | jq shows the probe output
+external volume "redis-data" not found	The volume was deleted and never recreated in Task 5	docker volume create redis-data, then restore from backups/redis-data.tgz as in Step 5.5
+Bind for 127.0.0.1:8000 failed: port is already allocated	A leftover standalone container, or scaling a service that publishes a fixed port	docker ps --filter publish=8000, remove the old container, keep --scale api=1
+Prometheus target anomaly-api is down	Prometheus is not on frontend, or the target name is not api:8000	Check docker compose config and curl -s localhost:9090/api/v1/targets | jq (lastError)
+Trivy fails while downloading the DB	Network trouble or a GHCR rate limit	Retry, or add --db-repository public.ecr.aws/aquasecurity/trivy-db:2
+http: server gave HTTP response to HTTPS client on push	The registry was addressed by IP or hostname rather than localhost	Use localhost:5000/..., which Docker allows over plain HTTP
+Exit code 137	SIGKILL: either an OOM kill or docker stop/kill after the timeout	docker inspect -f '{{.State.OOMKilled}}'. If true, raise --memory or fix the memory growth
+Monitor prints cpu=--% or jq errors	The API container is not running, so ps -q api is empty	docker compose up -d --wait, then retry
+Challenge Extension
+Multi-architecture build pushed to the local registry. Your team must also support ARM64 edge nodes. Without changing the Dockerfile, publish localhost:5000/anomalyops/anomaly-api:1.2 as a multi-platform image index for linux/amd64 and linux/arm64.
+Requirements:
+1. Register QEMU emulators on the host.
+2. Create a dedicated docker-container Buildx builder that:
+• uses host networking, so localhost:5000 resolves to your registry;
+• has a BuildKit config that allows plain HTTP to localhost:5000.
+3. Build both platforms in one command with the model secret and APP_VERSION=1.2, and push directly.
+4. Prove from the registry API that the tag is an index listing both platforms.
+5. Explain in two sentences why the trainer stage runs once per platform, and why that matters for model reproducibility.
+Hints (not a full solution):
+cat <<'EOF' > ~/docker-deep-dive-2/buildkitd.toml
+[registry."localhost:5000"]
+  http = true
+EOF
+docker run --privileged --rm tonistiigi/binfmt --install arm64
+docker buildx create --name multiarch --driver docker-container \
+  --driver-opt network=host --buildkitd-config ~/docker-deep-dive-2/buildkitd.toml --use
+# your docker buildx build --platform ... --push command here
+curl -s -H 'Accept: application/vnd.oci.image.index.v1+json' \
+  http://127.0.0.1:5000/v2/anomalyops/anomaly-api/manifests/1.2 \
+  | jq -r '.manifests[].platform | "\(.os)/\(.architecture)"'
+Success criteria:
+• The final command lists linux/amd64 and linux/arm64. A third unknown/unknown entry is a provenance attestation and is expected.
+• After the challenge, run docker buildx use default so that later builds use the normal builder again.
+The ARM64 stage runs under emulation and can take 5 to 15 minutes.
+Validation Checklist
+Run this script at the end. Every line should read PASS.
+cat <<'EOF' > ~/docker-deep-dive-2/scripts/validate.sh
+#!/usr/bin/env bash
+cd "$HOME/docker-deep-dive-2" || exit 1
+pass=0; fail=0
+check() {
+  if bash -c "$2" >/dev/null 2>&1; then echo "PASS  $1"; pass=$((pass+1)); else echo "FAIL  $1"; fail=$((fail+1)); fi
+}
+API=$(docker compose ps -q api 2>/dev/null)
+REDIS=$(docker compose ps -q redis 2>/dev/null)
+check "T1 naive image exists"                     "docker image inspect anomaly-api:naive"
+check "T2 optimized image smaller than naive"     "[ \$(docker image inspect -f '{{.Size}}' anomaly-api:1.0) -lt \$(docker image inspect -f '{{.Size}}' anomaly-api:naive) ]"
+check "T2 image runs as 10001:10001"              "[ \"\$(docker image inspect -f '{{.Config.User}}' anomaly-api:1.0)\" = '10001:10001' ]"
+check "T2 image has HEALTHCHECK on /healthz"      "docker image inspect -f '{{json .Config.Healthcheck}}' anomaly-api:1.0 | grep -q healthz"
+check "T2 OCI version label = 1.0"                "[ \"\$(docker image inspect -f '{{index .Config.Labels \"org.opencontainers.image.version\"}}' anomaly-api:1.0)\" = '1.0' ]"
+check "T2 secret not in history"                  "! docker history --no-trunc anomaly-api:1.0 | grep -q s3cr3t"
+check "T2 .dockerignore excludes .secrets"        "grep -qx '.secrets' .dockerignore"
+check "T2 model signed with token fingerprint"    "[ \"\$(docker run --rm anomaly-api:1.0 python -c \"import joblib;print(joblib.load('/opt/model/model.joblib')['meta']['signed_by'])\")\" = \"\$(printf 's3cr3t-model-registry-token' | sha256sum | cut -c1-12)\" ]"
+check "T3/T6 api healthy"                         "[ \"\$(docker inspect -f '{{.State.Health.Status}}' $API)\" = healthy ]"
+check "T3/T6 api read-only rootfs"                "[ \"\$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' $API)\" = true ]"
+check "T3/T6 api drops ALL capabilities"          "docker inspect -f '{{.HostConfig.CapDrop}}' $API | grep -q ALL"
+check "T3/T6 api memory limit 512MiB"             "[ \"\$(docker inspect -f '{{.HostConfig.Memory}}' $API)\" = 536870912 ]"
+check "T4/T6 backend network is internal"         "[ \"\$(docker network inspect -f '{{.Internal}}' anomalyops_backend)\" = true ]"
+check "T4/T6 redis not attached to frontend"      "! docker inspect -f '{{json .NetworkSettings.Networks}}' $REDIS | grep -q frontend"
+check "T4 api reaches redis (/info)"              "[ \"\$(curl -s http://127.0.0.1:8000/info | jq -r .redis)\" = ok ]"
+check "T5 backup archive exists"                  "test -s backups/redis-data.tgz"
+check "T5 restored key present"                   "docker compose exec -T redis redis-cli GET ops:last_incident | grep -q INC-1042"
+check "T6 compose file valid"                     "docker compose config --quiet"
+check "T6 prometheus scrapes api (up)"            "curl -s http://127.0.0.1:9090/api/v1/targets | jq -e '.data.activeTargets[] | select(.labels.job==\"anomaly-api\" and .health==\"up\")'"
+check "T6 api log rotation configured"            "docker inspect -f '{{json .HostConfig.LogConfig}}' $API | grep -q max-size"
+check "T7 registry has tags 1.0 and 1.1"          "curl -s http://127.0.0.1:5000/v2/anomalyops/anomaly-api/tags/list | jq -e '.tags | index(\"1.0\") and index(\"1.1\")'"
+check "T7 digest recorded"                        "grep -q '^sha256:' reports/anomaly-api-1.0.digest"
+check "T7 SBOM has components"                    "jq -e '.components | length > 0' reports/sbom-1.0.cdx.json"
+check "T7 vulnerability report present"           "jq -e '.Results' reports/trivy-1.0.json"
+check "T8 monitor script runs and reports normal" "./scripts/monitor.sh 1"
+echo "----------------------------------------"
+echo "passed=$pass failed=$fail"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x ~/docker-deep-dive-2/scripts/validate.sh
+~/docker-deep-dive-2/scripts/validate.sh
+PASS  T1 naive image exists
+PASS  T2 optimized image smaller than naive
+PASS  T2 image runs as 10001:10001
+...
+PASS  T8 monitor script runs and reports normal
+----------------------------------------
+passed=25 failed=0
+Cleanup
+Remove everything the lab created. Base images are kept unless you also run the final optional command.
+cd ~/docker-deep-dive-2
+docker compose --profile loadgen down -v --remove-orphans
+docker rm -f registry naive crashy oomtest anomaly-api redis 2>/dev/null || true
+docker volume rm redis-data api-data registry-data trivy-cache 2>/dev/null || true
+docker network rm frontend backend 2>/dev/null || true
+docker image rm anomaly-api:naive anomaly-api:1.0 anomaly-api:trainer \
+  localhost:5000/anomalyops/anomaly-api:1.1 \
+  "localhost:5000/anomalyops/anomaly-api@$(cat reports/anomaly-api-1.0.digest)" 2>/dev/null || true
+docker buildx use default 2>/dev/null; docker buildx rm multiarch 2>/dev/null || true
+docker builder prune -af
+cd ~ && sudo rm -rf ~/docker-deep-dive-2
+docker system df
+sudo is needed for the final rm because backups/ and reports/ contain files written by root inside containers.
+Optional: also remove the base images pulled for the lab.
+docker image rm python:3.11-bookworm python:3.11-slim-bookworm redis:7.2-alpine busybox:1.36 \
+  prom/prometheus:v2.51.2 registry:2.8.3 curlimages/curl:8.7.1 aquasec/trivy:0.58.1 2>/dev/null || true
+Summary and Key Takeaways
+Image size and build speed
+• Layer order and the build context drive both. Copy dependency manifests before source code, and use .dockerignore so junk and secrets never reach the daemon.
+• Multi-stage builds separate the build-time toolchain and training from the runtime. Here they cut the image by more than half.
+• --target lets you build and debug individual stages.
+BuildKit features
+• --mount=type=cache keeps package caches across builds without bloating layers.
+• --mount=type=secret,required=true supplies credentials to a single RUN step without leaving them in any layer or in the history.
+Image metadata as a contract
+• A non-root USER, an exec-form CMD, a HEALTHCHECK and OCI labels make an image predictable for every orchestrator that runs it.
+Runtime hardening
+• Layer the controls: read-only rootfs with an explicit writable volume, cap-drop ALL, no-new-privileges, and memory, CPU and PID limits.
+• When the read-only rootfs broke the application, the fix was to give it exactly the writable path it needed, not to remove the control.
+Networking
+• User-defined networks provide embedded DNS and aliases; the default bridge does not.
+• internal: true networks isolate data stores from both the front end and the Internet.
+• A container can join several networks to act as a controlled bridge.
+Storage
+• Named volumes outlive containers, and they inherit image ownership on first mount.
+• Anonymous volumes leak silently. Use rm -v or volume prune.
+• Backup and restore is just a throwaway container running tar.
+Compose
+• Compose encodes the whole operational design: healthcheck-gated depends_on, anchors for shared hardening and logging, profiles for optional tooling, external volumes for data with an independent lifecycle, and log rotation.
+Supply chain
+• Tags are mutable and digests are not. Deploy by digest.
+• A registry plus Trivy gives you vulnerability reports, a CycloneDX SBOM and an exit-code-driven gate, all from the CLI.
+Operations and AIOps
+• Exit codes (3 for application startup failure, 137 for SIGKILL/OOM), RestartCount, OOMKilled, docker events and docker stats are the raw signals for incident diagnosis.
+• Feeding these signals into an ML model closes the AIOps loop: the detector flagged the injected CPU incident, and the cgroup limit contained its blast radius.
+
+ 
