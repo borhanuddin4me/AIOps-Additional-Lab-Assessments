@@ -1,0 +1,1629 @@
+Machine Learning Model Development and Deployment II: From Experiment Tracking to Monitored, Gated Model Releases on Kubernetes
+Overview
+Scenario. You are an ML engineer on the AIOps platform team at a mid-sized SaaS company. The SRE group wants an Incident Predictor: a model that reads one-minute telemetry from a service (CPU, memory, I/O wait, p95 latency, request rate, error rate, GC pause) and estimates the probability of a customer-facing incident in the next 15 minutes. The prediction drives paging decisions.
+A notebook prototype exists. Your job is to turn it into a production-grade, repeatable lifecycle:
+1. Produce versioned, validated training data with checksums.
+2. Run tracked experiments and a hyperparameter search in MLflow.
+3. Register the best model in the MLflow Model Registry and promote it with an alias.
+4. Serve it through a validated FastAPI inference service with Prometheus metrics and automated tests.
+5. Package it as a hardened, non-root Docker image.
+6. Deploy it to Kubernetes (kind) with probes, resource limits and safe rolling updates, then fix two broken rollouts.
+7. Detect data drift and performance decay after a platform migration changes traffic patterns.
+8. Retrain, pass an automated quality gate, promote the challenger, roll it out and practise rollback.
+What you will build:
+ telemetry_v1.csv --> train.py --> MLflow runs --> Registry (alias champion=v1)
+                                                       |
+                                                export.py --> serving/model
+                                                       |
+                         FastAPI + Prometheus --> Docker image incident-api:1.0.0
+                                                       |
+                                    kind cluster: Deployment + Service + probes
+                                                       |
+  telemetry_v2_live --> send_traffic.py --> /metrics + drift.py (PSI/KS) --> DRIFT
+                                                       |
+  v1+v2 retrain --> challenger --> promote.py quality gate --> champion=v2
+                                                       |
+                       incident-api:1.1.0 rolling update (and rollback drill)
+Estimated time: 2.5 to 3 hours. Allow about 15 minutes of that for installs.
+Learning Objectives
+By the end of this lab you will be able to:
+• Version and validate training datasets with schema and range checks and SHA-256 fingerprints.
+• Run a reproducible hyperparameter search that logs parameters, metrics, artifacts, signatures and models to an MLflow tracking server. You will also query the results through the MLflow REST API.
+• Tune a classification decision threshold for an imbalanced operational problem and record it with the model.
+• Use the MLflow Model Registry with aliases (champion, challenger, previous) instead of hard-coded versions.
+• Build an inference API with input validation, liveness and readiness separation, and Prometheus instrumentation. You will cover it with behavioural unit tests.
+• Containerise a model service following good practice: pinned dependencies, non-root user, health check and small build context.
+• Deploy to Kubernetes with probes, resource requests and limits, a security context and a zero-downtime rolling update strategy. You will diagnose and roll back failed rollouts.
+• Detect covariate drift with the Population Stability Index (PSI) and the Kolmogorov-Smirnov test, and measure performance decay with delayed labels.
+• Implement an automated champion/challenger promotion gate and connect the registry state to the deployed artifact.
+Prerequisites
+• Comfortable with the Linux shell, nano or vim, and process management (&, kill, pkill).
+• Python fundamentals: functions, argparse, pandas DataFrames.
+• ML basics: train/validation/test splits, ROC AUC, precision/recall, overfitting.
+• Basic Docker and Kubernetes vocabulary: image, container, pod, deployment, service.
+• An SSH session to the Ubuntu 22.04 lab server with a user that has passwordless sudo.
+Lab Environment Setup
+All work happens under ~/aiops-lab. Every command block assumes bash.
+Step 1: Install system packages and Docker
+sudo apt-get update
+sudo apt-get install -y python3-venv python3-pip jq curl ca-certificates nano
+command -v docker >/dev/null || sudo apt-get install -y docker.io
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+python3 --version
+docker --version
+Expected output (key lines; the Docker build string may differ):
+Python 3.10.12
+Docker version 24.0.7, build 24.0.7-0ubuntu2~22.04.1
+Group membership only applies to new logins. Disconnect from SSH and reconnect now, then confirm that Docker works without sudo:
+docker run --rm hello-world | grep "Hello from Docker"
+Hello from Docker!
+Step 2: Install kind and kubectl (pinned)
+curl -fsSLo /tmp/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+sudo install -m 0755 /tmp/kind /usr/local/bin/kind
+curl -fsSLo /tmp/kubectl https://dl.k8s.io/release/v1.30.2/bin/linux/amd64/kubectl
+sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+kind version
+kubectl version --client | head -1
+kind v0.23.0 go1.21.10 linux/amd64
+Client Version: v1.30.2
+Step 3: Create the project, the virtual environment and pinned Python dependencies
+mkdir -p ~/aiops-lab/{data,ml,serving/app,serving/tests,k8s,scripts,reports,mlflow}
+cd ~/aiops-lab
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip==24.0
+cat <<'EOF' > requirements-dev.txt
+numpy==1.26.4
+pandas==2.2.2
+scipy==1.13.1
+scikit-learn==1.4.2
+joblib==1.4.2
+mlflow==2.12.2
+fastapi==0.110.3
+uvicorn==0.29.0
+pydantic==2.7.1
+prometheus-client==0.20.0
+pytest==8.2.0
+httpx==0.27.0
+requests==2.31.0
+EOF
+pip install -r requirements-dev.txt
+python -c "import sklearn, mlflow, fastapi; print(sklearn.__version__, mlflow.__version__, fastapi.__version__)"
+1.4.2 2.12.2 0.110.3
+Step 4: Create a session helper
+Every time you open a new SSH session, run source ~/aiops-lab/env.sh.
+cat <<'EOF' > ~/aiops-lab/env.sh
+cd ~/aiops-lab
+source ~/aiops-lab/.venv/bin/activate
+export MLFLOW_TRACKING_URI=http://127.0.0.1:5000
+EOF
+source ~/aiops-lab/env.sh
+echo "$MLFLOW_TRACKING_URI"
+http://127.0.0.1:5000
+
+Task 1: Versioned, Validated Telemetry Datasets
+Models are only as reproducible as their data. In this task you generate four datasets, fingerprint them and build a data-validation step that fails loudly.
+File	Meaning
+telemetry_v1.csv	Historical labelled data (pre-migration), used for the first model
+telemetry_v1_live.csv	Fresh production traffic from the same regime (control sample)
+telemetry_v2.csv	Labelled data collected after a platform migration (used for retraining)
+telemetry_v2_live.csv	Production traffic after the migration (drift sample)
+The migration changes the feature distributions (covariate drift). It also changes how request volume relates to incidents (concept drift).
+Step 1: Shared module
+cat <<'EOF' > ml/common.py
+"""Shared constants and helpers for the Incident Predictor project."""
+import hashlib
+import pandas as pd
+from sklearn.model_selection import train_test_split
+FEATURES = [
+    "cpu_util",        # percent
+    "mem_util",        # percent
+    "io_wait",         # percent
+    "p95_latency_ms",  # milliseconds
+    "req_per_sec",     # requests per second
+    "error_rate",      # percent of 5xx responses
+    "gc_pause_ms",     # milliseconds per minute
+]
+TARGET = "incident"
+MODEL_NAME = "incident-predictor"
+EXPERIMENT = "incident-predictor"
+# Valid physical ranges, shared by data validation and the API schema.
+RANGES = {
+    "cpu_util": (0, 100),
+    "mem_util": (0, 100),
+    "io_wait": (0, 100),
+    "p95_latency_ms": (0, 60000),
+    "req_per_sec": (0, 100000),
+    "error_rate": (0, 100),
+    "gc_pause_ms": (0, 10000),
+}
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+def load_splits(path, seed=42):
+    """Deterministic, stratified 60/20/20 train/val/test split."""
+    df = pd.read_csv(path)
+    train, temp = train_test_split(df, test_size=0.4, stratify=df[TARGET], random_state=seed)
+    val, test = train_test_split(temp, test_size=0.5, stratify=temp[TARGET], random_state=seed)
+    return (train.reset_index(drop=True), val.reset_index(drop=True),
+            test.reset_index(drop=True))
+EOF
+Step 2: Data generator
+cat <<'EOF' > ml/gen_data.py
+#!/usr/bin/env python3
+"""Generate synthetic service telemetry with incident labels."""
+import argparse
+import json
+import pathlib
+import numpy as np
+import pandas as pd
+from common import FEATURES, TARGET, sha256_file
+def sigmoid(z):
+    return 1.0 / (1.0 + np.exp(-z))
+def generate(rows, seed, drifted):
+    rng = np.random.default_rng(seed)
+    cpu = np.clip(rng.normal(68 if drifted else 55, 15, rows), 0, 100)
+    mem = np.clip(rng.normal(60, 12, rows), 0, 100)
+    io_wait = np.clip(rng.gamma(2.0, 3.5 if drifted else 2.0, rows), 0, 60)
+    latency = rng.lognormal(np.log(260 if drifted else 180), 0.35, rows)
+    rps = np.clip(rng.normal(1100 if drifted else 800, 150, rows), 10, None)
+    err = np.clip(rng.beta(1.2, 60, rows) * 100, 0, 100)
+    gc = rng.gamma(2.0, 15.0, rows)
+z = (-10.0 + 0.045 * cpu + 0.035 * mem + 0.09 * io_wait + 0.006 * latency
+         + 0.55 * err + 0.01 * gc + 1.5 * ((cpu > 75) & (io_wait > 8)))
+    if drifted:
+        # Concept drift: after the migration, request volume drives incidents.
+        z = z + 0.01 * (rps - 1100)
+    incident = (rng.random(rows) < sigmoid(z)).astype(int)
+df = pd.DataFrame({
+        "cpu_util": cpu, "mem_util": mem, "io_wait": io_wait,
+        "p95_latency_ms": latency, "req_per_sec": rps,
+        "error_rate": err, "gc_pause_ms": gc,
+    }).round(2)
+    df[TARGET] = incident
+    return df[FEATURES + [TARGET]]
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--version", required=True)
+    p.add_argument("--rows", type=int, required=True)
+    p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--drifted", action="store_true")
+    p.add_argument("--out-dir", default="data")
+    args = p.parse_args()
+out_dir = pathlib.Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"telemetry_{args.version}.csv"
+    df = generate(args.rows, args.seed, args.drifted)
+    df.to_csv(path, index=False)
+manifest_path = out_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
+    digest = sha256_file(path)
+    manifest[args.version] = {
+        "file": path.name, "rows": len(df), "seed": args.seed,
+        "drifted": args.drifted, "incident_rate": round(float(df[TARGET].mean()), 4),
+        "sha256": digest,
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2))
+    print(f"wrote {path} rows={len(df)} incident_rate={df[TARGET].mean():.3f} "
+          f"sha256={digest[:12]}")
+if __name__ == "__main__":
+    main()
+EOF
+python ml/gen_data.py --version v1      --rows 20000 --seed 7
+python ml/gen_data.py --version v1_live --rows 2000  --seed 99
+python ml/gen_data.py --version v2      --rows 8000  --seed 11  --drifted
+python ml/gen_data.py --version v2_live --rows 2000  --seed 123 --drifted
+Expected output: the format is exact, but the hash prefixes and rates will look like these.
+wrote data/telemetry_v1.csv rows=20000 incident_rate=0.12x sha256=xxxxxxxxxxxx
+wrote data/telemetry_v1_live.csv rows=2000 incident_rate=0.1xx sha256=xxxxxxxxxxxx
+wrote data/telemetry_v2.csv rows=8000 incident_rate=0.3xx sha256=xxxxxxxxxxxx
+wrote data/telemetry_v2_live.csv rows=2000 incident_rate=0.3xx sha256=xxxxxxxxxxxx
+The v1 incident rate should be roughly 0.10 to 0.16. The v2 rate should be noticeably higher, roughly 0.28 to 0.42. The generator is seeded, so rerunning it reproduces identical files and hashes. That is the property you are recording.
+Step 3: Data validation step
+This script is the kind of check that runs before every training job in a pipeline.
+cat <<'EOF' > ml/validate_data.py
+#!/usr/bin/env python3
+"""Schema, null, range and label checks for telemetry files. Exit 1 on failure."""
+import sys
+import pandas as pd
+from common import FEATURES, RANGES, TARGET
+MIN_ROWS = 1000
+def validate(path):
+    errors = []
+    df = pd.read_csv(path)
+    expected = FEATURES + [TARGET]
+    if list(df.columns) != expected:
+        errors.append(f"columns {list(df.columns)} != expected {expected}")
+        return df, errors
+    if len(df) < MIN_ROWS:
+        errors.append(f"only {len(df)} rows (< {MIN_ROWS})")
+    for col in FEATURES:
+        nulls = int(df[col].isna().sum())
+        if nulls:
+            errors.append(f"{col}: {nulls} null values")
+    for col, (lo, hi) in RANGES.items():
+        bad = int(((df[col] < lo) | (df[col] > hi)).sum())
+        if bad:
+            errors.append(f"{col}: {bad} values outside [{lo}, {hi}]")
+    if not set(df[TARGET].unique()) <= {0, 1}:
+        errors.append(f"{TARGET} must be 0/1, found {sorted(df[TARGET].unique())}")
+    else:
+        rate = df[TARGET].mean()
+        if not 0.01 <= rate <= 0.6:
+            errors.append(f"implausible incident rate {rate:.3f}")
+    return df, errors
+def main(paths):
+    failed = False
+    for path in paths:
+        df, errors = validate(path)
+        if errors:
+            failed = True
+            print(f"[FAIL] {path}")
+            for e in errors:
+                print(f"  - {e}")
+        else:
+            print(f"[PASS] {path} rows={len(df)} incident_rate={df[TARGET].mean():.3f}")
+    sys.exit(1 if failed else 0)
+if __name__ == "__main__":
+    main(sys.argv[1:])
+EOF
+python ml/validate_data.py data/telemetry_v1.csv data/telemetry_v2.csv data/telemetry_v1_live.csv data/telemetry_v2_live.csv
+[PASS] data/telemetry_v1.csv rows=20000 incident_rate=0.12x
+[PASS] data/telemetry_v2.csv rows=8000 incident_rate=0.3xx
+[PASS] data/telemetry_v1_live.csv rows=2000 incident_rate=0.1xx
+[PASS] data/telemetry_v2_live.csv rows=2000 incident_rate=0.3xx
+Step 4: Troubleshooting drill with a corrupted file
+Simulate a broken upstream exporter and confirm that the gate catches it:
+python - <<'EOF'
+import numpy as np, pandas as pd
+df = pd.read_csv("data/telemetry_v1.csv")
+df.loc[0:4, "cpu_util"] = 250
+df.loc[5:9, "error_rate"] = np.nan
+df.to_csv("/tmp/telemetry_bad.csv", index=False)
+EOF
+python ml/validate_data.py /tmp/telemetry_bad.csv; echo "exit=$?"
+[FAIL] /tmp/telemetry_bad.csv
+  - error_rate: 5 null values
+  - cpu_util: 5 values outside [0, 100]
+exit=1
+The non-zero exit code is what makes this usable in a pipeline. A CI job or a Kubernetes Job stops before training on bad data.
+Verification
+jq 'to_entries[] | {version: .key, rows: .value.rows, rate: .value.incident_rate, sha: .value.sha256[0:12]}' data/manifest.json
+sha256sum data/telemetry_v1.csv | cut -c1-12
+You should see four manifest entries. The sha printed for v1 must equal the first 12 characters of the sha256sum output.
+
+Task 2: Tracked Experiments and Hyperparameter Search with MLflow
+Step 1: Start the MLflow tracking server
+The server uses a SQLite backend, which is required for the Model Registry. It also proxies artifact storage, so clients upload artifacts over HTTP rather than writing to a shared path.
+cat <<'EOF' > scripts/start_mlflow.sh
+#!/usr/bin/env bash
+set -euo pipefail
+BASE="$HOME/aiops-lab/mlflow"
+mkdir -p "$BASE/artifacts"
+if curl -sf http://127.0.0.1:5000/health >/dev/null; then
+  echo "MLflow already running"; exit 0
+fi
+source "$HOME/aiops-lab/.venv/bin/activate"
+nohup mlflow server \
+  --backend-store-uri "sqlite:///$BASE/mlflow.db" \
+  --artifacts-destination "$BASE/artifacts" \
+  --host 127.0.0.1 --port 5000 --workers 1 \
+  > "$BASE/server.log" 2>&1 &
+echo "Waiting for MLflow..."
+for _ in $(seq 1 60); do
+  if curl -sf http://127.0.0.1:5000/health >/dev/null; then
+    echo "MLflow is up on http://127.0.0.1:5000"; exit 0
+  fi
+  sleep 2
+done
+echo "MLflow did not start; see $BASE/server.log"; exit 1
+EOF
+chmod +x scripts/*.sh
+./scripts/start_mlflow.sh
+curl -s http://127.0.0.1:5000/health; echo
+Waiting for MLflow...
+MLflow is up on http://127.0.0.1:5000
+OK
+The first start runs database migrations and can take 10 to 30 seconds. There is no browser, so you will use the REST API, the CLI and the Python client in place of the MLflow web UI.
+Step 2: Training script with search space, threshold tuning and full lineage
+Read the script before you run it. Note these points:
+• The search space has three model families and two configurations each.
+• The decision threshold is tuned on validation data for F1, because paging on a fixed 0.5 is wrong for imbalanced data.
+• The data hashes are logged as parameters.
+• The model signature and pinned pip requirements are stored with the model.
+cat <<'EOF' > ml/train.py
+#!/usr/bin/env python3
+"""Hyperparameter search for the Incident Predictor with MLflow tracking."""
+import argparse
+import pathlib
+import mlflow
+import mlflow.sklearn
+import numpy as np
+import pandas as pd
+from mlflow.models import infer_signature
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (average_precision_score, confusion_matrix, f1_score,
+                             precision_recall_curve, precision_score, recall_score,
+                             roc_auc_score)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from common import EXPERIMENT, FEATURES, TARGET, load_splits, sha256_file
+SEARCH_SPACE = [
+    ("logreg", LogisticRegression,
+     {"C": 0.1, "max_iter": 1000, "class_weight": "balanced"}),
+    ("logreg", LogisticRegression,
+     {"C": 1.0, "max_iter": 1000, "class_weight": "balanced"}),
+    ("random_forest", RandomForestClassifier,
+     {"n_estimators": 200, "max_depth": 8, "min_samples_leaf": 5,
+      "class_weight": "balanced", "n_jobs": 2, "random_state": 42}),
+    ("random_forest", RandomForestClassifier,
+     {"n_estimators": 200, "max_depth": 16, "min_samples_leaf": 5,
+      "class_weight": "balanced", "n_jobs": 2, "random_state": 42}),
+    ("hist_gb", HistGradientBoostingClassifier,
+     {"learning_rate": 0.05, "max_depth": 3, "max_iter": 300, "random_state": 42}),
+    ("hist_gb", HistGradientBoostingClassifier,
+     {"learning_rate": 0.1, "max_depth": 6, "max_iter": 200, "random_state": 42}),
+]
+PIP_REQS = ["scikit-learn==1.4.2", "pandas==2.2.2", "numpy==1.26.4"]
+def best_threshold(y_true, proba):
+    """Threshold that maximises F1 on the given data."""
+    precision, recall, thresholds = precision_recall_curve(y_true, proba)
+    f1 = 2 * precision * recall / np.clip(precision + recall, 1e-12, None)
+    idx = int(np.argmax(f1[:-1]))
+    return float(thresholds[idx]), float(f1[idx])
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--data", action="append", required=True,
+                   help="CSV file; repeat to combine datasets")
+    p.add_argument("--data-version", required=True)
+    p.add_argument("--experiment", default=EXPERIMENT)
+    args = p.parse_args()
+splits = [load_splits(path) for path in args.data]
+    train = pd.concat([s[0] for s in splits], ignore_index=True)
+    val = pd.concat([s[1] for s in splits], ignore_index=True)
+    test = pd.concat([s[2] for s in splits], ignore_index=True)
+    X_train, y_train = train[FEATURES], train[TARGET]
+    X_val, y_val = val[FEATURES], val[TARGET]
+    X_test, y_test = test[FEATURES], test[TARGET]
+    hashes = {pathlib.Path(path).name: sha256_file(path)[:12] for path in args.data}
+mlflow.set_experiment(args.experiment)
+    results = []
+    for idx, (family, cls, params) in enumerate(SEARCH_SPACE, start=1):
+        run_name = f"{args.data_version}-{family}-{idx}"
+        with mlflow.start_run(run_name=run_name) as run:
+            mlflow.set_tags({"data_version": args.data_version,
+                             "model_family": family, "stage": "experiment"})
+            mlflow.log_params({"model_family": family,
+                               "train_rows": len(train), "val_rows": len(val),
+                               **{f"clf__{k}": v for k, v in params.items()},
+                               **{f"data_sha256.{k}": v for k, v in hashes.items()}})
+pipe = Pipeline([("scaler", StandardScaler()), ("clf", cls(**params))])
+            pipe.fit(X_train, y_train)
+val_proba = pipe.predict_proba(X_val)[:, 1]
+            thr, val_f1 = best_threshold(y_val, val_proba)
+            val_pred = (val_proba >= thr).astype(int)
+            test_proba = pipe.predict_proba(X_test)[:, 1]
+            test_pred = (test_proba >= thr).astype(int)
+metrics = {
+                "val_roc_auc": float(roc_auc_score(y_val, val_proba)),
+                "val_pr_auc": float(average_precision_score(y_val, val_proba)),
+                "val_best_threshold": thr,
+                "val_f1": val_f1,
+                "val_precision": float(precision_score(y_val, val_pred, zero_division=0)),
+                "val_recall": float(recall_score(y_val, val_pred, zero_division=0)),
+                "test_pr_auc": float(average_precision_score(y_test, test_proba)),
+                "test_f1": float(f1_score(y_test, test_pred, zero_division=0)),
+            }
+            mlflow.log_metrics(metrics)
+            mlflow.log_dict({"labels": [0, 1], "threshold": thr,
+                             "matrix": confusion_matrix(y_test, test_pred).tolist()},
+                            "eval/test_confusion_matrix.json")
+            signature = infer_signature(X_val.head(50), pipe.predict(X_val.head(50)))
+            mlflow.sklearn.log_model(pipe, artifact_path="model", signature=signature,
+                                     input_example=X_val.head(3), pip_requirements=PIP_REQS)
+            results.append((run_name, run.info.run_id, metrics))
+            print(f"{run_name:<28} val_pr_auc={metrics['val_pr_auc']:.4f} "
+                  f"val_roc_auc={metrics['val_roc_auc']:.4f} "
+                  f"threshold={thr:.3f} val_f1={val_f1:.4f}")
+best = max(results, key=lambda r: r[2]["val_pr_auc"])
+    print(f"\nBest run: {best[0]} ({best[1]}) val_pr_auc={best[2]['val_pr_auc']:.4f}")
+if __name__ == "__main__":
+    main()
+EOF
+Step 3: Run the search on v1 data
+python ml/validate_data.py data/telemetry_v1.csv && \
+python ml/train.py --data data/telemetry_v1.csv --data-version v1 2>&1 | grep -v -i warning
+Expected output. The structure is exact; the numbers are illustrative.
+[PASS] data/telemetry_v1.csv rows=20000 incident_rate=0.12x
+2024/.. INFO mlflow.tracking.fluent: Experiment with name 'incident-predictor' does not exist. Creating a new experiment.
+v1-logreg-1                  val_pr_auc=0.4xxx val_roc_auc=0.8xxx threshold=0.7xx val_f1=0.4xxx
+v1-logreg-2                  val_pr_auc=0.4xxx val_roc_auc=0.8xxx threshold=0.7xx val_f1=0.4xxx
+v1-random_forest-3           val_pr_auc=0.4xxx ...
+v1-random_forest-4           val_pr_auc=0.4xxx ...
+v1-hist_gb-5                 val_pr_auc=0.4xxx ...
+v1-hist_gb-6                 val_pr_auc=0.4xxx ...
+Best run: v1-<family>-<n> (<run_id>) val_pr_auc=0.4xxx
+Do not be surprised if logistic regression wins or ties. The incident process in v1 is close to linear in log-odds, so a simple model is a legitimate winner. Selecting the model by metrics rather than by habit is the point of the exercise.
+PR AUC is used for selection because the positive class is about 12%. ROC AUC can look strong even when precision at useful recall is poor.
+Step 4: Inspect results without a UI
+MLflow CLI:
+EXP_ID=$(curl -s "http://127.0.0.1:5000/api/2.0/mlflow/experiments/get-by-name?experiment_name=incident-predictor" | jq -r .experiment.experiment_id)
+echo "experiment_id=$EXP_ID"
+mlflow runs list --experiment-id "$EXP_ID"
+experiment_id=1
+Date                     Name                Run ID
+-----------------------  ------------------  --------------------------------
+...                      v1-hist_gb-6        ...
+REST API: top three runs by validation PR AUC.
+curl -s -X POST http://127.0.0.1:5000/api/2.0/mlflow/runs/search \
+  -H 'Content-Type: application/json' \
+  -d "{\"experiment_ids\":[\"$EXP_ID\"],\"filter\":\"tags.data_version = 'v1'\",\"order_by\":[\"metrics.val_pr_auc DESC\"],\"max_results\":3}" \
+  | jq -r '.runs[] | [.info.run_name, (.data.metrics[] | select(.key=="val_pr_auc") | .value)] | @tsv'
+v1-<family>-<n>    0.4xxxxxxx
+v1-<family>-<n>    0.4xxxxxxx
+v1-<family>-<n>    0.4xxxxxxx
+Python client: compare model families side by side.
+python - <<'EOF'
+import mlflow
+df = mlflow.search_runs(experiment_names=["incident-predictor"],
+                        filter_string="tags.data_version = 'v1'")
+cols = ["tags.mlflow.runName", "metrics.val_pr_auc", "metrics.val_roc_auc",
+        "metrics.val_best_threshold", "metrics.test_pr_auc"]
+print(df[cols].sort_values("metrics.val_pr_auc", ascending=False).to_string(index=False))
+EOF
+Check for overfitting yourself. Compare val_pr_auc and test_pr_auc for random_forest-4 (depth 16) against random_forest-3 (depth 8). Does the deeper forest generalise better or worse?
+Verification
+python - <<'EOF'
+import mlflow
+df = mlflow.search_runs(experiment_names=["incident-predictor"],
+                        filter_string="tags.data_version = 'v1' and attributes.status = 'FINISHED'")
+print("finished v1 runs:", len(df))
+run_id = df.sort_values("metrics.val_pr_auc", ascending=False).iloc[0].run_id
+arts = [a.path for a in mlflow.MlflowClient().list_artifacts(run_id, "model")]
+print("model artifacts:", sorted(arts))
+EOF
+finished v1 runs: 6
+model artifacts: ['model/MLmodel', 'model/conda.yaml', 'model/input_example.json', 'model/model.pkl', 'model/python_env.yaml', 'model/requirements.txt']
+The exact artifact list may contain one or two extra files depending on MLflow internals. MLmodel, model.pkl and requirements.txt must be present.
+
+Task 3: Model Registry, Aliases and Exporting the Serving Artifact
+Production systems should never reference "run 7f3a...". They reference a named model and a role, such as models:/incident-predictor@champion. Promotion then means moving an alias, with no code changes.
+Step 1: Registration script (idempotent)
+cat <<'EOF' > ml/register.py
+#!/usr/bin/env python3
+"""Register the best run for a data version and point an alias at it."""
+import argparse
+import sys
+import mlflow
+from mlflow import MlflowClient
+from common import EXPERIMENT, MODEL_NAME
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--data-version", required=True)
+    p.add_argument("--alias", required=True)
+    args = p.parse_args()
+runs = mlflow.search_runs(
+        experiment_names=[EXPERIMENT],
+        filter_string=f"tags.data_version = '{args.data_version}' and attributes.status = 'FINISHED'",
+        order_by=["metrics.val_pr_auc DESC"], max_results=1)
+    if runs.empty:
+        sys.exit(f"No finished runs with data_version={args.data_version}")
+    best = runs.iloc[0]
+    run_id, run_name, score = best["run_id"], best["tags.mlflow.runName"], best["metrics.val_pr_auc"]
+client = MlflowClient()
+    existing = [mv for mv in client.search_model_versions(f"name='{MODEL_NAME}'")
+                if mv.run_id == run_id]
+    if existing:
+        mv = existing[0]
+        print(f"Run {run_id} already registered as version {mv.version}")
+    else:
+        mv = mlflow.register_model(f"runs:/{run_id}/model", MODEL_NAME)
+client.set_model_version_tag(MODEL_NAME, mv.version, "data_version", args.data_version)
+    client.set_model_version_tag(MODEL_NAME, mv.version, "val_pr_auc", f"{score:.4f}")
+    client.update_model_version(MODEL_NAME, mv.version,
+                                description=f"Best {args.data_version} run {run_name}")
+    client.set_registered_model_alias(MODEL_NAME, args.alias, mv.version)
+    print(f"{MODEL_NAME} version {mv.version} <- run {run_name} "
+          f"(val_pr_auc={score:.4f}); alias '{args.alias}' set")
+if __name__ == "__main__":
+    main()
+EOF
+python ml/register.py --data-version v1 --alias champion
+Successfully registered model 'incident-predictor'.
+...Created version '1' of model 'incident-predictor'.
+incident-predictor version 1 <- run v1-<family>-<n> (val_pr_auc=0.4xxx); alias 'champion' set
+Run it a second time and observe that it is idempotent, so no duplicate version is created:
+python ml/register.py --data-version v1 --alias champion
+Run <run_id> already registered as version 1
+incident-predictor version 1 <- run v1-<family>-<n> (val_pr_auc=0.4xxx); alias 'champion' set
+Step 2: Query the registry through REST
+curl -s "http://127.0.0.1:5000/api/2.0/mlflow/registered-models/alias?name=incident-predictor&alias=champion" \
+  | jq '.model_version | {name, version, run_id, aliases, tags}'
+{
+  "name": "incident-predictor",
+  "version": "1",
+  "run_id": "...",
+  "aliases": ["champion"],
+  "tags": [ {"key": "data_version", "value": "v1"}, {"key": "val_pr_auc", "value": "0.4xxx"} ]
+}
+Step 3: Export a lean serving artifact
+The serving container should not need MLflow or network access to the tracking server. Export the champion as a joblib file plus a metadata contract. The contract holds the version, the threshold, the feature order and the library versions.
+cat <<'EOF' > ml/export.py
+#!/usr/bin/env python3
+"""Export a registry alias to a self-contained serving directory."""
+import argparse
+import datetime as dt
+import json
+import pathlib
+import joblib
+import mlflow
+import mlflow.sklearn
+import numpy as np
+import pandas as pd
+import sklearn
+from mlflow import MlflowClient
+from common import FEATURES, MODEL_NAME
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--alias", default="champion")
+    p.add_argument("--out", default="serving/model")
+    args = p.parse_args()
+client = MlflowClient()
+    mv = client.get_model_version_by_alias(MODEL_NAME, args.alias)
+    model = mlflow.sklearn.load_model(f"models:/{MODEL_NAME}@{args.alias}")
+    run = client.get_run(mv.run_id)
+out = pathlib.Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    joblib.dump(model, out / "model.joblib")
+    meta = {
+        "model_name": MODEL_NAME,
+        "model_version": str(mv.version),
+        "alias": args.alias,
+        "run_id": mv.run_id,
+        "run_name": run.data.tags.get("mlflow.runName"),
+        "data_version": run.data.tags.get("data_version"),
+        "threshold": run.data.metrics["val_best_threshold"],
+        "val_pr_auc": run.data.metrics["val_pr_auc"],
+        "features": FEATURES,
+        "sklearn_version": sklearn.__version__,
+        "exported_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+    }
+    (out / "metadata.json").write_text(json.dumps(meta, indent=2))
+# Round-trip check: the exported file must predict exactly like the registry model.
+    sample = pd.read_csv("data/telemetry_v1.csv").head(200)[FEATURES]
+    reloaded = joblib.load(out / "model.joblib")
+    same = np.allclose(model.predict_proba(sample), reloaded.predict_proba(sample))
+    print(f"exported {MODEL_NAME} v{mv.version} ({meta['run_name']}) to {out}/ "
+          f"threshold={meta['threshold']:.4f} roundtrip_ok={same}")
+if __name__ == "__main__":
+    main()
+EOF
+python ml/export.py --alias champion --out serving/model
+ls -la serving/model
+jq '{model_version, data_version, threshold, sklearn_version}' serving/model/metadata.json
+exported incident-predictor v1 (v1-<family>-<n>) to serving/model/ threshold=0.xxxx roundtrip_ok=True
+-rw-rw-r-- 1 ... metadata.json
+-rw-rw-r-- 1 ... model.joblib
+{
+  "model_version": "1",
+  "data_version": "v1",
+  "threshold": 0.xxx,
+  "sklearn_version": "1.4.2"
+}
+Verification
+curl -s "http://127.0.0.1:5000/api/2.0/mlflow/registered-models/get?name=incident-predictor" | jq '.registered_model.aliases'
+jq -r .model_version serving/model/metadata.json
+[
+  { "alias": "champion", "version": "1" }
+]
+1
+
+Task 4: A Validated, Instrumented Inference API with Tests
+Step 1: Serving dependencies
+The serving image gets only what inference needs, with the same pins as training. A mismatched scikit-learn version is a classic source of silent errors with pickled models.
+cat <<'EOF' > serving/requirements.txt
+fastapi==0.110.3
+uvicorn==0.29.0
+pydantic==2.7.1
+prometheus-client==0.20.0
+scikit-learn==1.4.2
+scipy==1.13.1
+numpy==1.26.4
+pandas==2.2.2
+joblib==1.4.2
+EOF
+Step 2: The application
+Design points to look for in the code:
+• /healthz is liveness: the process is alive.
+• /readyz is readiness: a model is loaded and traffic can be served.
+• Pydantic enforces physical ranges and batch limits.
+• Prometheus metrics expose outcomes, latency, the probability distribution and the model version.
+touch serving/app/__init__.py
+cat <<'EOF' > serving/app/main.py
+"""Incident Predictor inference service."""
+import json
+import logging
+import os
+import pathlib
+import time
+import joblib
+import pandas as pd
+import sklearn
+from fastapi import FastAPI, HTTPException, Response
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
+from pydantic import BaseModel, Field
+MODEL_DIR = pathlib.Path(os.getenv("MODEL_DIR", "/app/model"))
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
+                    format="%(asctime)s %(levelname)s %(name)s %(message)s")
+log = logging.getLogger("incident-api")
+PREDICTIONS = Counter("incident_predictions_total",
+                      "Predictions served, by model version and outcome",
+                      ["model_version", "outcome"])
+PREDICT_LATENCY = Histogram("incident_predict_latency_seconds", "Wall time spent in /predict",
+                            buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5))
+PROBABILITY = Histogram("incident_probability", "Predicted incident probability",
+                        ["model_version"],
+                        buckets=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0))
+BATCH_SIZE = Histogram("incident_batch_size", "Instances per request",
+                       buckets=(1, 5, 10, 50, 100, 500, 1000))
+MODEL_INFO = Gauge("incident_model_info", "Loaded model metadata (value is always 1)",
+                   ["model_name", "model_version", "run_id"])
+MODEL_LOADED = Gauge("incident_model_loaded", "1 if a model is loaded and ready")
+class _State:
+    model = None
+    meta: dict = {}
+    error = None
+STATE = _State()
+def load_model():
+    try:
+        STATE.model = joblib.load(MODEL_DIR / "model.joblib")
+        STATE.meta = json.loads((MODEL_DIR / "metadata.json").read_text())
+        trained_with = STATE.meta.get("sklearn_version")
+        if trained_with and trained_with != sklearn.__version__:
+            log.warning("scikit-learn mismatch: model=%s runtime=%s",
+                        trained_with, sklearn.__version__)
+        MODEL_INFO.labels(model_name=str(STATE.meta.get("model_name")),
+                          model_version=str(STATE.meta.get("model_version")),
+                          run_id=str(STATE.meta.get("run_id"))).set(1)
+        MODEL_LOADED.set(1)
+        log.info("Loaded model %s v%s (threshold=%.4f) from %s",
+                 STATE.meta.get("model_name"), STATE.meta.get("model_version"),
+                 float(STATE.meta.get("threshold")), MODEL_DIR)
+    except Exception as exc:  # keep the process alive; readiness reports the problem
+        STATE.model = None
+        STATE.error = f"{type(exc).__name__}: {exc}"
+        MODEL_LOADED.set(0)
+        log.error("Model load failed: %s", STATE.error)
+load_model()
+app = FastAPI(title="Incident Predictor API", version="1.0.0")
+class Telemetry(BaseModel):
+    cpu_util: float = Field(..., ge=0, le=100)
+    mem_util: float = Field(..., ge=0, le=100)
+    io_wait: float = Field(..., ge=0, le=100)
+    p95_latency_ms: float = Field(..., gt=0, le=60000)
+    req_per_sec: float = Field(..., ge=0, le=100000)
+    error_rate: float = Field(..., ge=0, le=100)
+    gc_pause_ms: float = Field(..., ge=0, le=10000)
+class PredictRequest(BaseModel):
+    instances: list[Telemetry] = Field(..., min_length=1, max_length=1000)
+@app.get("/healthz")
+def healthz():
+    return {"status": "ok"}
+@app.get("/readyz")
+def readyz():
+    if STATE.model is None:
+        raise HTTPException(status_code=503, detail=f"model not loaded: {STATE.error}")
+    return {"status": "ready", "model_version": str(STATE.meta.get("model_version"))}
+@app.get("/model")
+def model_info():
+    if STATE.model is None:
+        raise HTTPException(status_code=503, detail=f"model not loaded: {STATE.error}")
+    return STATE.meta
+@app.post("/predict")
+def predict(req: PredictRequest):
+    if STATE.model is None:
+        raise HTTPException(status_code=503, detail=f"model not loaded: {STATE.error}")
+    start = time.perf_counter()
+    features = STATE.meta["features"]
+    df = pd.DataFrame([item.model_dump() for item in req.instances])[features]
+    proba = STATE.model.predict_proba(df)[:, 1]
+    threshold = float(STATE.meta["threshold"])
+    version = str(STATE.meta["model_version"])
+results = []
+    for p in proba:
+        flag = bool(p >= threshold)
+        PREDICTIONS.labels(model_version=version,
+                           outcome="incident" if flag else "normal").inc()
+        PROBABILITY.labels(model_version=version).observe(float(p))
+        results.append({"incident_probability": round(float(p), 4), "incident": flag})
+    BATCH_SIZE.observe(len(results))
+    PREDICT_LATENCY.observe(time.perf_counter() - start)
+    return {"model_name": STATE.meta["model_name"], "model_version": version,
+            "threshold": round(threshold, 4), "predictions": results}
+@app.get("/metrics")
+def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+EOF
+Step 3: Behavioural and contract tests
+cat <<'EOF' > serving/pytest.ini
+[pytest]
+testpaths = tests
+pythonpath = .
+EOF
+cat <<'EOF' > serving/tests/conftest.py
+import os
+import pathlib
+# Must run before app.main is imported: the model is loaded at import time.
+os.environ.setdefault("MODEL_DIR", str(pathlib.Path(__file__).resolve().parents[1] / "model"))
+EOF
+cat <<'EOF' > serving/tests/test_api.py
+from fastapi.testclient import TestClient
+from app.main import STATE, app
+client = TestClient(app)
+HIGH_RISK = {"cpu_util": 92, "mem_util": 85, "io_wait": 14, "p95_latency_ms": 520,
+             "req_per_sec": 900, "error_rate": 7, "gc_pause_ms": 70}
+LOW_RISK = {"cpu_util": 20, "mem_util": 30, "io_wait": 0.5, "p95_latency_ms": 90,
+            "req_per_sec": 500, "error_rate": 0.1, "gc_pause_ms": 5}
+def test_healthz():
+    r = client.get("/healthz")
+    assert r.status_code == 200 and r.json()["status"] == "ok"
+def test_readyz_reports_loaded_model():
+    r = client.get("/readyz")
+    assert r.status_code == 200
+    assert r.json()["model_version"] == str(STATE.meta["model_version"])
+def test_model_metadata_contract():
+    body = client.get("/model").json()
+    assert 0 < body["threshold"] < 1
+    assert body["features"] == list(HIGH_RISK.keys())
+def test_predict_batch_shape_and_ranges():
+    r = client.post("/predict", json={"instances": [HIGH_RISK, LOW_RISK, HIGH_RISK]})
+    assert r.status_code == 200
+    preds = r.json()["predictions"]
+    assert len(preds) == 3
+    assert all(0.0 <= p["incident_probability"] <= 1.0 for p in preds)
+def test_behaviour_high_vs_low_risk():
+    preds = client.post("/predict", json={"instances": [HIGH_RISK, LOW_RISK]}).json()["predictions"]
+    assert preds[0]["incident"] is True
+    assert preds[1]["incident"] is False
+    assert preds[0]["incident_probability"] > preds[1]["incident_probability"]
+def test_rejects_out_of_range_value():
+    r = client.post("/predict", json={"instances": [{**HIGH_RISK, "cpu_util": 150}]})
+    assert r.status_code == 422
+def test_rejects_missing_field():
+    bad = {k: v for k, v in HIGH_RISK.items() if k != "error_rate"}
+    assert client.post("/predict", json={"instances": [bad]}).status_code == 422
+def test_rejects_empty_batch():
+    assert client.post("/predict", json={"instances": []}).status_code == 422
+def test_metrics_exposed():
+    client.post("/predict", json={"instances": [LOW_RISK]})
+    text = client.get("/metrics").text
+    assert "incident_predictions_total" in text
+    assert "incident_model_info" in text
+EOF
+cd ~/aiops-lab/serving && python -m pytest -q; cd ~/aiops-lab
+.........                                                                [100%]
+9 passed in 1.xxs
+Step 4: Run the service locally and exercise it with curl
+cd ~/aiops-lab/serving
+MODEL_DIR=$PWD/model uvicorn app.main:app --host 127.0.0.1 --port 8000 > /tmp/uvicorn.log 2>&1 &
+UVICORN_PID=$!
+sleep 4
+curl -s http://127.0.0.1:8000/readyz | jq -c
+curl -s -X POST http://127.0.0.1:8000/predict -H 'Content-Type: application/json' -d '{
+  "instances": [
+    {"cpu_util":92,"mem_util":85,"io_wait":14,"p95_latency_ms":520,"req_per_sec":900,"error_rate":7,"gc_pause_ms":70},
+    {"cpu_util":20,"mem_util":30,"io_wait":0.5,"p95_latency_ms":90,"req_per_sec":500,"error_rate":0.1,"gc_pause_ms":5}
+  ]}' | jq
+{"status":"ready","model_version":"1"}
+{
+  "model_name": "incident-predictor",
+  "model_version": "1",
+  "threshold": 0.xxxx,
+  "predictions": [
+    { "incident_probability": 0.9xxx, "incident": true },
+    { "incident_probability": 0.0xxx, "incident": false }
+  ]
+}
+Now send an invalid request and observe the structured validation error:
+curl -s -X POST http://127.0.0.1:8000/predict -H 'Content-Type: application/json' \
+  -d '{"instances":[{"cpu_util":150,"mem_util":30,"io_wait":1,"p95_latency_ms":90,"req_per_sec":500,"error_rate":0.1,"gc_pause_ms":5}]}' \
+  | jq -c '.detail[0] | {loc, msg}'
+curl -s http://127.0.0.1:8000/metrics | grep -E '^incident_(predictions_total|model_info|model_loaded)'
+kill $UVICORN_PID
+cd ~/aiops-lab
+{"loc":["body","instances",0,"cpu_util"],"msg":"Input should be less than or equal to 100"}
+incident_predictions_total{model_version="1",outcome="incident"} 1.0
+incident_predictions_total{model_version="1",outcome="normal"} 1.0
+incident_model_info{model_name="incident-predictor",model_version="1",run_id="..."} 1.0
+incident_model_loaded 1.0
+Verification
+cd ~/aiops-lab/serving && python -m pytest -q | tail -1; cd ~/aiops-lab
+grep -c "Loaded model incident-predictor v1" /tmp/uvicorn.log
+9 passed in 1.xxs
+1
+
+Task 5: Containerise the Model Service
+Step 1: Dockerfile and build context
+cat <<'EOF' > serving/.dockerignore
+tests/
+__pycache__/
+*.pyc
+.pytest_cache/
+pytest.ini
+EOF
+cat <<'EOF' > serving/Dockerfile
+FROM python:3.10-slim
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    MODEL_DIR=/app/model
+WORKDIR /app
+# Dependencies first so that model-only changes reuse this cached layer.
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+COPY app/ ./app/
+COPY model/ ./model/
+RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin appuser
+USER 10001
+EXPOSE 8000
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+  CMD python -c "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else 1)"
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+EOF
+docker build -t incident-api:1.0.0 serving/
+docker image ls incident-api
+...
+ => naming to docker.io/library/incident-api:1.0.0
+REPOSITORY     TAG     IMAGE ID       CREATED          SIZE
+incident-api   1.0.0   xxxxxxxxxxxx   10 seconds ago   5xxMB
+Step 2: Run it and check health, identity and resources
+docker run -d --name incident-api -p 8000:8000 incident-api:1.0.0
+sleep 20
+docker inspect --format '{{.State.Health.Status}}' incident-api
+docker exec incident-api id
+curl -s http://127.0.0.1:8000/model | jq -c '{model_version, data_version, sklearn_version}'
+docker stats --no-stream --format '{{.Name}} cpu={{.CPUPerc}} mem={{.MemUsage}}' incident-api
+healthy
+uid=10001(appuser) gid=10001(appuser) groups=10001(appuser)
+{"model_version":"1","data_version":"v1","sklearn_version":"1.4.2"}
+incident-api cpu=0.xx% mem=1xxMiB / x.xxGiB
+Note the memory figure. You will use it to choose Kubernetes requests and limits in the next task.
+Step 3: Troubleshooting drill on liveness versus readiness
+A colleague deploys with a typo in the model path:
+docker run -d --name incident-api-broken -p 8001:8000 -e MODEL_DIR=/app/models incident-api:1.0.0
+sleep 20
+docker inspect --format '{{.State.Health.Status}}' incident-api-broken
+curl -s -o /dev/null -w "healthz=%{http_code}\n" http://127.0.0.1:8001/healthz
+curl -s -w "\nreadyz=%{http_code}\n" http://127.0.0.1:8001/readyz
+docker logs incident-api-broken 2>&1 | grep "Model load failed"
+healthy
+healthz=200
+{"detail":"model not loaded: FileNotFoundError: [Errno 2] No such file or directory: '/app/models/model.joblib'"}
+readyz=503
+... ERROR incident-api Model load failed: FileNotFoundError: [Errno 2] No such file or directory: '/app/models/model.joblib'
+Docker reports the container as healthy because the HEALTHCHECK only tests liveness. A load balancer that trusts this signal would send traffic to a service that cannot predict.
+Kubernetes solves this with a separate readiness probe, which you configure in Task 6. Note also that Kubernetes ignores the Dockerfile HEALTHCHECK entirely.
+docker rm -f incident-api incident-api-broken
+Verification
+docker image inspect incident-api:1.0.0 --format 'user={{.Config.User}} cmd={{.Config.Cmd}} healthcheck={{if .Config.Healthcheck}}yes{{end}}'
+docker run --rm --entrypoint python incident-api:1.0.0 -c "import json; print(json.load(open('/app/model/metadata.json'))['model_version'])"
+user=10001 cmd=[uvicorn app.main:app --host 0.0.0.0 --port 8000] healthcheck=yes
+1
+
+Task 6: Deploy to Kubernetes with Probes and Safe Rollouts
+Step 1: Create the kind cluster and load the image
+cat <<'EOF' > k8s/kind-config.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: aiops
+nodes:
+  - role: control-plane
+EOF
+kind create cluster --config k8s/kind-config.yaml --wait 120s
+kubectl get nodes
+kind load docker-image incident-api:1.0.0 --name aiops
+Creating cluster "aiops" ...
+Set kubectl context to "kind-aiops"
+NAME                  STATUS   ROLES           AGE   VERSION
+aiops-control-plane   Ready    control-plane   40s   v1.30.0
+Image: "incident-api:1.0.0" with ID "sha256:..." not yet present on node "aiops-control-plane", loading...
+Step 2: Namespace and Service
+cat <<'EOF' > k8s/namespace.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aiops-ml
+EOF
+cat <<'EOF' > k8s/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: incident-api
+  namespace: aiops-ml
+  labels:
+    app: incident-api
+spec:
+  selector:
+    app: incident-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+EOF
+kubectl apply -f k8s/namespace.yaml -f k8s/service.yaml
+Step 3: Write the Deployment and add the probes yourself
+Create the starter manifest, then edit it with nano k8s/deployment.yaml and replace the TODO block.
+cat <<'EOF' > k8s/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: incident-api
+  namespace: aiops-ml
+  labels:
+    app: incident-api
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: incident-api
+      track: stable
+  template:
+    metadata:
+      labels:
+        app: incident-api
+        track: stable
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: api
+          image: incident-api:1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: LOG_LEVEL
+              value: INFO
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          # TODO 1: readinessProbe
+          #   - HTTP GET on path /readyz, port "http"
+          #   - initialDelaySeconds 5, periodSeconds 5, timeoutSeconds 2, failureThreshold 3
+          # TODO 2: livenessProbe
+          #   - HTTP GET on path /healthz, port "http"
+          #   - initialDelaySeconds 15, periodSeconds 10, timeoutSeconds 2, failureThreshold 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+EOF
+Specification for your edit. Under the api container, at the same indentation as resources:, add:
+• A readinessProbe that gates traffic on /readyz.
+• A livenessProbe that restarts the container only if /healthz stops answering.
+Use the numbers in the TODO comments. Validate your YAML against the API server before applying it:
+kubectl apply --dry-run=server -f k8s/deployment.yaml
+deployment.apps/incident-api created (server dry run)
+Reference solution for the probe block (paste in place of the TODO lines)
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+Why do the two probes use different endpoints? If liveness pointed at /readyz, a missing model would cause an endless restart loop (CrashLoopBackOff) and hide the real error. With readiness on /readyz, the pod stays up and is simply excluded from the Service, so you can inspect it.
+Step 4: Deploy and record the change cause
+kubectl apply -f k8s/deployment.yaml
+kubectl -n aiops-ml annotate deployment/incident-api kubernetes.io/change-cause="model v1 (data v1), image 1.0.0" --overwrite
+kubectl -n aiops-ml rollout status deployment/incident-api --timeout=180s
+kubectl -n aiops-ml get pods -l app=incident-api
+kubectl -n aiops-ml get endpoints incident-api
+deployment "incident-api" successfully rolled out
+NAME                            READY   STATUS    RESTARTS   AGE
+incident-api-xxxxxxxxxx-xxxxx   1/1     Running   0          40s
+incident-api-xxxxxxxxxx-xxxxx   1/1     Running   0          40s
+NAME           ENDPOINTS                         AGE
+incident-api   10.244.0.x:8000,10.244.0.y:8000   2m
+Step 5: Reach the service from the terminal
+cat <<'EOF' > scripts/pf.sh
+#!/usr/bin/env bash
+# (Re)start a port-forward to the incident-api Service on localhost:8080.
+pkill -f "kubectl -n aiops-ml port-forward" 2>/dev/null || true
+sleep 1
+nohup kubectl -n aiops-ml port-forward svc/incident-api 8080:80 > /tmp/pf.log 2>&1 &
+for _ in $(seq 1 15); do
+  if curl -sf http://127.0.0.1:8080/readyz >/dev/null; then
+    echo "port-forward ready on http://127.0.0.1:8080"; exit 0
+  fi
+  sleep 1
+done
+echo "port-forward failed; see /tmp/pf.log"; exit 1
+EOF
+chmod +x scripts/pf.sh
+./scripts/pf.sh
+curl -s http://127.0.0.1:8080/readyz | jq -c
+port-forward ready on http://127.0.0.1:8080
+{"status":"ready","model_version":"1"}
+kubectl port-forward to a Service attaches to one pod for the life of the tunnel and does not load-balance. When that pod is replaced during a rollout, the tunnel breaks and you must rerun ./scripts/pf.sh.
+Step 6: Troubleshooting drill A, an image that is not on the node
+kubectl -n aiops-ml set image deployment/incident-api api=incident-api:1.0.1
+kubectl -n aiops-ml rollout status deployment/incident-api --timeout=45s; echo "rollout exit=$?"
+kubectl -n aiops-ml get pods -l app=incident-api
+Waiting for deployment "incident-api" rollout to finish: 1 out of 2 new replicas have been updated...
+error: timed out waiting for the condition
+rollout exit=1
+NAME                            READY   STATUS             RESTARTS   AGE
+incident-api-aaaaaaaaaa-xxxxx   1/1     Running            0          5m
+incident-api-aaaaaaaaaa-yyyyy   1/1     Running            0          5m
+incident-api-bbbbbbbbbb-zzzzz   0/1     ImagePullBackOff   0          45s
+Diagnose the failure, confirm that the service is still up, and roll back:
+NEWPOD=$(kubectl -n aiops-ml get pods -l app=incident-api --no-headers | awk '$3!="Running"{print $1; exit}')
+kubectl -n aiops-ml describe pod "$NEWPOD" | grep -E "Failed|Back-off" | head -3
+curl -s http://127.0.0.1:8080/readyz | jq -c
+kubectl -n aiops-ml rollout undo deployment/incident-api
+kubectl -n aiops-ml rollout status deployment/incident-api --timeout=120s
+  Warning  Failed     ...  Failed to pull image "incident-api:1.0.1": ... pull access denied, repository does not exist or may require authorization ...
+  Normal   BackOff    ...  Back-off pulling image "incident-api:1.0.1"
+{"status":"ready","model_version":"1"}
+deployment.apps/incident-api rolled back
+deployment "incident-api" successfully rolled out
+Because maxUnavailable: 0 is set, the old pods kept serving throughout. In kind, locally built images must be pushed into the node with kind load docker-image. Otherwise the node tries Docker Hub and fails.
+Step 7: Troubleshooting drill B, a configuration error caught by readiness
+kubectl -n aiops-ml set env deployment/incident-api MODEL_DIR=/app/models
+sleep 30
+kubectl -n aiops-ml get pods -l app=incident-api
+NEWPOD=$(kubectl -n aiops-ml get pods -l app=incident-api --no-headers | awk '$2=="0/1"{print $1; exit}')
+kubectl -n aiops-ml describe pod "$NEWPOD" | grep "Readiness probe failed" | head -1
+kubectl -n aiops-ml logs "$NEWPOD" | grep "Model load failed"
+NAME                            READY   STATUS    RESTARTS   AGE
+incident-api-aaaaaaaaaa-xxxxx   1/1     Running   0          2m
+incident-api-aaaaaaaaaa-yyyyy   1/1     Running   0          2m
+incident-api-cccccccccc-wwwww   0/1     Running   0          30s
+  Warning  Unhealthy  ...  Readiness probe failed: HTTP probe failed with statuscode: 503
+... ERROR incident-api Model load failed: FileNotFoundError: [Errno 2] No such file or directory: '/app/models/model.joblib'
+The new pod is Running but 0/1 Ready, with zero restarts. This is exactly the behaviour you designed: readiness blocked the bad rollout, and liveness did not trigger a restart loop. Roll back:
+kubectl -n aiops-ml rollout undo deployment/incident-api
+kubectl -n aiops-ml rollout status deployment/incident-api --timeout=120s
+kubectl -n aiops-ml rollout history deployment/incident-api
+./scripts/pf.sh
+The history lists several revisions, and the current one uses image incident-api:1.0.0 without the bad MODEL_DIR. Revision numbers increase on each undo; that is normal.
+Verification
+kubectl -n aiops-ml get deploy incident-api -o jsonpath='{.spec.template.spec.containers[0].image}{"  ready="}{.status.readyReplicas}{"\n"}'
+kubectl -n aiops-ml get deploy incident-api -o jsonpath='{.spec.template.spec.containers[0].readinessProbe.httpGet.path}{" "}{.spec.template.spec.containers[0].livenessProbe.httpGet.path}{"\n"}'
+kubectl -n aiops-ml get deploy incident-api -o jsonpath='{.spec.template.spec.containers[0].env}{"\n"}'
+incident-api:1.0.0  ready=2
+/readyz /healthz
+[{"name":"LOG_LEVEL","value":"INFO"}]
+
+Task 7: Production Monitoring and Drift Detection
+The platform team migrates the service to a new runtime. Traffic rises, latency shifts and SREs start complaining that the pager is "weird". Your job is to establish a baseline, detect the drift with evidence, and quantify the performance impact once delayed labels arrive.
+Step 1: Traffic replay tool that also logs inference inputs
+In production, requests would be logged by the service or a sidecar. Here the replay tool writes the window of features it sent, which is what a drift job consumes.
+cat <<'EOF' > ml/send_traffic.py
+#!/usr/bin/env python3
+"""Replay telemetry against the API and log the inference window to CSV."""
+import argparse
+import json
+import numpy as np
+import pandas as pd
+import requests
+from common import FEATURES, TARGET
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--url", default="http://127.0.0.1:8080")
+    p.add_argument("--csv", required=True)
+    p.add_argument("--rows", type=int, default=2000)
+    p.add_argument("--batch", type=int, default=100)
+    p.add_argument("--out", required=True, help="where to log the inference window")
+    args = p.parse_args()
+df = pd.read_csv(args.csv).head(args.rows)
+    flags, versions, errors, requests_sent = [], set(), 0, 0
+    for start in range(0, len(df), args.batch):
+        chunk = df.iloc[start:start + args.batch]
+        payload = {"instances": json.loads(chunk[FEATURES].to_json(orient="records"))}
+        r = requests.post(f"{args.url}/predict", json=payload, timeout=15)
+        requests_sent += 1
+        if r.status_code != 200:
+            errors += 1
+            continue
+        body = r.json()
+        versions.add(body["model_version"])
+        flags.extend(p["incident"] for p in body["predictions"])
+df[FEATURES].to_csv(args.out, index=False)
+    print(f"sent={len(df)} requests={requests_sent} errors={errors} "
+          f"model_versions={sorted(versions)}")
+    print(f"predicted_incident_rate={np.mean(flags):.3f}")
+    if TARGET in df.columns:
+        print(f"actual_incident_rate(delayed labels)={df[TARGET].mean():.3f}")
+    print(f"inference window logged to {args.out}")
+if __name__ == "__main__":
+    main()
+EOF
+Step 2: Baseline traffic, then post-migration traffic
+./scripts/pf.sh
+python ml/send_traffic.py --csv data/telemetry_v1_live.csv --out data/window_baseline.csv
+curl -s http://127.0.0.1:8080/metrics | awk '/^incident_predictions_total/{ if ($0 ~ /outcome="incident"/) i+=$2; else n+=$2 } END { printf "cumulative incident_ratio=%.3f (incident=%d normal=%d)\n", i/(i+n), i, n }'
+sent=2000 requests=20 errors=0 model_versions=['1']
+predicted_incident_rate=0.1xx
+actual_incident_rate(delayed labels)=0.1xx
+inference window logged to data/window_baseline.csv
+cumulative incident_ratio=0.1xx (incident=xxx normal=xxxx)
+The predicted rate may be somewhat above the actual rate because the threshold was tuned for F1, which trades precision for recall.
+python ml/send_traffic.py --csv data/telemetry_v2_live.csv --out data/window_current.csv
+curl -s http://127.0.0.1:8080/metrics | awk '/^incident_predictions_total/{ if ($0 ~ /outcome="incident"/) i+=$2; else n+=$2 } END { printf "cumulative incident_ratio=%.3f (incident=%d normal=%d)\n", i/(i+n), i, n }'
+curl -s http://127.0.0.1:8080/metrics | grep -E '^incident_probability_bucket' | head -10
+sent=2000 requests=20 errors=0 model_versions=['1']
+predicted_incident_rate=0.xxx
+actual_incident_rate(delayed labels)=0.3xx
+inference window logged to data/window_current.csv
+cumulative incident_ratio=0.xxx (...)
+incident_probability_bucket{le="0.1",model_version="1"} ...
+Expect the predicted incident rate to jump far above the baseline window. That is your first operational symptom: a sudden change in the output distribution, which is visible in /metrics without any labels. Counters are per pod and cumulative, so in a real setup Prometheus would scrape every pod and you would query rate() over a time window.
+Step 3: Implement the PSI drift detector
+cat <<'EOF' > ml/drift.py
+#!/usr/bin/env python3
+"""Feature drift report: PSI (primary) and KS test (supporting evidence)."""
+import argparse
+import json
+import sys
+import numpy as np
+import pandas as pd
+from scipy.stats import ks_2samp
+from common import FEATURES
+PSI_MODERATE = 0.10
+PSI_SIGNIFICANT = 0.25
+def compute_psi(reference, current, bins=10, eps=1e-6):
+    """Population Stability Index of `current` against `reference`.
+TODO: implement.
+      1. Bin edges = the reference quantiles at 1/bins, 2/bins, ... (bins-1)/bins
+         (np.quantile, then np.unique to drop duplicate edges).
+      2. Assign each value of reference and current to a bucket with
+         np.searchsorted(edges, values, side="right"); there are len(edges)+1 buckets.
+      3. Convert bucket counts (np.bincount with minlength) to proportions and
+         clip them to at least eps so empty buckets do not produce log(0).
+      4. PSI = sum((cur_pct - ref_pct) * ln(cur_pct / ref_pct)). Return a float.
+    """
+    raise NotImplementedError("TODO: implement compute_psi")
+def classify(psi):
+    if psi >= PSI_SIGNIFICANT:
+        return "significant"
+    if psi >= PSI_MODERATE:
+        return "moderate"
+    return "stable"
+def self_test():
+    rng = np.random.default_rng(0)
+    a = rng.normal(0, 1, 50000)
+    b = rng.normal(1, 1, 50000)
+    same = compute_psi(a, a)
+    shifted = compute_psi(a, b)
+    print(f"psi(identical)={same:.4f}  psi(mean shift of 1 sd)={shifted:.4f}")
+    assert abs(same) < 1e-9, "identical samples must give PSI 0"
+    assert 0.6 < shifted < 1.1, "a 1-sd mean shift should give PSI roughly 0.8-1.0"
+    print("self-test OK")
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--reference")
+    p.add_argument("--current")
+    p.add_argument("--out")
+    p.add_argument("--self-test", action="store_true")
+    args = p.parse_args()
+    if args.self_test:
+        self_test()
+        return
+ref, cur = pd.read_csv(args.reference), pd.read_csv(args.current)
+    missing = [f for f in FEATURES if f not in cur.columns]
+    if missing:
+        sys.exit(f"current window is missing features: {missing}")
+report = {"reference": args.reference, "current": args.current,
+              "reference_rows": len(ref), "current_rows": len(cur), "features": {}}
+    print(f"{'feature':<16} {'psi':>8} {'ks_pvalue':>10}  status")
+    for f in FEATURES:
+        psi = compute_psi(ref[f].to_numpy(), cur[f].to_numpy())
+        ks_p = float(ks_2samp(ref[f], cur[f]).pvalue)
+        status = classify(psi)
+        report["features"][f] = {"psi": round(psi, 4), "ks_pvalue": ks_p, "status": status}
+        print(f"{f:<16} {psi:>8.4f} {ks_p:>10.4f}  {status}")
+    drifted = [f for f, v in report["features"].items() if v["status"] == "significant"]
+    report["drift_detected"] = bool(drifted)
+    report["significant_features"] = drifted
+    with open(args.out, "w") as fh:
+        json.dump(report, fh, indent=2)
+    print(f"\ndrift_detected={bool(drifted)} significant={drifted} -> {args.out}")
+    sys.exit(1 if drifted else 0)
+if __name__ == "__main__":
+    main()
+EOF
+python ml/drift.py --self-test
+The starter fails with NotImplementedError: TODO: implement compute_psi. Open nano ml/drift.py, implement the function to the specification in its docstring, and rerun the self-test until you see:
+psi(identical)=0.0000  psi(mean shift of 1 sd)=0.8xxx
+self-test OK
+Reference implementation of compute_psi
+def compute_psi(reference, current, bins=10, eps=1e-6):
+    reference = np.asarray(reference, dtype=float)
+    current = np.asarray(current, dtype=float)
+    quantiles = np.linspace(0, 1, bins + 1)[1:-1]
+    edges = np.unique(np.quantile(reference, quantiles))
+    n_buckets = len(edges) + 1
+    ref_idx = np.searchsorted(edges, reference, side="right")
+    cur_idx = np.searchsorted(edges, current, side="right")
+    ref_pct = np.bincount(ref_idx, minlength=n_buckets) / len(reference)
+    cur_pct = np.bincount(cur_idx, minlength=n_buckets) / len(current)
+    ref_pct = np.clip(ref_pct, eps, None)
+    cur_pct = np.clip(cur_pct, eps, None)
+    return float(np.sum((cur_pct - ref_pct) * np.log(cur_pct / ref_pct)))
+Step 4: Run the drift job on the control and the current window
+The reference is always the data the deployed model was trained on (telemetry_v1.csv).
+python ml/drift.py --reference data/telemetry_v1.csv --current data/window_baseline.csv --out reports/drift_baseline.json; echo "exit=$?"
+feature               psi  ks_pvalue  status
+cpu_util           0.00xx     0.xxxx  stable
+mem_util           0.00xx     0.xxxx  stable
+io_wait            0.00xx     0.xxxx  stable
+p95_latency_ms     0.00xx     0.xxxx  stable
+req_per_sec        0.00xx     0.xxxx  stable
+error_rate         0.00xx     0.xxxx  stable
+gc_pause_ms        0.00xx     0.xxxx  stable
+drift_detected=False significant=[] -> reports/drift_baseline.json
+exit=0
+python ml/drift.py --reference data/telemetry_v1.csv --current data/window_current.csv --out reports/drift_report.json; echo "exit=$?"
+feature               psi  ks_pvalue  status
+cpu_util           0.xxxx     0.0000  significant
+mem_util           0.00xx     0.xxxx  stable
+io_wait            0.xxxx     0.0000  significant
+p95_latency_ms     0.xxxx     0.0000  significant
+req_per_sec        x.xxxx     0.0000  significant
+error_rate         0.00xx     0.xxxx  stable
+gc_pause_ms        0.00xx     0.xxxx  stable
+drift_detected=True significant=['cpu_util', 'io_wait', 'p95_latency_ms', 'req_per_sec'] -> reports/drift_report.json
+exit=1
+KS p-values for the stable features are random. With samples of these sizes, one may occasionally fall below 0.05 by chance. This is one reason PSI with agreed thresholds, not a raw p-value, is used as the alerting signal.
+Step 5: Quantify the impact once delayed labels arrive
+Drift in the inputs does not prove the model got worse. Labels (did an incident actually happen?) arrive later. Evaluate the champion on the held-out test splits from both regimes:
+cat <<'EOF' > ml/evaluate.py
+#!/usr/bin/env python3
+"""Evaluate a registry alias on the v1 and v2 held-out test splits."""
+import argparse
+import mlflow.sklearn
+from mlflow import MlflowClient
+from sklearn.metrics import average_precision_score, f1_score, roc_auc_score
+from common import FEATURES, MODEL_NAME, TARGET, load_splits
+DATASETS = [("v1", "data/telemetry_v1.csv"), ("v2", "data/telemetry_v2.csv")]
+def evaluate_alias(alias):
+    client = MlflowClient()
+    mv = client.get_model_version_by_alias(MODEL_NAME, alias)
+    model = mlflow.sklearn.load_model(f"models:/{MODEL_NAME}@{alias}")
+    threshold = client.get_run(mv.run_id).data.metrics["val_best_threshold"]
+    result = {"alias": alias, "version": str(mv.version), "threshold": threshold}
+    for tag, path in DATASETS:
+        _, _, test = load_splits(path)
+        proba = model.predict_proba(test[FEATURES])[:, 1]
+        pred = (proba >= threshold).astype(int)
+        result[f"{tag}_roc_auc"] = float(roc_auc_score(test[TARGET], proba))
+        result[f"{tag}_pr_auc"] = float(average_precision_score(test[TARGET], proba))
+        result[f"{tag}_f1"] = float(f1_score(test[TARGET], pred, zero_division=0))
+        result[f"{tag}_pred_rate"] = float(pred.mean())
+        result[f"{tag}_true_rate"] = float(test[TARGET].mean())
+    return result
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--alias", default="champion")
+    args = p.parse_args()
+    r = evaluate_alias(args.alias)
+    print(f"alias={r['alias']} version={r['version']} threshold={r['threshold']:.4f}")
+    print(f"{'metric':<10} {'v1 test':>8} {'v2 test':>8}")
+    for m in ["roc_auc", "pr_auc", "f1", "pred_rate", "true_rate"]:
+        print(f"{m:<10} {r['v1_' + m]:>8.4f} {r['v2_' + m]:>8.4f}")
+if __name__ == "__main__":
+    main()
+EOF
+python ml/evaluate.py --alias champion
+alias=champion version=1 threshold=0.xxxx
+metric      v1 test  v2 test
+roc_auc      0.8xxx   0.7xxx
+pr_auc       0.4xxx   0.xxxx
+f1           0.4xxx   0.xxxx
+pred_rate    0.xxxx   0.xxxx
+true_rate    0.12xx   0.3xxx
+To interpret the table correctly, compare ROC AUC across regimes. It does not depend on prevalence, and it should drop by several points on v2, because the model never learned that request volume now matters (concept drift).
+PR AUC is not comparable across datasets with different incident rates. Its baseline equals the prevalence, so it can rise on v2 even though ranking quality fell.
+A large gap between pred_rate and true_rate shows that the fixed threshold no longer fits the new regime. The conclusion is that retraining on post-migration data is justified.
+Verification
+jq -r '.significant_features | join(",")' reports/drift_report.json
+jq -r '.drift_detected' reports/drift_baseline.json
+cpu_util,io_wait,p95_latency_ms,req_per_sec
+false
+
+Task 8: Retrain, Quality-Gate, Promote and Roll Out
+Step 1: Retrain on historical plus post-migration data
+python ml/validate_data.py data/telemetry_v1.csv data/telemetry_v2.csv && \
+python ml/train.py --data data/telemetry_v1.csv --data data/telemetry_v2.csv --data-version v1+v2 2>&1 | grep -v -i warning
+python ml/register.py --data-version v1+v2 --alias challenger
+v1+v2-logreg-1               val_pr_auc=0.xxxx ...
+...
+Best run: v1+v2-<family>-<n> (...) val_pr_auc=0.xxxx
+Created version '2' of model 'incident-predictor'.
+incident-predictor version 2 <- run v1+v2-<family>-<n> (val_pr_auc=0.xxxx); alias 'challenger' set
+The validation PR AUC of a v1+v2 run is not comparable with the v1 runs, because it was computed on different data with a different prevalence. A fair decision needs both models evaluated on the same held-out sets, which is what the gate does.
+Step 2: Implement the promotion gate
+cat <<'EOF' > ml/promote.py
+#!/usr/bin/env python3
+"""Champion/challenger quality gate. Exit 0 = promoted, 2 = rejected."""
+import argparse
+import datetime as dt
+import json
+import sys
+from mlflow import MlflowClient
+from common import MODEL_NAME
+from evaluate import evaluate_alias
+def gate(champion, challenger, min_gain, max_regression):
+    """Decide whether the challenger may replace the champion.
+TODO: implement. Return (passed: bool, reasons: list[str]).
+      Rule 1 (recent data): challenger['v2_pr_auc'] must be at least
+              champion['v2_pr_auc'] + min_gain.
+      Rule 2 (no forgetting): challenger['v1_pr_auc'] must be no lower than
+              champion['v1_pr_auc'] - max_regression.
+      Add one human-readable reason per rule, starting with "PASS" or "FAIL"
+      and showing the measured difference, e.g.
+      "PASS recent-data gain +0.0612 >= 0.0100".
+    """
+    return False, ["FAIL gate not implemented (TODO)"]
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--min-gain", type=float, default=0.01)
+    p.add_argument("--max-regression", type=float, default=0.05)
+    args = p.parse_args()
+client = MlflowClient()
+    champion = evaluate_alias("champion")
+    challenger = evaluate_alias("challenger")
+    print(f"{'metric':<10} {'champion v' + champion['version']:>14} "
+          f"{'challenger v' + challenger['version']:>16}")
+    for m in ["v1_pr_auc", "v2_pr_auc", "v1_roc_auc", "v2_roc_auc", "v2_f1"]:
+        print(f"{m:<10} {champion[m]:>14.4f} {challenger[m]:>16.4f}")
+passed, reasons = gate(champion, challenger, args.min_gain, args.max_regression)
+    for r in reasons:
+        print(" ", r)
+report = {"timestamp": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+              "champion": champion, "challenger": challenger, "passed": passed,
+              "reasons": reasons, "min_gain": args.min_gain,
+              "max_regression": args.max_regression}
+    with open("reports/promotion_report.json", "w") as fh:
+        json.dump(report, fh, indent=2)
+if not passed:
+        client.set_model_version_tag(MODEL_NAME, challenger["version"], "promotion", "rejected")
+        print(f"REJECTED: champion stays at version {champion['version']}")
+        sys.exit(2)
+client.set_registered_model_alias(MODEL_NAME, "previous", champion["version"])
+    client.set_registered_model_alias(MODEL_NAME, "champion", challenger["version"])
+    client.delete_registered_model_alias(MODEL_NAME, "challenger")
+    client.set_model_version_tag(MODEL_NAME, challenger["version"], "promotion", "approved")
+    print(f"PROMOTED: champion -> version {challenger['version']} "
+          f"(previous -> version {champion['version']})")
+if __name__ == "__main__":
+    main()
+EOF
+python ml/promote.py; echo "exit=$?"
+With the starter, the gate safely refuses to promote. An unimplemented gate must never let a model through.
+...
+  FAIL gate not implemented (TODO)
+REJECTED: champion stays at version 1
+exit=2
+Edit nano ml/promote.py and implement gate() to the specification. Then rerun:
+python ml/promote.py; echo "exit=$?"
+metric       champion v1  challenger v2
+v1_pr_auc         0.4xxx           0.4xxx
+v2_pr_auc         0.xxxx           0.xxxx
+v1_roc_auc        0.8xxx           0.8xxx
+v2_roc_auc        0.7xxx           0.8xxx
+v2_f1             0.xxxx           0.xxxx
+  PASS recent-data gain +0.0xxx >= 0.0100
+  PASS v1 regression +0.0xxx <= 0.0500
+PROMOTED: champion -> version 2 (previous -> version 1)
+exit=0
+Reference implementation of gate()
+def gate(champion, challenger, min_gain, max_regression):
+    reasons, passed = [], True
+    gain = challenger["v2_pr_auc"] - champion["v2_pr_auc"]
+    if gain >= min_gain:
+        reasons.append(f"PASS recent-data gain {gain:+.4f} >= {min_gain:.4f}")
+    else:
+        passed = False
+        reasons.append(f"FAIL recent-data gain {gain:+.4f} < {min_gain:.4f}")
+    regression = champion["v1_pr_auc"] - challenger["v1_pr_auc"]
+    if regression <= max_regression:
+        reasons.append(f"PASS v1 regression {regression:+.4f} <= {max_regression:.4f}")
+    else:
+        passed = False
+        reasons.append(f"FAIL v1 regression {regression:+.4f} > {max_regression:.4f}")
+    return passed, reasons
+Step 3: Confirm the registry state
+curl -s "http://127.0.0.1:5000/api/2.0/mlflow/registered-models/get?name=incident-predictor" | jq -c '.registered_model.aliases'
+[{"alias":"champion","version":"2"},{"alias":"previous","version":"1"}]
+The order of entries in the array may differ.
+Step 4: Export, test, build and roll out version 2
+This is the release path a CI/CD pipeline would automate: export the champion, run the contract and behaviour tests, build an immutable image, load it, roll out and verify.
+python ml/export.py --alias champion --out serving/model
+(cd serving && python -m pytest -q) && docker build -t incident-api:1.1.0 serving/
+kind load docker-image incident-api:1.1.0 --name aiops
+kubectl -n aiops-ml set image deployment/incident-api api=incident-api:1.1.0
+kubectl -n aiops-ml annotate deployment/incident-api kubernetes.io/change-cause="model v2 (data v1+v2), image 1.1.0" --overwrite
+kubectl -n aiops-ml rollout status deployment/incident-api --timeout=180s
+./scripts/pf.sh
+curl -s http://127.0.0.1:8080/model | jq -c '{model_version, data_version, run_name}'
+exported incident-predictor v2 (v1+v2-<family>-<n>) to serving/model/ threshold=0.xxxx roundtrip_ok=True
+9 passed in 1.xxs
+...
+deployment "incident-api" successfully rolled out
+port-forward ready on http://127.0.0.1:8080
+{"model_version":"2","data_version":"v1+v2","run_name":"v1+v2-<family>-<n>"}
+Docker reuses the cached dependency layer, so only the model/ layer is rebuilt. That is why the Dockerfile copies requirements.txt first.
+Confirm that every pod serves version 2, not just the one behind the tunnel:
+for pod in $(kubectl -n aiops-ml get pods -l app=incident-api -o name); do
+  echo -n "$pod -> "
+  kubectl -n aiops-ml exec "$pod" -- python -c "import json,urllib.request; print(json.load(urllib.request.urlopen('http://127.0.0.1:8000/model'))['model_version'])"
+done
+pod/incident-api-xxxxxxxxxx-xxxxx -> 2
+pod/incident-api-xxxxxxxxxx-yyyyy -> 2
+Step 5: Rollback drill
+An SRE reports a suspected regression, so you roll back the deployment. The previous alias tells you which registry version the old image contains.
+kubectl -n aiops-ml rollout undo deployment/incident-api
+kubectl -n aiops-ml rollout status deployment/incident-api --timeout=180s
+./scripts/pf.sh
+curl -s http://127.0.0.1:8080/readyz | jq -c
+python -c "from mlflow import MlflowClient as C; print('registry previous =', C().get_model_version_by_alias('incident-predictor','previous').version)"
+deployment.apps/incident-api rolled back
+deployment "incident-api" successfully rolled out
+port-forward ready on http://127.0.0.1:8080
+{"status":"ready","model_version":"1"}
+registry previous = 1
+Investigation shows that the report was a false alarm, so roll forward again:
+kubectl -n aiops-ml set image deployment/incident-api api=incident-api:1.1.0
+kubectl -n aiops-ml annotate deployment/incident-api kubernetes.io/change-cause="roll forward: model v2, image 1.1.0" --overwrite
+kubectl -n aiops-ml rollout status deployment/incident-api --timeout=180s
+./scripts/pf.sh
+python ml/send_traffic.py --csv data/telemetry_v2_live.csv --out /tmp/window_v2_after.csv
+deployment "incident-api" successfully rolled out
+port-forward ready on http://127.0.0.1:8080
+sent=2000 requests=20 errors=0 model_versions=['2']
+predicted_incident_rate=0.3xx
+actual_incident_rate(delayed labels)=0.3xx
+The predicted incident rate under version 2 should now sit much closer to the actual post-migration rate.
+In a real release process, an image rollback without a matching registry alias change leaves the two out of sync. The next pipeline run would redeploy the champion model. Your runbook must state which one is the source of truth. Here it is the registry alias, and the image is derived from it.
+Verification
+kubectl -n aiops-ml get deploy incident-api -o jsonpath='{.spec.template.spec.containers[0].image}{"  ready="}{.status.readyReplicas}{"\n"}'
+jq -r '.passed, (.reasons|join(" | "))' reports/promotion_report.json
+curl -s http://127.0.0.1:8080/metrics | grep '^incident_model_info'
+incident-api:1.1.0  ready=2
+true
+PASS recent-data gain +0.0xxx >= 0.0100 | PASS v1 regression +0.0xxx <= 0.0500
+incident_model_info{model_name="incident-predictor",model_version="2",run_id="..."} 1.0
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your shell predates the docker group membership	Log out of SSH and back in, then run docker ps
+./scripts/start_mlflow.sh prints "MLflow did not start"	Port 5000 in use, or the venv is not activated inside the script	ss -ltnp | grep 5000; read ~/aiops-lab/mlflow/server.log; kill the stale process with pkill -f "mlflow server" and retry
+MlflowException: ... connection refused in any ml/*.py	Tracking server not running after a reconnect or reboot	source ~/aiops-lab/env.sh && ./scripts/start_mlflow.sh
+RESOURCE_DOES_NOT_EXIST: Registered model alias champion not found	register.py was not run, or it ran against a different backend	python ml/register.py --data-version v1 --alias champion; check echo $MLFLOW_TRACKING_URI
+promote.py fails with alias challenger not found	The retrain registration was skipped, or the alias was already consumed by a successful promotion	python ml/register.py --data-version v1+v2 --alias challenger
+Gate prints FAIL v1 regression ...	The challenger forgets the old regime more than allowed	This is a legitimate outcome. Inspect reports/promotion_report.json. To continue the lab you may rerun with --max-regression 0.08 and document the override, as a real team would in its change record
+InconsistentVersionWarning when loading the model	The scikit-learn version differs between training and serving	Keep serving/requirements.txt pinned to the same version as requirements-dev.txt, then rebuild the image
+/predict returns 422	Request violates the schema (range, missing field, empty or over-large batch)	Read detail[].loc and detail[].msg in the response; fix the client payload
+/readyz returns 503 while /healthz returns 200	Model files missing or MODEL_DIR wrong	docker logs or kubectl logs and search for Model load failed; correct MODEL_DIR or re-export the model
+Pod in ErrImagePull or ImagePullBackOff in kind	Image not loaded into the kind node, or tag typo	kind load docker-image incident-api:<tag> --name aiops; check with docker exec aiops-control-plane crictl images | grep incident
+Pod Running but 0/1 Ready, rollout stuck	Readiness probe failing (bad config or model)	kubectl describe pod (look for Readiness probe failed) and kubectl logs; then kubectl rollout undo
+Pod OOMKilled or restarting	Memory limit too low for the model (deep forests are large)	kubectl describe pod; raise limits.memory or choose a smaller model
+curl: (7) Failed to connect to 127.0.0.1 port 8080	Port-forward died because its pod was replaced during a rollout	./scripts/pf.sh
+NotImplementedError: TODO: implement compute_psi	The drift TODO is not completed	Implement compute_psi and pass python ml/drift.py --self-test
+kind create cluster hangs or fails	Low memory or disk, or a leftover cluster	free -m, df -h; kind delete cluster --name aiops, then retry
+Challenge Extension: Metric-Driven Canary Release
+Instead of switching all traffic at once, release a future model as a canary that receives roughly 25% of traffic. Promote or abort it automatically.
+Specification:
+1. Create k8s/deployment-canary.yaml with a Deployment named incident-api-canary in aiops-ml. It has 1 replica, pod labels app: incident-api, track: canary, and selector app: incident-api, track: canary. Use the same container spec as the stable deployment, but the image incident-api:1.1.0.
+2. Scale the stable deployment to 3 replicas running incident-api:1.0.0, so the Service (selector app: incident-api) spreads traffic about 3:1.
+3. Prove the split from inside the cluster, because port-forward does not load-balance:
+kubectl -n aiops-ml run loadgen --rm -i --restart=Never --image=curlimages/curl:8.8.0 -- \
+  sh -c 'for i in $(seq 1 200); do curl -s http://incident-api/readyz; echo; done' \
+  | grep -o '"model_version":"[0-9]*"' | sort | uniq -c
+
+The expected result is roughly 150 responses for version 1 and 50 for version 2.
+4. Write scripts/canary_decide.sh. It port-forwards directly to the canary pod (kubectl port-forward pod/<name>), replays data/telemetry_v2_live.csv, and reads incident_predictions_total from that pod. It then promotes the canary if the request error count is 0 and the predicted incident ratio is within 0.10 of the delayed-label rate. Promotion means setting the stable image to 1.1.0 and deleting the canary. Otherwise it aborts by deleting the canary.
+5. Leave the cluster with the stable deployment on incident-api:1.1.0 and 2 replicas, so the main validation script still passes.
+Success criteria: the in-cluster split shows both versions, and your decision script prints PROMOTE or ABORT together with the evidence it used.
+Validation Checklist
+Run this script at the end. Every line should read [PASS].
+cat <<'EOF' > scripts/validate.sh
+#!/usr/bin/env bash
+set -u
+cd ~/aiops-lab
+source .venv/bin/activate
+export MLFLOW_TRACKING_URI=http://127.0.0.1:5000
+PASS=0; FAIL=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "[PASS] $desc"; PASS=$((PASS+1));
+  else echo "[FAIL] $desc"; FAIL=$((FAIL+1)); fi
+}
+check "T1 four datasets generated" test -s data/telemetry_v1.csv -a -s data/telemetry_v2.csv -a -s data/telemetry_v1_live.csv -a -s data/telemetry_v2_live.csv
+check "T1 manifest records >= 4 versions with hashes" bash -c '[ "$(jq "[.[] | select(.sha256 | length == 64)] | length" data/manifest.json)" -ge 4 ]'
+check "T1 data validation passes on training data" python ml/validate_data.py data/telemetry_v1.csv data/telemetry_v2.csv
+check "T2 MLflow tracking server healthy" curl -sf http://127.0.0.1:5000/health
+check "T2 >= 12 finished experiment runs" python -c "import mlflow,sys; df=mlflow.search_runs(experiment_names=['incident-predictor'], filter_string=\"attributes.status = 'FINISHED'\"); sys.exit(0 if len(df)>=12 else 1)"
+check "T3/T8 registry: champion=2, previous=1" python -c "import sys; from mlflow import MlflowClient as C; c=C(); sys.exit(0 if str(c.get_model_version_by_alias('incident-predictor','champion').version)=='2' and str(c.get_model_version_by_alias('incident-predictor','previous').version)=='1' else 1)"
+check "T3/T8 exported artifact is model v2" bash -c '[ "$(jq -r .model_version serving/model/metadata.json)" = "2" ] && test -s serving/model/model.joblib'
+check "T4 API unit tests pass" bash -c 'cd serving && python -m pytest -q'
+check "T5 images 1.0.0 and 1.1.0 exist" docker image inspect incident-api:1.0.0 incident-api:1.1.0
+check "T5 image runs as non-root" bash -c '[ "$(docker image inspect incident-api:1.1.0 --format "{{.Config.User}}")" = "10001" ]'
+check "T6 kind cluster aiops exists" bash -c 'kind get clusters | grep -qx aiops'
+check "T6 readiness probe on /readyz" bash -c '[ "$(kubectl -n aiops-ml get deploy incident-api -o jsonpath="{.spec.template.spec.containers[0].readinessProbe.httpGet.path}")" = "/readyz" ]'
+check "T6 liveness probe on /healthz" bash -c '[ "$(kubectl -n aiops-ml get deploy incident-api -o jsonpath="{.spec.template.spec.containers[0].livenessProbe.httpGet.path}")" = "/healthz" ]'
+check "T6 memory limit set" bash -c '[ -n "$(kubectl -n aiops-ml get deploy incident-api -o jsonpath="{.spec.template.spec.containers[0].resources.limits.memory}")" ]'
+check "T7 PSI self-test passes" python ml/drift.py --self-test
+check "T7 baseline window shows no significant drift" jq -e '.drift_detected == false' reports/drift_baseline.json
+check "T7 current window flags req_per_sec drift" jq -e '.features.req_per_sec.status == "significant"' reports/drift_report.json
+check "T8 promotion gate approved" jq -e '.passed == true' reports/promotion_report.json
+check "T8 deployment runs incident-api:1.1.0 with 2 ready replicas" bash -c '[ "$(kubectl -n aiops-ml get deploy incident-api -o jsonpath="{.spec.template.spec.containers[0].image}/{.status.readyReplicas}")" = "incident-api:1.1.0/2" ]'
+check "T8 pods serve model version 2" bash -c 'kubectl -n aiops-ml exec deploy/incident-api -- python -c "import urllib.request,json;print(json.load(urllib.request.urlopen(\"http://127.0.0.1:8000/model\"))[\"model_version\"])" | grep -qx 2'
+echo
+echo "Passed: $PASS  Failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x scripts/validate.sh
+./scripts/validate.sh
+Expected output:
+[PASS] T1 four datasets generated
+[PASS] T1 manifest records >= 4 versions with hashes
+...
+[PASS] T8 pods serve model version 2
+Passed: 20  Failed: 0
+Cleanup
+pkill -f "kubectl -n aiops-ml port-forward" || true
+kind delete cluster --name aiops
+docker rm -f incident-api incident-api-broken 2>/dev/null || true
+docker rmi incident-api:1.0.0 incident-api:1.1.0
+pkill -f "mlflow server" || true
+deactivate 2>/dev/null || true
+# Optional: remove all lab files (data, MLflow database, artifacts, venv)
+# rm -rf ~/aiops-lab
+Expected output (key line):
+Deleting cluster "aiops" ...
+Summary and Key Takeaways
+• Data is part of the model. Seeded generation, a manifest with SHA-256 fingerprints and a validation gate that exits non-zero turn "which data trained this?" into an answerable question.
+• Track everything an auditor would ask about. Each MLflow run stores parameters, data hashes, metrics, the tuned threshold, a confusion matrix, a signature and pinned requirements. The REST API and CLI make it all reachable without a UI.
+• Choose metrics that match the problem. PR AUC drives selection for an imbalanced incident problem, and the decision threshold is a tuned, versioned artefact. Across regimes with different prevalence, only prevalence-independent metrics such as ROC AUC are comparable.
+• Aliases decouple deployment from versions. champion, challenger and previous let promotion and rollback be registry operations rather than code edits.
+• Serving is more than predict(). Schema validation, separate liveness and readiness, a metadata contract, Prometheus metrics and behavioural tests are what make a model operable by SREs.
+• Kubernetes protects you only if configured to. Readiness probes, maxUnavailable: 0, resource limits and change-cause annotations turned two broken rollouts into non-events with a one-command rollback.
+• Monitor inputs, outputs and outcomes. Output distribution shifts are visible in /metrics immediately. PSI and KS quantify input drift, and delayed labels confirm whether performance actually degraded.
+• Automate the promotion decision. A champion/challenger gate on shared held-out data, with an explicit no-regression rule and a safe default of "reject", makes retraining safe to run routinely in an AIOps loop.
+
+ 
