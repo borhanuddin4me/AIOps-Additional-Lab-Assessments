@@ -1,0 +1,1153 @@
+DevOps Docker Deep Dive: Building, Operating and Hardening a Containerised Service
+Overview
+Scenario: You are a junior DevOps engineer at a small company. The team has a Python "hit counter" microservice backed by Redis. Today it runs on a developer's laptop with python app.py. Your job is to make it production ready using Docker only, on a single Ubuntu 22.04 server you reach over SSH.
+By the end of the lab you will have:
+• A Docker Engine installation with pinned versions and a tuned daemon configuration (log rotation, live-restore).
+• A small, multi-stage, non-root container image with a health check, built with layer caching in mind.
+• A user-defined bridge network with working service discovery, and a demonstration of why the default bridge network falls short.
+• Persistent Redis data in a named volume, with a tested backup and restore.
+• Containers with resource limits, restart policies and health checks. You will also diagnose an out-of-memory kill and a crash loop.
+• A private local registry with versioned, digest-addressed images.
+• A multi-tier Docker Compose stack: an Nginx reverse proxy, three load-balanced app replicas and Redis on an isolated internal network.
+• A vulnerability scan with Trivy and a hardened runtime: read-only root filesystem, all capabilities dropped and no-new-privileges. You will also fix a deliberately broken hardening change.
+Estimated time: 2.5 to 3 hours.
+Part	Topic	Time
+Setup	Workspace and helper tools	10 min
+Task 1	Engine install and daemon configuration	15 min
+Task 2	Image engineering: multi-stage, cache, .dockerignore	25 min
+Task 3	Networking and service discovery	20 min
+Task 4	Volumes, bind mounts, tmpfs, backup and restore	20 min
+Task 5	Runtime operations: limits, restarts, health, logs	20 min
+Task 6	Private registry, tags and digests	15 min
+Task 7	Multi-tier Compose stack with scaling	25 min
+Task 8	Image scanning, runtime hardening, break and fix	25 min
+Learning Objectives
+After completing this lab you will be able to:
+1. Install Docker Engine from the official repository with pinned versions, configure daemon.json, and validate it before restarting the daemon.
+2. Write an optimised multi-stage Dockerfile that uses a non-root user, OCI labels, build arguments and a HEALTHCHECK. You will also be able to explain how layers and the build cache behave.
+3. Use .dockerignore to keep secrets and junk out of the build context and the image.
+4. Create user-defined bridge networks, explain embedded DNS (127.0.0.11), publish ports safely, and troubleshoot name-resolution failures.
+5. Choose correctly between named volumes, bind mounts and tmpfs. You will also back up and restore volume data consistently.
+6. Apply memory, CPU and PID limits, restart policies and health checks. You will be able to interpret OOMKilled and exit code 137, and use logs, stats, events and inspect for diagnosis.
+7. Run a private registry and push, pull and address images by tag and by digest. You will also query the Registry HTTP API with curl.
+8. Author a Compose application with health-gated depends_on, internal networks, replicas, .env interpolation and override files.
+9. Scan images with Trivy, use exit codes as a CI gate, and harden containers with least privilege.
+Prerequisites
+• Comfortable with the Linux shell: files, permissions, systemctl, editing with nano or vim.
+• Basic Docker knowledge: you have run docker run and docker ps before.
+• Basic understanding of HTTP, ports and JSON.
+• SSH access to the lab server as a non-root user with passwordless sudo, plus Internet access.
+Lab Environment Setup
+1. Confirm the OS and resources:
+lsb_release -ds
+nproc
+free -h | awk '/Mem:/{print "RAM total: "$2}'
+df -h / | awk 'NR==2{print "Disk free: "$4}'
+Ubuntu 22.04.x LTS
+2
+RAM total: 3.8Gi
+Disk free: 24G
+Your exact numbers will differ. You need at least 2 vCPU, about 4 GB RAM and about 10 GB of free disk.
+2. Install the helper tools used throughout the lab:
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq tree
+3. Create the workspace:
+mkdir -p ~/docker-lab/{app,backup,bindtest,reports,stack/nginx}
+cd ~/docker-lab
+tree -d ~/docker-lab
+/home/<you>/docker-lab
+├── app
+├── backup
+├── bindtest
+├── reports
+└── stack
+    └── nginx
+
+6 directories
+
+Task 1: Install Docker Engine and Configure the Daemon
+Goal: Install a pinned Docker Engine release from Docker's official apt repository. Then configure log rotation and live-restore, validate the configuration, and prove that containers survive a daemon restart.
+Steps
+1. Remove any conflicting distribution packages. It is fine if apt reports that none of them are installed.
+for pkg in docker.io docker-doc docker-compose docker-compose-v2 podman-docker containerd runc; do
+  sudo apt-get remove -y "$pkg" 2>/dev/null
+done
+2. Add Docker's official GPG key and repository:
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+3. List the available versions and confirm that the pinned version exists:
+apt-cache madison docker-ce | grep '27.5.1'
+ docker-ce | 5:27.5.1-1~ubuntu.22.04~jammy | https://download.docker.com/linux/ubuntu jammy/stable amd64 Packages
+4. Install the pinned Engine and CLI, plus the current buildx and compose plugins. Then put the Engine on hold so a routine apt upgrade does not change it mid-course.
+VERSION_STRING=5:27.5.1-1~ubuntu.22.04~jammy
+sudo apt-get install -y \
+  docker-ce=$VERSION_STRING docker-ce-cli=$VERSION_STRING \
+  containerd.io docker-buildx-plugin docker-compose-plugin
+sudo apt-mark hold docker-ce docker-ce-cli
+docker-ce set on hold.
+docker-ce-cli set on hold.
+5. Allow your user to talk to the daemon without sudo:
+sudo usermod -aG docker "$USER"
+Group membership is only read at login. Disconnect your SSH session (exit) and reconnect before continuing.
+	Security note: membership of the docker group is effectively root on the host. Only trusted administrators should be in it.
+6. After reconnecting, confirm access:
+id -nG | tr ' ' '\n' | grep -x docker
+docker version --format 'Client {{.Client.Version}} / Server {{.Server.Version}}'
+docker compose version
+docker run --rm hello-world | grep 'Hello from Docker'
+docker
+Client 27.5.1 / Server 27.5.1
+Docker Compose version v2.x.x
+Hello from Docker!
+7. Configure the daemon. The default json-file log driver keeps logs forever, which fills disks in production. Enable rotation, and enable live-restore so running containers survive a daemon restart.
+cat <<'EOF' | sudo tee /etc/docker/daemon.json > /dev/null
+{
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  },
+  "live-restore": true
+}
+EOF
+8. Always validate before restarting. A broken daemon.json prevents the daemon from starting at all.
+sudo dockerd --validate --config-file /etc/docker/daemon.json
+configuration OK
+9. Start a test container, restart the daemon, and check that the container kept running:
+docker run -d --name lr-test alpine:3.20 sleep 600
+sudo systemctl restart docker
+docker ps --filter name=lr-test --format '{{.Names}}  {{.Status}}'
+docker rm -f lr-test
+lr-test  Up 15 seconds
+lr-test
+The uptime did not reset to "Up 1 second". The container process was never stopped.
+Verification
+docker info --format 'LoggingDriver={{.LoggingDriver}} LiveRestore={{.LiveRestoreEnabled}} Cgroup={{.CgroupVersion}}'
+jq . /etc/docker/daemon.json
+apt-mark showhold
+LoggingDriver=json-file LiveRestore=true Cgroup=2
+{
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  },
+  "live-restore": true
+}
+docker-ce
+docker-ce-cli
+
+Task 2: Engineer a Production-Grade Image
+Goal: Containerise the hit-counter service twice. First write a naive Dockerfile and observe its problems. Then write an optimised multi-stage Dockerfile that you complete yourself from a starter.
+Steps
+1. Create the application, its pinned dependencies and some "realistic junk": a secrets file and a large debug log that must never ship in an image.
+cd ~/docker-lab/app
+cat <<'EOF' > requirements.txt
+flask==3.0.3
+gunicorn==23.0.0
+redis==5.0.8
+EOF
+cat <<'EOF' > app.py
+import os
+import socket
+import redis
+from flask import Flask, jsonify
+from redis.backoff import ExponentialBackoff
+from redis.retry import Retry
+APP_VERSION = os.environ.get("APP_VERSION", "dev")
+app = Flask(__name__)
+# Retry with backoff so the app survives Redis restarts and stale pooled connections.
+cache = redis.Redis(
+    host=os.environ.get("REDIS_HOST", "redis"),
+    port=int(os.environ.get("REDIS_PORT", "6379")),
+    socket_connect_timeout=2,
+    socket_timeout=2,
+    retry=Retry(ExponentialBackoff(cap=1.0, base=0.1), 3),
+    retry_on_error=[redis.exceptions.ConnectionError, redis.exceptions.TimeoutError],
+)
+@app.get("/")
+def index():
+    hits = cache.incr("hits")
+    return jsonify(service="hitcounter", version=APP_VERSION,
+                   host=socket.gethostname(), hits=hits)
+@app.get("/healthz")
+def healthz():
+    # Liveness: the process is up and serving HTTP. Does NOT depend on Redis.
+    return jsonify(status="alive")
+@app.get("/ready")
+def ready():
+    # Readiness: can we actually do useful work?
+    try:
+        cache.ping()
+        return jsonify(status="ready")
+    except redis.RedisError as exc:
+        return jsonify(status="degraded", error=str(exc)), 503
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000)
+EOF
+echo "DB_PASSWORD=SuperSecret123" > secrets.env
+mkdir -p logs && dd if=/dev/urandom of=logs/debug.log bs=1M count=50 status=none
+ls -lh
+-rw-rw-r-- 1 you you 1.6K ... app.py
+drwxrwxr-x 2 you you 4.0K ... logs
+-rw-rw-r-- 1 you you   46 ... requirements.txt
+-rw-rw-r-- 1 you you   26 ... secrets.env
+2. Write and build the naive Dockerfile. This is a pattern seen in many real repositories.
+cat <<'EOF' > Dockerfile.naive
+FROM python:3.12
+WORKDIR /app
+COPY . .
+RUN pip install -r requirements.txt
+CMD ["python", "app.py"]
+EOF
+docker build --progress=plain -f Dockerfile.naive -t hitcounter:naive . 2>&1 | grep -E 'transferring context|naming to'
+#5 transferring context: 52.43MB 0.4s done
+#9 naming to docker.io/library/hitcounter:naive done
+The build context was over 50 MB because the junk log was sent to the daemon. Now look at what ended up inside the image:
+docker run --rm hitcounter:naive ls -la /app
+docker run --rm hitcounter:naive cat /app/secrets.env
+docker run --rm hitcounter:naive id
+docker image inspect hitcounter:naive --format '{{.Size}}' | numfmt --to=si
+... app.py  Dockerfile.naive  logs  requirements.txt  secrets.env
+DB_PASSWORD=SuperSecret123
+uid=0(root) gid=0(root) groups=0(root)
+1.1G
+The naive image has four problems: it contains a leaked secret, it is about 1 GB, it runs as root and it uses the Flask development server.
+3. Create a .dockerignore so the junk and secrets never reach the build context:
+cat <<'EOF' > .dockerignore
+.git
+__pycache__/
+*.pyc
+logs/
+*.env
+Dockerfile*
+.dockerignore
+EOF
+4. Your turn. Complete the optimised Dockerfile. Here is the starter:
+cat <<'EOF' > Dockerfile
+ARG PYTHON_VERSION=3.12
+# ---------- Stage 1: builder ----------
+FROM python:${PYTHON_VERSION}-slim AS builder
+ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+# TODO 1: create a virtual environment in /opt/venv and put /opt/venv/bin first on PATH
+# TODO 2: copy ONLY requirements.txt, then pip install it (so code changes do not bust this layer)
+# ---------- Stage 2: runtime ----------
+FROM python:${PYTHON_VERSION}-slim AS runtime
+ARG APP_VERSION=1.0.0
+# TODO 3: add OCI labels org.opencontainers.image.title=hitcounter and org.opencontainers.image.version=${APP_VERSION}
+# TODO 4: set ENV PATH (venv first), PYTHONDONTWRITEBYTECODE=1, PYTHONUNBUFFERED=1, APP_VERSION=${APP_VERSION}
+# TODO 5: create system group "app" (gid 10001) and system user "app" (uid 10001, no home, nologin shell)
+WORKDIR /app
+# TODO 6: copy /opt/venv from the builder stage, then copy app.py (leave it root-owned: read-only to the app user)
+# TODO 7: switch to the non-root user
+EXPOSE 5000
+# TODO 8: HEALTHCHECK every 10s (timeout 3s, start period 5s, 3 retries) that requests http://127.0.0.1:5000/healthz
+#         Hint: the slim image has no curl - use python -c with urllib.request
+# TODO 9: run gunicorn bound to 0.0.0.0:5000, 2 workers, access log to stdout, worker temp dir /dev/shm, module app:app
+EOF
+Specification for your finished Dockerfile:
+Requirement	Check
+Two stages; final image based on python:3.12-slim	docker history shows no pip build layer in runtime
+Dependencies installed in a layer that depends only on requirements.txt	Editing app.py shows that layer as CACHED
+Runs as app (uid 10001)	docker run --rm hitcounter:1.0.0 id
+HEALTHCHECK hits /healthz	docker inspect shows status healthy
+gunicorn uses --worker-tmp-dir /dev/shm	Required later for a read-only root filesystem
+Final image under 250 MB, no secrets.env	Size and ls /app checks below
+Reference solution. Try it yourself first, then compare.
+cat <<'EOF' > Dockerfile
+ARG PYTHON_VERSION=3.12
+# ---------- Stage 1: builder ----------
+FROM python:${PYTHON_VERSION}-slim AS builder
+ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+# ---------- Stage 2: runtime ----------
+FROM python:${PYTHON_VERSION}-slim AS runtime
+ARG APP_VERSION=1.0.0
+LABEL org.opencontainers.image.title="hitcounter" \
+      org.opencontainers.image.version="${APP_VERSION}"
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    APP_VERSION=${APP_VERSION}
+RUN groupadd --system --gid 10001 app \
+ && useradd --system --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app
+WORKDIR /app
+COPY --from=builder /opt/venv /opt/venv
+COPY app.py .
+USER app
+EXPOSE 5000
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+  CMD ["python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/healthz', timeout=2).status == 200 else 1)"]
+CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "2", "--access-logfile", "-", "--worker-tmp-dir", "/dev/shm", "app:app"]
+EOF
+5. Build the image and compare the build context size:
+docker build --progress=plain -t hitcounter:1.0.0 . 2>&1 | grep -E 'transferring context|naming to'
+#6 transferring context: 1.95kB done
+#14 naming to docker.io/library/hitcounter:1.0.0 done
+The context dropped from about 52 MB to about 2 kB.
+6. Prove that the build cache works. Change application code only, rebuild, and confirm the dependency layer is reused:
+echo "# cache test $(date +%s)" >> app.py
+docker build --progress=plain -t hitcounter:1.0.0 . 2>&1 | grep -E 'pip install|CACHED|COPY app.py'
+#9 [builder 4/4] RUN pip install -r requirements.txt
+#9 CACHED
+#12 [runtime 5/5] COPY app.py .
+The pip layer shows CACHED, and only the COPY app.py layer is rebuilt. If you had used the naive COPY . . before pip install, every code edit would reinstall all dependencies.
+7. Inspect the layers and the image metadata:
+docker history --format '{{printf "%-8s" .Size}} {{.CreatedBy}}' hitcounter:1.0.0 | head -8
+docker image inspect hitcounter:1.0.0 --format 'User={{.Config.User}} Labels={{json .Config.Labels}}'
+0B       CMD ["gunicorn" "--bind" "0.0.0.0:5000" ...
+0B       HEALTHCHECK &{["CMD" "python" "-c" ...
+0B       EXPOSE map[5000/tcp:{}]
+0B       USER app
+1.6kB    COPY app.py . # buildkit
+13.xMB   COPY /opt/venv /opt/venv # buildkit
+...
+User=app Labels={"org.opencontainers.image.title":"hitcounter","org.opencontainers.image.version":"1.0.0"}
+8. Smoke-test the image standalone. No Redis is running yet, so liveness should pass and readiness should fail. That is correct behaviour.
+docker run -d --name web-test -p 127.0.0.1:8080:5000 hitcounter:1.0.0
+sleep 12
+curl -s http://127.0.0.1:8080/healthz
+curl -s -o /dev/null -w 'ready HTTP %{http_code}\n' http://127.0.0.1:8080/ready
+docker inspect web-test --format 'Health={{.State.Health.Status}}'
+docker rm -f web-test
+{"status":"alive"}
+ready HTTP 503
+Health=healthy
+web-test
+Verification
+for img in hitcounter:naive hitcounter:1.0.0; do
+  printf '%-18s %s\n' "$img" "$(docker image inspect "$img" --format '{{.Size}}' | numfmt --to=si)"
+done
+docker run --rm hitcounter:1.0.0 id
+docker run --rm --entrypoint ls hitcounter:1.0.0 -a /app
+hitcounter:naive   1.1G
+hitcounter:1.0.0   160M
+uid=10001(app) gid=10001(app) groups=10001(app)
+.
+..
+app.py
+The optimised image should be roughly 140 to 180 MB, run as uid 10001, and contain only app.py.
+
+Task 3: Networking and Service Discovery
+Goal: Show why the default bridge network is unsuitable for multi-container applications. Then build a user-defined network with embedded DNS, connect the app to Redis, and troubleshoot a misconnected container.
+Steps
+1. Demonstrate the limitation of the default bridge network:
+docker run -d --name a1 alpine:3.20 sleep 3600
+docker run -d --name a2 alpine:3.20 sleep 3600
+docker exec a1 ping -c1 -W2 a2
+ping: bad address 'a2'
+Containers on the default bridge network get no automatic DNS for container names.
+2. Create a user-defined bridge network with an explicit subnet, attach both containers, and test again:
+docker network create --driver bridge --subnet 10.123.0.0/24 --gateway 10.123.0.1 hitnet
+docker network connect hitnet a1
+docker network connect hitnet a2
+docker exec a1 ping -c1 -W2 a2 | grep -E 'PING|received'
+docker exec a1 cat /etc/resolv.conf | grep nameserver
+PING a2 (10.123.0.3): 56 data bytes
+1 packets transmitted, 1 packets received, 0% packet loss
+nameserver 127.0.0.11
+127.0.0.11 is Docker's embedded DNS server, which resolves container names on user-defined networks.
+3. Clean up the test containers, then run Redis and the app on hitnet. Publish the app on the loopback interface only, so it is not exposed on the server's public IP.
+docker rm -f a1 a2
+docker run -d --name redis --network hitnet redis:7.2-alpine
+docker run -d --name web --network hitnet -e REDIS_HOST=redis \
+  -p 127.0.0.1:8080:5000 hitcounter:1.0.0
+sleep 12
+curl -s http://127.0.0.1:8080/
+curl -s http://127.0.0.1:8080/
+curl -s http://127.0.0.1:8080/ready
+{"hits":1,"host":"5c1d9e0f2a7b","service":"hitcounter","version":"1.0.0"}
+{"hits":2,"host":"5c1d9e0f2a7b","service":"hitcounter","version":"1.0.0"}
+{"status":"ready"}
+The host value is the container ID prefix, which is also the container's hostname.
+4. Inspect the network and the port mapping:
+docker network inspect hitnet --format '{{range .Containers}}{{.Name}} {{.IPv4Address}}{{"\n"}}{{end}}'
+docker port web
+docker exec web python -c "import socket; print('redis resolves to', socket.gethostbyname('redis'))"
+redis 10.123.0.2/24
+web 10.123.0.3/24
+5000/tcp -> 127.0.0.1:8080
+redis resolves to 10.123.0.2
+5. Troubleshooting drill. A colleague started a second instance with this command, and it "doesn't work":
+docker run -d --name web-broken -e REDIS_HOST=redis -p 127.0.0.1:8081:5000 hitcounter:1.0.0
+sleep 12
+curl -s -w '\nHTTP %{http_code}\n' http://127.0.0.1:8081/ready
+{"error":"Error -2 connecting to redis:6379. Name or service not known.","status":"degraded"}
+HTTP 503
+The error number and text may differ slightly, for example -3 ... Temporary failure in name resolution. Diagnose it yourself before reading the fix. Hint: which networks is web-broken attached to?
+docker inspect web-broken --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}'
+bridge
+Fix: attach it to the correct network while it is running. No restart is needed.
+docker network connect hitnet web-broken
+curl -s http://127.0.0.1:8081/ready
+docker rm -f web-broken
+{"status":"ready"}
+web-broken
+Verification
+docker network inspect hitnet --format 'Subnet={{(index .IPAM.Config 0).Subnet}} Driver={{.Driver}}'
+curl -s http://127.0.0.1:8080/ | jq -r '.hits'
+ss -tlnp 2>/dev/null | grep ':8080'
+Subnet=10.123.0.0/24 Driver=bridge
+3
+LISTEN 0 4096 127.0.0.1:8080 0.0.0.0:*
+Port 8080 must be bound to 127.0.0.1, not 0.0.0.0.
+
+Task 4: Persistent Data with Volumes, Bind Mounts and tmpfs
+Goal: Make Redis data survive container replacement, back it up and restore it consistently, and learn where each storage type fits. You will also hit and fix a classic bind-mount permission problem.
+Steps
+1. Show the problem first. The current Redis container keeps its data only in the container's writable layer.
+docker rm -f redis
+docker run -d --name redis --network hitnet redis:7.2-alpine
+sleep 2
+curl -s http://127.0.0.1:8080/ | jq -r '.hits'
+1
+The counter reset because the data was destroyed along with the container.
+2. Recreate Redis with a named volume and append-only persistence:
+docker rm -f redis
+docker volume create redis-data
+docker run -d --name redis --network hitnet \
+  -v redis-data:/data redis:7.2-alpine redis-server --appendonly yes
+sleep 2
+for i in 1 2 3; do curl -s http://127.0.0.1:8080/ | jq -r '.hits'; done
+1
+2
+3
+The app reconnects to the new Redis container automatically. The retry and backoff in app.py handles the stale connection, and Docker DNS returns the new IP.
+3. Replace the Redis container and prove the data persists. Use docker stop rather than docker rm -f: stop sends SIGTERM so Redis can flush to disk, while rm -f sends SIGKILL and can lose the last second of writes.
+docker stop redis && docker rm redis
+docker run -d --name redis --network hitnet \
+  -v redis-data:/data redis:7.2-alpine redis-server --appendonly yes
+sleep 2
+curl -s http://127.0.0.1:8080/ | jq -r '.hits'
+docker volume inspect redis-data --format 'Driver={{.Driver}} Mountpoint={{.Mountpoint}}'
+4
+Driver=local Mountpoint=/var/lib/docker/volumes/redis-data/_data
+4. Take a consistent backup. Stop the writer, archive the volume with a throwaway container, then start the writer again.
+cd ~/docker-lab
+docker stop redis
+docker run --rm -v redis-data:/data:ro -v "$PWD/backup":/backup alpine:3.20 \
+  tar czf /backup/redis-data.tgz -C /data .
+docker start redis
+ls -lh backup/
+tar tzf backup/redis-data.tgz | head
+-rw-r--r-- 1 root root 1.2K ... redis-data.tgz
+./
+./appendonlydir/
+./appendonlydir/appendonly.aof.1.base.rdb
+./appendonlydir/appendonly.aof.1.incr.aof
+./appendonlydir/appendonly.aof.manifest
+5. Restore the archive into a new volume and check the counter value with a temporary Redis instance:
+docker volume create redis-data-restore
+docker run --rm -v redis-data-restore:/data -v "$PWD/backup":/backup:ro alpine:3.20 \
+  tar xzf /backup/redis-data.tgz -C /data
+docker run --rm -v redis-data-restore:/data redis:7.2-alpine \
+  sh -c 'redis-server --appendonly yes --daemonize yes >/dev/null; sleep 1; redis-cli get hits'
+4
+A backup is only proven once you have restored it. The value matches the counter at backup time.
+6. Bind-mount permission drill. Bind mounts map a host path into the container, and file ownership is enforced by numeric UID. Run a container as uid 10001 (like our app) writing into a directory owned by you:
+docker run --rm -v "$PWD/bindtest":/out --user 10001:10001 alpine:3.20 touch /out/report.txt
+touch: /out/report.txt: Permission denied
+The cause is that ~/docker-lab/bindtest is owned by your UID (usually 1000) with mode 775, so uid 10001 falls into "other" and has no write permission. Fix: run the container as the UID and GID that own the host directory. Do not chmod 777 the directory.
+docker run --rm -v "$PWD/bindtest":/out --user "$(id -u):$(id -g)" alpine:3.20 \
+  sh -c 'echo "generated at $(date)" > /out/report.txt'
+ls -l bindtest/
+-rw-r--r-- 1 you you 37 ... report.txt
+7. Use tmpfs for scratch data that must never touch disk:
+docker run --rm --tmpfs /scratch:rw,size=16m alpine:3.20 sh -c 'df -h /scratch; mount | grep scratch'
+Filesystem                Size      Used Available Use% Mounted on
+tmpfs                    16.0M         0     16.0M   0% /scratch
+tmpfs on /scratch type tmpfs (rw,nosuid,nodev,noexec,relatime,size=16384k)
+Type	Managed by	Typical use
+Named volume	Docker (/var/lib/docker/volumes)	Databases, persistent app state
+Bind mount	You (any host path)	Config files, source code in development, exporting reports
+tmpfs	Kernel memory	Secrets at runtime, caches, scratch space for read-only containers
+Verification
+docker inspect redis --format '{{range .Mounts}}{{.Type}} {{.Name}} -> {{.Destination}}{{end}}'
+docker volume ls --format '{{.Name}}' | grep -E '^redis-data'
+test -s ~/docker-lab/backup/redis-data.tgz && echo "backup OK"
+curl -s http://127.0.0.1:8080/ | jq -r '.hits'
+volume redis-data -> /data
+redis-data
+redis-data-restore
+backup OK
+5
+
+Task 5: Runtime Operations: Limits, Restart Policies, Health and Logs
+Goal: Run the app as an operator would: with resource limits, a restart policy and health monitoring. Diagnose an OOM kill and a crash loop using inspect, logs, stats and events.
+Steps
+1. Recreate web with limits and a restart policy:
+docker rm -f web
+docker run -d --name web --network hitnet -e REDIS_HOST=redis \
+  -p 127.0.0.1:8080:5000 \
+  --memory 256m --memory-swap 256m --cpus 0.5 --pids-limit 100 \
+  --restart unless-stopped hitcounter:1.0.0
+sleep 12
+docker inspect web --format 'Memory={{.HostConfig.Memory}} NanoCpus={{.HostConfig.NanoCpus}} Pids={{.HostConfig.PidsLimit}} Restart={{.HostConfig.RestartPolicy.Name}} Health={{.State.Health.Status}}'
+Memory=268435456 NanoCpus=500000000 Pids=100 Restart=unless-stopped Health=healthy
+2. Observe live resource usage and the log configuration that daemon.json applied:
+docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.PIDs}}' web redis
+docker inspect web --format '{{json .HostConfig.LogConfig}}'
+NAME      CPU %     MEM USAGE / LIMIT     PIDS
+web       0.05%     60MiB / 256MiB        3
+redis     0.30%     4MiB / 3.8GiB         6
+{"Type":"json-file","Config":{"max-file":"3","max-size":"10m"}}
+Redis has no limit (its "limit" is the host RAM). You will fix that in Compose.
+3. Adjust a limit on a running container without recreating it:
+docker update --cpus 1 web
+docker inspect web --format 'NanoCpus={{.HostConfig.NanoCpus}}'
+web
+NanoCpus=1000000000
+4. Test the restart policy. Make the main process (gunicorn, PID 1) exit and watch Docker bring it back:
+docker exec web python -c "import os, signal; os.kill(1, signal.SIGTERM)"
+sleep 5
+docker inspect web --format 'RestartCount={{.RestartCount}} Status={{.State.Status}}'
+docker events --since 5m --until "$(date +%s)" --filter container=web \
+  --filter event=die --filter event=start --format '{{.Action}} {{.Actor.Attributes.name}} exitCode={{.Actor.Attributes.exitCode}}'
+RestartCount=1 Status=running
+start web exitCode=
+die web exitCode=0
+start web exitCode=
+5. Liveness vs readiness. Stop Redis and compare what the health check reports with what users experience:
+docker stop redis
+curl -s -o /dev/null -w 'GET / -> HTTP %{http_code}\n' http://127.0.0.1:8080/
+curl -s -o /dev/null -w 'GET /ready -> HTTP %{http_code}\n' http://127.0.0.1:8080/ready
+sleep 12
+docker inspect web --format 'Health={{.State.Health.Status}}'
+docker start redis
+sleep 3
+curl -s http://127.0.0.1:8080/ready
+GET / -> HTTP 500
+GET /ready -> HTTP 503
+Health=healthy
+{"status":"ready"}
+The container stays healthy because /healthz checks liveness only. That is deliberate: restarting the web tier would not fix a Redis outage. Readiness (/ready) is what a load balancer should use to route traffic.
+6. Read the logs. Gunicorn writes access logs to stdout, which is what docker logs captures:
+docker logs --tail 5 web
+docker logs --since 2m web 2>&1 | grep -c 'GET'
+... "GET /ready HTTP/1.1" 200 ...
+...
+4
+The exact count varies.
+7. Diagnose an OOM kill. Run a process that tries to allocate about 200 MB inside a 64 MB limit:
+docker run --name memhog --memory 64m --memory-swap 64m python:3.12-slim \
+  python -c "s = 'x' * (200 * 1024 * 1024); print(len(s))"
+echo "exit code: $?"
+docker inspect memhog --format 'OOMKilled={{.State.OOMKilled}} ExitCode={{.State.ExitCode}}'
+exit code: 137
+OOMKilled=true ExitCode=137
+Exit code 137 means 128 + 9: the process was killed by SIGKILL. OOMKilled=true confirms the kernel's cgroup OOM killer was the cause, not a bug in your code. Keep the memhog container; the validation script checks it.
+8. Diagnose a crash loop. A container fails immediately on start, with a bounded restart policy:
+docker run -d --name flaky --restart on-failure:3 alpine:3.20 sh -c 'echo "boom at $(date +%T)"; exit 1'
+sleep 10
+docker inspect flaky --format 'RestartCount={{.RestartCount}} Status={{.State.Status}} ExitCode={{.State.ExitCode}}'
+docker logs flaky
+RestartCount=3 Status=exited ExitCode=1
+boom at 10:15:01
+boom at 10:15:01
+boom at 10:15:02
+boom at 10:15:02
+There is one original run plus 3 restarts, after which Docker gives up. on-failure:N prevents an endless crash loop consuming resources. Keep this container for validation as well.
+Verification
+docker inspect web --format 'Restart={{.HostConfig.RestartPolicy.Name}} Mem={{.HostConfig.Memory}} Health={{.State.Health.Status}} Restarts={{.RestartCount}}'
+docker inspect memhog flaky --format '{{.Name}} OOM={{.State.OOMKilled}} Exit={{.State.ExitCode}} Restarts={{.RestartCount}}'
+Restart=unless-stopped Mem=268435456 Health=healthy Restarts=1
+/memhog OOM=true Exit=137 Restarts=0
+/flaky OOM=false Exit=1 Restarts=3
+
+Task 6: Private Registry, Tags and Digests
+Goal: Run a local OCI registry, publish two versions of the image, query the Registry HTTP API with curl, and pull an image by its immutable digest.
+Steps
+1. Start a registry with persistent storage. It is bound to localhost; Docker trusts localhost registries over plain HTTP by default.
+docker run -d --name registry --restart unless-stopped \
+  -p 127.0.0.1:5000:5000 -v registry-data:/var/lib/registry registry:2.8.3
+sleep 2
+curl -s http://localhost:5000/v2/_catalog
+{"repositories":[]}
+2. Tag the image and push it:
+docker tag hitcounter:1.0.0 localhost:5000/hitcounter:1.0.0
+docker push localhost:5000/hitcounter:1.0.0
+The push refers to repository [localhost:5000/hitcounter]
+...
+1.0.0: digest: sha256:3b7c...e91a size: 1789
+3. Build version 1.1.0 using the build argument, and push it. Watch the layers that are reused:
+cd ~/docker-lab/app
+docker build --build-arg APP_VERSION=1.1.0 -t localhost:5000/hitcounter:1.1.0 .
+docker push localhost:5000/hitcounter:1.1.0 | grep -cE 'Layer already exists'
+docker run --rm localhost:5000/hitcounter:1.1.0 sh -c 'echo $APP_VERSION'
+5
+1.1.0
+The exact count may differ. The base OS layers already existed in the registry and were not uploaded again.
+4. Query the Registry API, the same API CI/CD systems use:
+curl -s http://localhost:5000/v2/_catalog | jq .
+curl -s http://localhost:5000/v2/hitcounter/tags/list | jq .
+curl -sI \
+  -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+  -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+  -H 'Accept: application/vnd.oci.image.index.v1+json' \
+  http://localhost:5000/v2/hitcounter/manifests/1.1.0 | grep -i 'docker-content-digest'
+{
+  "repositories": [
+    "hitcounter"
+  ]
+}
+{
+  "name": "hitcounter",
+  "tags": [
+    "1.0.0",
+    "1.1.0"
+  ]
+}
+Docker-Content-Digest: sha256:9a41...c07d
+5. Tags are mutable pointers, but digests are immutable. Remove the local registry tag for 1.0.0 and pull it back by digest:
+DIGEST_REF=$(docker image inspect localhost:5000/hitcounter:1.0.0 --format '{{index .RepoDigests 0}}')
+echo "$DIGEST_REF"
+docker rmi localhost:5000/hitcounter:1.0.0
+docker pull "$DIGEST_REF"
+docker tag "$DIGEST_REF" localhost:5000/hitcounter:1.0.0
+localhost:5000/hitcounter@sha256:3b7c...e91a
+Untagged: localhost:5000/hitcounter:1.0.0
+...
+Status: Downloaded newer image for localhost:5000/hitcounter@sha256:3b7c...e91a
+docker rmi only untagged the image, because hitcounter:1.0.0 still references the same image ID. In production, deploying by digest guarantees you run exactly what was tested.
+6. For air-gapped transfer, export the image as an archive:
+docker save localhost:5000/hitcounter:1.1.0 | gzip > ~/docker-lab/backup/hitcounter-1.1.0.tar.gz
+ls -lh ~/docker-lab/backup/hitcounter-1.1.0.tar.gz
+-rw-rw-r-- 1 you you 55M ... hitcounter-1.1.0.tar.gz
+On another host you would restore it with gunzip -c file | docker load.
+Verification
+curl -s http://localhost:5000/v2/hitcounter/tags/list | jq -r '.tags | sort | join(",")'
+docker image inspect localhost:5000/hitcounter:1.1.0 --format '{{index .Config.Labels "org.opencontainers.image.version"}}'
+docker system df
+1.0.0,1.1.0
+1.1.0
+TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE
+Images          ...
+
+Task 7: Multi-Tier Compose Stack with Scaling
+Goal: Replace the hand-run containers with a declarative Compose application:
+• An Nginx reverse proxy on a frontend network.
+• Three app replicas on both networks.
+• Redis on an internal backend network that the proxy cannot reach.
+Startup is gated on health, and the existing redis-data volume is reused so the counter carries over.
+Steps
+1. Retire the Task 3 to 5 containers. Stop Redis gracefully and keep the registry running.
+docker stop web redis && docker rm web redis
+docker ps --format '{{.Names}}'
+registry
+2. Create the Nginx configuration. It is bind-mounted read-only into the proxy.
+cd ~/docker-lab/stack
+cat <<'EOF' > nginx/default.conf
+upstream hitcounter {
+    # Resolved at nginx start via Docker DNS: one entry per web replica.
+    server web:5000;
+}
+server {
+    listen 80;
+location = /nginx-health {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+location / {
+        proxy_pass http://hitcounter;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+EOF
+3. Create the .env file. Compose reads it automatically for variable interpolation.
+cat <<'EOF' > .env
+APP_VERSION=1.1.0
+PROXY_PORT=8080
+EOF
+4. Your turn. Complete the Compose file. Here is the starter:
+cat <<'EOF' > compose.yaml
+name: hitstack
+services:
+  redis:
+    image: redis:7.2-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    # TODO 1: mount the volume "redis-data" at /data
+    # TODO 2: attach ONLY to the backend network
+    # TODO 3: healthcheck using: redis-cli ping (interval 5s, timeout 3s, retries 5)
+    # TODO 4: limit memory to 128M
+    restart: unless-stopped
+web:
+    # TODO 5: image localhost:5000/hitcounter:${APP_VERSION} - fail with a clear message if APP_VERSION is unset
+    environment:
+      REDIS_HOST: redis
+    # TODO 6: attach to frontend AND backend
+    # TODO 7: start only after redis is healthy
+    # TODO 8: 3 replicas, each limited to 0.5 CPU and 256M memory (deploy section)
+    # NOTE: no container_name and no host ports - both would prevent scaling
+    restart: unless-stopped
+proxy:
+    image: nginx:1.27-alpine
+    # TODO 9: publish 127.0.0.1:${PROXY_PORT:-8080} -> 80
+    # TODO 10: bind-mount ./nginx/default.conf to /etc/nginx/conf.d/default.conf read-only
+    # TODO 11: attach ONLY to frontend; start only after web is healthy
+    # TODO 12: healthcheck with: wget -qO- http://127.0.0.1/nginx-health
+    restart: unless-stopped
+networks:
+  frontend:
+  # TODO 13: backend network must be internal (no outside connectivity)
+volumes:
+  # TODO 14: reuse the EXISTING volume named redis-data (do not let Compose create hitstack_redis-data)
+EOF
+Expected result once it is complete: docker compose config --quiet prints nothing and exits 0. After docker compose up -d you have 5 containers, all healthy, and the proxy load-balances across 3 distinct web hostnames.
+Reference solution:
+cat <<'EOF' > compose.yaml
+name: hitstack
+services:
+  redis:
+    image: redis:7.2-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    restart: unless-stopped
+web:
+    image: localhost:5000/hitcounter:${APP_VERSION:?APP_VERSION must be set in .env}
+    environment:
+      REDIS_HOST: redis
+    networks: [frontend, backend]
+    depends_on:
+      redis:
+        condition: service_healthy
+    deploy:
+      replicas: 3
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+    restart: unless-stopped
+proxy:
+    image: nginx:1.27-alpine
+    ports:
+      - "127.0.0.1:${PROXY_PORT:-8080}:80"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    networks: [frontend]
+    depends_on:
+      web:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/nginx-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+networks:
+  frontend:
+  backend:
+    internal: true
+volumes:
+  redis-data:
+    external: true
+    name: redis-data
+EOF
+5. Validate the file, then start the stack:
+docker compose config --quiet && echo "compose.yaml is valid"
+docker compose up -d
+compose.yaml is valid
+ Network hitstack_frontend  Created
+ Network hitstack_backend   Created
+ Container hitstack-redis-1  Started
+ Container hitstack-redis-1  Healthy
+ Container hitstack-web-1    Started
+ Container hitstack-web-2    Started
+ Container hitstack-web-3    Started
+ Container hitstack-web-1    Healthy
+ ...
+ Container hitstack-proxy-1  Started
+6. Check health and load balancing:
+sleep 12
+docker compose ps --format 'table {{.Name}}\t{{.State}}\t{{.Health}}'
+for i in $(seq 1 9); do curl -s http://127.0.0.1:8080/; done | jq -r '.host' | sort | uniq -c
+curl -s http://127.0.0.1:8080/ | jq -c '{version, hits}'
+NAME               STATE     HEALTH
+hitstack-proxy-1   running   healthy
+hitstack-redis-1   running   healthy
+hitstack-web-1     running   healthy
+hitstack-web-2     running   healthy
+hitstack-web-3     running   healthy
+      3 0b12c4d5e6f7
+      3 7a8b9c0d1e2f
+      3 c3d4e5f6a7b8
+{"version":"1.1.0","hits":17}
+Nginx round-robins across all three replicas. The hit count continues from Task 4 because the external volume was reused.
+7. Prove network isolation. The proxy must not be able to see Redis, but the web replicas must.
+docker compose exec proxy ping -c1 -W2 redis
+docker compose exec web python -c "import socket; socket.create_connection(('redis', 6379), 2); print('web -> redis OK')"
+ping: bad address 'redis'
+web -> redis OK
+8. Scaling gotcha. Scale down to 2 replicas, then look at what Nginx is doing:
+docker compose up -d --scale web=2
+for i in $(seq 1 6); do curl -s -o /dev/null -w '%{http_code} %{time_total}s\n' http://127.0.0.1:8080/; done
+docker compose logs proxy --since 1m 2>&1 | grep -iE 'connect\(\) failed|upstream' | tail -2
+200 0.004s
+200 0.005s
+200 0.004s
+...
+... connect() failed (113: Host is unreachable) while connecting to upstream ...
+Some requests may be slow, and the log shows failures. Nginx resolved web once at startup and still holds the removed replica's IP. It retries the next upstream, which hides the error but adds latency. Fix: reload or restart the proxy after any change to the set of replicas.
+docker compose restart proxy
+docker compose up -d   # back to deploy.replicas = 3
+docker compose restart proxy
+sleep 5
+for i in $(seq 1 9); do curl -s http://127.0.0.1:8080/; done | jq -r '.host' | sort -u | wc -l
+3
+9. Rolling out a version change. Roll back to 1.0.0 by changing .env only, then roll forward again:
+sed -i 's/^APP_VERSION=.*/APP_VERSION=1.0.0/' .env
+docker compose up -d && docker compose restart proxy && sleep 5
+curl -s http://127.0.0.1:8080/ | jq -r '.version'
+sed -i 's/^APP_VERSION=.*/APP_VERSION=1.1.0/' .env
+docker compose up -d && docker compose restart proxy && sleep 5
+curl -s http://127.0.0.1:8080/ | jq -r '.version'
+1.0.0
+1.1.0
+Compose recreated only the web service, because its configuration changed. redis was left untouched.
+Verification
+docker ps --filter label=com.docker.compose.project=hitstack --filter health=healthy --format '{{.Names}}' | sort
+docker network inspect hitstack_backend --format 'backend internal={{.Internal}}'
+docker inspect hitstack-redis-1 --format 'redis volume={{range .Mounts}}{{.Name}}{{end}}'
+hitstack-proxy-1
+hitstack-redis-1
+hitstack-web-1
+hitstack-web-2
+hitstack-web-3
+backend internal=true
+redis volume=redis-data
+
+Task 8: Image Scanning, Runtime Hardening and a Break/Fix Exercise
+Goal: Measure the security benefit of your image work with Trivy, add a CI-style gate, then apply least-privilege runtime controls through a Compose override file. One of the changes will break the proxy, and you will fix it.
+Steps
+1. Define a wrapper function that runs Trivy (pinned) in a container with a persistent cache:
+docker volume create trivy-cache
+trivy() {
+  docker run --rm \
+    -v /var/run/docker.sock:/var/run/docker.sock \
+    -v trivy-cache:/root/.cache/ \
+    aquasec/trivy:0.56.2 "$@"
+}
+trivy --version | head -1
+Version: 0.56.2
+If you open a new shell later, re-run the function definition.
+2. Scan both images for HIGH and CRITICAL vulnerabilities and save JSON reports. The first run downloads the vulnerability database. The naive image is large, so its scan takes a few minutes.
+cd ~/docker-lab
+trivy image --scanners vuln --severity HIGH,CRITICAL --quiet --format json hitcounter:naive > reports/naive.json
+trivy image --scanners vuln --severity HIGH,CRITICAL --quiet --format json localhost:5000/hitcounter:1.1.0 > reports/hitcounter-1.1.0.json
+for f in reports/naive.json reports/hitcounter-1.1.0.json; do
+  printf '%-32s HIGH+CRITICAL: %s\n' "$f" "$(jq '[.Results[]?.Vulnerabilities[]?] | length' "$f")"
+done
+reports/naive.json               HIGH+CRITICAL: 180
+reports/hitcounter-1.1.0.json    HIGH+CRITICAL: 4
+Exact numbers change daily as new CVEs are published. The point is the large gap: the slim base has far fewer packages, so it has far less attack surface.
+3. Look at what remains in your image, in human-readable form:
+trivy image --scanners vuln --severity HIGH,CRITICAL --quiet localhost:5000/hitcounter:1.1.0 | head -30
+4. Use the scanner as a pipeline gate. Fail if there are fixable CRITICAL findings.
+trivy image --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 --quiet localhost:5000/hitcounter:1.1.0 > /dev/null
+echo "gate exit code: $?"
+gate exit code: 0
+0 means the image passes and 1 means it fails the gate. In CI, a non-zero exit stops the pipeline. If you get 1, rebuilding with docker build --pull usually picks up a patched base image.
+5. Apply runtime hardening with an override file. Compose automatically merges compose.override.yaml on top of compose.yaml, so the base file stays clean.
+cd ~/docker-lab/stack
+cat <<'EOF' > compose.override.yaml
+services:
+  web:
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 100
+proxy:
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx
+      - /run
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+EOF
+docker compose config --quiet && docker compose up -d
+sleep 20
+docker compose ps --format 'table {{.Name}}\t{{.Status}}'
+NAME               STATUS
+hitstack-proxy-1   Restarting (1) 3 seconds ago
+hitstack-redis-1   Up 10 minutes (healthy)
+hitstack-web-1     Up 18 seconds (healthy)
+hitstack-web-2     Up 18 seconds (healthy)
+hitstack-web-3     Up 18 seconds (healthy)
+The proxy is now in a crash loop.
+6. Break/fix. Diagnose the failure from the logs before reading the explanation:
+docker compose logs proxy --tail 10
+curl -s -o /dev/null -w 'HTTP %{http_code}\n' http://127.0.0.1:8080/ || true
+The key line will be similar to:
+nginx: [emerg] chown("/var/cache/nginx/client_temp", 101) failed (1: Operation not permitted)
+Analysis:
+• The web container runs as uid 10001 and needs no capabilities, so cap_drop: [ALL] is harmless there.
+• The Nginx master process starts as root, creates its temp directories, chowns them to the nginx user (uid 101), and then switches its workers to that user.
+• Those operations need CAP_CHOWN, CAP_SETUID and CAP_SETGID, which you just removed.
+Your turn: edit compose.override.yaml and add back only the capabilities Nginx needs. Do not remove cap_drop: [ALL].
+Reference fix:
+cat <<'EOF' > compose.override.yaml
+services:
+  web:
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 100
+proxy:
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx
+      - /run
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID]
+    security_opt:
+      - no-new-privileges:true
+EOF
+docker compose up -d
+sleep 15
+docker compose ps --format 'table {{.Name}}\t{{.Status}}'
+for i in $(seq 1 6); do curl -s http://127.0.0.1:8080/; done | jq -r '.host' | sort -u | wc -l
+NAME               STATUS
+hitstack-proxy-1   Up 14 seconds (healthy)
+hitstack-redis-1   Up 12 minutes (healthy)
+hitstack-web-1     Up 3 minutes (healthy)
+hitstack-web-2     Up 3 minutes (healthy)
+hitstack-web-3     Up 3 minutes (healthy)
+3
+If the logs show another Operation not permitted line, apply the same method: identify which operation failed and add back only the matching capability.
+7. Prove the hardening is effective inside the web container:
+docker compose exec web id
+docker compose exec web touch /app/hacked
+docker compose exec web sh -c 'echo test > /tmp/ok && echo "/tmp is writable (tmpfs)"'
+docker compose exec web grep -E 'CapEff|NoNewPrivs' /proc/1/status
+uid=10001(app) gid=10001(app) groups=10001(app)
+touch: cannot touch '/app/hacked': Read-only file system
+/tmp is writable (tmpfs)
+CapEff:	0000000000000000
+NoNewPrivs:	1
+Verification
+for c in $(docker compose ps -q web proxy); do
+  docker inspect "$c" --format '{{.Name}} ReadOnly={{.HostConfig.ReadonlyRootfs}} CapDrop={{.HostConfig.CapDrop}} CapAdd={{.HostConfig.CapAdd}} SecOpt={{.HostConfig.SecurityOpt}}'
+done
+ls -1 ~/docker-lab/reports/
+/hitstack-web-1 ReadOnly=true CapDrop=[ALL] CapAdd=[] SecOpt=[no-new-privileges:true]
+/hitstack-web-2 ReadOnly=true CapDrop=[ALL] CapAdd=[] SecOpt=[no-new-privileges:true]
+/hitstack-web-3 ReadOnly=true CapDrop=[ALL] CapAdd=[] SecOpt=[no-new-privileges:true]
+/hitstack-proxy-1 ReadOnly=true CapDrop=[ALL] CapAdd=[CHOWN SETUID SETGID] SecOpt=[no-new-privileges:true]
+hitcounter-1.1.0.json
+naive.json
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your shell predates the usermod -aG docker change	Log out of SSH and back in, then check id -nG includes docker
+E: Version '5:27.5.1-1~ubuntu.22.04~jammy' for 'docker-ce' was not found	Repository not added correctly, or a typo	Re-run Task 1 step 2, then apt-cache madison docker-ce and use an exact listed 27.x string
+Docker fails to start after editing daemon.json	Invalid JSON or an unknown key	sudo dockerd --validate --config-file /etc/docker/daemon.json, fix the file, then sudo systemctl restart docker; check journalctl -u docker -n 50
+toomanyrequests: You have reached your pull rate limit	Anonymous Docker Hub pull limit	Wait, or add "registry-mirrors": ["https://mirror.gcr.io"] to daemon.json, validate, and restart Docker
+Bind for 127.0.0.1:8080 failed: port is already allocated	An earlier container still publishes the port	docker ps --format '{{.Names}} {{.Ports}}' and remove the old container
+ping: bad address 'redis' or Name or service not known	Containers are not on the same user-defined network	docker inspect <c> --format '{{json .NetworkSettings.Networks}}'; then docker network connect <net> <c>
+App returns HTTP 500 on / while healthy	Redis is down or unreachable; liveness does not check Redis	curl /ready, check docker compose ps redis and docker compose logs redis
+Container exits with code 137	SIGKILL: OOM kill or docker kill	docker inspect <c> --format '{{.State.OOMKilled}}'; if true, raise --memory or fix the memory usage
+Container shows Restarting (1)	The main process exits non-zero at start	docker logs <c>; for hardened containers look for Operation not permitted or Read-only file system
+Permission denied writing to a bind mount	Container UID differs from host directory owner	Run with --user "$(id -u):$(id -g)" or chown the host path to the container UID
+Counter resets after replacing Redis	No volume, or rm -f killed Redis before it flushed	Mount redis-data:/data, use --appendonly yes, and stop with docker stop
+http: server gave HTTP response to HTTPS client on push	Registry addressed by IP or hostname rather than localhost	Use localhost:5000, or configure TLS (see Challenge)
+required variable APP_VERSION is missing a value	.env missing or Compose run from another directory	cd ~/docker-lab/stack and check .env
+Slow requests or connect() failed in proxy logs after scaling	Nginx cached the old replica IPs at startup	docker compose restart proxy after any scale or recreate
+Trivy: failed to download vulnerability DB or TOOMANYREQUESTS	Rate limiting on the default DB repository	Add --db-repository public.ecr.aws/aquasecurity/trivy-db to the trivy image command
+gunicorn fails under read_only: true	Worker temp dir is on the read-only rootfs	Make sure the CMD has --worker-tmp-dir /dev/shm, or add a tmpfs
+Challenge Extension
+Secure the registry with TLS and authentication. Plain-HTTP registries only work for localhost. A real team registry needs TLS and credentials. Build one without a step-by-step guide.
+Specification:
+1. Map the name registry.lab.local to 127.0.0.1 in /etc/hosts.
+2. Generate a self-signed certificate with a Subject Alternative Name. A hint for OpenSSL 3 on Ubuntu 22.04:
+mkdir -p ~/docker-lab/secure-reg/{certs,auth}
+openssl req -x509 -newkey rsa:4096 -sha256 -days 30 -nodes \
+  -keyout ~/docker-lab/secure-reg/certs/domain.key \
+  -out ~/docker-lab/secure-reg/certs/domain.crt \
+  -subj "/CN=registry.lab.local" -addext "subjectAltName=DNS:registry.lab.local"
+3. Create an htpasswd file with bcrypt for user ci and password ci-pass-123. The registry image no longer ships htpasswd, so use docker run --rm --entrypoint htpasswd httpd:2.4 -Bbn ci ci-pass-123.
+4. Run a second registry:2.8.3 container named secure-registry on 127.0.0.1:5443. Configure it with the environment variables REGISTRY_HTTP_ADDR, REGISTRY_HTTP_TLS_CERTIFICATE, REGISTRY_HTTP_TLS_KEY, REGISTRY_AUTH=htpasswd, REGISTRY_AUTH_HTPASSWD_REALM and REGISTRY_AUTH_HTPASSWD_PATH, and mount the certs and auth directories read-only.
+5. Make the Docker daemon trust the CA by copying the certificate to /etc/docker/certs.d/registry.lab.local:5443/ca.crt. No daemon restart is needed.
+6. Write a Compose file ~/docker-lab/secure-reg/compose.yaml for this registry instead of a long docker run.
+Success criteria:
+curl -s -o /dev/null -w '%{http_code}\n' --cacert ~/docker-lab/secure-reg/certs/domain.crt https://registry.lab.local:5443/v2/          # 401
+curl -s --cacert ~/docker-lab/secure-reg/certs/domain.crt -u ci:ci-pass-123 https://registry.lab.local:5443/v2/_catalog                 # {"repositories":[...]}
+docker push registry.lab.local:5443/hitcounter:1.1.0   # fails with "no basic auth credentials" before login
+echo 'ci-pass-123' | docker login registry.lab.local:5443 -u ci --password-stdin   # Login Succeeded
+docker push registry.lab.local:5443/hitcounter:1.1.0   # succeeds after tagging
+Finish with docker logout registry.lab.local:5443, and note where Docker stored the credential (~/.docker/config.json) and why a credential helper is preferred.
+Validation Checklist
+Create and run the validation script. It checks every task and prints a pass/fail summary.
+cat <<'EOF' > ~/docker-lab/validate.sh
+#!/usr/bin/env bash
+# Validates the Docker Deep Dive lab end state.
+PASS=0; FAIL=0
+STACK="$HOME/docker-lab/stack"
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    printf '[PASS] %s\n' "$desc"; PASS=$((PASS+1))
+  else
+    printf '[FAIL] %s\n' "$desc"; FAIL=$((FAIL+1))
+  fi
+}
+# ---- Task 1 ----
+c_server27()   { [[ "$(docker version --format '{{.Server.Version}}')" == 27.* ]]; }
+c_nosudo()     { docker ps; }
+c_logopts()    { jq -e '."log-driver"=="json-file" and ."log-opts"."max-size"=="10m" and ."log-opts"."max-file"=="3"' /etc/docker/daemon.json; }
+c_live()       { [ "$(docker info --format '{{.LiveRestoreEnabled}}')" = "true" ]; }
+# ---- Task 2 ----
+c_imgsize()    { [ "$(docker image inspect hitcounter:1.0.0 --format '{{.Size}}')" -lt 250000000 ]; }
+c_smaller()    { [ "$(docker image inspect hitcounter:1.0.0 --format '{{.Size}}')" -lt "$(docker image inspect hitcounter:naive --format '{{.Size}}')" ]; }
+c_imguser()    { [ "$(docker image inspect hitcounter:1.0.0 --format '{{.Config.User}}')" = "app" ]; }
+c_imghealth()  { docker image inspect hitcounter:1.0.0 --format '{{json .Config.Healthcheck}}' | grep -q healthz; }
+c_nosecret()   { local out; out=$(docker run --rm --entrypoint ls hitcounter:1.0.0 -a /app) || return 1; ! grep -q secrets.env <<<"$out"; }
+c_ignore()     { grep -q '^\*\.env$' "$HOME/docker-lab/app/.dockerignore"; }
+# ---- Task 3 ----
+c_net()        { [ "$(docker network inspect hitnet --format '{{(index .IPAM.Config 0).Subnet}}')" = "10.123.0.0/24" ]; }
+# ---- Task 4 ----
+c_vol()        { docker volume inspect redis-data; }
+c_backup()     { [ -s "$HOME/docker-lab/backup/redis-data.tgz" ]; }
+c_restore()    { docker run --rm -v redis-data-restore:/data alpine:3.20 test -d /data/appendonlydir; }
+# ---- Task 5 ----
+c_oom()        { [ "$(docker inspect memhog --format '{{.State.OOMKilled}} {{.State.ExitCode}}')" = "true 137" ]; }
+c_flaky()      { [ "$(docker inspect flaky --format '{{.RestartCount}}')" -eq 3 ]; }
+# ---- Task 6 ----
+c_catalog()    { curl -sf http://localhost:5000/v2/_catalog | jq -e '.repositories | index("hitcounter") != null'; }
+c_tags()       { curl -sf http://localhost:5000/v2/hitcounter/tags/list | jq -e '(.tags | index("1.0.0") != null) and (.tags | index("1.1.0") != null)'; }
+c_save()       { [ -s "$HOME/docker-lab/backup/hitcounter-1.1.0.tar.gz" ]; }
+# ---- Task 7 ----
+c_web3()       { [ "$(docker ps -q --filter label=com.docker.compose.project=hitstack --filter label=com.docker.compose.service=web --filter health=healthy | wc -l)" -eq 3 ]; }
+c_proxyok()    { [ "$(docker ps -q --filter label=com.docker.compose.project=hitstack --filter label=com.docker.compose.service=proxy --filter health=healthy | wc -l)" -eq 1 ]; }
+c_lb()         { [ "$(for i in $(seq 1 9); do curl -s http://127.0.0.1:8080/; done | jq -r '.host' | sort -u | wc -l)" -eq 3 ]; }
+c_version()    { [ "$(curl -s http://127.0.0.1:8080/ | jq -r '.version')" = "1.1.0" ]; }
+c_internal()   { [ "$(docker network inspect hitstack_backend --format '{{.Internal}}')" = "true" ]; }
+c_isolated()   { cd "$STACK" && docker compose exec -T proxy ping -c1 -W2 redis 2>&1 | grep -q 'bad address'; }
+c_webredis()   { cd "$STACK" && docker compose exec -T web python -c "import socket; socket.create_connection(('redis', 6379), 2)"; }
+# ---- Task 8 ----
+c_reports()    { [ -s "$HOME/docker-lab/reports/naive.json" ] && [ -s "$HOME/docker-lab/reports/hitcounter-1.1.0.json" ]; }
+c_ro()         { cd "$STACK" && for c in $(docker compose ps -q web proxy); do [ "$(docker inspect "$c" --format '{{.HostConfig.ReadonlyRootfs}}')" = "true" ] || return 1; done; }
+c_caps()       { cd "$STACK" && docker compose exec -T web grep -q 'CapEff:[[:space:]]*0000000000000000' /proc/1/status; }
+c_nnp()        { cd "$STACK" && docker compose exec -T web grep -q 'NoNewPrivs:[[:space:]]*1' /proc/1/status; }
+c_proxycaps()  { cd "$STACK" && docker inspect "$(docker compose ps -q proxy)" --format '{{.HostConfig.CapAdd}}' | grep -q CHOWN; }
+echo "== Task 1: Engine and daemon =="
+check "Docker server version is 27.x"            c_server27
+check "docker works without sudo"                c_nosudo
+check "daemon.json log rotation configured"      c_logopts
+check "live-restore enabled"                     c_live
+echo "== Task 2: Images =="
+check "hitcounter:1.0.0 smaller than 250 MB"     c_imgsize
+check "optimised image smaller than naive"       c_smaller
+check "image runs as user 'app'"                 c_imguser
+check "image HEALTHCHECK targets /healthz"       c_imghealth
+check "secrets.env not in optimised image"       c_nosecret
+check ".dockerignore excludes *.env"             c_ignore
+echo "== Task 3: Networking =="
+check "network hitnet with 10.123.0.0/24"        c_net
+echo "== Task 4: Storage =="
+check "volume redis-data exists"                 c_vol
+check "backup archive exists"                    c_backup
+check "restored volume contains AOF data"        c_restore
+echo "== Task 5: Runtime ops =="
+check "memhog was OOM-killed (137)"              c_oom
+check "flaky restarted exactly 3 times"          c_flaky
+echo "== Task 6: Registry =="
+check "registry catalog lists hitcounter"        c_catalog
+check "tags 1.0.0 and 1.1.0 present"             c_tags
+check "image archive saved"                      c_save
+echo "== Task 7: Compose =="
+check "3 healthy web replicas"                   c_web3
+check "proxy healthy"                            c_proxyok
+check "proxy balances across 3 replicas"         c_lb
+check "stack serves version 1.1.0"               c_version
+check "backend network is internal"              c_internal
+check "proxy cannot resolve redis"               c_isolated
+check "web can reach redis"                      c_webredis
+echo "== Task 8: Security =="
+check "Trivy reports saved"                      c_reports
+check "web and proxy have read-only rootfs"      c_ro
+check "web has zero effective capabilities"      c_caps
+check "web has no-new-privileges"                c_nnp
+check "proxy adds back only needed caps"         c_proxycaps
+echo
+echo "Result: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/docker-lab/validate.sh
+~/docker-lab/validate.sh
+== Task 1: Engine and daemon ==
+[PASS] Docker server version is 27.x
+[PASS] docker works without sudo
+...
+== Task 8: Security ==
+[PASS] Trivy reports saved
+[PASS] web and proxy have read-only rootfs
+[PASS] web has zero effective capabilities
+[PASS] web has no-new-privileges
+[PASS] proxy adds back only needed caps
+Result: 31 passed, 0 failed
+Any [FAIL] line points to the task to revisit.
+Cleanup
+Run these commands only after you have validated your work.
+# Compose stack (the external redis-data volume is NOT removed by 'down')
+cd ~/docker-lab/stack && docker compose down
+# Stand-alone containers from Tasks 5-6 (and the Challenge, if attempted)
+docker rm -f registry memhog flaky secure-registry 2>/dev/null
+# Networks and volumes
+docker network rm hitnet
+docker volume rm redis-data redis-data-restore registry-data trivy-cache 2>/dev/null
+# Images and build cache (removes ALL unused images on this host)
+docker system prune -af
+docker builder prune -af
+# Lab files
+cd ~ && rm -rf ~/docker-lab
+sudo sed -i '/registry.lab.local/d' /etc/hosts
+sudo rm -rf /etc/docker/certs.d/registry.lab.local:5443
+docker system df
+TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE
+Images          0         0         0B        0B
+Containers      0         0         0B        0B
+Local Volumes   0         0         0B        0B
+Build Cache     0         0         0B        0B
+To remove Docker entirely (optional):
+sudo apt-mark unhold docker-ce docker-ce-cli
+sudo apt-get purge -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo rm -rf /var/lib/docker /var/lib/containerd /etc/docker
+Summary and Key Takeaways
+• Install deliberately. Use the official repository and pin and hold versions. Validate daemon.json with dockerd --validate before restarting. Log rotation and live-restore are cheap production wins.
+• Images are layers, and order matters. Copy dependency manifests before source code so the cache survives code edits. Multi-stage builds and slim bases cut size and attack surface, here from about 1.1 GB to about 160 MB.
+• The build context is an attack vector. Without .dockerignore, COPY . . shipped a password and 50 MB of junk into the image.
+• Use user-defined networks. They provide DNS-based service discovery through 127.0.0.11, which the default bridge lacks. Publish ports on 127.0.0.1 unless a service truly needs to be public.
+• State belongs in volumes. Stop writers before backing up, and a backup only counts once a restore has been tested. Bind mounts enforce numeric UIDs, so match them instead of using chmod 777.
+• Separate liveness from readiness. Health checks should restart what a restart can fix. Exit code 137 together with OOMKilled=true means a memory limit was hit, and on-failure:N bounds crash loops.
+• Digests are the source of truth. Tags are mutable. The Registry HTTP API and RepoDigests let you deploy exactly what was tested.
+• Compose is declarative operations. Health-gated depends_on, internal networks, replicas, .env interpolation and override files make a stack reproducible. Remember that reverse proxies cache upstream addresses.
+• Apply least privilege in layers. Scan with a CI gate, run as non-root, and use a read-only rootfs with tmpfs, cap_drop: [ALL] and no-new-privileges. When hardening breaks something, read the error and add back only the specific capability required.
+
+ 
