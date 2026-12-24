@@ -1,0 +1,1784 @@
+Kubernetes and Cloud Native Associates II: Operating a Cloud-Native AIOps Scoring Platform on Kubernetes
+Overview
+Scenario. You are a platform engineer on an AIOps team. The data-science group has written a small anomaly-scoring microservice called anomaly-scorer. Monitoring pipelines call it to decide whether a metric value is anomalous. Your job is to run it on Kubernetes the way a production cloud-native platform would. That means:
+• governed namespaces
+• correct scheduling across availability zones
+• zero-downtime delivery with rollback
+• a stateful backing store
+• controlled network access
+• least-privilege security
+• autoscaling and metrics-based observability with alerting
+What you will build. All of it runs on a single Ubuntu 22.04 server:
+• A three-node kind Kubernetes v1.30 cluster with Calico as the CNI (needed so NetworkPolicy is enforced). Two worker nodes act as availability zones zone-a and zone-b.
+• A container image you build yourself: Python, Prometheus metrics, non-root.
+• A governed aiops namespace with ResourceQuota, LimitRange, ConfigMap, Secret, Deployment, Service, PodDisruptionBudget, Job and CronJob.
+• A Redis StatefulSet with persistent storage.
+• ingress-nginx, NetworkPolicies, RBAC for an automation bot, and Pod Security Admission at the restricted level.
+• metrics-server with a HorizontalPodAutoscaler, plus a Prometheus server that discovers pods through the Kubernetes API and evaluates AIOps alert rules.
+Alignment. The tasks map to the KCNA (Kubernetes and Cloud Native Associate) domains:
+KCNA domain	Tasks
+Kubernetes Fundamentals: resources, API, scheduling, containers	1, 2, 3, 7
+Container Orchestration: runtime, networking, storage, security, service mesh concepts	3, 4, 5, 6, 7
+Cloud Native Architecture: autoscaling, roles, standards	2, 8
+Cloud Native Observability: metrics, logs, Prometheus	8
+Cloud Native Application Delivery: rollouts, GitOps concepts	4, Challenge
+Estimated time. 2.5 to 3 hours.
+Part	Time
+Environment setup	20 min
+Task 1: Image and multi-node cluster	20 min
+Task 2: Governed namespace and first deployment (with troubleshooting)	20 min
+Task 3: Scheduling, taints, Jobs and CronJobs	20 min
+Task 4: Rolling updates, rollback, PDB and node drain	20 min
+Task 5: Stateful backing store	15 min
+Task 6: Ingress and NetworkPolicy	20 min
+Task 7: RBAC and Pod Security Admission	15 min
+Task 8: Autoscaling, Prometheus and alerting	30 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Build a minimal, non-root container image and load it into a local multi-node Kubernetes cluster.
+2. Create namespaces governed by ResourceQuota and LimitRange, and configure workloads through ConfigMaps, Secrets and the Downward API.
+3. Diagnose and fix a failing readiness probe using describe, events and EndpointSlices.
+4. Control pod placement with topology spread constraints, node selectors, taints and tolerations, and run batch work with Jobs and CronJobs.
+5. Perform rolling updates, detect a broken rollout, roll back, and safely drain a node protected by a PodDisruptionBudget.
+6. Run a stateful workload with a StatefulSet, a headless Service and PersistentVolumeClaims, and prove that data survives pod deletion.
+7. Expose a service through an Ingress controller and enforce a default-deny NetworkPolicy model.
+8. Grant least-privilege access with ServiceAccounts, Roles and RoleBindings, call the API server with a bound token, and enforce Pod Security Standards.
+9. Autoscale a deployment on CPU, scrape application metrics with Prometheus service discovery, and evaluate alert rules.
+Prerequisites
+• Comfortable with the Linux shell, curl and YAML.
+• Basic Kubernetes knowledge, equivalent to KCNA part I: Pods, Deployments, Services and kubectl get/describe/logs.
+• A fresh Ubuntu 22.04 x86_64 server with a non-root sudo user and Internet access.
+• At least 4 GB RAM and 15 GB free disk. Check with:
+free -h
+df -h /
+nproc
+Lab Environment Setup
+Step 1: Install base packages
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq openssl
+Step 2: Install Docker Engine from the official Docker repository
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin
+sudo usermod -aG docker "$USER"
+Group membership only applies to new logins. Exit the SSH session and reconnect, then run:
+docker run --rm hello-world | head -n 3
+Expected output:
+
+Hello from Docker!
+This message shows that your installation appears to be working correctly.
+Step 3: Raise inotify limits
+Multi-node kind clusters run several kubelets on one kernel, and the default inotify limits are too low for that.
+cat <<'EOF' | sudo tee /etc/sysctl.d/99-kind.conf
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+EOF
+sudo sysctl --system | grep inotify
+Expected output:
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+Step 4: Install pinned kubectl and kind
+cd /tmp
+curl -fsSLo kubectl https://dl.k8s.io/release/v1.30.2/bin/linux/amd64/kubectl
+curl -fsSLo kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+sudo install -m 0755 kubectl /usr/local/bin/kubectl
+sudo install -m 0755 kind /usr/local/bin/kind
+kubectl version --client
+kind version
+Expected output:
+Client Version: v1.30.2
+Kustomize Version: v5.0.4-0.20230601165947-6ce0bf390ce3
+kind v0.23.0 go1.21.10 linux/amd64
+Step 5: Create the working directory
+mkdir -p ~/aiops-lab/{app,k8s}
+cd ~/aiops-lab
+echo 'source <(kubectl completion bash)' >> ~/.bashrc
+
+Task 1: Build the Service Image and a Multi-Zone Cluster
+Goal. Containerise the scorer as a non-root image and test it locally. Then create a three-node cluster with Calico and zone labels, and load the image into the nodes.
+Step 1.1: Write the application
+Create the application file:
+cat <<'EOF' > ~/aiops-lab/app/app.py
+#!/usr/bin/env python3
+"""anomaly-scorer: a small cloud-native service used throughout the AIOps lab."""
+import json
+import os
+import signal
+import socket
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+import redis
+from prometheus_client import (CONTENT_TYPE_LATEST, Counter, Gauge, Histogram,
+                               generate_latest)
+VERSION = os.getenv("APP_VERSION", "dev")
+MODEL = os.getenv("MODEL_NAME", "zscore")
+THRESHOLD = float(os.getenv("ANOMALY_THRESHOLD", "3.0"))
+STARTUP_DELAY = float(os.getenv("STARTUP_DELAY", "0"))
+API_TOKEN = os.getenv("API_TOKEN", "")
+REDIS_HOST = os.getenv("REDIS_HOST", "")
+PORT = int(os.getenv("PORT", "8080"))
+POD = socket.gethostname()
+NODE = os.getenv("NODE_NAME", "unknown")
+STARTED = time.time()
+QUIET_PATHS = {"/healthz", "/ready", "/metrics"}
+KNOWN_PATHS = {"/", "/healthz", "/ready", "/score", "/burn", "/metrics"}
+REQUESTS = Counter("scorer_requests_total", "HTTP requests handled", ["path", "code"])
+LATENCY = Histogram("scorer_request_duration_seconds", "Request latency", ["path"])
+ANOMALIES = Counter("scorer_anomalies_total", "Anomalies detected")
+REDIS_UP = Gauge("scorer_redis_up", "1 if the last Redis call succeeded, else 0")
+BUILD = Gauge("scorer_build_info", "Build information", ["version", "model"])
+BUILD.labels(VERSION, MODEL).set(1)
+STORE = (redis.Redis(host=REDIS_HOST, port=6379, socket_timeout=1,
+                     socket_connect_timeout=1) if REDIS_HOST else None)
+def log(**fields):
+    fields.update(ts=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), pod=POD)
+    print(json.dumps(fields), flush=True)
+def count_scored():
+    if STORE is None:
+        return None
+    try:
+        total = STORE.incr("scored_total")
+        REDIS_UP.set(1)
+        return int(total)
+    except redis.RedisError as exc:
+        REDIS_UP.set(0)
+        log(level="error", msg="redis unavailable", error=str(exc))
+        return None
+class Handler(BaseHTTPRequestHandler):
+    server_version = "anomaly-scorer/" + VERSION
+def reply(self, code, body, ctype="application/json"):
+        data = body if isinstance(body, bytes) else (json.dumps(body) + "\n").encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+        return code
+def do_GET(self):
+        started = time.time()
+        url = urlparse(self.path)
+        query = parse_qs(url.query)
+        path = url.path
+        if path == "/":
+            code = self.reply(200, {"service": "anomaly-scorer", "version": VERSION,
+                                    "model": MODEL, "pod": POD, "node": NODE,
+                                    "redis_configured": bool(REDIS_HOST),
+                                    "uptime_s": round(time.time() - STARTED, 1)})
+        elif path == "/healthz":
+            code = self.reply(200, {"status": "ok"})
+        elif path == "/ready":
+            if time.time() - STARTED >= STARTUP_DELAY:
+                code = self.reply(200, {"ready": True})
+            else:
+                code = self.reply(503, {"ready": False, "reason": "warming up"})
+        elif path == "/score":
+            code = self.score(query)
+        elif path == "/burn":
+            code = self.burn(query)
+        elif path == "/metrics":
+            code = self.reply(200, generate_latest(), CONTENT_TYPE_LATEST)
+        else:
+            code = self.reply(404, {"error": "not found", "path": path})
+        label = path if path in KNOWN_PATHS else "other"
+        REQUESTS.labels(label, str(code)).inc()
+        LATENCY.labels(label).observe(time.time() - started)
+def score(self, query):
+        if API_TOKEN and self.headers.get("X-API-Token") != API_TOKEN:
+            return self.reply(401, {"error": "missing or invalid X-API-Token"})
+        try:
+            value = float(query.get("value", ["0"])[0])
+        except ValueError:
+            return self.reply(400, {"error": "value must be a number"})
+        anomaly = abs(value) >= THRESHOLD
+        if anomaly:
+            ANOMALIES.inc()
+        return self.reply(200, {"value": value, "threshold": THRESHOLD,
+                                "anomaly": anomaly, "model": MODEL, "pod": POD,
+                                "scored_total": count_scored()})
+def burn(self, query):
+        try:
+            ms = max(1, min(int(query.get("ms", ["100"])[0]), 2000))
+        except ValueError:
+            return self.reply(400, {"error": "ms must be an integer"})
+        deadline = time.time() + ms / 1000.0
+        spins = 0
+        while time.time() < deadline:
+            spins += 1
+        return self.reply(200, {"burned_ms": ms, "spins": spins, "pod": POD})
+def log_message(self, fmt, *args):
+        if urlparse(getattr(self, "path", "")).path in QUIET_PATHS:
+            return
+        log(level="info", client=self.client_address[0], msg=fmt % args)
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    log(level="info", msg="starting", version=VERSION, model=MODEL, port=PORT,
+        redis=REDIS_HOST or None)
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+if __name__ == "__main__":
+    main()
+EOF
+The service exposes these endpoints:
+Endpoint	Purpose
+/	Service info
+/healthz	Liveness
+/ready	Readiness; returns 503 until STARTUP_DELAY has passed
+/score?value=X	Requires the X-API-Token header
+/burn?ms=N	CPU load for autoscaling tests
+/metrics	Prometheus metrics
+Step 1.2: Write a Dockerfile that runs as a non-root numeric UID
+The UID must be numeric so that the kubelet can verify runAsNonRoot.
+cat <<'EOF' > ~/aiops-lab/app/Dockerfile
+FROM python:3.12-slim
+ARG APP_VERSION=dev
+ENV APP_VERSION=${APP_VERSION} \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+RUN pip install --no-cache-dir prometheus-client==0.20.0 redis==5.0.4 \
+ && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin app
+WORKDIR /app
+COPY app.py /app/app.py
+USER 10001
+EXPOSE 8080
+CMD ["python", "/app/app.py"]
+EOF
+Step 1.3: Build two versions
+You will build 1.0.0 and 1.1.0. You need both for the rollout exercise in Task 4.
+cd ~/aiops-lab/app
+docker build --build-arg APP_VERSION=1.0.0 -t aiops/scorer:1.0.0 .
+docker build --build-arg APP_VERSION=1.1.0 -t aiops/scorer:1.1.0 .
+docker images aiops/scorer
+Expected output (IDs and sizes will differ):
+REPOSITORY     TAG       IMAGE ID       CREATED          SIZE
+aiops/scorer   1.1.0     3f1c...        5 seconds ago    160MB
+aiops/scorer   1.0.0     9ab2...        20 seconds ago   160MB
+Step 1.4: Smoke-test the container locally
+docker run -d --name scorer-local -p 18080:8080 -e API_TOKEN=localtest aiops/scorer:1.0.0
+sleep 2
+curl -s localhost:18080/ | jq .
+curl -s -o /dev/null -w "%{http_code}\n" "localhost:18080/score?value=4.2"
+curl -s -H "X-API-Token: localtest" "localhost:18080/score?value=4.2" | jq .
+docker exec scorer-local id
+docker rm -f scorer-local
+Expected output (key lines):
+  "service": "anomaly-scorer",
+  "version": "1.0.0",
+401
+  "anomaly": true,
+  "scored_total": null
+uid=10001(app) gid=10001(app) groups=10001(app)
+Step 1.5: Define and create the cluster
+The kind default CNI is replaced by Calico so that NetworkPolicies are actually enforced. The control-plane node is labelled ingress-ready=true, and host port 8080 is mapped to its port 80 for the Ingress controller.
+cat <<'EOF' > ~/aiops-lab/kind-config.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: aiops
+networking:
+  disableDefaultCNI: true
+  podSubnet: "192.168.0.0/16"
+nodes:
+- role: control-plane
+  image: kindest/node:v1.30.0
+  kubeadmConfigPatches:
+  - |
+    kind: InitConfiguration
+    nodeRegistration:
+      kubeletExtraArgs:
+        node-labels: "ingress-ready=true"
+  extraPortMappings:
+  - containerPort: 80
+    hostPort: 8080
+    protocol: TCP
+- role: worker
+  image: kindest/node:v1.30.0
+- role: worker
+  image: kindest/node:v1.30.0
+EOF
+kind create cluster --config ~/aiops-lab/kind-config.yaml
+kubectl get nodes
+Expected output. The nodes are NotReady because there is no CNI yet:
+NAME                  STATUS     ROLES           AGE   VERSION
+aiops-control-plane   NotReady   control-plane   60s   v1.30.0
+aiops-worker          NotReady   <none>          40s   v1.30.0
+aiops-worker2         NotReady   <none>          40s   v1.30.0
+Step 1.6: Install Calico v3.27.3
+Server-side apply avoids the client-side annotation size limit on the large CRDs.
+curl -fsSLo ~/aiops-lab/k8s/calico.yaml https://raw.githubusercontent.com/projectcalico/calico/v3.27.3/manifests/calico.yaml
+kubectl apply --server-side -f ~/aiops-lab/k8s/calico.yaml
+kubectl -n kube-system rollout status daemonset/calico-node --timeout=400s
+kubectl wait --for=condition=Ready nodes --all --timeout=300s
+Expected output (final lines):
+daemon set "calico-node" successfully rolled out
+node/aiops-control-plane condition met
+node/aiops-worker condition met
+node/aiops-worker2 condition met
+Step 1.7: Label the availability zones
+kubectl label node aiops-worker topology.kubernetes.io/zone=zone-a
+kubectl label node aiops-worker2 topology.kubernetes.io/zone=zone-b
+kubectl get nodes -L topology.kubernetes.io/zone
+Expected output:
+NAME                  STATUS   ROLES           AGE   VERSION   ZONE
+aiops-control-plane   Ready    control-plane   5m    v1.30.0
+aiops-worker          Ready    <none>          5m    v1.30.0   zone-a
+aiops-worker2         Ready    <none>          5m    v1.30.0   zone-b
+Step 1.8: Load the images into every node
+The node containerd stores do not see your local Docker images, so you must load them explicitly.
+kind load docker-image aiops/scorer:1.0.0 aiops/scorer:1.1.0 --name aiops
+docker exec aiops-worker crictl images | grep scorer
+Expected output:
+docker.io/aiops/scorer   1.0.0   9ab2...   ...
+docker.io/aiops/scorer   1.1.0   3f1c...   ...
+Verification
+kubectl get nodes --no-headers | awk '{print $1, $2}'
+kubectl get nodes -L topology.kubernetes.io/zone --no-headers | awk '{print $1, $6}'
+kubectl get pods -n kube-system -l k8s-app=calico-node --no-headers | wc -l
+docker exec aiops-worker2 crictl images | grep -c aiops/scorer
+Expected output: three Ready nodes, the two zone labels, 3 calico-node pods, and 2 images.
+
+Task 2: Governed Namespace and First Deployment (with a Planted Fault)
+Goal. Create the aiops namespace with guardrails, inject configuration, and deploy the scorer. The manifest contains a realistic bug that you must diagnose from cluster evidence.
+Step 2.1: Create the namespace, quota and default limits
+cat <<'EOF' > ~/aiops-lab/k8s/01-namespace.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aiops
+  labels:
+    team: aiops
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: aiops-quota
+  namespace: aiops
+spec:
+  hard:
+    pods: "20"
+    requests.cpu: "2"
+    requests.memory: 2Gi
+    limits.cpu: "4"
+    limits.memory: 4Gi
+    persistentvolumeclaims: "4"
+    requests.storage: 5Gi
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: aiops-defaults
+  namespace: aiops
+spec:
+  limits:
+  - type: Container
+    default:
+      cpu: 200m
+      memory: 128Mi
+    defaultRequest:
+      cpu: 50m
+      memory: 64Mi
+    max:
+      cpu: "1"
+      memory: 512Mi
+EOF
+kubectl apply -f ~/aiops-lab/k8s/01-namespace.yaml
+When a quota covers requests.* and limits.*, every pod must declare them. The LimitRange fills in defaults for containers that do not.
+Step 2.2: Create configuration and a Secret
+The token is random and is never written to a file.
+cat <<'EOF' > ~/aiops-lab/k8s/02-config.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: scorer-config
+  namespace: aiops
+data:
+  MODEL_NAME: "zscore"
+  ANOMALY_THRESHOLD: "3.0"
+  STARTUP_DELAY: "5"
+  REDIS_HOST: ""
+EOF
+kubectl apply -f ~/aiops-lab/k8s/02-config.yaml
+kubectl -n aiops create secret generic scorer-secret --from-literal=API_TOKEN="$(openssl rand -hex 16)"
+TOKEN=$(kubectl -n aiops get secret scorer-secret -o jsonpath='{.data.API_TOKEN}' | base64 -d); echo "token length: ${#TOKEN}"
+Expected output:
+configmap/scorer-config created
+secret/scorer-secret created
+token length: 32
+	In any new shell later in the lab, re-run the TOKEN=$(...) line.
+Step 2.3: Deploy the scorer
+This manifest is deliberately faulty.
+cat <<'EOF' > ~/aiops-lab/k8s/03-scorer.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scorer
+  namespace: aiops
+  labels:
+    app: scorer
+spec:
+  replicas: 3
+  revisionHistoryLimit: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: scorer
+  template:
+    metadata:
+      labels:
+        app: scorer
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: scorer
+        image: aiops/scorer:1.0.0
+        ports:
+        - name: http
+          containerPort: 8080
+        envFrom:
+        - configMapRef:
+            name: scorer-config
+        env:
+        - name: API_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: scorer-secret
+              key: API_TOKEN
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 250m
+            memory: 128Mi
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: http
+          periodSeconds: 5
+          failureThreshold: 2
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scorer
+  namespace: aiops
+  labels:
+    app: scorer
+spec:
+  selector:
+    app: scorer
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+EOF
+kubectl apply -f ~/aiops-lab/k8s/03-scorer.yaml
+kubectl -n aiops rollout status deploy/scorer --timeout=60s
+Expected output. The rollout does not complete:
+Waiting for deployment "scorer" rollout to finish: 0 of 3 updated replicas are available...
+error: timed out waiting for the condition
+Step 2.4: Troubleshoot
+Work through the evidence step by step:
+kubectl -n aiops get pods -o wide
+kubectl -n aiops get endpointslices -l kubernetes.io/service-name=scorer
+kubectl -n aiops describe pod -l app=scorer | grep -A3 -i "readiness\|Unhealthy" | head -n 12
+kubectl -n aiops logs deploy/scorer --tail=3
+Expected output (key lines):
+scorer-6c9d...   0/1     Running   0          70s   192.168.x.x   aiops-worker ...
+NAME           ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+scorer-xxxxx   IPv4          <unset>   <unset>     70s
+    Readiness:      http-get http://:http/readyz delay=0s timeout=1s period=5s #success=1 #failure=2
+  Warning  Unhealthy  ...  Readiness probe failed: HTTP probe failed with statuscode: 404
+Here is how to read that evidence:
+• The containers are Running, so the image and liveness probe are fine.
+• None are Ready, so the Service has no endpoints.
+• The probe calls /readyz, but the application serves /ready.
+• The application logs show nothing about the probe, because the app deliberately suppresses probe logging. Rely on Kubernetes events instead of logs for probe failures.
+Step 2.5: Fix the manifest and re-apply
+sed -i 's#path: /readyz#path: /ready#' ~/aiops-lab/k8s/03-scorer.yaml
+kubectl apply -f ~/aiops-lab/k8s/03-scorer.yaml
+kubectl -n aiops rollout status deploy/scorer --timeout=120s
+Expected output:
+deployment.apps/scorer configured
+service/scorer unchanged
+deployment "scorer" successfully rolled out
+Step 2.6: Create a test client namespace
+You will use this toolbox Deployment for in-cluster testing for the rest of the lab.
+kubectl create namespace aiops-test
+kubectl -n aiops-test create deployment toolbox --image=curlimages/curl:8.8.0 -- sleep 86400
+kubectl -n aiops-test rollout status deploy/toolbox --timeout=120s
+kubectl -n aiops-test exec deploy/toolbox -- curl -s http://scorer.aiops.svc.cluster.local/
+Expected output:
+{"service": "anomaly-scorer", "version": "1.0.0", "model": "zscore", "pod": "scorer-...", "node": "aiops-worker", "redis_configured": false, "uptime_s": 42.3}
+Verification
+kubectl -n aiops get deploy scorer -o jsonpath='{.status.readyReplicas}{"\n"}'
+kubectl -n aiops get endpointslices -l kubernetes.io/service-name=scorer -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{"\n"}{end}' | wc -l
+kubectl -n aiops describe resourcequota aiops-quota | grep -E "pods|requests.cpu|limits.memory"
+kubectl -n aiops-test exec deploy/toolbox -- curl -s -H "X-API-Token: $TOKEN" "http://scorer.aiops.svc.cluster.local/score?value=1.5"
+Expected output:
+3
+3
+limits.memory            384Mi  4Gi
+pods                     3      20
+requests.cpu             150m   2
+{"value": 1.5, "threshold": 3.0, "anomaly": false, "model": "zscore", "pod": "scorer-...", "scored_total": null}
+
+Task 3: Zone-Aware Scheduling, Taints, Jobs and CronJobs
+Goal. Spread the scorer evenly across zones. Then simulate a retraining window in which aiops-worker2 is dedicated to batch work, and run a parallel retraining Job and a scheduled drift-check CronJob.
+Step 3.1: Add a topology spread constraint
+The settings work together as follows:
+• matchLabelKeys: [pod-template-hash] makes the spread computed per ReplicaSet revision, which matters during rollouts.
+• nodeTaintsPolicy: Honor excludes tainted or cordoned nodes from the skew calculation. This is essential for the node drain in Task 4.
+cat <<'EOF' > ~/aiops-lab/k8s/04-spread-patch.yaml
+spec:
+  template:
+    spec:
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: DoNotSchedule
+        nodeTaintsPolicy: Honor
+        labelSelector:
+          matchLabels:
+            app: scorer
+        matchLabelKeys:
+        - pod-template-hash
+EOF
+kubectl -n aiops patch deployment scorer --type strategic --patch-file ~/aiops-lab/k8s/04-spread-patch.yaml
+kubectl -n aiops rollout status deploy/scorer --timeout=120s
+kubectl -n aiops get pods -l app=scorer -o custom-columns=POD:.metadata.name,NODE:.spec.nodeName
+Expected output: two pods on one worker and one on the other.
+POD                      NODE
+scorer-7d4b...-abcde     aiops-worker
+scorer-7d4b...-fghij     aiops-worker2
+scorer-7d4b...-klmno     aiops-worker
+	From now on the live Deployment differs from 03-scorer.yaml. Do not re-apply that file, or you will lose the patch. Changes are made with kubectl patch and kubectl set. In real teams, this drift is the problem GitOps solves.
+Step 3.2: Dedicate worker2 to batch work
+kubectl taint nodes aiops-worker2 dedicated=batch:NoSchedule
+kubectl -n aiops get pods -l app=scorer -o wide --no-headers | awk '{print $1, $3, $7}'
+A NoSchedule taint does not evict pods that are already running. Your scorer pod on worker2 keeps running.
+Step 3.3: Observe a scheduling failure
+Submit a quick placement test that targets zone-b but has no toleration:
+cat <<'EOF' > ~/aiops-lab/k8s/05-placement-test.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: placement-test
+  namespace: aiops
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        topology.kubernetes.io/zone: zone-b
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: test
+        image: aiops/scorer:1.0.0
+        command: ["python", "-c", "print('placed')"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+EOF
+kubectl apply -f ~/aiops-lab/k8s/05-placement-test.yaml
+sleep 5
+kubectl -n aiops get pods -l job-name=placement-test
+kubectl -n aiops get events --field-selector reason=FailedScheduling -o custom-columns=MSG:.message --no-headers | tail -n 1
+Expected output:
+NAME                   READY   STATUS    RESTARTS   AGE
+placement-test-xxxxx   0/1     Pending   0          5s
+0/3 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) had untolerated taint {dedicated: batch}, 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }. preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+Delete the failed test:
+kubectl -n aiops delete job placement-test
+Step 3.4: Write the retraining Job yourself
+Specification for model-retrain:
+Field	Required value
+Namespace	aiops
+Completions	3 shards
+Parallelism	at most 2 at a time
+Retries	at most 2 (backoffLimit)
+Deadline	the whole Job must finish within 180 seconds
+Cleanup	Job removed automatically 6 hours after finishing
+Placement	must run only in zone-b
+Toleration	must tolerate the dedicated=batch:NoSchedule taint
+Resources	do not set any; the LimitRange must supply them
+Starter file:
+cat <<'EOF' > ~/aiops-lab/k8s/06-retrain-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: model-retrain
+  namespace: aiops
+spec:
+  completions: 0              # TODO: number of shards
+  parallelism: 0              # TODO: max concurrent pods
+  backoffLimit: 0             # TODO: retry budget
+  activeDeadlineSeconds: 0    # TODO: overall deadline in seconds
+  ttlSecondsAfterFinished: 21600
+  template:
+    metadata:
+      labels:
+        app: model-retrain
+    spec:
+      restartPolicy: Never
+      # TODO: nodeSelector that targets zone-b
+      # TODO: tolerations for dedicated=batch:NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: retrain
+        image: aiops/scorer:1.0.0
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        command:
+        - python
+        - -c
+        - |
+          import os, random, socket, time
+          print("retrain shard on", socket.gethostname(), "node", os.getenv("NODE_NAME"))
+          time.sleep(8)
+          print("shard done, loss", round(random.uniform(0.05, 0.2), 4))
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+EOF
+Reference solution for the TODO lines. Check your own version against it after attempting it:
+  completions: 3
+  parallelism: 2
+  backoffLimit: 2
+  activeDeadlineSeconds: 180
+  ...
+      nodeSelector:
+        topology.kubernetes.io/zone: zone-b
+      tolerations:
+      - key: dedicated
+        operator: Equal
+        value: batch
+        effect: NoSchedule
+Apply it and wait for completion:
+kubectl apply -f ~/aiops-lab/k8s/06-retrain-job.yaml
+kubectl -n aiops wait --for=condition=complete job/model-retrain --timeout=180s
+kubectl -n aiops get pods -l job-name=model-retrain -o custom-columns=POD:.metadata.name,NODE:.spec.nodeName,STATUS:.status.phase
+kubectl -n aiops logs -l job-name=model-retrain --tail=1
+Expected output:
+job.batch/model-retrain condition met
+POD                   NODE            STATUS
+model-retrain-aaaaa   aiops-worker2   Succeeded
+model-retrain-bbbbb   aiops-worker2   Succeeded
+model-retrain-ccccc   aiops-worker2   Succeeded
+shard done, loss 0.1234
+...
+Step 3.5: Create a scheduled drift check
+cat <<'EOF' > ~/aiops-lab/k8s/07-drift-cronjob.yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: drift-check
+  namespace: aiops
+spec:
+  schedule: "*/2 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app: drift-check
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: drift
+            image: aiops/scorer:1.0.0
+            command:
+            - python
+            - -c
+            - |
+              import random
+              d = round(random.uniform(0, 0.3), 3)
+              print("drift_score", d, "ALERT" if d > 0.2 else "OK")
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+EOF
+kubectl apply -f ~/aiops-lab/k8s/07-drift-cronjob.yaml
+kubectl -n aiops create job drift-check-manual --from=cronjob/drift-check
+kubectl -n aiops wait --for=condition=complete job/drift-check-manual --timeout=90s
+kubectl -n aiops logs job/drift-check-manual
+Expected output:
+job.batch/drift-check-manual created
+job.batch/drift-check-manual condition met
+drift_score 0.137 OK
+Step 3.6: Close the retraining window
+Suspend the CronJob to save resources, and remove the taint:
+kubectl -n aiops patch cronjob drift-check -p '{"spec":{"suspend":true}}'
+kubectl taint nodes aiops-worker2 dedicated=batch:NoSchedule-
+kubectl get cronjob -n aiops drift-check
+Expected output:
+cronjob.batch/drift-check patched
+node/aiops-worker2 untainted
+NAME          SCHEDULE      TIMEZONE   SUSPEND   ACTIVE   LAST SCHEDULE   AGE
+drift-check   */2 * * * *   <none>     True      0        ...             3m
+Verification
+kubectl -n aiops get job model-retrain -o jsonpath='{.status.succeeded}{"\n"}'
+kubectl -n aiops get pod -l job-name=model-retrain -o jsonpath='{.items[0].spec.containers[0].resources}{"\n"}'
+kubectl -n aiops get cronjob drift-check -o jsonpath='{.spec.suspend}{"\n"}'
+kubectl get node aiops-worker2 -o jsonpath='{.spec.taints}{"\n"}'
+kubectl -n aiops get deploy scorer -o jsonpath='{.spec.template.spec.topologySpreadConstraints[0].topologyKey}{"\n"}'
+Expected output. The resources were injected by the LimitRange, and the taint line is empty:
+3
+{"limits":{"cpu":"200m","memory":"128Mi"},"requests":{"cpu":"50m","memory":"64Mi"}}
+true
+topology.kubernetes.io/zone
+
+Task 4: Rolling Updates, Rollback, PodDisruptionBudget and Node Drain
+Goal. Ship version 1.1.0 with zero failed requests, recover from a broken release, and perform node maintenance without dropping below the availability target.
+Step 4.1: Roll out 1.1.0 while continuous traffic runs
+Start continuous in-cluster traffic in the background:
+kubectl -n aiops-test exec deploy/toolbox -- sh -c 'for i in $(seq 1 45); do curl -s -m 2 http://scorer.aiops.svc.cluster.local/ || echo FAIL; sleep 1; done' > /tmp/rollout-traffic.txt &
+sleep 3
+kubectl -n aiops set image deploy/scorer scorer=aiops/scorer:1.1.0
+kubectl -n aiops annotate deploy/scorer kubernetes.io/change-cause="release 1.1.0" --overwrite
+kubectl -n aiops rollout status deploy/scorer --timeout=180s
+wait
+grep -o '"version": "[^"]*"' /tmp/rollout-traffic.txt | sort | uniq -c
+echo "failed requests: $(grep -c FAIL /tmp/rollout-traffic.txt)"
+Expected output (counts vary):
+deployment "scorer" successfully rolled out
+     18 "version": "1.0.0"
+     27 "version": "1.1.0"
+failed requests: 0
+Zero failures comes from three settings working together:
+• maxUnavailable: 0: no old pod is removed before a replacement is ready.
+• The readiness probe: a new pod receives traffic only once it reports ready.
+• The STARTUP_DELAY warm-up: new pods stay not-ready until they have finished starting.
+Step 4.2: Ship a broken release and diagnose it
+kubectl -n aiops set image deploy/scorer scorer=aiops/scorer:9.9.9
+kubectl -n aiops annotate deploy/scorer kubernetes.io/change-cause="release 9.9.9" --overwrite
+kubectl -n aiops rollout status deploy/scorer --timeout=60s
+kubectl -n aiops get pods -l app=scorer
+Expected output:
+Waiting for deployment "scorer" rollout to finish: 1 out of 3 new replicas have been updated...
+error: timed out waiting for the condition
+NAME                      READY   STATUS             RESTARTS   AGE
+scorer-5f8d...-aaaaa      1/1     Running            0          3m
+scorer-5f8d...-bbbbb      1/1     Running            0          3m
+scorer-5f8d...-ccccc      1/1     Running            0          3m
+scorer-6b77...-ddddd      0/1     ImagePullBackOff   0          60s
+Find the root cause yourself, using the events of the failing pod:
+kubectl -n aiops describe pod -l app=scorer | grep -E "Failed|Back-off" | head -n 4
+Expected key line (exact wording may vary):
+  Warning  Failed  ...  Failed to pull image "aiops/scorer:9.9.9": ... pull access denied, repository does not exist or may require authorization ...
+Three replicas of 1.1.0 are still serving, again because of maxUnavailable: 0. Left alone, the Deployment would report ProgressDeadlineExceeded after progressDeadlineSeconds (default 600 s). Do not wait for that.
+Step 4.3: Roll back and inspect history
+kubectl -n aiops rollout history deploy/scorer
+kubectl -n aiops rollout undo deploy/scorer
+kubectl -n aiops rollout status deploy/scorer --timeout=120s
+kubectl -n aiops get deploy scorer -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+Expected output (revision numbers may differ):
+REVISION  CHANGE-CAUSE
+1         <none>
+2         <none>
+3         <none>
+4         release 1.1.0
+5         release 9.9.9
+deployment.apps/scorer rolled back
+deployment "scorer" successfully rolled out
+aiops/scorer:1.1.0
+Step 4.4: Protect availability with a PodDisruptionBudget
+cat <<'EOF' > ~/aiops-lab/k8s/08-pdb.yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: scorer-pdb
+  namespace: aiops
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: scorer
+EOF
+kubectl apply -f ~/aiops-lab/k8s/08-pdb.yaml
+kubectl -n aiops get pdb scorer-pdb
+Expected output:
+NAME         MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+scorer-pdb   2               N/A               1                     5s
+Step 4.5: Drain zone-a for maintenance
+kubectl drain aiops-worker --ignore-daemonsets --delete-emptydir-data --timeout=180s
+kubectl -n aiops get pods -l app=scorer -o custom-columns=POD:.metadata.name,NODE:.spec.nodeName,READY:.status.containerStatuses[0].ready
+Expected output. You may see eviction retries; that is the PDB working:
+node/aiops-worker cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/calico-node-xxxxx, kube-system/kube-proxy-xxxxx
+evicting pod aiops/scorer-...
+error when evicting pods/"scorer-..." -n "aiops" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+...
+node/aiops-worker drained
+POD                    NODE            READY
+scorer-...             aiops-worker2   true
+scorer-...             aiops-worker2   true
+scorer-...             aiops-worker2   true
+Think about this: why did the replacement pods schedule onto zone-b without violating the maxSkew: 1 constraint? (Answer: nodeTaintsPolicy: Honor removes the cordoned node, which carries the node.kubernetes.io/unschedulable taint, from the skew calculation.)
+Step 4.6: End maintenance and rebalance
+Uncordoning does not move pods back on its own. A restart re-runs scheduling.
+kubectl uncordon aiops-worker
+kubectl -n aiops rollout restart deploy/scorer
+kubectl -n aiops rollout status deploy/scorer --timeout=180s
+kubectl -n aiops get pods -l app=scorer -o custom-columns=NODE:.spec.nodeName --no-headers | sort | uniq -c
+Expected output:
+      2 aiops-worker
+      1 aiops-worker2
+(or 1 and 2)
+Verification
+kubectl -n aiops get deploy scorer -o jsonpath='{.spec.template.spec.containers[0].image} {.status.readyReplicas}{"\n"}'
+kubectl get node aiops-worker -o jsonpath='{.spec.unschedulable}{"\n"}'
+kubectl -n aiops get pdb scorer-pdb -o jsonpath='{.spec.minAvailable} {.status.disruptionsAllowed}{"\n"}'
+kubectl -n aiops-test exec deploy/toolbox -- curl -s http://scorer.aiops.svc.cluster.local/ | grep -o '"version": "[^"]*"'
+Expected output. The second line is empty because the node is schedulable again:
+aiops/scorer:1.1.0 3
+2 1
+"version": "1.1.0"
+
+Task 5: Stateful Backing Store with a StatefulSet
+Goal. Give the scorer a persistent counter of scored events in Redis, and prove that the data survives pod rescheduling.
+Step 5.1: Inspect the available storage
+kubectl get storageclass
+Expected output:
+NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  40m
+WaitForFirstConsumer means the volume is created only once a pod is scheduled, on that pod's node.
+Step 5.2: Deploy Redis as a StatefulSet with a headless Service
+The pod security context is chosen so the pod already meets the restricted Pod Security Standard used in Task 7. In redis:7.2.5-alpine, the redis user is UID 999 and GID 1000.
+cat <<'EOF' > ~/aiops-lab/k8s/09-redis.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: aiops
+  labels:
+    app: redis
+spec:
+  clusterIP: None
+  selector:
+    app: redis
+  ports:
+  - name: redis
+    port: 6379
+    targetPort: 6379
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  namespace: aiops
+spec:
+  serviceName: redis
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: redis
+        image: redis:7.2.5-alpine
+        args: ["--appendonly", "yes", "--dir", "/data"]
+        ports:
+        - name: redis
+          containerPort: 6379
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        readinessProbe:
+          exec:
+            command: ["redis-cli", "ping"]
+          periodSeconds: 5
+        livenessProbe:
+          tcpSocket:
+            port: redis
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        volumeMounts:
+        - name: data
+          mountPath: /data
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: standard
+      resources:
+        requests:
+          storage: 256Mi
+EOF
+kubectl apply -f ~/aiops-lab/k8s/09-redis.yaml
+kubectl -n aiops rollout status statefulset/redis --timeout=180s
+kubectl -n aiops get pvc,pod -l app=redis
+Expected output (abbreviated). The PVC is named <template>-<statefulset>-<ordinal>:
+partitioned roll out complete: 1 new pods have been updated...
+NAME                                 STATUS   VOLUME          CAPACITY   ACCESS MODES   STORAGECLASS
+persistentvolumeclaim/data-redis-0   Bound    pvc-...         256Mi      RWO            standard
+NAME          READY   STATUS    RESTARTS   AGE
+pod/redis-0   1/1     Running   0          40s
+Step 5.3: Point the scorer at Redis through its stable DNS identity
+kubectl -n aiops patch configmap scorer-config --type merge -p '{"data":{"REDIS_HOST":"redis-0.redis.aiops.svc.cluster.local"}}'
+kubectl -n aiops-test exec deploy/toolbox -- curl -s -H "X-API-Token: $TOKEN" "http://scorer.aiops.svc.cluster.local/score?value=2"
+Expected output. Note scored_total is null:
+{"value": 2.0, "threshold": 3.0, "anomaly": false, "model": "zscore", "pod": "scorer-...", "scored_total": null}
+Troubleshooting question: the ConfigMap changed, so why is the scorer still not using Redis? Environment variables from ConfigMaps are read only at container start. A restart is required. Mounted ConfigMap volumes update eventually; env vars never do.
+kubectl -n aiops rollout restart deploy/scorer
+kubectl -n aiops rollout status deploy/scorer --timeout=180s
+for v in 1 4.5 -3.2 0.7 8; do
+  kubectl -n aiops-test exec deploy/toolbox -- curl -s -H "X-API-Token: $TOKEN" "http://scorer.aiops.svc.cluster.local/score?value=$v"
+done
+Expected output: scored_total increases from 1 to 5, across different pods.
+{"value": 1.0, ... "anomaly": false, ... "scored_total": 1}
+{"value": 4.5, ... "anomaly": true, ... "scored_total": 2}
+...
+{"value": 8.0, ... "anomaly": true, ... "scored_total": 5}
+Step 5.4: Prove persistence
+kubectl -n aiops exec redis-0 -- redis-cli get scored_total
+kubectl -n aiops delete pod redis-0
+kubectl -n aiops wait --for=condition=Ready pod/redis-0 --timeout=120s
+kubectl -n aiops exec redis-0 -- redis-cli get scored_total
+kubectl -n aiops get pvc data-redis-0 -o jsonpath='{.metadata.uid}{"\n"}'
+Expected output. The same value appears before and after the deletion, because the same PVC was reattached to the new redis-0:
+"5"
+pod "redis-0" deleted
+pod/redis-0 condition met
+"5"
+Verification
+kubectl -n aiops get statefulset redis -o jsonpath='{.status.readyReplicas}{"\n"}'
+kubectl -n aiops get pvc data-redis-0 -o jsonpath='{.status.phase}{"\n"}'
+kubectl -n aiops get cm scorer-config -o jsonpath='{.data.REDIS_HOST}{"\n"}'
+kubectl -n aiops-test exec deploy/toolbox -- curl -s http://scorer.aiops.svc.cluster.local/ | grep -o '"redis_configured": [a-z]*'
+Expected output:
+1
+Bound
+redis-0.redis.aiops.svc.cluster.local
+"redis_configured": true
+
+Task 6: North-South Ingress and East-West NetworkPolicy
+Goal. Expose the scorer to external clients through ingress-nginx. Then lock down the namespace so only explicitly allowed flows work.
+Step 6.1: Install ingress-nginx (kind provider manifest, v1.10.1)
+curl -fsSLo ~/aiops-lab/k8s/ingress-nginx.yaml https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.10.1/deploy/static/provider/kind/deploy.yaml
+kubectl apply -f ~/aiops-lab/k8s/ingress-nginx.yaml
+kubectl -n ingress-nginx wait --for=condition=Ready pod -l app.kubernetes.io/component=controller --timeout=240s
+kubectl -n ingress-nginx get pods -o wide
+Expected output. The controller runs on the control-plane node, the one labelled ingress-ready=true:
+pod/ingress-nginx-controller-xxxxx condition met
+NAME                                       READY   STATUS      ...   NODE
+ingress-nginx-admission-create-xxxxx       0/1     Completed   ...
+ingress-nginx-admission-patch-xxxxx        0/1     Completed   ...
+ingress-nginx-controller-xxxxx             1/1     Running     ...   aiops-control-plane
+Step 6.2: Create the Ingress
+cat <<'EOF' > ~/aiops-lab/k8s/10-ingress.yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: scorer
+  namespace: aiops
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: scorer.aiops.local
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: scorer
+            port:
+              number: 80
+EOF
+kubectl apply -f ~/aiops-lab/k8s/10-ingress.yaml
+sleep 5
+curl -s -H "Host: scorer.aiops.local" http://localhost:8080/
+curl -s -o /dev/null -w "%{http_code}\n" -H "Host: unknown.local" http://localhost:8080/
+Expected output. Requests are routed by the Host header; an unknown host gets the controller's default 404:
+{"service": "anomaly-scorer", "version": "1.1.0", ... "redis_configured": true, ...}
+404
+Step 6.3: Write the NetworkPolicies
+Specification. In namespace aiops:
+1. default-deny-ingress: selects all pods and denies all ingress.
+2. allow-scorer-from-ingress: pods app=scorer accept TCP 8080 from any pod in namespace ingress-nginx.
+3. allow-scorer-from-probes: pods app=scorer accept TCP 8080 only from pods labelled role=probe that are also in namespace aiops-test. Both conditions must hold (AND), not either (OR).
+4. allow-redis-from-scorer: pods app=redis accept TCP 6379 only from pods app=scorer in the same namespace.
+Egress stays unrestricted. Kubelet probes keep working because Calico allows host-to-local-pod traffic.
+Starter file:
+cat <<'EOF' > ~/aiops-lab/k8s/11-netpol.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: aiops
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-scorer-from-ingress
+  namespace: aiops
+spec:
+  podSelector:
+    matchLabels:
+      app: scorer
+  policyTypes: ["Ingress"]
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: TODO   # namespace of the ingress controller
+    ports:
+    - protocol: TCP
+      port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-scorer-from-probes
+  namespace: aiops
+spec:
+  podSelector:
+    matchLabels:
+      app: scorer
+  policyTypes: ["Ingress"]
+  ingress:
+  - from:
+    # TODO: ONE list item that combines a namespaceSelector (aiops-test)
+    #       AND a podSelector (role=probe). Watch the indentation and dashes.
+    ports:
+    - protocol: TCP
+      port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-redis-from-scorer
+  namespace: aiops
+spec:
+  podSelector:
+    matchLabels:
+      app: TODO
+  policyTypes: ["Ingress"]
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: TODO
+    ports:
+    - protocol: TCP
+      port: TODO
+EOF
+Reference solution for the AND selector. Note the single dash: two dashes would mean OR.
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: aiops-test
+      podSelector:
+        matchLabels:
+          role: probe
+The other TODOs are ingress-nginx, redis, scorer and 6379.
+Complete the file, then apply it:
+kubectl apply -f ~/aiops-lab/k8s/11-netpol.yaml
+kubectl -n aiops get networkpolicy
+Expected output:
+NAME                        POD-SELECTOR   AGE
+allow-redis-from-scorer     app=redis      2s
+allow-scorer-from-ingress   app=scorer     2s
+allow-scorer-from-probes    app=scorer     2s
+default-deny-ingress        <none>         2s
+Step 6.4: Test each allowed and denied flow
+The toolbox pod has no role=probe label, so it should be denied. Curl exit code 28 means timeout:
+kubectl -n aiops-test exec deploy/toolbox -- curl -s -m 3 http://scorer.aiops.svc.cluster.local/; echo "exit=$?"
+Expected output:
+command terminated with exit code 28
+exit=28
+Ingress traffic should be allowed, and scorer to Redis should be allowed. The counter keeps increasing:
+curl -s -H "Host: scorer.aiops.local" -H "X-API-Token: $TOKEN" "http://localhost:8080/score?value=3.3"
+Expected output:
+{"value": 3.3, "threshold": 3.0, "anomaly": true, ... "scored_total": 6}
+Grant the toolbox probe identity. Changing the pod template triggers a new pod:
+kubectl -n aiops-test patch deployment toolbox -p '{"spec":{"template":{"metadata":{"labels":{"role":"probe"}}}}}'
+kubectl -n aiops-test rollout status deploy/toolbox --timeout=120s
+kubectl -n aiops-test exec deploy/toolbox -- curl -s -m 3 http://scorer.aiops.svc.cluster.local/ | grep -o '"version": "[^"]*"'
+Expected output:
+"version": "1.1.0"
+Redis should remain unreachable from outside the scorer. Exit code 143 means timeout killed the hung connection:
+kubectl -n aiops-test run redis-test --rm -i --restart=Never --image=redis:7.2.5-alpine -- sh -c 'timeout 5 redis-cli -h redis-0.redis.aiops.svc.cluster.local ping; echo "exit=$?"'
+Expected output:
+exit=143
+pod "redis-test" deleted
+Verification
+kubectl -n aiops get networkpolicy --no-headers | wc -l
+curl -s -o /dev/null -w "%{http_code}\n" -H "Host: scorer.aiops.local" http://localhost:8080/
+kubectl -n aiops-test exec deploy/toolbox -- curl -s -o /dev/null -w "%{http_code}\n" -m 3 http://scorer.aiops.svc.cluster.local/
+kubectl -n aiops get networkpolicy allow-scorer-from-probes -o jsonpath='{.spec.ingress[0].from}{"\n"}'
+Expected output. There is one from element containing both selectors:
+4
+200
+200
+[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"aiops-test"}},"podSelector":{"matchLabels":{"role":"probe"}}}]
+
+Task 7: Least-Privilege RBAC and Pod Security Admission
+Goal. Create a read-only identity for an AIOps automation bot and exercise it against the raw API with a short-lived token. Then enforce the restricted Pod Security Standard on the namespace.
+Step 7.1: Write the Role and RoleBinding
+Specification. Create ServiceAccount aiops-observer in aiops. The bot may:
+• get, list and watch pods, pod logs (pods/log), services and events in aiops only.
+• get, list and watch Deployments, ReplicaSets and StatefulSets (API group apps) in aiops only.
+It must not read Secrets, must not modify anything, and must have no access in other namespaces.
+Starter file:
+cat <<'EOF' > ~/aiops-lab/k8s/12-rbac.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: aiops-observer
+  namespace: aiops
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: observer
+  namespace: aiops
+rules:
+- apiGroups: [""]
+  resources: []          # TODO: pods, pods/log, services, events
+  verbs: []              # TODO: read-only verbs
+- apiGroups: []          # TODO: the group for Deployments
+  resources: []          # TODO: deployments, replicasets, statefulsets
+  verbs: []              # TODO: read-only verbs
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: observer-binding
+  namespace: aiops
+subjects:
+- kind: ServiceAccount
+  name: TODO
+  namespace: aiops
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: TODO
+EOF
+Reference solution for the rules:
+- apiGroups: [""]
+  resources: ["pods", "pods/log", "services", "events"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments", "replicasets", "statefulsets"]
+  verbs: ["get", "list", "watch"]
+Use aiops-observer for the subject and observer for the roleRef.
+Complete the file, then apply it:
+kubectl apply -f ~/aiops-lab/k8s/12-rbac.yaml
+Step 7.2: Test with impersonation
+SA=system:serviceaccount:aiops:aiops-observer
+for check in "get pods" "get pods --subresource=log" "list deployments.apps" "get secrets" "delete pods" "patch deployments.apps"; do
+  printf '%-32s %s\n' "$check" "$(kubectl auth can-i $check -n aiops --as=$SA)"
+done
+printf '%-32s %s\n' "list pods -n default" "$(kubectl auth can-i list pods -n default --as=$SA)"
+Expected output:
+get pods                         yes
+get pods --subresource=log       yes
+list deployments.apps            yes
+get secrets                      no
+delete pods                      no
+patch deployments.apps           no
+list pods -n default             no
+Step 7.3: Call the API server directly with a bound, expiring token
+This is what the bot would really do.
+APISERVER=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+SA_TOKEN=$(kubectl -n aiops create token aiops-observer --duration=10m)
+curl -sk -H "Authorization: Bearer $SA_TOKEN" "$APISERVER/apis/apps/v1/namespaces/aiops/deployments" | jq -r '.items[] | "\(.metadata.name) ready=\(.status.readyReplicas)"'
+curl -sk -H "Authorization: Bearer $SA_TOKEN" "$APISERVER/api/v1/namespaces/aiops/secrets" | jq -r '.reason, .message'
+Expected output:
+scorer ready=3
+Forbidden
+secrets is forbidden: User "system:serviceaccount:aiops:aiops-observer" cannot list resource "secrets" in API group "" in the namespace "aiops"
+Step 7.4: Enforce Pod Security Admission safely
+First run a server-side dry run. This reports existing pods that would violate the policy, without changing anything.
+kubectl label --dry-run=server --overwrite ns aiops pod-security.kubernetes.io/enforce=restricted
+Expected output. No warnings appear, because every workload was built to the restricted profile:
+namespace/aiops labeled (server dry run)
+If warnings appear, the output lists each pod and the violated control. Fix those workloads before enforcing.
+Now enforce, and also set warn and audit modes:
+kubectl label --overwrite ns aiops \
+  pod-security.kubernetes.io/enforce=restricted \
+  pod-security.kubernetes.io/enforce-version=latest \
+  pod-security.kubernetes.io/warn=restricted \
+  pod-security.kubernetes.io/audit=restricted
+Step 7.5: Observe both failure modes
+A bare pod is rejected at admission:
+kubectl -n aiops run psa-test --image=nginx:1.27-alpine
+Expected output:
+Error from server (Forbidden): pods "psa-test" is forbidden: violates PodSecurity "restricted:latest": allowPrivilegeEscalation != false (container "psa-test" must set securityContext.allowPrivilegeEscalation=false), unrestricted capabilities (container "psa-test" must set securityContext.capabilities.drop=["ALL"]), runAsNonRoot != true (pod or container "psa-test" must set securityContext.runAsNonRoot=true), seccompProfile (pod or container "psa-test" must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")
+A Deployment is a subtler, very common failure. It is accepted, but no pods appear:
+kubectl -n aiops create deployment psa-demo --image=nginx:1.27-alpine
+sleep 5
+kubectl -n aiops get deploy psa-demo
+kubectl -n aiops get events --field-selector reason=FailedCreate -o custom-columns=MSG:.message --no-headers | tail -n 1
+kubectl -n aiops delete deployment psa-demo
+Expected output:
+Warning: would violate PodSecurity "restricted:latest": ...
+deployment.apps/psa-demo created
+NAME       READY   UP-TO-DATE   AVAILABLE   AGE
+psa-demo   0/1     0            0           5s
+Error creating: pods "psa-demo-..." is forbidden: violates PodSecurity "restricted:latest": ...
+deployment.apps "psa-demo" deleted
+The lesson: when a Deployment shows 0/N with no pods at all, check the ReplicaSet events, not the pod events.
+Verification
+kubectl auth can-i get pods -n aiops --as=system:serviceaccount:aiops:aiops-observer
+kubectl auth can-i get secrets -n aiops --as=system:serviceaccount:aiops:aiops-observer
+kubectl get ns aiops -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}{"\n"}'
+kubectl -n aiops rollout restart deploy/scorer && kubectl -n aiops rollout status deploy/scorer --timeout=180s
+Expected output. The restart proves that the real workload is still admitted under restricted:
+yes
+no
+restricted
+deployment.apps/scorer restarted
+deployment "scorer" successfully rolled out
+
+Task 8: Autoscaling, Prometheus Service Discovery and AIOps Alerting
+Goal. Make the scorer scale on CPU. Then deploy Prometheus to discover and scrape every scorer pod through the Kubernetes API, and evaluate alert rules. A NetworkPolicy issue you created earlier will surface along the way.
+Step 8.1: Install metrics-server (v0.7.1)
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.1/components.yaml
+kubectl -n kube-system patch deployment metrics-server --type=json \
+  -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+kubectl -n kube-system rollout status deploy/metrics-server --timeout=180s
+sleep 60
+kubectl top nodes
+kubectl -n aiops top pods
+The --kubelet-insecure-tls flag is needed because kind kubelets use self-signed serving certificates.
+Expected output (values vary):
+NAME                  CPU(cores)   CPU%   MEMORY(bytes)   MEMORY%
+aiops-control-plane   210m         10%    900Mi           ...
+aiops-worker          90m          4%     500Mi           ...
+aiops-worker2         85m          4%     480Mi           ...
+NAME                      CPU(cores)   MEMORY(bytes)
+redis-0                   3m           4Mi
+scorer-...                1m           20Mi
+Step 8.2: Write the HorizontalPodAutoscaler
+Specification. HPA scorer in aiops:
+• Targets Deployment scorer, with a minimum of 3 and a maximum of 6 replicas.
+• Scales on average CPU utilisation of 60% of requests.
+• Uses a scale-down stabilisation window of 60 seconds, so the demo finishes quickly.
+Starter file:
+cat <<'EOF' > ~/aiops-lab/k8s/13-hpa.yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: scorer
+  namespace: aiops
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: TODO
+    name: TODO
+  minReplicas: 0        # TODO
+  maxReplicas: 0        # TODO
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 0   # TODO
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 0   # TODO
+EOF
+Reference values: Deployment, scorer, 3, 6, 60, 60.
+Complete the file, then apply it:
+kubectl apply -f ~/aiops-lab/k8s/13-hpa.yaml
+sleep 30
+kubectl -n aiops get hpa scorer
+Expected output. The TARGETS format varies by kubectl version, for example 1%/60% or cpu: 1%/60%:
+NAME     REFERENCE           TARGETS       MINPODS   MAXPODS   REPLICAS   AGE
+scorer   Deployment/scorer   cpu: 2%/60%   3         6         3          30s
+Step 8.3: Generate load and watch the scale-out
+The load comes from the toolbox, which is allowed by NetworkPolicy since Task 6.
+for n in 1 2 3; do
+  kubectl -n aiops-test exec deploy/toolbox -- sh -c 'end=$(( $(date +%s) + 150 )); while [ $(date +%s) -lt $end ]; do curl -s -m 3 -o /dev/null "http://scorer.aiops.svc.cluster.local/burn?ms=100"; done' &
+done
+for i in $(seq 1 12); do kubectl -n aiops get hpa scorer --no-headers; sleep 15; done
+wait
+Expected output: utilisation rises well above target, and replicas grow to 6.
+scorer   Deployment/scorer   cpu: 3%/60%     3   6   3   2m
+scorer   Deployment/scorer   cpu: 280%/60%   3   6   3   2m
+scorer   Deployment/scorer   cpu: 310%/60%   3   6   6   3m
+...
+Check the scaling decisions and the quota usage:
+kubectl -n aiops describe hpa scorer | grep -E "SuccessfulRescale|New size" | tail -n 3
+kubectl -n aiops describe resourcequota aiops-quota | grep -E "^ *(pods|requests.cpu|limits.cpu)"
+Expected output:
+  Normal  SuccessfulRescale  ...  New size: 6; reason: cpu resource utilization (percentage of request) above target
+limits.cpu      1700m  4
+pods            7      20
+requests.cpu    350m   2
+After the load stops, the HPA returns to 3 replicas within about 1 to 2 minutes. Continue with the next step while it does.
+Step 8.4: Deploy Prometheus with Kubernetes service discovery and alert rules
+cat <<'EOF' > ~/aiops-lab/k8s/14-prometheus.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: monitoring
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus-sd
+rules:
+- apiGroups: [""]
+  resources: ["pods", "services", "endpoints", "nodes"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus-sd
+subjects:
+- kind: ServiceAccount
+  name: prometheus
+  namespace: monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: prometheus-sd
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: monitoring
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+    rule_files:
+    - /etc/prometheus/rules.yml
+    scrape_configs:
+    - job_name: kubernetes-pods
+      kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: ["aiops"]
+      relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+        action: keep
+        regex: "true"
+      - source_labels: [__meta_kubernetes_pod_ip, __meta_kubernetes_pod_annotation_prometheus_io_port]
+        action: replace
+        regex: (.+);(.+)
+        replacement: ${1}:${2}
+        target_label: __address__
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: node
+  rules.yml: |
+    groups:
+    - name: aiops-scorer
+      rules:
+      - alert: ScorerTargetDown
+        expr: up{job="kubernetes-pods"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Scorer pod {{ $labels.pod }} cannot be scraped"
+      - alert: ScorerHighAnomalyRate
+        expr: sum(rate(scorer_anomalies_total[2m])) > 0.2
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Anomaly rate is above 0.2/s across all scorer pods"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: monitoring
+  labels:
+    app: prometheus
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      serviceAccountName: prometheus
+      containers:
+      - name: prometheus
+        image: prom/prometheus:v2.53.0
+        args:
+        - --config.file=/etc/prometheus/prometheus.yml
+        - --storage.tsdb.path=/prometheus
+        - --storage.tsdb.retention.time=2h
+        ports:
+        - name: http
+          containerPort: 9090
+        readinessProbe:
+          httpGet:
+            path: /-/ready
+            port: http
+        resources:
+          requests:
+            cpu: 100m
+            memory: 256Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        volumeMounts:
+        - name: config
+          mountPath: /etc/prometheus
+        - name: data
+          mountPath: /prometheus
+      volumes:
+      - name: config
+        configMap:
+          name: prometheus-config
+      - name: data
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: monitoring
+spec:
+  selector:
+    app: prometheus
+  ports:
+  - name: http
+    port: 9090
+    targetPort: http
+EOF
+kubectl apply -f ~/aiops-lab/k8s/14-prometheus.yaml
+kubectl -n monitoring rollout status deploy/prometheus --timeout=240s
+Expected output (final line):
+deployment "prometheus" successfully rolled out
+Step 8.5: Define helpers that reach Prometheus through the API server proxy
+No port-forward is needed for these.
+PROM=/api/v1/namespaces/monitoring/services/prometheus:http/proxy
+promq() { kubectl get --raw "$PROM/api/v1/query?query=$(jq -rn --arg q "$1" '$q|@uri')"; }
+sleep 45
+kubectl get --raw "$PROM/api/v1/targets" | jq -r '.data.activeTargets[] | "\(.labels.pod)  \(.health)  \(.lastError)"'
+Expected output. All targets are down:
+scorer-...-aaaaa  down  Get "http://192.168.x.x:8080/metrics": context deadline exceeded
+scorer-...-bbbbb  down  Get "http://192.168.x.x:8080/metrics": context deadline exceeded
+scorer-...-ccccc  down  Get "http://192.168.x.x:8080/metrics": context deadline exceeded
+Step 8.6: Troubleshoot independently
+Service discovery clearly works: Prometheus found the pod IPs, which proves the ClusterRole is correct. The scrape itself times out, not refuses. Which control from an earlier task explains that?
+Hint: a timeout rather than a connection refusal points to packets being silently dropped. Remember the default-deny policy from Task 6.
+Write ~/aiops-lab/k8s/15-netpol-monitoring.yaml yourself. It must meet this specification:
+• It allows TCP 8080 to app=scorer pods.
+• The source must be pods labelled app=prometheus in namespace monitoring. Both conditions must hold, using a single from element.
+Reference solution:
+cat <<'EOF' > ~/aiops-lab/k8s/15-netpol-monitoring.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-scorer-from-monitoring
+  namespace: aiops
+spec:
+  podSelector:
+    matchLabels:
+      app: scorer
+  policyTypes: ["Ingress"]
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app: prometheus
+    ports:
+    - protocol: TCP
+      port: 8080
+EOF
+Apply it and re-check the targets:
+kubectl apply -f ~/aiops-lab/k8s/15-netpol-monitoring.yaml
+sleep 30
+kubectl get --raw "$PROM/api/v1/targets" | jq -r '.data.activeTargets[] | "\(.labels.pod)  \(.labels.node)  \(.health)"'
+Expected output:
+scorer-...-aaaaa  aiops-worker   up
+scorer-...-bbbbb  aiops-worker2  up
+scorer-...-ccccc  aiops-worker   up
+Step 8.7: Query metrics and trigger an AIOps alert
+Generate anomalous traffic through the Ingress, about 5 requests per second for 2.5 minutes, in the background:
+( end=$(( $(date +%s) + 150 )); while [ $(date +%s) -lt $end ]; do
+    curl -s -o /dev/null -H "Host: scorer.aiops.local" -H "X-API-Token: $TOKEN" "http://localhost:8080/score?value=7.5"; sleep 0.2
+  done ) &
+sleep 100
+promq 'sum by (pod) (rate(scorer_requests_total{path="/score"}[1m]))' | jq -r '.data.result[] | "\(.metric.pod) \(.value[1])"'
+promq 'scorer_build_info' | jq -r '.data.result[] | "\(.metric.pod) version=\(.metric.version)"'
+promq 'max(scorer_redis_up)' | jq -r '.data.result[0].value[1]'
+kubectl get --raw "$PROM/api/v1/alerts" | jq -r '.data.alerts[] | "\(.labels.alertname) \(.state)"'
+wait
+Expected output. The rate is split across pods by the Service, and the alert reaches firing after its for: 1m:
+scorer-...-aaaaa 1.6
+scorer-...-bbbbb 1.7
+scorer-...-ccccc 1.6
+scorer-...-aaaaa version=1.1.0
+...
+1
+ScorerHighAnomalyRate firing
+If you still see ScorerTargetDown from the period before the fix, it will clear within a minute.
+Step 8.8: Correlate with logs and events
+Correlating signals is the core AIOps habit. Look at the structured logs and recent cluster events:
+kubectl -n aiops logs deploy/scorer --tail=3
+kubectl -n aiops get events --sort-by=.lastTimestamp | tail -n 5
+kubectl -n aiops exec redis-0 -- redis-cli get scored_total
+Expected output (key lines):
+{"level": "info", "client": "192.168.x.x", "msg": "\"GET /score?value=7.5 HTTP/1.1\" 200 -", "ts": "...", "pod": "scorer-..."}
+...   Normal   SuccessfulRescale   horizontalpodautoscaler/scorer   New size: 3; reason: All metrics below target
+"7xx"
+Verification
+kubectl -n aiops get hpa scorer -o jsonpath='{.spec.minReplicas}-{.spec.maxReplicas} current={.status.currentReplicas}{"\n"}'
+kubectl get --raw "$PROM/api/v1/targets" | jq '[.data.activeTargets[] | select(.health=="up")] | length'
+kubectl get --raw "$PROM/api/v1/rules" | jq -r '.data.groups[].rules[].name'
+promq 'count(up{job="kubernetes-pods"} == 1)' | jq -r '.data.result[0].value[1]'
+Expected output. The current replica count is 3 after scale-down, or up to 6 if the load ended recently:
+3-6 current=3
+3
+ScorerTargetDown
+ScorerHighAnomalyRate
+3
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your shell predates the docker group membership	Log out of SSH and back in, then run id and check that docker is listed
+kind create cluster fails, or kubelets crash with too many open files	inotify limits too low for multiple nodes	Re-run Setup Step 3 (sudo sysctl --system), then kind delete cluster --name aiops and recreate
+Nodes stay NotReady for several minutes	Calico images still pulling, or Calico not applied	kubectl -n kube-system get pods -l k8s-app=calico-node, then kubectl -n kube-system describe pod <calico-pod>; wait for pulls; confirm podSubnet is 192.168.0.0/16
+Calico pods running but cross-node pod traffic fails	IP-in-IP kernel module unavailable	sudo modprobe ipip, then kubectl -n kube-system rollout restart ds/calico-node
+Scorer pods show ErrImagePull for aiops/scorer:1.0.0	Image not loaded into kind nodes, or cluster was recreated	kind load docker-image aiops/scorer:1.0.0 aiops/scorer:1.1.0 --name aiops
+Pods Running but 0/1, Service has no endpoints	Readiness probe failing (wrong path or port)	kubectl describe pod and read the Unhealthy events; fix the readinessProbe
+Error creating: ... must specify limits.cpu	ResourceQuota active but no LimitRange defaults	Apply the LimitRange (Task 2), or set resources explicitly
+exceeded quota: aiops-quota during HPA scale-out	Quota too small for maxReplicas plus surge pods	kubectl -n aiops describe quota; raise the quota or lower maxReplicas
+Job pods Pending with untolerated taint {dedicated: batch}	Missing or misspelled toleration	Check that key, value and effect match the taint exactly
+kubectl drain loops on would violate the pod's disruption budget indefinitely	Replacement pods cannot schedule (spread constraint, quota, taint)	kubectl -n aiops get pods for Pending pods and read their events; ensure nodeTaintsPolicy: Honor was patched in
+drain refuses with cannot delete Pods that declare no controller	A bare pod (no Deployment or Job) on the node	Delete or recreate it under a controller; use --force only if loss is acceptable
+Scorer ignores the new REDIS_HOST	Env vars are read only at container start	kubectl -n aiops rollout restart deploy/scorer
+Redis pod CrashLoopBackOff with permission errors on /data	Wrong UID/GID or fsGroup	Keep runAsUser: 999, runAsGroup: 1000, fsGroup: 1000; check kubectl logs redis-0
+failed calling webhook "validate.nginx.ingress.kubernetes.io" when creating the Ingress	Ingress admission webhook not ready yet	Wait for the controller pod to be Ready, then re-apply
+curl localhost:8080 gives Connection refused	Controller not on control-plane, or port mapping missing	kubectl -n ingress-nginx get pods -o wide; check extraPortMappings and the ingress-ready=true label; recreate the cluster if needed
+Allowed traffic still times out after a NetworkPolicy change	Selector mismatch (labels, namespace name, two dashes = OR)	kubectl get ns --show-labels, kubectl get pods --show-labels, kubectl describe networkpolicy <name>
+kubectl top says metrics not available yet	metrics-server just started, or TLS flag missing	Wait 60 s; confirm the --kubelet-insecure-tls arg; kubectl -n kube-system logs deploy/metrics-server
+HPA TARGETS shows <unknown>	No CPU requests on pods, or metrics-server not ready	Make sure containers have resources.requests.cpu; check kubectl describe hpa
+Prometheus targets down with context deadline exceeded	Default-deny NetworkPolicy blocks scrapes	Apply allow-scorer-from-monitoring (Task 8.6)
+Prometheus shows zero targets	RBAC missing, or annotations absent	kubectl -n monitoring logs deploy/prometheus and look for forbidden; check prometheus.io/scrape on pod templates
+Deployment 0/1 with no pods after enabling PSA	Pod template violates restricted	kubectl -n aiops get events --field-selector reason=FailedCreate; add the required securityContext fields
+Challenge Extension
+Progressive delivery with a canary and Kustomize overlays. This is optional and harder.
+Release a future version 1.2.0 as a canary that receives about 20% of Ingress traffic. Manage it declaratively with Kustomize (built into kubectl) instead of imperative set image commands.
+Requirements:
+1. Build aiops/scorer:1.2.0 with --build-arg APP_VERSION=1.2.0 and load it into kind.
+2. Create a Kustomize layout under ~/aiops-lab/delivery/:
+• A base/ containing a Deployment scorer-canary (1 replica, label track: canary plus app: scorer-canary), a Service scorer-canary, and an Ingress scorer-canary for host scorer.aiops.local.
+• An overlays/canary/ that sets the image tag to 1.2.0 with the images: transformer, and adds the ingress-nginx annotations nginx.ingress.kubernetes.io/canary: "true" and nginx.ingress.kubernetes.io/canary-weight: "20".
+3. The canary pods must pass the restricted PSA policy and receive traffic from ingress-nginx. Decide which existing NetworkPolicy covers them, or write a new one. Note that the canary has a different app label.
+4. Preview with kubectl kustomize ~/aiops-lab/delivery/overlays/canary, apply with kubectl apply -k, and send 200 requests through localhost:8080. Count versions with grep -o '"version": "[^"]*"' | sort | uniq -c.
+5. Promote the canary by raising the weight to 100 in the overlay, re-applying, and confirming that about 100% of responses are 1.2.0. Then remove the canary with kubectl delete -k.
+Success criteria: in step 4, about 15 to 25% of responses report 1.2.0 and the rest 1.1.0, with zero non-200 responses. Explain in two sentences how a GitOps controller such as Argo CD or Flux would automate steps 4 and 5 from a Git repository.
+Validation Checklist
+Run this script at the end of the lab. Every line should read [PASS].
+cat <<'EOF' > ~/aiops-lab/validate.sh
+#!/usr/bin/env bash
+# Final validation for the KCNA II AIOps lab
+PASS=0; FAIL=0
+PROM=/api/v1/namespaces/monitoring/services/prometheus:http/proxy
+SA=system:serviceaccount:aiops:aiops-observer
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "[PASS] $desc"; PASS=$((PASS+1));
+  else echo "[FAIL] $desc"; FAIL=$((FAIL+1)); fi
+}
+jp() { kubectl "$@" 2>/dev/null; }
+t_nodes()     { [ "$(kubectl get nodes --no-headers | awk '$2=="Ready"' | wc -l)" -eq 3 ]; }
+t_zones()     { [ "$(jp get node aiops-worker -o jsonpath='{.metadata.labels.topology\.kubernetes\.io/zone}')" = zone-a ] && \
+                [ "$(jp get node aiops-worker2 -o jsonpath='{.metadata.labels.topology\.kubernetes\.io/zone}')" = zone-b ]; }
+t_calico()    { kubectl -n kube-system rollout status ds/calico-node --timeout=5s; }
+t_govern()    { kubectl -n aiops get resourcequota aiops-quota && kubectl -n aiops get limitrange aiops-defaults; }
+t_probe()     { [ "$(jp -n aiops get deploy scorer -o jsonpath='{.spec.template.spec.containers[0].readinessProbe.httpGet.path}')" = /ready ]; }
+t_ready()     { [ "$(jp -n aiops get deploy scorer -o jsonpath='{.status.readyReplicas}')" -ge 3 ]; }
+t_spread()    { [ "$(jp -n aiops get deploy scorer -o jsonpath='{.spec.template.spec.topologySpreadConstraints[0].topologyKey}')" = topology.kubernetes.io/zone ]; }
+t_job()       { [ "$(jp -n aiops get job model-retrain -o jsonpath='{.status.succeeded}')" = 3 ]; }
+t_cron()      { [ "$(jp -n aiops get cronjob drift-check -o jsonpath='{.spec.suspend}')" = true ]; }
+t_untaint()   { ! kubectl get node aiops-worker2 -o jsonpath='{.spec.taints}' | grep -q dedicated; }
+t_image()     { [ "$(jp -n aiops get deploy scorer -o jsonpath='{.spec.template.spec.containers[0].image}')" = aiops/scorer:1.1.0 ]; }
+t_pdb()       { [ "$(jp -n aiops get pdb scorer-pdb -o jsonpath='{.spec.minAvailable}')" = 2 ]; }
+t_uncordon()  { [ -z "$(jp get node aiops-worker -o jsonpath='{.spec.unschedulable}')" ]; }
+t_redis()     { [ "$(jp -n aiops get sts redis -o jsonpath='{.status.readyReplicas}')" = 1 ] && \
+                [ "$(jp -n aiops get pvc data-redis-0 -o jsonpath='{.status.phase}')" = Bound ]; }
+t_cm()        { [ -n "$(jp -n aiops get cm scorer-config -o jsonpath='{.data.REDIS_HOST}')" ]; }
+t_ingress()   { [ "$(curl -s -m 5 -H 'Host: scorer.aiops.local' http://localhost:8080/ | jq -r .version)" = 1.1.0 ]; }
+t_deny()      { kubectl -n aiops get networkpolicy default-deny-ingress; }
+t_netpols()   { [ "$(kubectl -n aiops get networkpolicy --no-headers | wc -l)" -ge 5 ]; }
+t_rbac_yes()  { kubectl auth can-i get pods -n aiops --as="$SA"; }
+t_rbac_no()   { ! kubectl auth can-i get secrets -n aiops --as="$SA"; }
+t_psa()       { [ "$(jp get ns aiops -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')" = restricted ]; }
+t_top()       { kubectl top nodes; }
+t_hpa()       { [ -n "$(jp -n aiops get hpa scorer -o jsonpath='{.status.currentMetrics[0].resource.current.averageUtilization}')" ]; }
+t_targets()   { kubectl get --raw "$PROM/api/v1/targets" | jq -e '([.data.activeTargets[]] | length) >= 3 and ([.data.activeTargets[] | select(.health != "up")] | length) == 0'; }
+t_rules()     { kubectl get --raw "$PROM/api/v1/rules" | jq -e '[.data.groups[].rules[]] | length >= 2'; }
+echo "== Task 1: cluster =="
+check "3 nodes Ready" t_nodes
+check "zone labels on workers" t_zones
+check "Calico DaemonSet healthy" t_calico
+echo "== Task 2: governed namespace and deployment =="
+check "ResourceQuota and LimitRange exist" t_govern
+check "readiness probe uses /ready" t_probe
+check "scorer has >= 3 ready replicas" t_ready
+echo "== Task 3: scheduling and batch =="
+check "topology spread constraint on zone" t_spread
+check "model-retrain Job completed 3 shards" t_job
+check "drift-check CronJob suspended" t_cron
+check "batch taint removed from aiops-worker2" t_untaint
+echo "== Task 4: delivery =="
+check "scorer runs aiops/scorer:1.1.0 after rollback" t_image
+check "PDB minAvailable=2" t_pdb
+check "aiops-worker uncordoned" t_uncordon
+echo "== Task 5: stateful =="
+check "Redis StatefulSet ready with Bound PVC" t_redis
+check "scorer configured with REDIS_HOST" t_cm
+echo "== Task 6: networking =="
+check "Ingress returns version 1.1.0" t_ingress
+check "default-deny NetworkPolicy present" t_deny
+check ">= 5 NetworkPolicies in aiops" t_netpols
+echo "== Task 7: security =="
+check "observer can get pods" t_rbac_yes
+check "observer cannot get secrets" t_rbac_no
+check "PSA enforce=restricted on aiops" t_psa
+echo "== Task 8: observability and autoscaling =="
+check "metrics API serving (kubectl top)" t_top
+check "HPA reports CPU utilisation" t_hpa
+check "Prometheus targets all up (>= 3)" t_targets
+check "Prometheus alert rules loaded" t_rules
+echo "----------------------------------------"
+echo "PASSED: $PASS   FAILED: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/aiops-lab/validate.sh
+~/aiops-lab/validate.sh
+Expected output (final lines):
+[PASS] Prometheus targets all up (>= 3)
+[PASS] Prometheus alert rules loaded
+----------------------------------------
+PASSED: 25   FAILED: 0
+Cleanup
+Stop any background jobs still running in this shell, delete the cluster (this removes every Kubernetes resource and volume), and remove the local images:
+jobs -p | xargs -r kill
+kind delete cluster --name aiops
+docker image rm aiops/scorer:1.0.0 aiops/scorer:1.1.0 2>/dev/null || true
+docker image rm aiops/scorer:1.2.0 2>/dev/null || true
+docker image prune -f
+kind get clusters
+Expected output:
+Deleting cluster "aiops" ...
+Deleted nodes: ["aiops-control-plane" "aiops-worker" "aiops-worker2"]
+No kind clusters found.
+Optionally remove the lab files and binaries:
+rm -rf ~/aiops-lab
+sudo rm -f /usr/local/bin/kind /usr/local/bin/kubectl
+Summary and Key Takeaways
+• Images are the contract. A small, non-root image with a numeric UID makes security policies (runAsNonRoot, PSA restricted) work without exceptions. Local clusters need images loaded explicitly with kind load.
+• Namespaces are governance boundaries. A ResourceQuota caps consumption, and a LimitRange supplies defaults so workloads without explicit resources still pass quota admission. Configuration lives in ConfigMaps and Secrets. Env-var injection requires a restart to take effect.
+• Readiness controls traffic; liveness controls restarts. A wrong probe path leaves pods Running but 0/1 with empty EndpointSlices. Events, not application logs, reveal it.
+• The scheduler is policy-driven. Topology spread constraints balance across zones. Taints repel and tolerations permit. nodeSelector attracts. nodeTaintsPolicy: Honor keeps spread constraints compatible with cordoned or tainted nodes.
+• Batch is first-class. Jobs give parallelism, retries and deadlines, plus TTL cleanup. CronJobs add schedules and concurrency policy, and can be triggered manually or suspended.
+• Delivery should be boring. maxUnavailable: 0 plus readiness gives zero-downtime rollouts. A bad image stalls the rollout without hurting traffic, and rollout undo recovers. PDBs turn node drains into safe, rate-limited operations.
+• State needs stable identity. StatefulSets, headless Services and volumeClaimTemplates give each replica a fixed DNS name and its own PVC, which survives pod deletion.
+• Zero-trust networking. Ingress handles north-south traffic. NetworkPolicy with default-deny plus explicit allows controls east-west traffic. Selector semantics matter: one from element means AND, separate elements mean OR. A timeout, as opposed to a connection refusal, usually means a policy is dropping packets.
+• Least privilege everywhere. Use ServiceAccounts with namespaced Roles, verify with kubectl auth can-i --as, and prefer short-lived bound tokens. Pod Security Admission should be rolled out with a dry run first. Controller-created pods fail silently at the ReplicaSet level.
+• Observability closes the loop for AIOps. metrics-server feeds the HPA. Prometheus discovers pods through the API (which needs RBAC), scrapes annotated targets (which needs a NetworkPolicy allow), and evaluates alert rules. Correlating metrics, logs and events is how you move from symptom to root cause.
+
+ 
