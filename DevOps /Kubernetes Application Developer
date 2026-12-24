@@ -1,0 +1,2153 @@
+Kubernetes Application Developer: Ship, Secure, Observe and Release a Cloud-Native Inventory Service
+Overview
+Scenario. You have just joined the platform team at a small online shop. The developers have written a Python inventory API that stores stock counts in Redis. Your job is to take it from source code to a production-style Kubernetes deployment on a local cluster. Along the way you will:
+• build and harden the container image,
+• give the team's namespace guardrails such as quotas, default limits and Pod Security warnings,
+• run the API as a multi-container Pod with an init container, a log sidecar, probes and a locked-down security context,
+• back Redis with a persistent volume,
+• diagnose a broken service handed over by another team,
+• perform zero-downtime rolling updates and recover from a failed release,
+• expose the API through an Ingress with a CRD-based middleware, and isolate it with NetworkPolicies,
+• run batch work with Jobs and CronJobs under a least-privilege ServiceAccount,
+• package everything as a Helm chart for a staging environment.
+What will be built.
+                      host :8080
+                          |
+                 k3d load balancer (container)
+                          |
+             +------------v-------------+   namespace kube-system
+             |  Traefik ingress (CRDs)  |
+             +------------+-------------+
+                          | Host: inventory.local
+ namespace shop           v
+ +------------------------------------------------------------------+
+ |  Service inventory-api :80                                       |
+ |     |                                                            |
+ |  Deployment inventory-api (3 replicas)                           |
+ |    [init: wait-for-redis] [app: gunicorn :8080] [log-shipper]    |
+ |     | ConfigMaps, Secret, emptyDir volumes                       |
+ |     v                                                            |
+ |  Service redis :6379 -> Deployment redis -> PVC (local-path)     |
+ |                                                                  |
+ |  Job seed-inventory   CronJob inventory-report (SA: reporter)    |
+ |  Deployment price-service (repaired)   Pod client                |
+ |  NetworkPolicies, ResourceQuota, LimitRange                      |
+ +------------------------------------------------------------------+
+ namespace shop-staging: Helm release "staging" (app + redis)
+Tooling (all free and open source): Docker Engine, k3d v5.7.4 running k3s v1.30.6 (single-node Kubernetes in Docker, with Traefik, metrics-server, local-path storage and NetworkPolicy enforcement built in), kubectl v1.30.6 (includes Kustomize), and Helm v3.15.4.
+Estimated time: 2.5 to 3 hours. Setup takes 20 minutes, and each task takes 15 to 25 minutes.
+Learning Objectives
+The objectives map to the CNCF CKAD curriculum domains.
+By the end of this lab you will be able to:
+1. Application Design and Build: write a Dockerfile for a non-root image, build versioned images, and load them into a cluster. Design multi-container Pods using init and sidecar containers. Use ephemeral and persistent volumes. Run Jobs and CronJobs.
+2. Application Deployment: perform rolling updates with surge and unavailability controls. Inspect rollout history and roll back a failed release. Package and release an application with Helm and Kustomize.
+3. Application Observability and Maintenance: configure startup, liveness and readiness probes correctly. Debug with describe, events, logs, exec, kubectl top and ephemeral debug containers. Recognise and fix deprecated API versions.
+4. Application Environment, Configuration and Security: use ConfigMaps and Secrets as environment variables and files. Apply requests and limits, ResourceQuota, LimitRange, SecurityContext and Pod Security Admission. Use ServiceAccounts with RBAC Roles. Discover and use CRDs.
+5. Services and Networking: expose workloads with ClusterIP Services and Ingress. Use port-forward. Restrict traffic with NetworkPolicies.
+Prerequisites
+• Comfortable with the Linux shell: editing files, pipes, environment variables, background jobs.
+• Basic Kubernetes vocabulary: Pod, Deployment, Service, namespace, YAML manifests.
+• An Ubuntu 22.04 LTS server (x86_64) reached over SSH, with 2 vCPU, at least 4 GB RAM and at least 15 GB of free disk.
+• A non-root user with passwordless sudo, and Internet access.
+• A text editor available in the terminal, such as nano or vim.
+Lab Environment Setup
+Step 1: Install base packages
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg git openssl
+Step 2: Install Docker Engine from the official Docker repository
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin
+sudo usermod -aG docker "$USER"
+Group membership only takes effect in a new login session. Exit the SSH session and reconnect, then check that Docker works without sudo:
+exit
+Reconnect with SSH, then run:
+docker run --rm hello-world | grep "Hello from Docker"
+Hello from Docker!
+Step 3: Install kubectl v1.30.6 and verify its checksum
+cd /tmp
+curl -fsSLO "https://dl.k8s.io/release/v1.30.6/bin/linux/amd64/kubectl"
+curl -fsSLO "https://dl.k8s.io/release/v1.30.6/bin/linux/amd64/kubectl.sha256"
+echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check
+sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
+kubectl version --client
+kubectl: OK
+Client Version: v1.30.6
+Kustomize Version: v5.0.4-0.20230601165947-6ce0bf390ce3
+Step 4: Install k3d v5.7.4 and Helm v3.15.4
+curl -fsSL https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.7.4 bash
+k3d version
+cd /tmp
+curl -fsSLO https://get.helm.sh/helm-v3.15.4-linux-amd64.tar.gz
+tar -xzf helm-v3.15.4-linux-amd64.tar.gz
+sudo install -m 0755 linux-amd64/helm /usr/local/bin/helm
+helm version --short
+k3d version v5.7.4
+...
+v3.15.4+gfa9efb0
+Step 5: Create the cluster
+This command creates a single-node k3s cluster with a pinned Kubernetes version. Host port 8080 is mapped to the cluster's HTTP ingress.
+k3d cluster create ckad \
+  --image rancher/k3s:v1.30.6-k3s1 \
+  --servers 1 --agents 0 \
+  --port "8080:80@loadbalancer" \
+  --wait
+kubectl config current-context
+kubectl get nodes -o wide
+INFO[0025] Cluster 'ckad' created successfully!
+k3d-ckad
+NAME                STATUS   ROLES                  AGE   VERSION        INTERNAL-IP   ...
+k3d-ckad-server-0   Ready    control-plane,master   20s   v1.30.6+k3s1   172.18.0.3    ...
+Next, wait for the bundled add-ons. Traefik is installed by a Helm job, so its Deployment appears after a short delay.
+until kubectl -n kube-system get deploy traefik >/dev/null 2>&1; do echo "waiting for traefik"; sleep 5; done
+kubectl -n kube-system rollout status deploy/traefik --timeout=180s
+kubectl -n kube-system rollout status deploy/metrics-server --timeout=180s
+kubectl get pods -n kube-system
+NAME                                      READY   STATUS      RESTARTS   AGE
+coredns-...                               1/1     Running     0          2m
+helm-install-traefik-...                  0/1     Completed   1          2m
+helm-install-traefik-crd-...              0/1     Completed   0          2m
+local-path-provisioner-...                1/1     Running     0          2m
+metrics-server-...                        1/1     Running     0          2m
+svclb-traefik-...                         2/2     Running     0          90s
+traefik-...                               1/1     Running     0          90s
+Step 6: Shell productivity settings
+These are the same shortcuts commonly used in the CKAD exam.
+cat <<'EOF' >> ~/.bashrc
+source <(kubectl completion bash)
+alias k=kubectl
+complete -o default -F __start_kubectl k
+export do="--dry-run=client -o yaml"
+EOF
+source ~/.bashrc
+mkdir -p ~/ckad-lab/{app,manifests,legacy,chart}
+cd ~/ckad-lab
+Verification
+docker info --format '{{.ServerVersion}}'
+kubectl get nodes
+helm version --short
+kubectl top node
+27.x.x
+NAME                STATUS   ROLES                  AGE   VERSION
+k3d-ckad-server-0   Ready    control-plane,master   3m    v1.30.6+k3s1
+v3.15.4+gfa9efb0
+NAME                CPU(cores)   CPU%   MEMORY(bytes)   MEMORY%
+k3d-ckad-server-0   180m         9%     900Mi           23%
+If kubectl top node reports Metrics API not available, wait 60 seconds and retry.
+
+Task 1: Build and Ship the Application Image
+Goal: containerise the inventory API as a non-root image, produce two versions, test them with Docker, load them into the cluster, and generate a Pod manifest imperatively.
+Step 1.1: Create the application source
+cd ~/ckad-lab/app
+cat <<'EOF' > app.py
+import os
+import socket
+import time
+import redis
+from flask import Flask, jsonify, request
+app = Flask(__name__)
+VERSION = os.environ.get("APP_VERSION", "v1")
+GREETING = os.environ.get("GREETING", "hello")
+LOG_FILE = os.environ.get("LOG_FILE")
+CONFIG_FILE = os.environ.get("CONFIG_FILE", "/etc/inventory/app.properties")
+r = redis.Redis(
+    host=os.environ.get("REDIS_HOST", "redis"),
+    port=int(os.environ.get("REDIS_PORT", "6379")),
+    password=os.environ.get("REDIS_PASSWORD") or None,
+    socket_connect_timeout=2,
+    socket_timeout=2,
+    decode_responses=True,
+)
+@app.after_request
+def access_log(response):
+    # Write an access log file for the sidecar to ship (probes are skipped).
+    if LOG_FILE and request.path not in ("/healthz", "/ready"):
+        line = (f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {request.method} "
+                f"{request.path} {response.status_code} {socket.gethostname()}\n")
+        try:
+            with open(LOG_FILE, "a", encoding="utf-8") as fh:
+                fh.write(line)
+        except OSError:
+            pass
+    return response
+@app.get("/")
+def index():
+    return jsonify(service="inventory-api", version=VERSION,
+                   greeting=GREETING, pod=socket.gethostname())
+@app.get("/healthz")
+def healthz():
+    # Liveness: only says "the process is alive". Never depends on Redis.
+    return "ok\n", 200
+@app.get("/ready")
+def ready():
+    # Readiness: can we actually serve traffic? Needs Redis.
+    try:
+        r.ping()
+        return "ready\n", 200
+    except redis.RedisError as exc:
+        return f"not ready: {exc}\n", 503
+@app.get("/config")
+def config():
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as fh:
+            return fh.read(), 200, {"Content-Type": "text/plain"}
+    except OSError:
+        return "no config file\n", 404
+@app.post("/items/<name>")
+def add_item(name):
+    count = r.incr(f"item:{name}")
+    r.sadd("items", name)
+    return jsonify(item=name, count=count), 201
+@app.get("/items")
+def list_items():
+    names = sorted(r.smembers("items"))
+    return jsonify({n: int(r.get(f"item:{n}") or 0) for n in names})
+EOF
+cat <<'EOF' > requirements.txt
+flask==3.0.3
+gunicorn==23.0.0
+redis==5.0.8
+EOF
+cat <<'EOF' > .dockerignore
+__pycache__/
+*.pyc
+.git
+EOF
+Step 1.2: Write the Dockerfile
+The image must meet these requirements:
+• It is based on python:3.12-slim.
+• It accepts a build argument APP_VERSION, which defaults to v1, and exposes it as an environment variable.
+• It installs dependencies before copying the code, so the dependency layer is cached between builds.
+• It runs as a dedicated user and group with UID and GID 10001, never as root.
+• It listens on port 8080 using gunicorn.
+cat <<'EOF' > Dockerfile
+FROM python:3.12-slim
+ARG APP_VERSION=v1
+ENV APP_VERSION=${APP_VERSION} \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+WORKDIR /app
+# Dependency layer first: it is only rebuilt when requirements.txt changes
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY app.py .
+# Dedicated unprivileged identity with a fixed numeric UID/GID
+RUN groupadd --gid 10001 appuser \
+ && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin appuser
+USER 10001
+EXPOSE 8080
+CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--workers", "2", "--access-logfile", "-", "app:app"]
+EOF
+USER 10001 uses a numeric UID on purpose. Kubernetes can only verify runAsNonRoot: true against an image whose user is numeric. If the image declares a user name, Kubernetes cannot prove it is non-root unless you also set runAsUser.
+Step 1.3: Build two versions
+docker build -t inventory-api:v1 .
+docker build -t inventory-api:v2 --build-arg APP_VERSION=v2 .
+docker images inventory-api
+docker image inspect inventory-api:v1 --format 'User={{.Config.User}} Env={{.Config.Env}}'
+REPOSITORY      TAG   IMAGE ID       CREATED          SIZE
+inventory-api   v2    3f1c...        5 seconds ago    150MB
+inventory-api   v1    9a2b...        40 seconds ago   150MB
+User=10001 Env=[PATH=... APP_VERSION=v1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 ...]
+The second build should be much faster. Look for CACHED next to the pip install step: this is layer caching at work.
+Step 1.4: Smoke-test with plain Docker
+docker network create inv-net
+docker run -d --name redis-test --network inv-net redis:7.2-alpine
+docker run -d --name api-test --network inv-net -e REDIS_HOST=redis-test -p 18080:8080 inventory-api:v1
+sleep 3
+curl -s localhost:18080/
+curl -s localhost:18080/ready
+curl -s -X POST localhost:18080/items/test
+docker exec api-test id
+{"greeting":"hello","pod":"5c0e7a1d2b3f","service":"inventory-api","version":"v1"}
+ready
+{"count":1,"item":"test"}
+uid=10001(appuser) gid=10001(appuser) groups=10001(appuser)
+Clean up the test containers:
+docker rm -f api-test redis-test
+docker network rm inv-net
+Step 1.5: Load the images into the cluster
+The k3s node runs its own containerd, which cannot see your local Docker images. Import them:
+k3d image import inventory-api:v1 inventory-api:v2 -c ckad
+docker exec k3d-ckad-server-0 k3s crictl images | grep inventory-api
+INFO[0000] Importing image(s) into cluster 'ckad'
+...
+INFO[0008] Successfully imported 2 image(s) into 1 cluster(s)
+docker.io/library/inventory-api   v1    9a2b...   152MB
+docker.io/library/inventory-api   v2    3f1c...   152MB
+The tags are not :latest, so Kubernetes defaults to imagePullPolicy: IfNotPresent and uses the imported copy. If you used :latest, the default policy would be Always. Kubernetes would then try Docker Hub and fail.
+Step 1.6: Run it as a Pod and generate YAML imperatively
+kubectl run api-smoke --image=inventory-api:v1 --restart=Never --port=8080
+kubectl wait --for=condition=Ready pod/api-smoke --timeout=90s
+kubectl exec api-smoke -- python -c "import urllib.request;print(urllib.request.urlopen('http://localhost:8080/').read().decode())"
+kubectl logs api-smoke | head -5
+pod/api-smoke created
+pod/api-smoke condition met
+{"greeting":"hello","pod":"api-smoke","service":"inventory-api","version":"v1"}
+[2024-..] [1] [INFO] Starting gunicorn 23.0.0
+[2024-..] [1] [INFO] Listening at: http://0.0.0.0:8080 (1)
+[2024-..] [1] [INFO] Using worker: sync
+...
+Now generate a manifest without creating anything. This is the fastest way to get a correct skeleton:
+kubectl run api-smoke --image=inventory-api:v1 --restart=Never --port=8080 $do > ~/ckad-lab/manifests/pod-skeleton.yaml
+cat ~/ckad-lab/manifests/pod-skeleton.yaml
+kubectl delete pod api-smoke
+apiVersion: v1
+kind: Pod
+metadata:
+  creationTimestamp: null
+  labels:
+    run: api-smoke
+  name: api-smoke
+spec:
+  containers:
+  - image: inventory-api:v1
+    name: api-smoke
+    ports:
+    - containerPort: 8080
+    resources: {}
+  dnsPolicy: ClusterFirst
+  restartPolicy: Never
+status: {}
+Verification
+docker image inspect inventory-api:v2 --format '{{.Config.User}}'
+docker run --rm inventory-api:v2 python -c "import os;print(os.environ['APP_VERSION'])"
+docker exec k3d-ckad-server-0 k3s crictl images | grep -c inventory-api
+kubectl get pod api-smoke 2>&1 | tail -1
+10001
+v2
+2
+Error from server (NotFound): pods "api-smoke" not found
+
+Task 2: Namespace Guardrails, Configuration and Secrets
+Goal: create the shop namespace with a ResourceQuota, a LimitRange and Pod Security Admission warnings. Then externalise the application configuration into ConfigMaps and a Secret.
+Step 2.1: Create the namespace with Pod Security warnings
+cd ~/ckad-lab
+cat <<'EOF' > manifests/00-namespace.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+  labels:
+    team: inventory
+    env: dev
+    # Warn (do not block) when a workload violates the "restricted" profile
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+EOF
+kubectl apply -f manifests/00-namespace.yaml
+kubectl get ns shop --show-labels
+namespace/shop created
+NAME   STATUS   AGE   LABELS
+shop   Active   2s    env=dev,kubernetes.io/metadata.name=shop,pod-security.kubernetes.io/warn-version=latest,pod-security.kubernetes.io/warn=restricted,team=inventory
+Step 2.2: Add a ResourceQuota first and observe its effect
+cat <<'EOF' > manifests/01-quota.yaml
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: shop-quota
+  namespace: shop
+spec:
+  hard:
+    requests.cpu: "2"
+    requests.memory: 2Gi
+    limits.cpu: "4"
+    limits.memory: 4Gi
+    pods: "15"
+    persistentvolumeclaims: "2"
+EOF
+kubectl apply -f manifests/01-quota.yaml
+kubectl run nolimits --image=nginx:1.27-alpine -n shop
+resourcequota/shop-quota created
+Warning: would violate PodSecurity "restricted:latest": allowPrivilegeEscalation != false ...
+Error from server (Forbidden): pods "nolimits" is forbidden: failed quota: shop-quota: must specify limits.cpu for: nolimits; limits.memory for: nolimits; requests.cpu for: nolimits; requests.memory for: nolimits
+Why: once a quota tracks CPU and memory, every container in the namespace must declare requests and limits. Otherwise the quota cannot account for it.
+Step 2.3: Add a LimitRange that supplies defaults and enforces bounds
+cat <<'EOF' > manifests/01-limitrange.yaml
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: shop-limits
+  namespace: shop
+spec:
+  limits:
+  - type: Container
+    default:            # default *limits*
+      cpu: 200m
+      memory: 128Mi
+    defaultRequest:     # default *requests*
+      cpu: 50m
+      memory: 64Mi
+    max:
+      cpu: "1"
+      memory: 512Mi
+    min:
+      cpu: 10m
+      memory: 16Mi
+EOF
+kubectl apply -f manifests/01-limitrange.yaml
+kubectl run nolimits --image=nginx:1.27-alpine -n shop
+kubectl get pod nolimits -n shop -o jsonpath='{.spec.containers[0].resources}{"\n"}'
+limitrange/shop-limits created
+pod/nolimits created
+{"limits":{"cpu":"200m","memory":"128Mi"},"requests":{"cpu":"50m","memory":"64Mi"}}
+Now try a Pod that exceeds the per-container maximum:
+cat <<'EOF' > /tmp/toobig.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: toobig
+  namespace: shop
+spec:
+  containers:
+  - name: nginx
+    image: nginx:1.27-alpine
+    resources:
+      requests:
+        cpu: 500m
+      limits:
+        cpu: "2"
+EOF
+kubectl apply -f /tmp/toobig.yaml
+kubectl delete pod nolimits -n shop
+Error from server (Forbidden): error when creating "/tmp/toobig.yaml": pods "toobig" is forbidden: maximum cpu usage per Container is 1, but limit is 2
+pod "nolimits" deleted
+Step 2.4: Create the ConfigMaps declaratively from imperative generators
+mkdir -p config
+cat <<'EOF' > config/app.properties
+log.level=info
+feature.discounts=true
+cache.ttl.seconds=30
+EOF
+kubectl create configmap inventory-config -n shop \
+  --from-literal=GREETING="welcome to the shop" \
+  --from-literal=REDIS_HOST=redis \
+  --from-literal=REDIS_PORT=6379 \
+  $do > manifests/02-inventory-config.yaml
+kubectl create configmap inventory-files -n shop \
+  --from-file=app.properties=config/app.properties \
+  $do > manifests/03-inventory-files.yaml
+cat manifests/02-inventory-config.yaml
+kubectl apply -f manifests/02-inventory-config.yaml -f manifests/03-inventory-files.yaml
+apiVersion: v1
+data:
+  GREETING: welcome to the shop
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+kind: ConfigMap
+metadata:
+  creationTimestamp: null
+  name: inventory-config
+  namespace: shop
+configmap/inventory-config created
+configmap/inventory-files created
+There are two ConfigMaps on purpose. inventory-config holds simple keys that will be injected with envFrom. inventory-files holds a file that will be mounted as a volume. If you mixed them, envFrom would also turn the whole file into an environment variable named app.properties.
+Step 2.5: Create the Redis password Secret
+The Secret is created imperatively. It is never written to the lab directory, because you would not commit it to Git.
+kubectl create secret generic redis-auth -n shop \
+  --from-literal=REDIS_PASSWORD="$(openssl rand -hex 16)"
+kubectl get secret redis-auth -n shop -o yaml | grep -A1 '^data:'
+kubectl get secret redis-auth -n shop -o jsonpath='{.data.REDIS_PASSWORD}' | base64 -d; echo
+secret/redis-auth created
+data:
+  REDIS_PASSWORD: ZTNiNWY...
+e3b5f0c9...   (32 hex characters)
+Secret data is base64 encoded, not encrypted. Access to Secrets must therefore be restricted with RBAC, which you will see in Task 7.
+Verification
+kubectl describe quota shop-quota -n shop
+kubectl describe limitrange shop-limits -n shop | grep -E 'Type|Container'
+kubectl get cm,secret -n shop
+kubectl get cm inventory-files -n shop -o jsonpath='{.data.app\.properties}'
+Name:                   shop-quota
+Namespace:              shop
+Resource                Used  Hard
+--------                ----  ----
+limits.cpu              0     4
+limits.memory           0     4Gi
+persistentvolumeclaims  0     2
+pods                    0     15
+requests.cpu            0     2
+requests.memory         0     2Gi
+...
+NAME                         DATA   AGE
+configmap/inventory-config   3      1m
+configmap/inventory-files    1      1m
+configmap/kube-root-ca.crt   1      3m
+NAME                TYPE     DATA   AGE
+secret/redis-auth   Opaque   1      30s
+log.level=info
+feature.discounts=true
+cache.ttl.seconds=30
+
+Task 3: Multi-Container Workloads with Persistent Storage and Hardened Security
+Goal: deploy Redis on a PersistentVolumeClaim. Then deploy the API as a hardened, multi-container Deployment that consumes the ConfigMaps and the Secret.
+Step 3.1: Deploy Redis with a PVC
+cd ~/ckad-lab
+cat <<'EOF' > manifests/10-redis.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redis-data
+  namespace: shop
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: shop
+  labels:
+    app: redis
+    tier: data
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate          # RWO volume: never run old and new pod at the same time
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+        tier: data
+    spec:
+      containers:
+      - name: redis
+        image: redis:7.2-alpine
+        # Only args are set, so the image entrypoint still runs (it fixes /data
+        # ownership and drops to the redis user). $(VAR) is expanded by Kubernetes.
+        args: ["redis-server", "--requirepass", "$(REDIS_PASSWORD)", "--appendonly", "yes"]
+        env:
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: redis-auth
+              key: REDIS_PASSWORD
+        ports:
+        - name: redis
+          containerPort: 6379
+        readinessProbe:
+          exec:
+            command: ["sh", "-c", "redis-cli -a \"$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+          initialDelaySeconds: 3
+          periodSeconds: 5
+        livenessProbe:
+          tcpSocket:
+            port: redis
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 250m
+            memory: 256Mi
+        volumeMounts:
+        - name: data
+          mountPath: /data
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: redis-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: shop
+spec:
+  selector:
+    app: redis
+  ports:
+  - name: redis
+    port: 6379
+    targetPort: redis
+EOF
+kubectl apply -f manifests/10-redis.yaml
+kubectl rollout status deploy/redis -n shop --timeout=120s
+kubectl get pvc -n shop
+persistentvolumeclaim/redis-data created
+Warning: would violate PodSecurity "restricted:latest": allowPrivilegeEscalation != false (container "redis" must set securityContext.allowPrivilegeEscalation=false), unrestricted capabilities ..., runAsNonRoot != true ..., seccompProfile ...
+deployment.apps/redis created
+service/redis created
+deployment "redis" successfully rolled out
+NAME         STATUS   VOLUME          CAPACITY   ACCESS MODES   STORAGECLASS   AGE
+redis-data   Bound    pvc-7c1e...     1Gi        RWO            local-path     30s
+The Pod Security warning is expected and accepted here. The official Redis image starts as root to fix volume permissions. In contrast, the API you write next must produce no warning.
+The PVC shows Pending until the Redis Pod is scheduled. The local-path StorageClass uses WaitForFirstConsumer binding, so this is normal.
+Step 3.2: Write the API Deployment (your work)
+Explore the fields you need before you start:
+kubectl explain deployment.spec.strategy.rollingUpdate
+kubectl explain pod.spec.containers.securityContext | head -40
+kubectl explain pod.spec.containers.startupProbe | head -30
+Specification for manifests/20-inventory-api.yaml:
+ServiceAccount inventory-api
+• The ServiceAccount has automountServiceAccountToken: false, because the API never calls the Kubernetes API.
+Deployment inventory-api (3 replicas, labels app: inventory-api, tier: backend)
+• Rolling update strategy: maxSurge: 1, maxUnavailable: 0.
+• Pod security context: runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, and seccomp profile RuntimeDefault.
+• Init container wait-for-redis (image inventory-api:v1):
+• It loops until a TCP connection to redis:6379 succeeds, using Python.
+• Container app (image inventory-api:v1, port named http on 8080):
+• all keys from ConfigMap inventory-config via envFrom;
+• REDIS_PASSWORD from Secret redis-auth;
+• LOG_FILE=/var/log/app/access.log and CONFIG_FILE=/etc/inventory/app.properties;
+• requests 100m/128Mi and limits 500m/256Mi;
+• a startup probe on /healthz that allows up to 60 seconds (periodSeconds: 2, failureThreshold: 30);
+• a liveness probe on /healthz with a 10-second period;
+• a readiness probe on /ready with a 5-second period and failureThreshold: 2;
+• a preStop hook that runs sleep 5, so endpoints are removed before gunicorn stops;
+• a mount of inventory-files read-only at /etc/inventory, an emptyDir named logs at /var/log/app, and an emptyDir named tmp at /tmp.
+• Sidecar log-shipper (busybox:1.36):
+• It runs tail -n +1 -F /var/log/app/access.log.
+• It mounts logs read-only.
+• Its requests are 10m/16Mi and its limits are 50m/32Mi.
+• Every container sets allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, and capabilities.drop: ["ALL"].
+Service inventory-api
+• It is a ClusterIP Service with port 80 targeting the named port http.
+Gunicorn needs a writable /tmp for worker heartbeat files. With a read-only root filesystem, the tmp emptyDir is mandatory.
+Starter file. Replace every TODO:
+cat <<'EOF' > manifests/20-inventory-api.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: inventory-api
+  namespace: shop
+# TODO: disable automatic token mounting
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory-api
+  namespace: shop
+  labels:
+    app: inventory-api
+    tier: backend
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {}          # TODO: maxSurge 1, maxUnavailable 0
+  selector:
+    matchLabels:
+      app: inventory-api
+  template:
+    metadata:
+      labels:
+        app: inventory-api
+        tier: backend
+    spec:
+      serviceAccountName: inventory-api
+      terminationGracePeriodSeconds: 30
+      securityContext: {}      # TODO: pod-level security context (see spec)
+      initContainers:
+      - name: wait-for-redis
+        image: inventory-api:v1
+        command:
+        - sh
+        - -c
+        - |
+          # TODO: loop until python can open a TCP connection to redis:6379
+          echo "redis is reachable"
+        securityContext: {}    # TODO: container hardening
+      containers:
+      - name: app
+        image: inventory-api:v1
+        ports:
+        - name: http
+          containerPort: 8080
+        # TODO: envFrom inventory-config, env REDIS_PASSWORD (secret), LOG_FILE, CONFIG_FILE
+        resources: {}          # TODO
+        # TODO: startupProbe, livenessProbe, readinessProbe
+        # TODO: lifecycle.preStop sleep 5
+        securityContext: {}    # TODO: container hardening
+        volumeMounts: []       # TODO: config, logs, tmp
+      - name: log-shipper
+        image: busybox:1.36
+        command: ["sh", "-c", "tail -n +1 -F /var/log/app/access.log"]
+        resources: {}          # TODO
+        securityContext: {}    # TODO
+        volumeMounts: []       # TODO: logs (read-only)
+      volumes: []              # TODO: config (configMap inventory-files), logs, tmp (emptyDir)
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inventory-api
+  namespace: shop
+  labels:
+    app: inventory-api
+spec:
+  type: ClusterIP
+  selector:
+    app: inventory-api
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+EOF
+Edit the file (nano manifests/20-inventory-api.yaml). When you think it is complete, validate it on the server side before applying it:
+kubectl apply -f manifests/20-inventory-api.yaml --dry-run=server
+Reference solution (compare after you have tried)
+cat <<'EOF' > manifests/20-inventory-api.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: inventory-api
+  namespace: shop
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory-api
+  namespace: shop
+  labels:
+    app: inventory-api
+    tier: backend
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: inventory-api
+  template:
+    metadata:
+      labels:
+        app: inventory-api
+        tier: backend
+    spec:
+      serviceAccountName: inventory-api
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+      - name: wait-for-redis
+        image: inventory-api:v1
+        command:
+        - sh
+        - -c
+        - |
+          until python -c "import socket; socket.create_connection(('redis', 6379), 2)" 2>/dev/null; do
+            echo "waiting for redis:6379"; sleep 2
+          done
+          echo "redis is reachable"
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+      containers:
+      - name: app
+        image: inventory-api:v1
+        ports:
+        - name: http
+          containerPort: 8080
+        envFrom:
+        - configMapRef:
+            name: inventory-config
+        env:
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: redis-auth
+              key: REDIS_PASSWORD
+        - name: LOG_FILE
+          value: /var/log/app/access.log
+        - name: CONFIG_FILE
+          value: /etc/inventory/app.properties
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+        startupProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          periodSeconds: 2
+          failureThreshold: 30
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          periodSeconds: 10
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: http
+          periodSeconds: 5
+          failureThreshold: 2
+        lifecycle:
+          preStop:
+            exec:
+              command: ["sleep", "5"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: config
+          mountPath: /etc/inventory
+          readOnly: true
+        - name: logs
+          mountPath: /var/log/app
+        - name: tmp
+          mountPath: /tmp
+      - name: log-shipper
+        image: busybox:1.36
+        command: ["sh", "-c", "tail -n +1 -F /var/log/app/access.log"]
+        resources:
+          requests:
+            cpu: 10m
+            memory: 16Mi
+          limits:
+            cpu: 50m
+            memory: 32Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: logs
+          mountPath: /var/log/app
+          readOnly: true
+      volumes:
+      - name: config
+        configMap:
+          name: inventory-files
+      - name: logs
+        emptyDir:
+          sizeLimit: 64Mi
+      - name: tmp
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inventory-api
+  namespace: shop
+  labels:
+    app: inventory-api
+spec:
+  type: ClusterIP
+  selector:
+    app: inventory-api
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+EOF
+Step 3.3: Apply the Deployment and watch the Pods start
+kubectl apply -f manifests/20-inventory-api.yaml
+kubectl rollout status deploy/inventory-api -n shop --timeout=180s
+kubectl get pods -n shop -l app=inventory-api -o wide
+serviceaccount/inventory-api created
+deployment.apps/inventory-api created
+service/inventory-api created
+deployment "inventory-api" successfully rolled out
+NAME                             READY   STATUS    RESTARTS   AGE   IP          NODE
+inventory-api-6d8f9c7b5d-4kq2x   2/2     Running   0          25s   10.42.0.12  k3d-ckad-server-0
+inventory-api-6d8f9c7b5d-9wz7m   2/2     Running   0          25s   10.42.0.13  k3d-ckad-server-0
+inventory-api-6d8f9c7b5d-tq8hn   2/2     Running   0          25s   10.42.0.14  k3d-ckad-server-0
+There is no Warning: would violate PodSecurity line for this Deployment. If you see one, read which field it names and fix it.
+Step 3.4: Create a test client Pod
+cat <<'EOF' > manifests/30-client.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: client
+  namespace: shop
+  labels:
+    access: inventory-client
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 100
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+  - name: curl
+    image: curlimages/curl:8.10.1
+    command: ["sleep", "86400"]
+    resources:
+      requests:
+        cpu: 10m
+        memory: 16Mi
+      limits:
+        cpu: 100m
+        memory: 64Mi
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+EOF
+kubectl apply -f manifests/30-client.yaml
+kubectl wait --for=condition=Ready pod/client -n shop --timeout=90s
+pod/client created
+pod/client condition met
+Verification
+POD=$(kubectl get pods -n shop -l app=inventory-api -o jsonpath='{.items[0].metadata.name}')
+kubectl logs -n shop "$POD" -c wait-for-redis
+kubectl exec -n shop client -- curl -s http://inventory-api/
+kubectl exec -n shop client -- curl -s http://inventory-api/config
+kubectl exec -n shop client -- curl -s -X POST http://inventory-api/items/widget
+kubectl logs -n shop -l app=inventory-api -c log-shipper --tail=2 --prefix
+kubectl exec -n shop "$POD" -c app -- id
+kubectl exec -n shop "$POD" -c app -- touch /test-file
+kubectl exec -n shop "$POD" -c app -- ls /var/run/secrets/kubernetes.io/serviceaccount
+kubectl get endpoints inventory-api -n shop
+redis is reachable
+{"greeting":"welcome to the shop","pod":"inventory-api-6d8f9c7b5d-9wz7m","service":"inventory-api","version":"v1"}
+log.level=info
+feature.discounts=true
+cache.ttl.seconds=30
+{"count":1,"item":"widget"}
+[pod/inventory-api-6d8f9c7b5d-9wz7m/log-shipper] 2024-..T10:15:02 GET / 200 inventory-api-6d8f9c7b5d-9wz7m
+[pod/inventory-api-6d8f9c7b5d-tq8hn/log-shipper] 2024-..T10:15:04 POST /items/widget 201 inventory-api-6d8f9c7b5d-tq8hn
+uid=10001(appuser) gid=10001(appuser) groups=10001(appuser)
+touch: cannot touch '/test-file': Read-only file system
+command terminated with exit code 1
+ls: cannot access '/var/run/secrets/kubernetes.io/serviceaccount': No such file or directory
+command terminated with exit code 2
+NAME            ENDPOINTS                                         AGE
+inventory-api   10.42.0.12:8080,10.42.0.13:8080,10.42.0.14:8080   2m
+Pod names, IPs and which Pod answers each request will differ on your machine.
+
+Task 4: Observability and Troubleshooting
+Goal: see how probes change Pod state when a dependency fails, repair a broken service using only kubectl diagnostics, and use metrics and ephemeral debug containers.
+Step 4.1: Readiness versus liveness drill
+Scale Redis to zero and observe what happens to the API Pods:
+kubectl scale deploy/redis -n shop --replicas=0
+sleep 20
+kubectl get pods -n shop -l app=inventory-api
+kubectl get endpoints inventory-api -n shop
+kubectl exec -n shop client -- curl -s -m 3 -o /dev/null -w '%{http_code}\n' http://inventory-api/ || true
+deployment.apps/redis scaled
+NAME                             READY   STATUS    RESTARTS   AGE
+inventory-api-6d8f9c7b5d-4kq2x   1/2     Running   0          8m
+inventory-api-6d8f9c7b5d-9wz7m   1/2     Running   0          8m
+inventory-api-6d8f9c7b5d-tq8hn   1/2     Running   0          8m
+NAME            ENDPOINTS   AGE
+inventory-api               8m
+000
+command terminated with exit code 7
+Answer these questions in your notes:
+• Why is RESTARTS still 0? Because liveness checks /healthz, which does not depend on Redis. If liveness depended on Redis, Kubernetes would restart healthy processes, possibly in a cascade.
+• Why does READY show 1/2? The sidecar has no probe and is ready, but app fails readiness, so the Pod is removed from the Service endpoints.
+Bring Redis back and check that the data survived. It is stored on the PVC with append-only persistence.
+kubectl scale deploy/redis -n shop --replicas=1
+kubectl rollout status deploy/redis -n shop --timeout=120s
+kubectl wait --for=condition=Ready pod -l app=inventory-api -n shop --timeout=120s
+kubectl exec -n shop client -- curl -s http://inventory-api/items
+deployment "redis" successfully rolled out
+pod/inventory-api-...-4kq2x condition met
+pod/inventory-api-...-9wz7m condition met
+pod/inventory-api-...-tq8hn condition met
+{"widget":1}
+Step 4.2: Repair a broken service handed over by another team
+The pricing team's manifest has three independent bugs. Deploy it exactly as given:
+cat <<'EOF' > manifests/40-price-service.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: price-config
+  namespace: shop
+data:
+  CURRENCY: EUR
+  prices.json: |
+    {"apples": 1.20, "bananas": 0.50, "cherries": 4.00, "dates": 6.50, "figs": 3.75}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: price-service
+  namespace: shop
+  labels:
+    app: price-service
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: price-service
+  template:
+    metadata:
+      labels:
+        app: price-service
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.27-alpine
+        ports:
+        - containerPort: 80
+        env:
+        - name: PRICE_CURRENCY
+          valueFrom:
+            configMapKeyRef:
+              name: price-config
+              key: PRICE_CURRENCY
+        readinessProbe:
+          httpGet:
+            path: /prices.json
+            port: 8080
+          periodSeconds: 5
+        volumeMounts:
+        - name: prices
+          mountPath: /usr/share/nginx/html/prices.json
+          subPath: prices.json
+      volumes:
+      - name: prices
+        configMap:
+          name: price-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: price-service
+  namespace: shop
+spec:
+  selector:
+    app: price-svc
+  ports:
+  - port: 80
+    targetPort: 80
+EOF
+kubectl apply -f manifests/40-price-service.yaml
+sleep 15
+kubectl get pods -n shop -l app=price-service
+configmap/price-config created
+Warning: would violate PodSecurity "restricted:latest": ...
+deployment.apps/price-service created
+service/price-service created
+NAME                             READY   STATUS                       RESTARTS   AGE
+price-service-7b9d6c5f4-hx2lp    0/1     CreateContainerConfigError   0          15s
+price-service-7b9d6c5f4-qm8vz    0/1     CreateContainerConfigError   0          15s
+Your job: make curl http://price-service/prices.json from the client Pod return the JSON. Diagnose one layer at a time with the toolkit below. After each fix, edit manifests/40-price-service.yaml and re-apply it. Do not use kubectl edit; the file must stay the source of truth.
+Diagnostic toolkit:
+kubectl describe pod -n shop -l app=price-service | sed -n '/Events:/,$p'
+kubectl get events -n shop --sort-by=.lastTimestamp | tail -10
+kubectl get cm price-config -n shop -o jsonpath='{.data}' ; echo
+kubectl get svc price-service -n shop -o wide
+kubectl get pods -n shop -l app=price-service --show-labels
+kubectl get endpoints price-service -n shop
+The expected symptom progression is shown below. Use it to confirm you are on the right path.
+Layer 1. The Events show:
+Warning  Failed  ...  kubelet  Error: couldn't find key PRICE_CURRENCY in ConfigMap shop/price-config
+Layer 2. After fixing Layer 1, the Pods are 0/1 Running and the Events show:
+Warning  Unhealthy  ...  kubelet  Readiness probe failed: Get "http://10.42.0.x:8080/prices.json": dial tcp 10.42.0.x:8080: connect: connection refused
+Layer 3. After fixing Layer 2, the Pods are 1/1 Running, but there are still no endpoints:
+NAME            ENDPOINTS   AGE
+price-service   <none>      3m
+Solution
+sed -i 's/key: PRICE_CURRENCY/key: CURRENCY/; s/port: 8080/port: 80/; s/app: price-svc/app: price-service/' manifests/40-price-service.yaml
+kubectl apply -f manifests/40-price-service.yaml
+kubectl rollout status deploy/price-service -n shop --timeout=120s
+The three bugs were:
+1. The configMapKeyRef pointed at a key that does not exist.
+2. The readiness probe targeted port 8080, but nginx listens on 80.
+3. The Service selector app=price-svc did not match the Pod label app=price-service.
+Notice also the subPath mount. Files mounted with subPath are not refreshed when the ConfigMap changes; only full-directory ConfigMap mounts are. Remember this when you design configuration reloads.
+Step 4.3: Metrics and ephemeral debug containers
+kubectl top pods -n shop --containers
+kubectl top pods -n shop --sort-by=memory | head -5
+POD                              NAME          CPU(cores)   MEMORY(bytes)
+inventory-api-6d8f9c7b5d-4kq2x   app           2m           62Mi
+inventory-api-6d8f9c7b5d-4kq2x   log-shipper   0m           0Mi
+...
+redis-5f7c9d8b6-zk4lp            redis         3m           4Mi
+The app container image contains neither ps nor wget. Rather than adding debug tools to the production image, attach an ephemeral container that shares the process namespace of app:
+POD=$(kubectl get pods -n shop -l app=inventory-api -o jsonpath='{.items[0].metadata.name}')
+kubectl debug -n shop "$POD" -c debugger --image=busybox:1.36 --target=app -- \
+  sh -c 'echo "--- processes"; ps; echo "--- health"; wget -qO- http://localhost:8080/healthz'
+sleep 8
+kubectl logs -n shop "$POD" -c debugger
+kubectl get pod "$POD" -n shop -o jsonpath='{.spec.ephemeralContainers[*].name}{"\n"}'
+--- processes
+PID   USER     TIME  COMMAND
+    1 10001     0:01 {gunicorn} /usr/local/bin/python /usr/local/bin/gunicorn --bind 0.0.0.0:8080 ...
+    7 10001     0:00 {gunicorn} /usr/local/bin/python /usr/local/bin/gunicorn ...
+    8 10001     0:00 {gunicorn} /usr/local/bin/python /usr/local/bin/gunicorn ...
+   20 10001     0:00 ps
+--- health
+ok
+debugger
+The ephemeral container runs as UID 10001 because the pod-level securityContext applies to it too. Ephemeral containers cannot be removed. They disappear when the Pod is replaced, for example during the rollout in Task 5.
+Verification
+kubectl get deploy price-service -n shop
+kubectl get endpoints price-service -n shop
+kubectl exec -n shop client -- curl -s http://price-service/prices.json
+kubectl get pods -n shop -l app=inventory-api -o custom-columns=NAME:.metadata.name,RESTARTS:.status.containerStatuses[*].restartCount
+NAME            READY   UP-TO-DATE   AVAILABLE   AGE
+price-service   2/2     2            2           6m
+NAME            ENDPOINTS                     AGE
+price-service   10.42.0.20:80,10.42.0.21:80   6m
+{"apples": 1.20, "bananas": 0.50, "cherries": 4.00, "dates": 6.50, "figs": 3.75}
+NAME                             RESTARTS
+inventory-api-6d8f9c7b5d-4kq2x   0,0
+...
+
+Task 5: Rolling Updates, Failed Releases and Rollback
+Goal: release v2 with zero failed requests while traffic is flowing, then survive a broken v3 release and roll back.
+Step 5.1: Record the current revision
+kubectl annotate deploy/inventory-api -n shop kubernetes.io/change-cause="v1 initial release" --overwrite
+kubectl rollout history deploy/inventory-api -n shop
+deployment.apps/inventory-api annotated
+deployment.apps/inventory-api
+REVISION  CHANGE-CAUSE
+1         v1 initial release
+If you re-applied the Deployment several times while working on Task 3, you may see more revisions. That is fine.
+Step 5.2: Roll out v2 under live traffic
+Start a background traffic generator from the client Pod. It makes about 80 requests over roughly 40 seconds:
+kubectl exec -n shop client -- sh -c 'for i in $(seq 1 80); do curl -s -m 2 http://inventory-api/ || echo "REQUEST FAILED"; echo; sleep 0.5; done' > /tmp/rollout-traffic.log 2>&1 &
+TRAFFIC_PID=$!
+kubectl set image deploy/inventory-api -n shop app=inventory-api:v2 wait-for-redis=inventory-api:v2
+kubectl annotate deploy/inventory-api -n shop kubernetes.io/change-cause="upgrade to v2" --overwrite
+kubectl rollout status deploy/inventory-api -n shop --timeout=180s
+wait $TRAFFIC_PID
+grep -o '"version":"v[0-9]"' /tmp/rollout-traffic.log | sort | uniq -c
+grep -c "REQUEST FAILED" /tmp/rollout-traffic.log
+deployment.apps/inventory-api image updated
+deployment.apps/inventory-api annotated
+Waiting for deployment "inventory-api" rollout to finish: 1 out of 3 new replicas have been updated...
+Waiting for deployment "inventory-api" rollout to finish: 2 out of 3 new replicas have been updated...
+Waiting for deployment "inventory-api" rollout to finish: 1 old replicas are pending termination...
+deployment "inventory-api" successfully rolled out
+     34 "version":"v1"
+     46 "version":"v2"
+0
+Your v1/v2 split will differ, but the failure count should be 0. Three settings work together to achieve this:
+• maxUnavailable: 0 keeps capacity at full strength.
+• The readiness probe only admits new Pods once they can reach Redis.
+• The preStop sleep gives the endpoint controller and kube-proxy time to stop sending traffic to a Pod before gunicorn shuts down.
+Inspect the ReplicaSets the Deployment manages:
+kubectl get rs -n shop -l app=inventory-api
+kubectl rollout history deploy/inventory-api -n shop --revision=2 | grep -E 'Image|change-cause'
+NAME                       DESIRED   CURRENT   READY   AGE
+inventory-api-6d8f9c7b5d   0         0         0       25m
+inventory-api-84b7f6d9cc   3         3         3       1m
+    kubernetes.io/change-cause: upgrade to v2
+    Image:      inventory-api:v2
+    Image:      inventory-api:v2
+Step 5.3: A broken release
+A colleague pushes v3, but the image was never built:
+kubectl set image deploy/inventory-api -n shop app=inventory-api:v3
+kubectl annotate deploy/inventory-api -n shop kubernetes.io/change-cause="upgrade to v3" --overwrite
+kubectl rollout status deploy/inventory-api -n shop --timeout=60s
+kubectl get pods -n shop -l app=inventory-api
+Waiting for deployment "inventory-api" rollout to finish: 1 out of 3 new replicas have been updated...
+error: timed out waiting for the condition
+NAME                             READY   STATUS             RESTARTS   AGE
+inventory-api-84b7f6d9cc-5hj2p   2/2     Running            0          4m
+inventory-api-84b7f6d9cc-l9x7d   2/2     Running            0          4m
+inventory-api-84b7f6d9cc-w2rkc   2/2     Running            0          4m
+inventory-api-5c6f8d7b9-n4m8q    0/2     ImagePullBackOff   0          60s
+Diagnose the failure and confirm that users are unaffected:
+kubectl describe pod -n shop -l app=inventory-api | grep -E 'Failed|pull' | head -3
+kubectl exec -n shop client -- curl -s http://inventory-api/
+Warning  Failed   ...  Failed to pull image "inventory-api:v3": ... pull access denied, repository does not exist or may require authorization ...
+{"greeting":"welcome to the shop","pod":"inventory-api-84b7f6d9cc-l9x7d","service":"inventory-api","version":"v2"}
+Because maxUnavailable is 0, the old v2 Pods were never terminated. The broken release stalled harmlessly.
+Step 5.4: Roll back
+kubectl rollout undo deploy/inventory-api -n shop
+kubectl rollout status deploy/inventory-api -n shop --timeout=120s
+kubectl rollout history deploy/inventory-api -n shop
+deployment.apps/inventory-api rolled back
+deployment "inventory-api" successfully rolled out
+deployment.apps/inventory-api
+REVISION  CHANGE-CAUSE
+1         v1 initial release
+3         upgrade to v3
+4         upgrade to v2
+A rollback creates a new revision, number 4, from the old template of revision 2. Revision 2 therefore disappears from the list. To jump to a specific revision, use kubectl rollout undo deploy/inventory-api --to-revision=N.
+Do not re-apply manifests/20-inventory-api.yaml from now on unless you first update its image tags to v2. Applying it would silently roll you back to v1. This is the classic drift between imperative changes and declarative files. Update the file now so it matches the cluster:
+sed -i 's/image: inventory-api:v1/image: inventory-api:v2/g' manifests/20-inventory-api.yaml
+kubectl diff -f manifests/20-inventory-api.yaml | grep -E '^[+-] ' | grep -v -E 'generation|change-cause' || echo "no drift in images"
+Verification
+kubectl get deploy inventory-api -n shop -o jsonpath='{range .spec.template.spec.containers[*]}{.name}={.image}{"\n"}{end}'
+kubectl get deploy inventory-api -n shop -o jsonpath='{.status.readyReplicas}/{.spec.replicas}{"\n"}'
+kubectl exec -n shop client -- curl -s http://inventory-api/ | grep -o '"version":"v2"'
+app=inventory-api:v2
+log-shipper=busybox:1.36
+3/3
+"version":"v2"
+
+Task 6: Exposing the App with Ingress, a CRD-based Middleware and NetworkPolicies
+Goal: publish the API on http://inventory.local through Traefik, add a security header using a Traefik custom resource, and then lock down Pod-to-Pod traffic.
+Step 6.1: Discover the CRDs that extend the cluster
+kubectl get crd | grep traefik.io
+kubectl api-resources --api-group=traefik.io
+kubectl get ingressclass
+ingressroutes.traefik.io                    2024-..
+middlewares.traefik.io                      2024-..
+...
+NAME                SHORTNAMES   APIVERSION            NAMESPACED   KIND
+ingressroutes                    traefik.io/v1alpha1   true         IngressRoute
+middlewares                      traefik.io/v1alpha1   true         Middleware
+...
+NAME      CONTROLLER                      PARAMETERS   AGE
+traefik   traefik.io/ingress-controller   <none>       40m
+Step 6.2: Create a Middleware and an Ingress
+cd ~/ckad-lab
+cat <<'EOF' > manifests/50-ingress.yaml
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: inventory-headers
+  namespace: shop
+spec:
+  headers:
+    customResponseHeaders:
+      X-Served-By: inventory-platform
+    contentTypeNosniff: true
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: inventory
+  namespace: shop
+  annotations:
+    # <namespace>-<middleware name>@kubernetescrd
+    traefik.ingress.kubernetes.io/router.middlewares: shop-inventory-headers@kubernetescrd
+spec:
+  ingressClassName: traefik
+  rules:
+  - host: inventory.local
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: inventory-api
+            port:
+              number: 80
+EOF
+kubectl apply -f manifests/50-ingress.yaml
+kubectl get ingress -n shop
+sleep 5
+curl -s -H 'Host: inventory.local' http://localhost:8080/
+curl -si -H 'Host: inventory.local' http://localhost:8080/ | grep -iE '^HTTP|x-served-by|x-content-type'
+curl -s -o /dev/null -w 'no host header -> %{http_code}\n' http://localhost:8080/
+middleware.traefik.io/inventory-headers created
+ingress.networking.k8s.io/inventory created
+NAME        CLASS     HOSTS             ADDRESS      PORTS   AGE
+inventory   traefik   inventory.local   172.18.0.3   80      3s
+{"greeting":"welcome to the shop","pod":"inventory-api-84b7f6d9cc-5hj2p","service":"inventory-api","version":"v2"}
+HTTP/1.1 200 OK
+X-Content-Type-Options: nosniff
+X-Served-By: inventory-platform
+no host header -> 404
+The request path is: host :8080, then the k3d load balancer container, then the Traefik Service, then the Traefik Pod, then the inventory-api Service, then the Pods.
+Step 6.3: Record the open state before applying policies
+kubectl exec -n shop client -- sh -c 'curl -s -m 3 http://redis:6379/ >/dev/null; echo "client -> redis curl exit $?"'
+kubectl run probe --rm -i --restart=Never -n shop --image=curlimages/curl:8.10.1 -- \
+  sh -c 'curl -s -m 3 -o /dev/null -w "unlabelled -> api HTTP %{http_code}\n" http://inventory-api/ || echo "BLOCKED (curl exit $?)"'
+client -> redis curl exit 1
+unlabelled -> api HTTP 200
+pod "probe" deleted
+A curl exit code other than 28 means the TCP connection was established. Here Redis answered with a non-HTTP reply. Exit code 28 would mean a timeout, which is what a NetworkPolicy drop looks like.
+Step 6.4: Apply the baseline policies
+These are a namespace-wide default deny for ingress, plus a rule that only lets the API reach Redis:
+cat <<'EOF' > manifests/60-netpol-baseline.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-redis-from-api
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app: redis
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: inventory-api
+    ports:
+    - protocol: TCP
+      port: 6379
+EOF
+kubectl apply -f manifests/60-netpol-baseline.yaml
+sleep 5
+curl -s -m 5 -o /dev/null -w 'ingress -> %{http_code}\n' -H 'Host: inventory.local' http://localhost:8080/
+networkpolicy.networking.k8s.io/default-deny-ingress created
+networkpolicy.networking.k8s.io/allow-redis-from-api created
+ingress -> 504
+The API is now unreachable, even from Traefik. This is correct, because nothing allows ingress to the API Pods yet. Depending on timing you may see 504 (Gateway Timeout) or 502.
+Step 6.5: Write the API ingress policy (your work)
+Specification for manifests/61-netpol-api.yaml:
+• The policy is named allow-api-ingress and applies to Pods labelled app=inventory-api.
+• It allows TCP 8080 (the Pod port, not the Service port 80) from exactly two sources:
+1. Traefik Pods (app.kubernetes.io/name=traefik) in namespace kube-system. This must be one peer that combines namespaceSelector and podSelector.
+2. Pods in the shop namespace labelled access=inventory-client.
+• Nothing else may reach the API.
+First, confirm the labels you will select on:
+kubectl get pods -n kube-system -l app.kubernetes.io/name=traefik --show-labels | cut -c1-120
+kubectl get ns kube-system --show-labels
+Starter file:
+cat <<'EOF' > manifests/61-netpol-api.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-api-ingress
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: {}            # TODO: select the inventory-api pods
+  policyTypes:
+  - Ingress
+  ingress:
+  - from: []
+    # TODO peer 1: namespaceSelector (kube-system) AND podSelector (traefik) in ONE list item
+    # TODO peer 2: podSelector access=inventory-client
+    ports:
+    - protocol: TCP
+      port: 8080
+EOF
+Be careful about the classic mistake. Writing - namespaceSelector: ... and - podSelector: ... as two separate list items means "any Pod in kube-system OR any Pod with that label in shop". A single item that contains both keys means AND.
+Reference solution
+cat <<'EOF' > manifests/61-netpol-api.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-api-ingress
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app: inventory-api
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: traefik
+    - podSelector:
+        matchLabels:
+          access: inventory-client
+    ports:
+    - protocol: TCP
+      port: 8080
+EOF
+kubectl apply -f manifests/61-netpol-api.yaml
+kubectl get netpol -n shop
+networkpolicy.networking.k8s.io/allow-api-ingress created
+NAME                   POD-SELECTOR        AGE
+allow-api-ingress      app=inventory-api   2s
+allow-redis-from-api   app=redis           1m
+default-deny-ingress   <none>              1m
+Verification
+sleep 5
+curl -s -o /dev/null -w 'ingress -> %{http_code}\n' -H 'Host: inventory.local' http://localhost:8080/
+kubectl exec -n shop client -- curl -s -o /dev/null -w 'client -> api %{http_code}\n' http://inventory-api/
+kubectl exec -n shop client -- sh -c 'curl -s -m 3 http://redis:6379/ >/dev/null; echo "client -> redis curl exit $?"'
+kubectl run probe --rm -i --restart=Never -n shop --image=curlimages/curl:8.10.1 -- \
+  sh -c 'curl -s -m 3 -o /dev/null http://inventory-api/ && echo REACHABLE || echo "BLOCKED (curl exit $?)"'
+kubectl get pods -n shop -l app=inventory-api
+ingress -> 200
+client -> api 200
+client -> redis curl exit 28
+BLOCKED (curl exit 28)
+pod "probe" deleted
+NAME                             READY   STATUS    RESTARTS   AGE
+inventory-api-84b7f6d9cc-5hj2p   2/2     Running   0          15m
+...
+The API Pods stay 2/2 Ready, which proves that API-to-Redis traffic is still allowed. price-service is now also unreachable, because the default deny covers it. That is the intended result: every new service must declare who may talk to it.
+
+Task 7: Batch Workloads and RBAC with Jobs, CronJobs and ServiceAccounts
+Goal: seed the inventory with an indexed parallel Job, and schedule a report CronJob that runs under a least-privilege ServiceAccount. Along the way you will also meet a removed API version.
+Step 7.1: Create a ServiceAccount, Role and RoleBinding
+The report needs to read Pods and ConfigMaps in shop, and nothing else.
+cd ~/ckad-lab
+cat <<'EOF' > manifests/70-rbac.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: reporter
+  namespace: shop
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: inventory-reporter
+  namespace: shop
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: reporter-binding
+  namespace: shop
+subjects:
+- kind: ServiceAccount
+  name: reporter
+  namespace: shop
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: inventory-reporter
+EOF
+kubectl apply -f manifests/70-rbac.yaml
+SA=system:serviceaccount:shop:reporter
+for check in "list pods" "get configmaps" "delete pods" "list secrets" "create deployments"; do
+  printf '%-20s %s\n' "$check" "$(kubectl auth can-i $check -n shop --as=$SA)"
+done
+kubectl auth can-i list pods -n default --as=$SA
+serviceaccount/reporter created
+role.rbac.authorization.k8s.io/inventory-reporter created
+rolebinding.rbac.authorization.k8s.io/reporter-binding created
+list pods            yes
+get configmaps       yes
+delete pods          no
+list secrets         no
+create deployments   no
+no
+The equivalent imperative commands are kubectl create sa reporter -n shop, then kubectl create role inventory-reporter --verb=get,list,watch --resource=pods -n shop, then kubectl create rolebinding ... --role=inventory-reporter --serviceaccount=shop:reporter.
+Step 7.2: Run an indexed parallel Job
+cat <<'EOF' > manifests/71-seed-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: seed-inventory
+  namespace: shop
+spec:
+  completionMode: Indexed      # each pod gets JOB_COMPLETION_INDEX 0..4
+  completions: 5
+  parallelism: 2
+  backoffLimit: 3
+  activeDeadlineSeconds: 180
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        access: inventory-client   # allowed through the API NetworkPolicy
+        app: seed-inventory
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: seed
+        image: curlimages/curl:8.10.1
+        command:
+        - sh
+        - -c
+        - |
+          set -e
+          set -- apples bananas cherries dates figs
+          shift "$JOB_COMPLETION_INDEX"
+          echo "index $JOB_COMPLETION_INDEX seeding item $1"
+          curl -sf -X POST "http://inventory-api/items/$1"
+          echo
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+EOF
+kubectl apply -f manifests/71-seed-job.yaml
+kubectl wait --for=condition=complete job/seed-inventory -n shop --timeout=180s
+kubectl get job seed-inventory -n shop
+kubectl logs -n shop -l job-name=seed-inventory --prefix | sort
+job.batch/seed-inventory created
+job.batch/seed-inventory condition met
+NAME             STATUS     COMPLETIONS   DURATION   AGE
+seed-inventory   Complete   5/5           12s        12s
+[pod/seed-inventory-0-x7k2p/seed] index 0 seeding item apples
+[pod/seed-inventory-0-x7k2p/seed] {"count":1,"item":"apples"}
+[pod/seed-inventory-1-...] index 1 seeding item bananas
+...
+curl -f makes HTTP errors fail the container, so the Job retries up to backoffLimit times. Without the access=inventory-client label, every attempt would time out against the NetworkPolicy. Try removing it later if you want to see a Job fail with BackoffLimitExceeded.
+Step 7.3: Write the report CronJob (your work)
+Specification for manifests/72-report-cronjob.yaml:
+• Schedule and history:
+• It is named inventory-report, runs every minute, and uses concurrencyPolicy: Forbid and startingDeadlineSeconds: 30.
+• It keeps 2 successful Jobs and 1 failed Job.
+• Job template: backoffLimit: 1 and activeDeadlineSeconds: 50.
+• Pod:
+• It runs as ServiceAccount reporter, with restartPolicy: OnFailure.
+• It has the labels access: inventory-client and app: inventory-report.
+• It uses the same security contexts as the seed Job.
+• Container report (curlimages/curl:8.10.1) runs the script given in the starter. The script prints the inventory, then calls the Kubernetes API with the mounted ServiceAccount token, once for Pods and once for Secrets.
+Starter file:
+cat <<'EOF' > manifests/72-report-cronjob.yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: inventory-report
+  namespace: shop
+spec:
+  schedule: "TODO"
+  # TODO: concurrencyPolicy, startingDeadlineSeconds, successfulJobsHistoryLimit, failedJobsHistoryLimit
+  jobTemplate:
+    spec:
+      # TODO: backoffLimit, activeDeadlineSeconds
+      template:
+        metadata:
+          labels: {}           # TODO
+        spec:
+          # TODO: serviceAccountName, restartPolicy, pod securityContext
+          containers:
+          - name: report
+            image: curlimages/curl:8.10.1
+            command:
+            - sh
+            - -c
+            - |
+              SA_DIR=/var/run/secrets/kubernetes.io/serviceaccount
+              TOKEN=$(cat $SA_DIR/token)
+              API=https://kubernetes.default.svc/api/v1/namespaces/shop
+              echo "inventory: $(curl -sf http://inventory-api/items)"
+              echo "pods-list: $(curl -s -o /dev/null -w '%{http_code}' --cacert $SA_DIR/ca.crt -H "Authorization: Bearer $TOKEN" $API/pods)"
+              echo "secrets-list: $(curl -s -o /dev/null -w '%{http_code}' --cacert $SA_DIR/ca.crt -H "Authorization: Bearer $TOKEN" $API/secrets)"
+            # TODO: container securityContext
+EOF
+Reference solution
+cat <<'EOF' > manifests/72-report-cronjob.yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: inventory-report
+  namespace: shop
+spec:
+  schedule: "*/1 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 30
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 50
+      template:
+        metadata:
+          labels:
+            access: inventory-client
+            app: inventory-report
+        spec:
+          serviceAccountName: reporter
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 100
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: report
+            image: curlimages/curl:8.10.1
+            command:
+            - sh
+            - -c
+            - |
+              SA_DIR=/var/run/secrets/kubernetes.io/serviceaccount
+              TOKEN=$(cat $SA_DIR/token)
+              API=https://kubernetes.default.svc/api/v1/namespaces/shop
+              echo "inventory: $(curl -sf http://inventory-api/items)"
+              echo "pods-list: $(curl -s -o /dev/null -w '%{http_code}' --cacert $SA_DIR/ca.crt -H "Authorization: Bearer $TOKEN" $API/pods)"
+              echo "secrets-list: $(curl -s -o /dev/null -w '%{http_code}' --cacert $SA_DIR/ca.crt -H "Authorization: Bearer $TOKEN" $API/secrets)"
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: ["ALL"]
+EOF
+Apply it, and trigger a run immediately instead of waiting for the schedule:
+kubectl apply -f manifests/72-report-cronjob.yaml
+kubectl create job report-manual --from=cronjob/inventory-report -n shop
+kubectl wait --for=condition=complete job/report-manual -n shop --timeout=90s
+kubectl logs -n shop job/report-manual
+cronjob.batch/inventory-report created
+job.batch/report-manual created
+job.batch/report-manual condition met
+inventory: {"apples":1,"bananas":1,"cherries":1,"dates":1,"figs":1,"widget":1}
+pods-list: 200
+secrets-list: 403
+The 200 and 403 results are RBAC working at the HTTP level, using the projected ServiceAccount token. Item counts may be higher if you posted extra items earlier.
+Step 7.4: A removed API version
+An old runbook contains this manifest:
+cat <<'EOF' > legacy/legacy-cronjob.yaml
+apiVersion: batch/v1beta1
+kind: CronJob
+metadata:
+  name: legacy-report
+  namespace: shop
+spec:
+  schedule: "0 3 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: report
+            image: curlimages/curl:8.10.1
+            command: ["curl", "-s", "http://inventory-api/items"]
+EOF
+kubectl apply -f legacy/legacy-cronjob.yaml
+kubectl api-versions | grep '^batch/'
+kubectl explain cronjob | head -4
+error: resource mapping not found for name: "legacy-report" namespace: "shop" from "legacy/legacy-cronjob.yaml": no matches for kind "CronJob" in version "batch/v1beta1"
+ensure CRDs are installed first
+batch/v1
+GROUP:      batch
+KIND:       CronJob
+VERSION:    v1
+batch/v1beta1 CronJob was removed in Kubernetes 1.25. Fix the file so it uses the served version, and validate it with a server-side dry run. Do not actually create it.
+sed -i 's#apiVersion: batch/v1beta1#apiVersion: batch/v1#' legacy/legacy-cronjob.yaml
+kubectl apply -f legacy/legacy-cronjob.yaml --dry-run=server
+Warning: would violate PodSecurity "restricted:latest": ...
+cronjob.batch/legacy-report created (server dry run)
+Verification
+Wait for at least one scheduled run:
+sleep 75
+kubectl get cronjob inventory-report -n shop
+kubectl get jobs -n shop
+kubectl get job seed-inventory -n shop -o jsonpath='{.status.succeeded}{"\n"}'
+NAME               SCHEDULE      TIMEZONE   SUSPEND   ACTIVE   LAST SCHEDULE   AGE
+inventory-report   */1 * * * *   <none>     False     0        20s             2m
+NAME                          STATUS     COMPLETIONS   DURATION   AGE
+inventory-report-28812345     Complete   1/1           5s         20s
+report-manual                 Complete   1/1           5s         2m
+seed-inventory                Complete   5/5           12s        5m
+5
+
+Task 8: Package and Release with Helm
+Goal: turn the application into a reusable Helm chart and run the full release lifecycle in a separate shop-staging namespace: install, upgrade, inspect history and roll back.
+Step 8.1: Create the chart skeleton
+mkdir -p ~/ckad-lab/chart/inventory/templates
+cd ~/ckad-lab/chart
+cat <<'EOF' > inventory/Chart.yaml
+apiVersion: v2
+name: inventory
+description: Inventory API with a Redis backend for staging environments
+type: application
+version: 0.1.0
+appVersion: "v1"
+EOF
+cat <<'EOF' > inventory/values.yaml
+replicaCount: 1
+image:
+  repository: inventory-api
+  tag: v1
+  pullPolicy: IfNotPresent
+greeting: "hello from staging"
+service:
+  port: 80
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 300m
+    memory: 192Mi
+redis:
+  image: redis:7.2-alpine
+  password: change-me-staging
+EOF
+cat <<'EOF' > inventory/templates/secret.yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .Release.Name }}-redis-auth
+type: Opaque
+data:
+  REDIS_PASSWORD: {{ .Values.redis.password | b64enc | quote }}
+EOF
+cat <<'EOF' > inventory/templates/configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-inventory-config
+data:
+  GREETING: {{ .Values.greeting | quote }}
+  REDIS_HOST: {{ .Release.Name }}-redis
+  REDIS_PORT: "6379"
+EOF
+cat <<'EOF' > inventory/templates/redis.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-redis
+  labels:
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: redis
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: redis
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      containers:
+      - name: redis
+        image: {{ .Values.redis.image }}
+        args: ["redis-server", "--requirepass", "$(REDIS_PASSWORD)"]
+        env:
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Release.Name }}-redis-auth
+              key: REDIS_PASSWORD
+        ports:
+        - containerPort: 6379
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-redis
+spec:
+  selector:
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+  - port: 6379
+    targetPort: 6379
+EOF
+cat <<'EOF' > inventory/templates/NOTES.txt
+Inventory API {{ .Values.image.tag }} is deployed as release "{{ .Release.Name }}" in namespace {{ .Release.Namespace }}.
+Test it with:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ .Release.Name }}-inventory-api 9090:{{ .Values.service.port }}
+  curl http://localhost:9090/
+EOF
+Step 8.2: Write the application template (your work)
+Specification for inventory/templates/app.yaml:
+Deployment {{ .Release.Name }}-inventory-api
+• Labels: app.kubernetes.io/name: inventory-api, app.kubernetes.io/instance: <release>, app.kubernetes.io/managed-by: <.Release.Service>, and helm.sh/chart: <name>-<version>.
+• Selector: only the name and instance labels.
+• Replicas: taken from .Values.replicaCount.
+• Image: "<repository>:<tag>" from values, with imagePullPolicy from values.
+• Pod annotation: checksum/config set to the sha256 of the rendered configmap.yaml. This makes Pods restart automatically when the configuration changes.
+• Security: runAsNonRoot: true and runAsUser: 10001.
+• Container:
+• envFrom the release ConfigMap, and REDIS_PASSWORD from the release Secret;
+• port http on 8080;
+• a readiness probe on /ready and a liveness probe on /healthz;
+• resources rendered from .Values.resources using toYaml and nindent.
+Service {{ .Release.Name }}-inventory-api
+• It forwards .Values.service.port to the named port http.
+Starter file:
+cat <<'EOF' > inventory/templates/app.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-inventory-api
+  labels:
+    app.kubernetes.io/name: inventory-api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    # TODO: managed-by and helm.sh/chart labels
+spec:
+  replicas: 1                      # TODO: from values
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: inventory-api
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: inventory-api
+        app.kubernetes.io/instance: {{ .Release.Name }}
+      annotations: {}              # TODO: checksum/config
+    spec:
+      securityContext: {}          # TODO
+      containers:
+      - name: app
+        image: "TODO"              # TODO: repository:tag from values
+        ports:
+        - name: http
+          containerPort: 8080
+        # TODO: envFrom + REDIS_PASSWORD
+        # TODO: readinessProbe /ready, livenessProbe /healthz
+        resources: {}              # TODO: toYaml .Values.resources | nindent 10
+---
+# TODO: Service {{ .Release.Name }}-inventory-api, port .Values.service.port -> targetPort http
+EOF
+Reference solution
+cat <<'EOF' > inventory/templates/app.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-inventory-api
+  labels:
+    app.kubernetes.io/name: inventory-api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: inventory-api
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: inventory-api
+        app.kubernetes.io/instance: {{ .Release.Name }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+      - name: app
+        image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        ports:
+        - name: http
+          containerPort: 8080
+        envFrom:
+        - configMapRef:
+            name: {{ .Release.Name }}-inventory-config
+        env:
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Release.Name }}-redis-auth
+              key: REDIS_PASSWORD
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: http
+          periodSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          {{- toYaml .Values.resources | nindent 10 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-inventory-api
+  labels:
+    app.kubernetes.io/name: inventory-api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  selector:
+    app.kubernetes.io/name: inventory-api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+  - name: http
+    port: {{ .Values.service.port }}
+    targetPort: http
+EOF
+Step 8.3: Lint, render and install
+helm lint ./inventory
+helm template staging ./inventory --set image.tag=v2 | grep -E '^kind:|image:'
+helm install staging ./inventory -n shop-staging --create-namespace --wait --timeout 3m
+kubectl get all -n shop-staging
+==> Linting ./inventory
+[INFO] Chart.yaml: icon is recommended
+1 chart(s) linted, 0 chart(s) failed
+kind: Secret
+kind: ConfigMap
+kind: Service
+kind: Service
+kind: Deployment
+kind: Deployment
+        image: "inventory-api:v2"
+        image: redis:7.2-alpine
+NAME: staging
+LAST DEPLOYED: ...
+NAMESPACE: shop-staging
+STATUS: deployed
+REVISION: 1
+NOTES:
+Inventory API v1 is deployed as release "staging" in namespace shop-staging.
+...
+NAME                                         READY   STATUS    RESTARTS   AGE
+pod/staging-inventory-api-6b5d...            1/1     Running   0          20s
+pod/staging-redis-7f9c...                    1/1     Running   0          20s
+...
+Test it through a port-forward:
+kubectl -n shop-staging port-forward svc/staging-inventory-api 9090:80 > /tmp/pf.log 2>&1 &
+PF_PID=$!
+sleep 3
+curl -s http://localhost:9090/
+kill $PF_PID
+{"greeting":"hello from staging","pod":"staging-inventory-api-6b5d...","service":"inventory-api","version":"v1"}
+Step 8.4: Upgrade, inspect history and roll back
+helm upgrade staging ./inventory -n shop-staging \
+  --set image.tag=v2 --set replicaCount=2 --set greeting="staging v2 preview" \
+  --wait --timeout 3m
+helm get values staging -n shop-staging
+kubectl get deploy staging-inventory-api -n shop-staging -o jsonpath='{.spec.replicas} {.spec.template.spec.containers[0].image}{"\n"}'
+helm rollback staging 1 -n shop-staging --wait --timeout 3m
+helm history staging -n shop-staging
+Release "staging" has been upgraded. Happy Helming!
+...
+REVISION: 2
+USER-SUPPLIED VALUES:
+greeting: staging v2 preview
+image:
+  tag: v2
+replicaCount: 2
+2 inventory-api:v2
+Rollback was a success! Happy Helming!
+REVISION  UPDATED   STATUS      CHART            APP VERSION  DESCRIPTION
+1         ...       superseded  inventory-0.1.0  v1           Install complete
+2         ...       superseded  inventory-0.1.0  v1           Upgrade complete
+3         ...       deployed    inventory-0.1.0  v1           Rollback to 1
+Verification
+helm status staging -n shop-staging | grep -E '^STATUS|^REVISION'
+kubectl get deploy staging-inventory-api -n shop-staging -o jsonpath='{.spec.replicas} {.spec.template.spec.containers[0].image}{"\n"}'
+kubectl get cm staging-inventory-config -n shop-staging -o jsonpath='{.data.GREETING}{"\n"}'
+STATUS: deployed
+REVISION: 3
+1 inventory-api:v1
+hello from staging
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your docker group membership is not active in the current session.	Log out of SSH and back in, then run id and check that it lists docker.
+k3d cluster create fails with port is already allocated	Something on the host already uses port 8080.	Run sudo ss -ltnp | grep 8080. Free the port, or recreate the cluster with another port, e.g. --port "8081:80@loadbalancer", and use that port in every curl.
+Pod ErrImagePull for inventory-api:v1 or v2	The image was not imported, the tag is wrong, or the cluster was recreated.	Run k3d image import inventory-api:v1 inventory-api:v2 -c ckad. Never use :latest for local images.
+failed quota: shop-quota: must specify limits.cpu ...	The quota tracks CPU and memory, but the container has no requests or limits and there is no LimitRange.	Apply manifests/01-limitrange.yaml, or set resources explicitly.
+exceeded quota: shop-quota, requested: ..., used: ..., limited: ...	The namespace is out of budget, often during a rollout surge or when leftover test Pods are running.	Run kubectl describe quota shop-quota -n shop, delete stray Pods, or lower maxSurge.
+Pod CreateContainerConfigError	A ConfigMap or Secret, or a key inside it, is missing.	kubectl describe pod names the missing object or key. Create it, or fix the reference.
+Pod stuck at Init:0/1	Redis is not reachable: Redis is not running, the Service name is wrong, or a NetworkPolicy blocks it.	Run kubectl logs <pod> -c wait-for-redis, kubectl get endpoints redis -n shop, and kubectl get netpol -n shop.
+app in CrashLoopBackOff with errors about /tmp or a read-only file system	The root filesystem is read-only and no writable /tmp was mounted.	Add the tmp emptyDir volume and its mount. Run kubectl logs <pod> -c app --previous to see the crash.
+Pods show 1/2 Running and Service endpoints are empty	Readiness is failing: Redis is down or the password is wrong.	Run kubectl exec <pod> -c app -- python -c "import urllib.request as u;print(u.urlopen('http://localhost:8080/ready').read())". Check the redis-auth Secret.
+Pod Security Warning: would violate PodSecurity "restricted:latest" on inventory-api	One of the required hardening fields is missing.	The warning text names the field and container. Add allowPrivilegeEscalation: false, capabilities.drop: ["ALL"], runAsNonRoot and the seccomp profile.
+Ingress returns 404 page not found	The Host header is missing or wrong, or ingressClassName is wrong.	Use -H 'Host: inventory.local'. Run kubectl describe ingress inventory -n shop.
+Ingress returns 502 or 504 after applying NetworkPolicies	The Traefik peer in allow-api-ingress does not match, often because of an OR/AND mix-up or a wrong label.	Compare the policy with kubectl get pods -n kube-system -l app.kubernetes.io/name=traefik --show-labels.
+Probes start failing only after the default-deny policy	The policy engine treats node-originated probe traffic as external. This is not expected on k3s, but can happen with other CNIs.	Find the node IP with kubectl get node -o wide, and add an ipBlock peer with <node-ip>/32 to the API policy.
+kubectl top: Metrics API not available	metrics-server is still starting or has not scraped yet.	Wait 60 seconds. Run kubectl -n kube-system rollout status deploy/metrics-server.
+A Job never completes and kubectl get job shows failures	The Pod cannot reach the API (missing access=inventory-client label) or curl got an HTTP error.	Run kubectl logs -l job-name=<job> -n shop and kubectl describe job <job>. Look for BackoffLimitExceeded.
+A CronJob shows no runs	The schedule has not fired yet, or suspend: true is set.	Run kubectl create job test --from=cronjob/inventory-report -n shop to test immediately.
+no matches for kind "CronJob" in version "batch/v1beta1"	The manifest uses a removed API version.	Use batch/v1. Check served versions with kubectl api-versions and kubectl explain <kind>.
+Helm cannot re-use a name that is still in use	The release already exists.	Use helm upgrade --install, or run helm uninstall staging -n shop-staging first.
+Helm install times out	A Pod is not becoming ready.	Run kubectl get pods -n shop-staging, then kubectl describe pod. helm template lets you inspect the rendered YAML.
+PVC redis-data stays Pending	This is normal before the first Pod is scheduled, because of WaitForFirstConsumer.	Deploy Redis. If it stays Pending, run kubectl -n kube-system logs deploy/local-path-provisioner.
+Challenge Extension
+Canary release with Kustomize. Release a v3 of the API to roughly 25 percent of traffic in shop without touching the stable Deployment. Manage the canary entirely with Kustomize.
+Requirements:
+1. Build the image. Build inventory-api:v3 with --build-arg APP_VERSION=v3 and import it into the cluster.
+2. Create the base. Create ~/ckad-lab/kustomize/base/ containing:
+• a deployment.yaml that holds only the Deployment document copied from manifests/20-inventory-api.yaml;
+• a kustomization.yaml that lists it.
+3. Create the overlay. Create ~/ckad-lab/kustomize/overlays/canary/kustomization.yaml. It must use:
+• resources: [../../base];
+• nameSuffix: -canary;
+• a labels entry adding track: canary with includeSelectors: true and includeTemplates: true;
+• an images entry setting inventory-api to newTag: v3;
+• a patch that sets replicas: 1.
+4. Inspect, then apply. Render the overlay with kubectl kustomize. Confirm that both the init container and the app container use v3, and that the selector contains track: canary. Then apply it with kubectl apply -k.
+5. Confirm traffic sharing. The existing inventory-api Service selects only app=inventory-api, so it now load-balances across 3 stable Pods and 1 canary Pod. The existing NetworkPolicy also covers the canary automatically.
+6. Check the quota. The canary must fit inside the namespace quota. Prove it with kubectl describe quota.
+7. Clean up the canary. Remove it with kubectl delete -k overlays/canary and confirm that only v2 answers again.
+Verification:
+kubectl get deploy -n shop -l track=canary
+kubectl exec -n shop client -- sh -c 'for i in $(seq 1 60); do curl -s http://inventory-api/; echo; done' \
+  | grep -o '"version":"v[0-9]"' | sort | uniq -c
+NAME                   READY   UP-TO-DATE   AVAILABLE   AGE
+inventory-api-canary   1/1     1            1           30s
+     45 "version":"v2"
+     15 "version":"v3"
+The split is approximate. Anything around 10 to 20 v3 responses out of 60 is correct.
+The stable Deployment's selector, app=inventory-api, also matches the canary Pods' labels. Kubernetes prevents the two controllers from fighting because of owner references, but the overlap is a design smell. Explain in your notes how you would label a new application from day one (for example track: stable in the stable selector) to avoid it. Remember that a Deployment selector is immutable.
+Validation Checklist
+Save this script and run it at the end. Every line should print PASS.
+cat <<'EOF' > ~/ckad-lab/validate.sh
+#!/usr/bin/env bash
+# Validation for the Kubernetes Application Developer lab
+NS=shop
+PASS=0
+FAIL=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    echo "PASS  $desc"; PASS=$((PASS+1))
+  else
+    echo "FAIL  $desc"; FAIL=$((FAIL+1))
+  fi
+}
+echo "== Task 1: images"
+v=$(docker image inspect inventory-api:v1 --format '{{.Config.User}}' 2>/dev/null)
+check "Task 1: inventory-api:v1 runs as UID 10001" test "$v" = "10001"
+v=$(docker exec k3d-ckad-server-0 k3s crictl images 2>/dev/null | grep -c 'inventory-api')
+check "Task 1: v1 and v2 imported into the cluster" test "${v:-0}" -ge 2
+echo "== Task 2: guardrails and configuration"
+check "Task 2: ResourceQuota shop-quota exists" kubectl get resourcequota shop-quota -n $NS
+check "Task 2: LimitRange shop-limits exists" kubectl get limitrange shop-limits -n $NS
+check "Task 2: ConfigMaps exist" kubectl get configmap inventory-config inventory-files -n $NS
+check "Task 2: Secret redis-auth exists" kubectl get secret redis-auth -n $NS
+v=$(kubectl get ns $NS -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/warn}' 2>/dev/null)
+check "Task 2: namespace warns on restricted PSS" test "$v" = "restricted"
+echo "== Task 3: workloads"
+v=$(kubectl get pvc redis-data -n $NS -o jsonpath='{.status.phase}' 2>/dev/null)
+check "Task 3: Redis PVC is Bound" test "$v" = "Bound"
+v=$(kubectl get deploy redis -n $NS -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
+check "Task 3: Redis is ready" test "$v" = "1"
+v=$(kubectl get deploy inventory-api -n $NS -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
+check "Task 3: inventory-api has 3 ready replicas" test "$v" = "3"
+v=$(kubectl get deploy inventory-api -n $NS -o jsonpath='{.spec.template.spec.containers[*].name}' 2>/dev/null)
+check "Task 3: app + log-shipper containers" test "$v" = "app log-shipper"
+v=$(kubectl get deploy inventory-api -n $NS -o jsonpath='{.spec.template.spec.initContainers[0].name}' 2>/dev/null)
+check "Task 3: init container wait-for-redis" test "$v" = "wait-for-redis"
+v=$(kubectl get deploy inventory-api -n $NS -o jsonpath='{.spec.template.spec.containers[?(@.name=="app")].securityContext.readOnlyRootFilesystem}' 2>/dev/null)
+check "Task 3: app has read-only root filesystem" test "$v" = "true"
+v=$(kubectl get deploy inventory-api -n $NS -o jsonpath='{.spec.template.spec.securityContext.runAsNonRoot}' 2>/dev/null)
+check "Task 3: pod runs as non-root" test "$v" = "true"
+v=$(kubectl get sa inventory-api -n $NS -o jsonpath='{.automountServiceAccountToken}' 2>/dev/null)
+check "Task 3: SA token automount disabled" test "$v" = "false"
+v=$(kubectl get deploy inventory-api -n $NS -o jsonpath='{.spec.template.spec.containers[?(@.name=="app")].readinessProbe.httpGet.path}' 2>/dev/null)
+check "Task 3: readiness probe on /ready" test "$v" = "/ready"
+echo "== Task 4: troubleshooting"
+v=$(kubectl get deploy price-service -n $NS -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
+check "Task 4: price-service 2 ready replicas" test "$v" = "2"
+v=$(kubectl get endpoints price-service -n $NS -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null)
+check "Task 4: price-service has endpoints" test -n "$v"
+echo "== Task 5: rollout"
+v=$(kubectl get deploy inventory-api -n $NS -o jsonpath='{.spec.template.spec.containers[?(@.name=="app")].image}' 2>/dev/null)
+check "Task 5: app image is inventory-api:v2" test "$v" = "inventory-api:v2"
+v=$(kubectl rollout history deploy/inventory-api -n $NS 2>/dev/null | grep -cE '^[0-9]+')
+check "Task 5: at least 3 revisions in history" test "${v:-0}" -ge 3
+echo "== Task 6: networking"
+check "Task 6: Ingress exists" kubectl get ingress inventory -n $NS
+check "Task 6: Middleware CR exists" kubectl get middlewares.traefik.io inventory-headers -n $NS
+v=$(kubectl get netpol -n $NS --no-headers 2>/dev/null | wc -l)
+check "Task 6: 3 NetworkPolicies" test "$v" -ge 3
+v=$(curl -s -o /dev/null -m 5 -w '%{http_code}' -H 'Host: inventory.local' http://localhost:8080/)
+check "Task 6: ingress returns 200" test "$v" = "200"
+v=$(curl -si -m 5 -H 'Host: inventory.local' http://localhost:8080/ | grep -ci 'x-served-by: inventory-platform')
+check "Task 6: middleware header present" test "${v:-0}" -ge 1
+v=$(kubectl exec -n $NS client -- curl -s -o /dev/null -m 5 -w '%{http_code}' http://inventory-api/ 2>/dev/null)
+check "Task 6: labelled client can reach API" test "$v" = "200"
+v=$(kubectl run val-probe --rm -i --restart=Never -n $NS --image=curlimages/curl:8.10.1 -- \
+    sh -c 'curl -s -m 3 -o /dev/null http://inventory-api/ && echo REACHABLE || echo BLOCKED' 2>/dev/null)
+check "Task 6: unlabelled pod is blocked" grep -q BLOCKED <<<"$v"
+echo "== Task 7: batch and RBAC"
+v=$(kubectl get job seed-inventory -n $NS -o jsonpath='{.status.succeeded}' 2>/dev/null)
+check "Task 7: seed job 5 completions" test "$v" = "5"
+v=$(kubectl get cronjob inventory-report -n $NS -o jsonpath='{.spec.schedule} {.spec.concurrencyPolicy} {.spec.jobTemplate.spec.template.spec.serviceAccountName}' 2>/dev/null)
+check "Task 7: CronJob schedule/policy/SA" test "$v" = "*/1 * * * * Forbid reporter"
+v=$(kubectl auth can-i list pods -n $NS --as=system:serviceaccount:$NS:reporter 2>/dev/null)
+check "Task 7: reporter can list pods" test "$v" = "yes"
+v=$(kubectl auth can-i list secrets -n $NS --as=system:serviceaccount:$NS:reporter 2>/dev/null)
+check "Task 7: reporter cannot list secrets" test "$v" = "no"
+v=$(kubectl exec -n $NS client -- curl -s -m 5 http://inventory-api/items 2>/dev/null)
+check "Task 7: inventory contains seeded items" grep -q '"figs"' <<<"$v"
+check "Task 7: legacy manifest fixed to batch/v1" grep -q 'apiVersion: batch/v1$' "$HOME/ckad-lab/legacy/legacy-cronjob.yaml"
+echo "== Task 8: Helm"
+v=$(helm status staging -n shop-staging 2>/dev/null | grep '^STATUS:')
+check "Task 8: release staging deployed" test "$v" = "STATUS: deployed"
+v=$(helm history staging -n shop-staging 2>/dev/null)
+check "Task 8: rollback recorded in history" grep -q 'Rollback to 1' <<<"$v"
+v=$(kubectl get deploy staging-inventory-api -n shop-staging -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)
+check "Task 8: staging runs inventory-api:v1 after rollback" test "$v" = "inventory-api:v1"
+echo
+echo "Result: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/ckad-lab/validate.sh
+~/ckad-lab/validate.sh
+== Task 1: images
+PASS  Task 1: inventory-api:v1 runs as UID 10001
+PASS  Task 1: v1 and v2 imported into the cluster
+== Task 2: guardrails and configuration
+PASS  Task 2: ResourceQuota shop-quota exists
+...
+== Task 8: Helm
+PASS  Task 8: release staging deployed
+PASS  Task 8: rollback recorded in history
+PASS  Task 8: staging runs inventory-api:v1 after rollback
+Result: 34 passed, 0 failed
+Cleanup
+Remove the lab resources. Deleting the cluster removes everything inside it, including volumes.
+helm uninstall staging -n shop-staging
+kubectl delete namespace shop shop-staging --wait=false
+k3d cluster delete ckad
+docker rmi inventory-api:v1 inventory-api:v2 2>/dev/null
+docker rmi inventory-api:v3 2>/dev/null || true
+docker image prune -f
+release "staging" uninstalled
+namespace "shop" deleted
+namespace "shop-staging" deleted
+INFO[0000] Deleting cluster 'ckad'
+...
+INFO[0003] Successfully deleted cluster ckad!
+Optionally, remove the tools and the lab directory:
+sudo rm -f /usr/local/bin/kubectl /usr/local/bin/k3d /usr/local/bin/helm
+rm -rf ~/ckad-lab /tmp/kubectl /tmp/kubectl.sha256 /tmp/helm-v3.15.4-linux-amd64.tar.gz /tmp/linux-amd64
+Summary and Key Takeaways
+• Images are the contract. A Dockerfile with a numeric non-root USER, a cached dependency layer and build arguments for versioning makes runAsNonRoot provable and builds repeatable. Local images must be imported into the cluster runtime and tagged with something other than latest.
+• Namespaces need guardrails. A ResourceQuota on CPU and memory forces every container to declare requests and limits. A LimitRange provides sane defaults and enforces bounds. Pod Security Admission in warn mode shows which workloads would fail the restricted profile without breaking anything.
+• Configuration lives outside the image. Use ConfigMaps for settings and files, and Secrets for credentials. Inject them with envFrom, secretKeyRef and volume mounts. Secrets are only base64 encoded, so RBAC is what actually protects them. subPath mounts do not receive updates.
+• Pods are designed, not just run. Init containers gate startup on dependencies. Sidecars share emptyDir volumes. Startup, liveness and readiness probes do different jobs: liveness must never depend on a downstream service. A read-only root filesystem needs explicit writable mounts.
+• Debugging is a method. Read STATUS, then events in describe, then logs (including --previous), then endpoints, then labels and selectors. Ephemeral debug containers let you inspect a minimal image without rebuilding it.
+• Releases are controlled. maxSurge and maxUnavailable: 0, together with readiness and a preStop delay, give zero-downtime rollouts. A broken image stalls harmlessly, and kubectl rollout undo recovers in seconds. Keep manifests in sync with imperative changes to avoid drift.
+• Networking is explicit. Services and Ingress expose the application, and CRDs such as Traefik's Middleware extend what the cluster can do. A default-deny NetworkPolicy plus narrowly scoped allow rules (where a namespace selector and pod selector in one peer mean AND) turns "everything can talk to everything" into least privilege.
+• Batch and identity go together. Indexed Jobs parallelise finite work, and CronJobs schedule it with concurrency and history controls. ServiceAccounts bound to minimal Roles limit what Pods can do against the API. Verify with kubectl auth can-i and real HTTP status codes.
+• Packaging makes environments reproducible. Helm charts template the same application for staging with values, checksums and history. install, upgrade and rollback give an auditable release lifecycle. Kustomize overlays (see the challenge) achieve similar goals without templating.
+
+ 
