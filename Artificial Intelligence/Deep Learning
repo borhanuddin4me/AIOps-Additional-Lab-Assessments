@@ -1,0 +1,1171 @@
+Deep Learning on CPU: Build, Debug, Regularise and Deploy Neural Networks with PyTorch
+Overview
+Scenario. You have joined the machine learning team of a small online fashion retailer. The team wants an image classifier that tags product photos into 10 garment categories. It also wants a small forecasting model for a sensor-like time series that the warehouse produces. There is no GPU budget, so everything must train on a 2-vCPU Linux server. The final classifier must run as a containerised HTTP inference service.
+You will work only in a terminal and build the full deep learning workflow:
+1. Tensors, automatic differentiation and gradient descent written from scratch.
+2. A reproducible data pipeline for the public Fashion-MNIST dataset (normalisation, train/validation/test split, sanity checks).
+3. A multilayer perceptron (MLP) baseline and a reusable training/evaluation engine.
+4. A convolutional neural network (CNN) with batch normalisation and dropout, plus per-class evaluation.
+5. Systematic debugging of a broken training script.
+6. Regularisation experiments: dropout, weight decay, data augmentation, learning-rate scheduling and early stopping.
+7. An LSTM sequence model for time-series forecasting, with gradient clipping and a baseline comparison.
+8. ONNX export, numerical parity checks, and a Dockerised FastAPI + ONNX Runtime inference API tested with curl.
+Estimated time: 2.5 to 3 hours. CPU training runs take about 15 minutes of that.
+Learning Objectives
+By the end of this lab you will be able to:
+• Manipulate tensors (shapes, broadcasting, reshaping) and use autograd to compute gradients and run gradient descent manually.
+• Build a reproducible Dataset/DataLoader pipeline with correct normalisation and leakage-free splits.
+• Implement a standard PyTorch training loop (zero_grad, forward, loss, backward, step) and a correct evaluation loop (eval() and no_grad()).
+• Design a CNN, reason about layer output shapes and parameter counts, and interpret a classification report and confusion matrix.
+• Diagnose common training failures: wrong output activation, missing zero_grad, a bad learning rate, and missing eval mode. Use sanity checks such as the initial-loss check and the overfit-one-batch test.
+• Measure overfitting (generalisation gap) and reduce it with dropout, weight decay, augmentation, cosine LR scheduling and early stopping.
+• Build and train an LSTM forecaster with gradient clipping and compare it against a naive baseline.
+• Export a model to ONNX, verify numerical parity, and serve it in a container behind a REST API without training/serving skew.
+Prerequisites
+• Comfortable with bash, editing files with nano or vim, and basic Python.
+• Basic knowledge of neural networks: neurons, activation functions, loss functions, gradient descent, overfitting.
+• The lab server: Ubuntu 22.04, non-root user with sudo, internet access for apt/pip/docker pull.
+• About 4 GB of free disk space (PyTorch CPU wheels, dataset, one Docker image).
+Lab Environment Setup
+Step 1 - Install system packages
+sudo apt-get update
+sudo apt-get install -y python3-venv python3-pip git curl jq file nano docker.io
+sudo systemctl enable --now docker
+python3 --version
+sudo docker --version
+Expected output (versions may differ slightly):
+Python 3.10.12
+Docker version 24.0.7, build 24.0.7-0ubuntu2~22.04.1
+Step 2 - Create the project directory and a Python virtual environment
+mkdir -p ~/dl-lab/{models,results,serve}
+cd ~/dl-lab
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+Step 3 - Install pinned CPU-only deep learning libraries
+The +cpu builds are much smaller than the default CUDA builds and need no GPU. Install NumPy 1.26.4 together with PyTorch, because PyTorch 2.3.x was compiled against NumPy 1.x.
+pip install torch==2.3.1+cpu torchvision==0.18.1+cpu numpy==1.26.4 \
+  --extra-index-url https://download.pytorch.org/whl/cpu
+pip install scikit-learn==1.5.1 onnx==1.16.1 onnxruntime==1.18.1 protobuf==4.25.3
+Step 4 - Confirm the stack
+python - <<'EOF'
+import torch, torchvision, numpy, sklearn, onnx, onnxruntime
+print("torch       ", torch.__version__)
+print("torchvision ", torchvision.__version__)
+print("numpy       ", numpy.__version__)
+print("sklearn     ", sklearn.__version__)
+print("onnx        ", onnx.__version__)
+print("onnxruntime ", onnxruntime.__version__)
+print("cuda        ", torch.cuda.is_available())
+print("cpu threads ", torch.get_num_threads())
+EOF
+Expected output:
+torch        2.3.1+cpu
+torchvision  0.18.1+cpu
+numpy        1.26.4
+sklearn      1.5.1
+onnx         1.16.1
+onnxruntime  1.18.1
+cuda         False
+cpu threads  2
+Step 5 - Confirm Docker works
+sudo docker run --rm hello-world | grep "Hello from Docker"
+Hello from Docker!
+	Every later task assumes you are in ~/dl-lab with the virtual environment active. If you open a new SSH session, first run: cd ~/dl-lab && source .venv/bin/activate
+
+Task 1: Tensors, Autograd and Gradient Descent from Scratch
+Goal: Understand the mechanics every framework hides. These are tensor shapes, the computational graph, gradient accumulation, and the parameter update step.
+Step 1 - Tensor shapes and broadcasting
+cat <<'EOF' > tensors.py
+import torch
+torch.manual_seed(0)
+x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+print("x shape:              ", tuple(x.shape))
+print("x.T @ x shape:        ", tuple((x.T @ x).shape))
+b = torch.tensor([1.0, 2.0, 3.0, 4.0])          # shape (4,) broadcasts over rows
+print("broadcast add, row 0: ", (x + b)[0].tolist())
+imgs = torch.randn(32, 1, 28, 28)               # a batch of 32 grayscale images (N, C, H, W)
+flat = imgs.view(imgs.size(0), -1)              # what nn.Flatten does
+print("flattened batch:      ", tuple(flat.shape))
+print("per-channel mean shape:", tuple(imgs.mean(dim=(0, 2, 3)).shape))
+EOF
+python tensors.py
+Expected output:
+x shape:               (3, 4)
+x.T @ x shape:         (4, 4)
+broadcast add, row 0:  [1.0, 3.0, 5.0, 7.0]
+flattened batch:       (32, 784)
+per-channel mean shape: (1,)
+Step 2 - Write the autograd and linear regression script (TODOs for you)
+Specification:
+• Part A computes the derivative of y = x^3 + 2x at x = 2 with autograd. It then calls backward() a second time without clearing, to show that gradients accumulate.
+• Part B fits y = w*x + b to noisy data generated from y = 3x + 2 using only tensors and autograd. You may not use torch.optim or nn.Module. Complete the four TODOs:
+1. Forward pass: y_hat = X * w + b
+2. Mean squared error loss
+3. Backward pass
+4. Parameter update inside torch.no_grad(), then reset the gradients to zero
+cat <<'EOF' > autograd_linreg.py
+import json
+import torch
+torch.manual_seed(42)
+# ---------- Part A: autograd and gradient accumulation ----------
+x = torch.tensor(2.0, requires_grad=True)
+for i in range(2):
+    y = x ** 3 + 2 * x
+    y.backward()
+    print(f"after backward #{i+1}: x.grad = {x.grad.item():.1f}  (analytic dy/dx = {3*2**2+2:.1f})")
+# ---------- Part B: linear regression with manual gradient descent ----------
+X = torch.linspace(-1, 1, 200).unsqueeze(1)          # (200, 1)
+y = 3 * X + 2 + 0.1 * torch.randn_like(X)            # true w=3, b=2, noise std 0.1
+w = torch.zeros(1, requires_grad=True)
+b = torch.zeros(1, requires_grad=True)
+lr = 0.1
+for epoch in range(200):
+    # TODO 1: forward pass -> y_hat
+    y_hat = ...
+    # TODO 2: mean squared error between y_hat and y
+    loss = ...
+    # TODO 3: compute gradients of loss w.r.t. w and b
+# TODO 4: update w and b with plain gradient descent (inside torch.no_grad()),
+    #         then reset w.grad and b.grad to zero
+if epoch % 50 == 0:
+        print(f"epoch {epoch:3d}  loss {loss.item():.4f}  w {w.item():.3f}  b {b.item():.3f}")
+print(f"FINAL w={w.item():.3f} b={b.item():.3f} loss={loss.item():.4f}")
+json.dump({"w": w.item(), "b": b.item(), "loss": loss.item()}, open("results/linreg.json", "w"))
+EOF
+Edit the file with nano autograd_linreg.py and complete the TODOs. Then run it:
+python autograd_linreg.py
+Expected output (the last digits may differ slightly):
+after backward #1: x.grad = 14.0  (analytic dy/dx = 14.0)
+after backward #2: x.grad = 28.0  (analytic dy/dx = 14.0)
+epoch   0  loss 7.0xxx  w 0.2xx  b 0.4xx
+epoch  50  loss 0.0xxx  w 2.8xx  b 2.00x
+epoch 100  loss 0.01xx  w 2.98x  b 2.00x
+epoch 150  loss 0.01xx  w 2.99x  b 2.00x
+FINAL w=3.00x b=2.00x loss=0.010x
+The second gradient (28.0) is twice the correct value. This is gradient accumulation, and it is why every training loop must clear gradients each step. You will meet this bug again in Task 5.
+Reference solution for the loop body (use it only to check your work):
+    y_hat = X * w + b
+    loss = ((y_hat - y) ** 2).mean()
+    loss.backward()
+    with torch.no_grad():
+        w -= lr * w.grad
+        b -= lr * b.grad
+    w.grad.zero_()
+    b.grad.zero_()
+Step 3 - Experiment: learning rate sensitivity
+Change lr = 0.1 to lr = 3.5 and run again. Then set it back to 0.1.
+sed -i 's/^lr = 0.1$/lr = 3.5/' autograd_linreg.py && python autograd_linreg.py | tail -2
+sed -i 's/^lr = 3.5$/lr = 0.1/' autograd_linreg.py && python autograd_linreg.py | tail -1
+Expected: with lr = 3.5 the loss explodes. You will see very large numbers, inf, or nan. With lr = 0.1 the model converges again. Too large a step makes gradient descent overshoot the minimum and diverge.
+Verification
+python -c "import json; d=json.load(open('results/linreg.json')); print(d); assert abs(d['w']-3)<0.1 and abs(d['b']-2)<0.1; print('Task 1 OK')"
+{'w': 3.00..., 'b': 2.00..., 'loss': 0.010...}
+Task 1 OK
+
+Task 2: A Reproducible Data Pipeline for Fashion-MNIST
+Goal: Build a shared data module that all later tasks reuse. It downloads the public Fashion-MNIST dataset (60,000 training and 10,000 test images, 28x28 grayscale, 10 classes). It also normalises the data and creates a leakage-free train/validation split.
+Step 1 - Create the shared data module
+Design notes:
+• The validation set is carved out of the training set (55,000/5,000) with a fixed seed. The test set is used only for final reporting.
+• Augmentation must apply only to training data. Two dataset objects therefore share the same index split: one augmented and one clean.
+• MEAN and STD are the training-set pixel statistics. You will verify them in Step 2.
+cat <<'EOF' > common.py
+import os
+import random
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Subset
+from torchvision import datasets, transforms
+DATA_DIR = os.path.expanduser("~/dl-lab/data")
+CLASSES = ["T-shirt/top", "Trouser", "Pullover", "Dress", "Coat",
+           "Sandal", "Shirt", "Sneaker", "Bag", "Ankle boot"]
+MEAN, STD = 0.2860, 0.3530          # Fashion-MNIST training-set pixel statistics
+def set_seed(seed: int = 42) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.set_num_threads(max(1, os.cpu_count() or 1))
+def build_transforms(augment: bool = False):
+    t = []
+    if augment:
+        t += [transforms.RandomHorizontalFlip(), transforms.RandomCrop(28, padding=2)]
+    t += [transforms.ToTensor(), transforms.Normalize((MEAN,), (STD,))]
+    return transforms.Compose(t)
+def get_datasets(augment: bool = False, val_size: int = 5000, seed: int = 42):
+    train_aug = datasets.FashionMNIST(DATA_DIR, train=True, download=True,
+                                      transform=build_transforms(augment))
+    train_clean = datasets.FashionMNIST(DATA_DIR, train=True, download=True,
+                                        transform=build_transforms(False))
+    test = datasets.FashionMNIST(DATA_DIR, train=False, download=True,
+                                 transform=build_transforms(False))
+    g = torch.Generator().manual_seed(seed)
+    perm = torch.randperm(len(train_aug), generator=g).tolist()
+    val_idx, train_idx = perm[:val_size], perm[val_size:]
+    return Subset(train_aug, train_idx), Subset(train_clean, val_idx), test
+def get_loaders(batch_size: int = 128, augment: bool = False,
+                train_subset: int | None = None, seed: int = 42):
+    train_ds, val_ds, test_ds = get_datasets(augment=augment, seed=seed)
+    if train_subset:
+        train_ds = Subset(train_ds, list(range(train_subset)))
+    g = torch.Generator().manual_seed(seed)
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, generator=g)
+    val_loader = DataLoader(val_ds, batch_size=256, shuffle=False)
+    test_loader = DataLoader(test_ds, batch_size=256, shuffle=False)
+    return train_loader, val_loader, test_loader
+def get_clean_train_loader(train_subset: int | None = None, batch_size: int = 256, seed: int = 42):
+    """Training images WITHOUT augmentation, used to measure the true training accuracy."""
+    train_ds, _, _ = get_datasets(augment=False, seed=seed)
+    if train_subset:
+        train_ds = Subset(train_ds, list(range(train_subset)))
+    return DataLoader(train_ds, batch_size=batch_size, shuffle=False)
+EOF
+Step 2 - Download, inspect and sanity-check the data
+cat <<'EOF' > inspect_data.py
+import torch
+from torch.utils.data import DataLoader
+from torchvision import datasets, transforms
+from torchvision.utils import save_image
+from common import CLASSES, DATA_DIR, get_loaders, set_seed
+set_seed(42)
+# 1) Verify the normalisation constants from raw [0,1] pixels of the training set
+raw_train = datasets.FashionMNIST(DATA_DIR, train=True, download=True, transform=transforms.ToTensor())
+s = ss = n = 0.0
+for X, _ in DataLoader(raw_train, batch_size=10000):
+    s += X.sum().item(); ss += (X ** 2).sum().item(); n += X.numel()
+mean = s / n
+std = (ss / n - mean ** 2) ** 0.5
+print(f"pixel mean={mean:.4f} std={std:.4f}")
+# 2) Split sizes and a batch
+train_loader, val_loader, test_loader = get_loaders(batch_size=128)
+print("train/val/test sizes:", len(train_loader.dataset), len(val_loader.dataset), len(test_loader.dataset))
+Xb, yb = next(iter(train_loader))
+print("batch X:", tuple(Xb.shape), Xb.dtype, "| batch y:", tuple(yb.shape), yb.dtype)
+print(f"normalised batch mean={Xb.mean():.3f} std={Xb.std():.3f}")
+# 3) Class balance in the training split (read labels directly, no image decoding)
+tr = train_loader.dataset
+counts = torch.bincount(tr.dataset.targets[tr.indices], minlength=10)
+print("train class counts:", counts.tolist())
+# 4) Headless visual check: ASCII render + PNG grid
+raw_test = datasets.FashionMNIST(DATA_DIR, train=False, download=True, transform=transforms.ToTensor())
+img, label = raw_test[0]
+chars = " .:-=+*#%@"
+for row in img[0]:
+    print("".join(chars[min(int(v * len(chars)), len(chars) - 1)] for v in row))
+print(f"test[0] label={label} ({CLASSES[label]})")
+save_image(torch.stack([raw_test[i][0] for i in range(16)]), "results/sample_grid.png", nrow=8)
+print("saved results/sample_grid.png")
+EOF
+python inspect_data.py
+Expected output (the first run also prints download progress lines):
+Downloading http://fashion-mnist.s3-website.eu-central-1.amazonaws.com/train-images-idx3-ubyte.gz
+...
+pixel mean=0.2860 std=0.3530
+train/val/test sizes: 55000 5000 10000
+batch X: (128, 1, 28, 28) torch.float32 | batch y: (128,) torch.int64
+normalised batch mean=0.0xx std=1.0xx
+train class counts: [55xx, 55xx, 54xx, ...]      (each close to 5500)
+                            
+         ...ASCII art of a boot...
+test[0] label=9 (Ankle boot)
+saved results/sample_grid.png
+Check that the normalised batch statistics are close to mean 0 and std 1, and that classes are balanced. If either is false, the pipeline is wrong and every later result will be misleading.
+Step 3 - Check the image artefact headlessly
+file results/sample_grid.png
+du -sh data/FashionMNIST
+results/sample_grid.png: PNG image data, 242 x 62, 8-bit/color RGB, non-interlaced
+...M    data/FashionMNIST
+The grid is 8 x 2 images of 28 px each, with 2 px of padding: 828 + 92 = 242 and 228 + 32 = 62.
+Verification
+python - <<'EOF'
+from common import get_loaders
+tr, va, te = get_loaders()
+assert (len(tr.dataset), len(va.dataset), len(te.dataset)) == (55000, 5000, 10000)
+assert set(tr.dataset.indices).isdisjoint(va.dataset.indices), "train/val overlap!"
+print("Task 2 OK: split sizes correct, no train/val leakage")
+EOF
+Task 2 OK: split sizes correct, no train/val leakage
+
+Task 3: Training Engine and MLP Baseline
+Goal: Write a reusable training and evaluation engine and train a fully connected baseline that later models must beat.
+Step 1 - Create the engine (TODO: the training step)
+Specification for train_one_epoch: for every batch, (1) clear the gradients, (2) run the forward pass to get logits with shape [batch, 10], (3) compute loss = criterion(logits, y), (4) backpropagate, and (5) step the optimiser. Evaluation, prediction, checkpointing and early stopping are provided.
+cat <<'EOF' > engine.py
+import time
+import torch
+def train_one_epoch(model, loader, criterion, optimizer, device="cpu"):
+    model.train()
+    total_loss, correct, n = 0.0, 0, 0
+    for X, y in loader:
+        X, y = X.to(device), y.to(device)
+        # TODO 1: clear gradients left over from the previous step
+# TODO 2: forward pass -> logits of shape [batch, 10]
+        logits = ...
+        # TODO 3: loss between logits and y
+        loss = ...
+        # TODO 4: backpropagate
+# TODO 5: update the weights
+total_loss += loss.item() * X.size(0)
+        correct += (logits.argmax(1) == y).sum().item()
+        n += X.size(0)
+    return total_loss / n, correct / n
+@torch.no_grad()
+def evaluate(model, loader, criterion, device="cpu"):
+    model.eval()
+    total_loss, correct, n = 0.0, 0, 0
+    for X, y in loader:
+        X, y = X.to(device), y.to(device)
+        logits = model(X)
+        total_loss += criterion(logits, y).item() * X.size(0)
+        correct += (logits.argmax(1) == y).sum().item()
+        n += X.size(0)
+    return total_loss / n, correct / n
+@torch.no_grad()
+def predict(model, loader, device="cpu"):
+    model.eval()
+    preds, labels = [], []
+    for X, y in loader:
+        preds.append(model(X.to(device)).argmax(1).cpu())
+        labels.append(y)
+    return torch.cat(labels).numpy(), torch.cat(preds).numpy()
+def fit(model, train_loader, val_loader, criterion, optimizer, epochs,
+        scheduler=None, patience=None, ckpt_path=None):
+    history, best_acc, bad_epochs = [], -1.0, 0
+    for epoch in range(1, epochs + 1):
+        t0 = time.time()
+        tr_loss, tr_acc = train_one_epoch(model, train_loader, criterion, optimizer)
+        va_loss, va_acc = evaluate(model, val_loader, criterion)
+        lr = optimizer.param_groups[0]["lr"]
+        if scheduler is not None:
+            scheduler.step()
+        history.append(dict(epoch=epoch, train_loss=tr_loss, train_acc=tr_acc,
+                            val_loss=va_loss, val_acc=va_acc, lr=lr))
+        print(f"epoch {epoch:02d} | train loss {tr_loss:.4f} acc {tr_acc:.4f} | "
+              f"val loss {va_loss:.4f} acc {va_acc:.4f} | lr {lr:.2e} | {time.time()-t0:.1f}s",
+              flush=True)
+        if va_acc > best_acc:
+            best_acc, bad_epochs = va_acc, 0
+            if ckpt_path:
+                torch.save(model.state_dict(), ckpt_path)
+        else:
+            bad_epochs += 1
+            if patience is not None and bad_epochs >= patience:
+                print(f"early stopping at epoch {epoch} (best val acc {best_acc:.4f})", flush=True)
+                break
+    return history
+EOF
+nano engine.py
+Reference solution (check your work against it):
+        optimizer.zero_grad()
+        logits = model(X)
+        loss = criterion(logits, y)
+        loss.backward()
+        optimizer.step()
+If you forget a TODO, loss.item() fails with AttributeError: 'ellipsis' object has no attribute 'item'.
+Step 2 - Define the models module with the MLP
+The MLP has the layers 784 -> 256 -> 128 -> 10, with ReLU and dropout. It outputs raw logits and has no softmax, because nn.CrossEntropyLoss applies log-softmax internally.
+cat <<'EOF' > models.py
+from torch import nn
+def count_params(model) -> int:
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
+class MLP(nn.Module):
+    def __init__(self, dropout: float = 0.2, num_classes: int = 10):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(28 * 28, 256), nn.ReLU(), nn.Dropout(dropout),
+            nn.Linear(256, 128), nn.ReLU(), nn.Dropout(dropout),
+            nn.Linear(128, num_classes),
+        )
+def forward(self, x):
+        return self.net(x)
+EOF
+Step 3 - Train the MLP
+cat <<'EOF' > train_mlp.py
+import json
+import torch
+from torch import nn
+from common import get_loaders, set_seed
+from engine import evaluate, fit
+from models import MLP, count_params
+set_seed(42)
+train_loader, val_loader, test_loader = get_loaders(batch_size=128)
+model = MLP()
+print("MLP parameters:", count_params(model))
+criterion = nn.CrossEntropyLoss()
+optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+history = fit(model, train_loader, val_loader, criterion, optimizer, epochs=5,
+              ckpt_path="models/mlp_best.pt")
+model.load_state_dict(torch.load("models/mlp_best.pt", weights_only=True))
+test_loss, test_acc = evaluate(model, test_loader, criterion)
+print(f"MLP TEST loss {test_loss:.4f} acc {test_acc:.4f}")
+json.dump({"params": count_params(model), "test_acc": test_acc, "history": history},
+          open("results/mlp_metrics.json", "w"), indent=2)
+EOF
+python -u train_mlp.py | tee results/mlp_train.log
+Expected output (about 10-20 s per epoch on 2 vCPU; accuracies within about +/-1%):
+MLP parameters: 235146
+epoch 01 | train loss 0.58xx acc 0.79xx | val loss 0.43xx acc 0.84xx | lr 1.00e-03 | 12.3s
+epoch 02 | train loss 0.42xx acc 0.84xx | val loss 0.38xx acc 0.86xx | lr 1.00e-03 | 12.1s
+...
+epoch 05 | train loss 0.33xx acc 0.87xx | val loss 0.33xx acc 0.87xx | lr 1.00e-03 | 12.0s
+MLP TEST loss 0.3xxx acc 0.87xx
+Check the parameter count by hand: (784256+256) + (256128+128) + (128*10+10) = 200960 + 32896 + 1290 = 235146.
+Verification
+python -c "import json; d=json.load(open('results/mlp_metrics.json')); print('MLP test acc', round(d['test_acc'],4)); assert d['test_acc']>=0.85; print('Task 3 OK')"
+ls -l models/mlp_best.pt
+MLP test acc 0.87xx
+Task 3 OK
+-rw-rw-r-- 1 <user> <user> 9xxxxx ... models/mlp_best.pt
+
+Task 4: Convolutional Neural Network with Batch Normalisation
+Goal: Design a CNN that exploits spatial structure. Verify its shapes and parameter count before training, then analyse its errors per class.
+Step 1 - Add the CNN class (TODO: the architecture)
+Specification (follow it exactly; later tasks load these weights):
+Block	Layers
+features	Conv2d(1->32, k=3, padding=1), BatchNorm2d(32), ReLU, MaxPool2d(2), Conv2d(32->64, k=3, padding=1), BatchNorm2d(64), ReLU, MaxPool2d(2)
+classifier	Flatten, Linear(6477 -> 128), ReLU, Dropout(dropout), Linear(128 -> num_classes)
+Expected: input (N,1,28,28) gives features output (N,64,7,7), model output (N,10), and 421,834 trainable parameters.
+cat <<'EOF' >> models.py
+class CNN(nn.Module):
+    def __init__(self, num_classes: int = 10, dropout: float = 0.3):
+        super().__init__()
+        self.features = nn.Sequential(
+            # TODO: conv block 1 (1 -> 32 channels), then conv block 2 (32 -> 64 channels)
+        )
+        self.classifier = nn.Sequential(
+            # TODO: flatten, dense 3136 -> 128, ReLU, dropout, dense 128 -> num_classes
+        )
+def forward(self, x):
+        return self.classifier(self.features(x))
+EOF
+nano models.py
+Step 2 - Shape and parameter test before any training
+cat <<'EOF' > test_cnn_shapes.py
+import torch
+from models import CNN, count_params
+m = CNN().eval()
+x = torch.randn(4, 1, 28, 28)
+for i, layer in enumerate(m.features):
+    x = layer(x)
+    print(f"features[{i}] {layer.__class__.__name__:<12} -> {tuple(x.shape)}")
+out = m(torch.randn(4, 1, 28, 28))
+print("output:", tuple(out.shape))
+print("params:", count_params(m))
+assert out.shape == (4, 10), "output shape must be (4, 10)"
+assert count_params(m) == 421834, "parameter count differs from the specification"
+print("CNN OK")
+EOF
+python test_cnn_shapes.py
+Expected output once your architecture is correct:
+features[0] Conv2d       -> (4, 32, 28, 28)
+features[1] BatchNorm2d  -> (4, 32, 28, 28)
+features[2] ReLU         -> (4, 32, 28, 28)
+features[3] MaxPool2d    -> (4, 32, 14, 14)
+features[4] Conv2d       -> (4, 64, 14, 14)
+features[5] BatchNorm2d  -> (4, 64, 14, 14)
+features[6] ReLU         -> (4, 64, 14, 14)
+features[7] MaxPool2d    -> (4, 64, 7, 7)
+output: (4, 10)
+params: 421834
+CNN OK
+Parameter breakdown: conv1 320 + bn1 64 + conv2 18,496 + bn2 128 + fc1 401,536 + fc2 1,290 = 421,834. Almost all parameters are in the first dense layer. That is a typical CNN design trade-off and the reason global pooling is popular.
+Reference solution:
+        self.features = nn.Sequential(
+            nn.Conv2d(1, 32, kernel_size=3, padding=1), nn.BatchNorm2d(32), nn.ReLU(), nn.MaxPool2d(2),
+            nn.Conv2d(32, 64, kernel_size=3, padding=1), nn.BatchNorm2d(64), nn.ReLU(), nn.MaxPool2d(2),
+        )
+        self.classifier = nn.Sequential(
+            nn.Flatten(), nn.Linear(64 * 7 * 7, 128), nn.ReLU(), nn.Dropout(dropout),
+            nn.Linear(128, num_classes),
+        )
+Step 3 - Train the CNN and analyse errors
+cat <<'EOF' > train_cnn.py
+import json
+import os
+import numpy as np
+import torch
+from sklearn.metrics import classification_report, confusion_matrix
+from torch import nn
+from common import CLASSES, get_loaders, set_seed
+from engine import evaluate, fit, predict
+from models import CNN, count_params
+set_seed(42)
+epochs = int(os.environ.get("EPOCHS", "3"))
+subset = int(os.environ["TRAIN_SUBSET"]) if os.environ.get("TRAIN_SUBSET") else None
+train_loader, val_loader, test_loader = get_loaders(batch_size=128, train_subset=subset)
+model = CNN()
+print("CNN parameters:", count_params(model), "| epochs:", epochs, "| train subset:", subset)
+criterion = nn.CrossEntropyLoss()
+optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+history = fit(model, train_loader, val_loader, criterion, optimizer, epochs=epochs,
+              ckpt_path="models/cnn_best.pt")
+model.load_state_dict(torch.load("models/cnn_best.pt", weights_only=True))
+test_loss, test_acc = evaluate(model, test_loader, criterion)
+print(f"CNN TEST loss {test_loss:.4f} acc {test_acc:.4f}")
+y_true, y_pred = predict(model, test_loader)
+print(classification_report(y_true, y_pred, target_names=CLASSES, digits=3))
+cm = confusion_matrix(y_true, y_pred)
+off = cm.copy()
+np.fill_diagonal(off, 0)
+i, j = np.unravel_index(off.argmax(), off.shape)
+print(f"most confused: true={CLASSES[i]} predicted={CLASSES[j]} ({off[i, j]} images)")
+json.dump({"params": count_params(model), "test_acc": test_acc, "history": history,
+           "confusion_matrix": cm.tolist()},
+          open("results/cnn_metrics.json", "w"), indent=2)
+EOF
+python -u train_cnn.py | tee results/cnn_train.log
+Expected output (about 40-90 s per epoch on 2 vCPU):
+CNN parameters: 421834 | epochs: 3 | train subset: None
+epoch 01 | train loss 0.42xx acc 0.85xx | val loss 0.29xx acc 0.89xx | lr 1.00e-03 | 6x.xs
+epoch 02 | train loss 0.28xx acc 0.89xx | val loss 0.26xx acc 0.90xx | lr 1.00e-03 | 6x.xs
+epoch 03 | train loss 0.24xx acc 0.91xx | val loss 0.25xx acc 0.91xx | lr 1.00e-03 | 6x.xs
+CNN TEST loss 0.2xxx acc 0.90xx
+              precision    recall  f1-score   support
+ T-shirt/top      0.8xx     0.8xx     0.8xx      1000
+     Trouser      0.99x     0.98x     0.98x      1000
+ ...
+       Shirt      0.7xx     0.6xx     0.7xx      1000
+ ...
+most confused: true=Shirt predicted=T-shirt/top (1xx images)
+The exact "most confused" pair can vary. It almost always involves Shirt against T-shirt/top, Pullover or Coat, which are visually similar upper-body garments. If an epoch takes more than about 3 minutes, rerun with TRAIN_SUBSET=20000 python -u train_cnn.py. Accuracy will be about 1-2% lower.
+Step 4 - Compare against the baseline
+python - <<'EOF'
+import json
+m = json.load(open("results/mlp_metrics.json")); c = json.load(open("results/cnn_metrics.json"))
+print(f"MLP: {m['params']:>7} params  test acc {m['test_acc']:.4f}")
+print(f"CNN: {c['params']:>7} params  test acc {c['test_acc']:.4f}")
+print(f"CNN error reduction: {(1-c['test_acc'])/(1-m['test_acc']):.2f}x of MLP error")
+EOF
+MLP:  235146 params  test acc 0.87xx
+CNN:  421834 params  test acc 0.90xx
+CNN error reduction: 0.7x of MLP error
+Verification
+python test_cnn_shapes.py | tail -1
+python -c "import json; c=json.load(open('results/cnn_metrics.json')); m=json.load(open('results/mlp_metrics.json')); assert c['test_acc']>=0.88 and c['test_acc']>m['test_acc']; print('Task 4 OK', round(c['test_acc'],4))"
+CNN OK
+Task 4 OK 0.90xx
+
+Task 5: Debugging a Broken Training Script
+Goal: A colleague's training script "runs but does not learn". Use professional sanity checks to find and fix four independent bugs.
+Step 1 - Create and run the broken script
+cat <<'EOF' > buggy_train.py
+import torch
+from torch import nn
+from common import get_loaders, set_seed
+set_seed(0)
+train_loader, val_loader, _ = get_loaders(batch_size=64, train_subset=20000)
+class Net(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.body = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(784, 256), nn.ReLU(), nn.Dropout(0.5),
+            nn.Linear(256, 10),
+            nn.Softmax(dim=1),
+        )
+def forward(self, x):
+        return self.body(x)
+model = Net()
+criterion = nn.CrossEntropyLoss()
+optimizer = torch.optim.SGD(model.parameters(), lr=3.0)
+for epoch in range(2):
+    model.train()
+    running = 0.0
+    for X, y in train_loader:
+        logits = model(X)
+        loss = criterion(logits, y)
+        loss.backward()
+        optimizer.step()
+        running += loss.item()
+    correct = n = 0
+    for X, y in val_loader:
+        pred = model(X).argmax(1)
+        correct += (pred == y).sum().item()
+        n += len(y)
+    print(f"epoch {epoch+1}: mean train loss {running/len(train_loader):.4f} val acc {correct/n:.4f}")
+acc = correct / n
+print(f"FINAL_VAL_ACC={acc:.4f}")
+with open("results/debug_result.txt", "w") as f:
+    f.write(f"{acc:.4f}\n")
+EOF
+python buggy_train.py
+Typical symptom: the training loss stays near 2.3, behaves erratically, or becomes nan. Validation accuracy lands far below 0.85, often close to 0.10, which is random guessing for 10 classes. The exact numbers vary.
+Step 2 - Sanity check: initial loss and overfitting a single batch
+Two standard checks:
+1. Initial loss. For C balanced classes, an untrained classifier should start near ln(C). For C = 10 that is ln(10) = 2.3026.
+2. Overfit one batch. A correct model and loop must be able to drive the loss on 32 fixed samples close to 0. If it cannot, the bug is in the model, the loss or the loop, not in the data volume.
+The script compares a correct logits head with the softmax head used in buggy_train.py:
+cat <<'EOF' > overfit_batch.py
+import math
+import torch
+from torch import nn
+from common import get_loaders, set_seed
+set_seed(0)
+train_loader, _, _ = get_loaders(batch_size=32, train_subset=2000)
+X, y = next(iter(train_loader))
+def make(softmax_head: bool):
+    layers = [nn.Flatten(), nn.Linear(784, 256), nn.ReLU(), nn.Linear(256, 10)]
+    if softmax_head:
+        layers.append(nn.Softmax(dim=1))
+    return nn.Sequential(*layers)
+for name, softmax_head in [("logits head ", False), ("softmax head", True)]:
+    torch.manual_seed(0)
+    model = make(softmax_head)
+    opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+    crit = nn.CrossEntropyLoss()
+    for step in range(301):
+        opt.zero_grad()
+        loss = crit(model(X), y)
+        loss.backward()
+        opt.step()
+        if step in (0, 100, 300):
+            print(f"{name} step {step:3d} loss {loss.item():.4f}")
+print(f"expected initial loss ln(10) = {math.log(10):.4f}")
+print(f"theoretical floor with a softmax head = {math.log(math.e + 9) - 1:.4f}")
+EOF
+python overfit_batch.py
+Expected output:
+logits head  step   0 loss 2.30xx
+logits head  step 100 loss 0.0xxx
+logits head  step 300 loss 0.00xx
+softmax head step   0 loss 2.30xx
+softmax head step 100 loss 1.6xxx
+softmax head step 300 loss 1.5xxx
+expected initial loss ln(10) = 2.3026
+theoretical floor with a softmax head = 1.4612
+Interpretation: CrossEntropyLoss applies log-softmax itself. When the model already outputs probabilities in [0,1], the loss can never drop below 1.4612, and gradients become tiny. That is bug 1. Use the same reasoning to find the other three.
+Step 3 - Fix the script yourself
+cp buggy_train.py fixed_train.py
+nano fixed_train.py
+Specification. In fixed_train.py, find and fix all four bugs:
+#	Area	Hint
+1	Model output	What does nn.CrossEntropyLoss expect as input?
+2	Optimiser	Remember what lr = 3.5 did in Task 1. Pick a sensible optimiser and learning rate.
+3	Training loop	Remember Part A of Task 1 (gradient 28.0 instead of 14.0).
+4	Validation loop	Dropout is active and an autograd graph is built during validation.
+Keep batch_size=64, train_subset=20000 and 2 epochs. Success criterion: FINAL_VAL_ACC >= 0.82.
+python fixed_train.py
+Expected output after a correct fix:
+epoch 1: mean train loss 0.6xxx val acc 0.8xxx
+epoch 2: mean train loss 0.4xxx val acc 0.84xx
+FINAL_VAL_ACC=0.84xx
+Step 4 - Compare with the reference fix (after your own attempt)
+The relevant changed lines of the reference fix are:
+            nn.Linear(256, 10),            # bug 1: nn.Softmax removed, model returns logits
+optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)   # bug 2: sane optimiser and LR
+        optimizer.zero_grad()          # bug 3: added before the forward pass / backward
+    model.eval()                       # bug 4: eval mode for validation ...
+    with torch.no_grad():              # ... and no autograd graph
+        for X, y in val_loader:
+Check the main differences between your file and the original:
+diff buggy_train.py fixed_train.py
+Verification
+cat results/debug_result.txt
+python -c "v=float(open('results/debug_result.txt').read()); assert v>=0.82, v; print('Task 5 OK', v)"
+grep -c "Softmax" fixed_train.py || true
+grep -E "zero_grad|no_grad|model.eval" fixed_train.py
+0.84xx
+Task 5 OK 0.84xx
+0
+        optimizer.zero_grad()
+    model.eval()
+    with torch.no_grad():
+
+Task 6: Regularisation, LR Scheduling and Early Stopping Experiments
+Goal: Quantify overfitting as the generalisation gap (clean training accuracy minus validation accuracy). Reduce it with dropout, weight decay, augmentation and cosine annealing, and use early stopping to save compute. A 10,000-image training subset makes overfitting visible and keeps runs short.
+Step 1 - Create the experiment runner (TODO: optimiser and scheduler)
+Specification:
+• TODO 1: optimizer = torch.optim.AdamW with lr=args.lr and weight_decay=args.wd. AdamW uses decoupled weight decay.
+• TODO 2: scheduler = None when args.scheduler == "none", otherwise torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs).
+• The training accuracy is re-measured without augmentation and in eval mode (get_clean_train_loader), so the gap compares like with like.
+cat <<'EOF' > experiments.py
+import argparse
+import csv
+import os
+import torch
+from torch import nn
+from common import get_clean_train_loader, get_loaders, set_seed
+from engine import evaluate, fit
+from models import CNN
+p = argparse.ArgumentParser()
+p.add_argument("--name", required=True)
+p.add_argument("--dropout", type=float, default=0.3)
+p.add_argument("--wd", type=float, default=0.0)
+p.add_argument("--augment", action="store_true")
+p.add_argument("--scheduler", choices=["none", "cosine"], default="none")
+p.add_argument("--lr", type=float, default=1e-3)
+p.add_argument("--epochs", type=int, default=8)
+p.add_argument("--subset", type=int, default=10000)
+p.add_argument("--patience", type=int, default=None)
+args = p.parse_args()
+print(vars(args), flush=True)
+set_seed(42)
+train_loader, val_loader, _ = get_loaders(batch_size=128, augment=args.augment, train_subset=args.subset)
+clean_train_loader = get_clean_train_loader(train_subset=args.subset)
+model = CNN(dropout=args.dropout)
+criterion = nn.CrossEntropyLoss()
+# TODO 1: AdamW optimiser with lr=args.lr and weight_decay=args.wd
+optimizer = ...
+# TODO 2: None for "none", CosineAnnealingLR(optimizer, T_max=args.epochs) for "cosine"
+scheduler = ...
+ckpt = f"models/exp_{args.name}.pt"
+history = fit(model, train_loader, val_loader, criterion, optimizer, epochs=args.epochs,
+              scheduler=scheduler, patience=args.patience, ckpt_path=ckpt)
+model.load_state_dict(torch.load(ckpt, weights_only=True))
+_, train_acc = evaluate(model, clean_train_loader, criterion)
+_, val_acc = evaluate(model, val_loader, criterion)
+row = dict(name=args.name, dropout=args.dropout, wd=args.wd, augment=args.augment,
+           scheduler=args.scheduler, epochs_run=len(history),
+           train_acc=f"{train_acc:.4f}", val_acc=f"{val_acc:.4f}", gap=f"{train_acc - val_acc:.4f}")
+path = "results/experiments.csv"
+new = not os.path.exists(path)
+with open(path, "a", newline="") as f:
+    w = csv.DictWriter(f, fieldnames=list(row))
+    if new:
+        w.writeheader()
+    w.writerow(row)
+print(f"RESULT {args.name}: train_acc={train_acc:.4f} val_acc={val_acc:.4f} "
+      f"gap={train_acc - val_acc:.4f} epochs_run={len(history)}")
+EOF
+nano experiments.py
+Reference solution:
+optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.wd)
+scheduler = None if args.scheduler == "none" else \
+    torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
+Step 2 - Run three experiments (about 1.5-2.5 minutes each)
+rm -f results/experiments.csv
+python -u experiments.py --name no_reg --dropout 0 --wd 0
+python -u experiments.py --name reg_aug --dropout 0.3 --wd 0.05 --augment --scheduler cosine
+python -u experiments.py --name early_stop --dropout 0 --wd 0 --epochs 15 --patience 2
+Key lines to look for:
+RESULT no_reg: train_acc=0.97xx val_acc=0.88xx gap=0.0[6-9]xx epochs_run=8
+...
+epoch 08 | ... | lr 3.81e-05 | ...         (cosine schedule decayed the LR towards 0)
+RESULT reg_aug: train_acc=0.89xx val_acc=0.88xx gap=0.0[0-2]xx epochs_run=8
+...
+early stopping at epoch N (best val acc 0.88xx)
+RESULT early_stop: ... epochs_run=N
+Step 3 - Compare the results
+column -s, -t results/experiments.csv
+Example (your numbers will differ slightly):
+name        dropout  wd    augment  scheduler  epochs_run  train_acc  val_acc  gap
+no_reg      0.0      0.0   False    none       8           0.97xx     0.88xx   0.08xx
+reg_aug     0.3      0.05  True     cosine     8           0.89xx     0.88xx   0.00xx
+early_stop  0.0      0.0   False    none       N           0.9xxx     0.88xx   0.0xxx
+Questions to answer in your own notes:
+1. Which run has the largest generalisation gap, and why? Name the specific mechanism of each regulariser.
+2. Validation accuracy is similar across runs, but the gap differs a lot. Which model would you trust more on new data, and what would more epochs change?
+3. How many epochs did early stopping save compared with the 15-epoch budget? What is the risk of setting patience=1?
+Verification
+python - <<'EOF'
+import csv
+rows = {r["name"]: r for r in csv.DictReader(open("results/experiments.csv"))}
+assert {"no_reg", "reg_aug", "early_stop"} <= rows.keys(), rows.keys()
+g_no, g_reg = float(rows["no_reg"]["gap"]), float(rows["reg_aug"]["gap"])
+print(f"gap no_reg={g_no:.4f} reg_aug={g_reg:.4f}")
+assert g_no > g_reg, "regularisation should reduce the generalisation gap"
+assert int(rows["early_stop"]["epochs_run"]) <= 15
+print("Task 6 OK")
+EOF
+gap no_reg=0.08xx reg_aug=0.00xx
+Task 6 OK
+
+Task 7: Sequence Modelling with an LSTM
+Goal: Forecast the next value of a noisy, multi-periodic signal from a 30-step window. The task covers recurrent layers, batch_first tensor layouts, chronological splitting, gradient clipping and comparison against a naive baseline.
+Step 1 - Create the forecasting script (TODO: the forward pass)
+Specification for Forecaster.forward:
+• The input x has shape (batch, seq_len=30, features=1) because batch_first=True.
+• Run self.lstm(x). It returns (out, (h_n, c_n)), where out has shape (batch, 30, hidden).
+• Take the output of the last time step, with shape (batch, hidden), and map it through self.head to (batch, 1).
+cat <<'EOF' > lstm_forecast.py
+import json
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+torch.manual_seed(7)
+T, WINDOW = 3000, 30
+t = torch.arange(T, dtype=torch.float32)
+series = torch.sin(0.1 * t) + 0.5 * torch.sin(0.033 * t) + 0.1 * torch.randn(T)
+X_all = series.unfold(0, WINDOW, 1)[:-1].unsqueeze(-1)   # (N, 30, 1): window i = series[i:i+30]
+y_all = series[WINDOW:].unsqueeze(-1)                     # (N, 1):     target  = series[i+30]
+N = len(X_all)
+n_tr, n_va = int(0.7 * N), int(0.15 * N)                  # chronological split, no shuffling
+X_tr, y_tr = X_all[:n_tr], y_all[:n_tr]
+X_va, y_va = X_all[n_tr:n_tr + n_va], y_all[n_tr:n_tr + n_va]
+X_te, y_te = X_all[n_tr + n_va:], y_all[n_tr + n_va:]
+print(f"windows: total={N} train={len(X_tr)} val={len(X_va)} test={len(X_te)} | X shape {tuple(X_tr.shape)}")
+class Forecaster(nn.Module):
+    def __init__(self, hidden: int = 32, layers: int = 1):
+        super().__init__()
+        self.lstm = nn.LSTM(input_size=1, hidden_size=hidden, num_layers=layers, batch_first=True)
+        self.head = nn.Linear(hidden, 1)
+def forward(self, x):
+        # TODO 1: run the LSTM over the sequence
+        # TODO 2: select the output of the LAST time step -> (batch, hidden)
+        # TODO 3: project to (batch, 1) with self.head
+        return ...
+model = Forecaster()
+assert model(X_tr[:4]).shape == (4, 1), "forward() must return shape (batch, 1)"
+print("parameters:", sum(p.numel() for p in model.parameters()))
+loss_fn = nn.MSELoss()
+opt = torch.optim.Adam(model.parameters(), lr=5e-3)
+loader = DataLoader(TensorDataset(X_tr, y_tr), batch_size=64, shuffle=True)
+best_va, best_state = float("inf"), None
+for epoch in range(1, 41):
+    model.train()
+    max_norm_seen = 0.0
+    for xb, yb in loader:
+        opt.zero_grad()
+        loss = loss_fn(model(xb), yb)
+        loss.backward()
+        grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        max_norm_seen = max(max_norm_seen, grad_norm.item())
+        opt.step()
+    model.eval()
+    with torch.no_grad():
+        va = loss_fn(model(X_va), y_va).item()
+    if va < best_va:
+        best_va = va
+        best_state = {k: v.clone() for k, v in model.state_dict().items()}
+    if epoch == 1 or epoch % 5 == 0:
+        print(f"epoch {epoch:02d} val MSE {va:.4f} | max grad norm before clipping {max_norm_seen:.3f}")
+model.load_state_dict(best_state)
+model.eval()
+with torch.no_grad():
+    lstm_mse = loss_fn(model(X_te), y_te).item()
+naive_mse = loss_fn(X_te[:, -1, :], y_te).item()          # "tomorrow = today" baseline
+print(f"TEST naive last-value MSE: {naive_mse:.4f}")
+print(f"TEST LSTM MSE:             {lstm_mse:.4f}")
+print(f"noise floor (0.1^2):       {0.1**2:.4f}")
+json.dump({"naive_mse": naive_mse, "lstm_mse": lstm_mse, "best_val_mse": best_va},
+          open("results/lstm_metrics.json", "w"), indent=2)
+torch.save(model.state_dict(), "models/lstm_forecaster.pt")
+EOF
+nano lstm_forecast.py
+Reference solution:
+        out, (h_n, c_n) = self.lstm(x)
+        return self.head(out[:, -1, :])
+h_n[-1] is equivalent to out[:, -1, :] for a single-direction LSTM.
+Step 2 - Train and evaluate
+python -u lstm_forecast.py
+Expected output (about 30-60 s):
+windows: total=2970 train=2079 val=445 test=446 | X shape (2079, 30, 1)
+parameters: 4513
+epoch 01 val MSE 0.0xxx | max grad norm before clipping x.xxx
+epoch 05 val MSE 0.01xx | ...
+...
+epoch 40 val MSE 0.01xx | ...
+TEST naive last-value MSE: 0.02xx
+TEST LSTM MSE:             0.01xx
+noise floor (0.1^2):       0.0100
+The LSTM should reach close to the noise floor. The remaining error is noise that no model can predict. The naive baseline pays for the noise twice, because both its input and its target are noisy.
+Step 3 - Explore (optional, about 5 minutes)
+• Change WINDOW = 30 to WINDOW = 5 and rerun. The model can no longer see a full period of the slow component. Does the test MSE move away from the noise floor?
+• Comment out the clip_grad_norm_ line and set lr=5e-2. Observe how much less stable training becomes. Restore both changes afterwards.
+Verification
+python -c "import json; d=json.load(open('results/lstm_metrics.json')); print(d); assert d['lstm_mse'] < 0.8*d['naive_mse']; print('Task 7 OK')"
+{'naive_mse': 0.02..., 'lstm_mse': 0.01..., 'best_val_mse': 0.01...}
+Task 7 OK
+
+Task 8: Export to ONNX and Serve a Containerised Inference API
+Goal: Ship the Task 4 CNN as a portable ONNX model, prove numerical parity with PyTorch, and serve it with FastAPI and ONNX Runtime in Docker. The container needs no PyTorch. You will also guard against training/serving skew, where serving preprocessing differs from training preprocessing.
+Step 1 - Export to ONNX, check parity and benchmark latency
+cat <<'EOF' > export_onnx.py
+import json
+import os
+import time
+import numpy as np
+import onnx
+import onnxruntime as ort
+import torch
+from models import CNN
+model = CNN()
+model.load_state_dict(torch.load("models/cnn_best.pt", weights_only=True))
+model.eval()                                    # BatchNorm uses running stats, Dropout is off
+torch.onnx.export(model, torch.randn(1, 1, 28, 28), "models/cnn.onnx",
+                  input_names=["input"], output_names=["logits"],
+                  dynamic_axes={"input": {0: "batch"}, "logits": {0: "batch"}},
+                  opset_version=17)
+onnx.checker.check_model(onnx.load("models/cnn.onnx"))
+print(f"exported models/cnn.onnx ({os.path.getsize('models/cnn.onnx')/1e6:.2f} MB), checker passed")
+sess = ort.InferenceSession("models/cnn.onnx", providers=["CPUExecutionProvider"])
+x = torch.randn(8, 1, 28, 28)
+with torch.no_grad():
+    ref = model(x).numpy()
+out = sess.run(None, {"input": x.numpy()})[0]
+max_diff = float(np.abs(ref - out).max())
+print(f"batch-8 output shape {out.shape}, max |torch - onnx| = {max_diff:.2e}")
+one = np.random.randn(1, 1, 28, 28).astype(np.float32)
+for _ in range(20):
+    sess.run(None, {"input": one})
+t0 = time.perf_counter()
+for _ in range(200):
+    sess.run(None, {"input": one})
+latency_ms = (time.perf_counter() - t0) / 200 * 1000
+print(f"ONNX Runtime batch-1 latency: {latency_ms:.3f} ms")
+json.dump({"max_abs_diff": max_diff, "latency_ms": latency_ms}, open("results/onnx_parity.json", "w"))
+assert max_diff < 1e-4
+EOF
+python export_onnx.py
+Expected output:
+exported models/cnn.onnx (1.69 MB), checker passed
+batch-8 output shape (8, 10), max |torch - onnx| = 1.xxe-06
+ONNX Runtime batch-1 latency: 0.xxx ms
+The latency is usually below 2 ms on 2 vCPU. A parity difference around 1e-6 is normal floating-point noise.
+Step 2 - Write the API service (TODO: preprocessing)
+The client sends raw pixel values in [0,1] (784 values, row-major). Specification for preprocess:
+• Convert the list to a float32 NumPy array with shape (1, 1, 28, 28).
+• Apply exactly the training normalisation (x - MEAN) / STD, with MEAN=0.2860 and STD=0.3530.
+• Return a float32 array. ONNX Runtime rejects float64 input for this model.
+cp models/cnn.onnx serve/model.onnx
+cat <<'EOF' > serve/requirements.txt
+onnxruntime==1.18.1
+numpy==1.26.4
+fastapi==0.110.3
+pydantic==2.7.4
+uvicorn==0.29.0
+EOF
+cat <<'EOF' > serve/app.py
+import numpy as np
+import onnxruntime as ort
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+CLASSES = ["T-shirt/top", "Trouser", "Pullover", "Dress", "Coat",
+           "Sandal", "Shirt", "Sneaker", "Bag", "Ankle boot"]
+MEAN, STD = 0.2860, 0.3530
+sess = ort.InferenceSession("model.onnx", providers=["CPUExecutionProvider"])
+INPUT_NAME = sess.get_inputs()[0].name
+app = FastAPI(title="Fashion-MNIST classifier", version="1.0")
+class PredictRequest(BaseModel):
+    pixels: list[float]          # 784 raw values in [0, 1], row-major 28x28
+def preprocess(pixels: list[float]) -> np.ndarray:
+    # TODO 1: convert to a float32 numpy array of shape (1, 1, 28, 28)
+    # TODO 2: apply the SAME normalisation as training: (x - MEAN) / STD, keep float32
+    x = ...
+    return x
+def softmax(z: np.ndarray) -> np.ndarray:
+    z = z - z.max()
+    e = np.exp(z)
+    return e / e.sum()
+@app.get("/health")
+def health():
+    return {"status": "ok", "input": INPUT_NAME}
+@app.post("/predict")
+def predict(req: PredictRequest):
+    if len(req.pixels) != 784:
+        raise HTTPException(status_code=422, detail=f"expected 784 pixel values, got {len(req.pixels)}")
+    x = preprocess(req.pixels)
+    logits = sess.run(None, {INPUT_NAME: x})[0][0]
+    probs = softmax(logits)
+    k = int(probs.argmax())
+    return {"class_id": k, "label": CLASSES[k], "confidence": round(float(probs[k]), 4)}
+EOF
+cat <<'EOF' > serve/Dockerfile
+FROM python:3.10-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY app.py model.onnx ./
+RUN useradd --create-home appuser
+USER appuser
+EXPOSE 8000
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+EOF
+nano serve/app.py
+Reference solution:
+    x = np.asarray(pixels, dtype=np.float32).reshape(1, 1, 28, 28)
+    x = ((x - MEAN) / STD).astype(np.float32)
+Step 3 - Build and run the container
+sudo docker build -t fmnist-api:1.0 serve/
+sudo docker run -d --name fmnist-api -p 8000:8000 --restart unless-stopped fmnist-api:1.0
+sleep 3
+sudo docker ps --filter name=fmnist-api --format '{{.Names}}  {{.Status}}  {{.Ports}}'
+curl -s http://localhost:8000/health | jq .
+Expected output:
+fmnist-api  Up 3 seconds  0.0.0.0:8000->8000/tcp, :::8000->8000/tcp
+{
+  "status": "ok",
+  "input": "input"
+}
+Step 4 - Call the API with curl
+Build a request from test image 0 (an ankle boot) with raw, un-normalised pixels:
+cat <<'EOF' > make_request.py
+import json
+import sys
+from torchvision import datasets, transforms
+from common import CLASSES, DATA_DIR
+idx = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+ds = datasets.FashionMNIST(DATA_DIR, train=False, download=True, transform=transforms.ToTensor())
+img, label = ds[idx]
+json.dump({"pixels": img.flatten().tolist()}, open("results/request.json", "w"))
+print(f"wrote results/request.json for test[{idx}], true label {label} ({CLASSES[label]})")
+EOF
+python make_request.py 0
+curl -s -X POST http://localhost:8000/predict -H 'Content-Type: application/json' -d @results/request.json | jq .
+curl -s -o /dev/null -w "bad request -> HTTP %{http_code}\n" -X POST http://localhost:8000/predict \
+  -H 'Content-Type: application/json' -d '{"pixels":[0.1,0.2,0.3]}'
+curl -s -o /dev/null -w "OpenAPI schema -> HTTP %{http_code}\n" http://localhost:8000/openapi.json
+Expected output:
+wrote results/request.json for test[0], true label 9 (Ankle boot)
+{
+  "class_id": 9,
+  "label": "Ankle boot",
+  "confidence": 0.99xx
+}
+bad request -> HTTP 422
+OpenAPI schema -> HTTP 200
+Step 5 - Detect training/serving skew automatically
+This check sends 50 test images to the API and compares the answers with local PyTorch predictions:
+cat <<'EOF' > verify_api.py
+import json
+import urllib.request
+import torch
+from torchvision import datasets, transforms
+from common import DATA_DIR, build_transforms
+from models import CNN
+raw = datasets.FashionMNIST(DATA_DIR, train=False, download=True, transform=transforms.ToTensor())
+norm = datasets.FashionMNIST(DATA_DIR, train=False, download=True, transform=build_transforms(False))
+model = CNN()
+model.load_state_dict(torch.load("models/cnn_best.pt", weights_only=True))
+model.eval()
+agree = 0
+total = 50
+for i in range(total):
+    body = json.dumps({"pixels": raw[i][0].flatten().tolist()}).encode()
+    req = urllib.request.Request("http://localhost:8000/predict", data=body,
+                                 headers={"Content-Type": "application/json"})
+    api_pred = json.load(urllib.request.urlopen(req))["class_id"]
+    with torch.no_grad():
+        local_pred = model(norm[i][0].unsqueeze(0)).argmax(1).item()
+    agree += int(api_pred == local_pred)
+print(f"API vs local PyTorch agreement: {agree}/{total}")
+json.dump({"agree": agree, "total": total}, open("results/api_agreement.json", "w"))
+EOF
+python verify_api.py
+API vs local PyTorch agreement: 50/50
+If you get fewer than 50/50, your preprocess probably differs from training. Common causes are missing normalisation or normalising twice. Fix serve/app.py, then rebuild and restart:
+sudo docker rm -f fmnist-api && sudo docker build -t fmnist-api:1.0 serve/ && \
+sudo docker run -d --name fmnist-api -p 8000:8000 --restart unless-stopped fmnist-api:1.0
+Verification
+python -c "import json; p=json.load(open('results/onnx_parity.json')); a=json.load(open('results/api_agreement.json')); assert p['max_abs_diff']<1e-4 and a['agree']==a['total']; print('Task 8 OK', p, a)"
+sudo docker logs fmnist-api 2>&1 | grep -E "Uvicorn running|POST /predict" | head -3
+sudo docker image ls fmnist-api --format '{{.Repository}}:{{.Tag}} {{.Size}}'
+Task 8 OK {'max_abs_diff': 1.xxe-06, 'latency_ms': 0.xxx} {'agree': 50, 'total': 50}
+INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+INFO:     172.17.0.1:xxxxx - "POST /predict HTTP/1.1" 200 OK
+...
+fmnist-api:1.0 2xxMB
+
+Troubleshooting
+Symptom	Likely cause	Fix
+pip install torch downloads more than 700 MB or nvidia-* packages	The CUDA build was selected	Reinstall with the exact torch==2.3.1+cpu torchvision==0.18.1+cpu ... --extra-index-url https://download.pytorch.org/whl/cpu command
+A module that was compiled using NumPy 1.x cannot be run in NumPy 2.x	NumPy 2 was installed	pip install numpy==1.26.4
+Dataset download fails with HTTP errors, or RuntimeError: File not found or corrupted	Network hiccup or a partial download	rm -rf ~/dl-lab/data/FashionMNIST/raw and rerun. Test reachability with curl -I http://fashion-mnist.s3-website.eu-central-1.amazonaws.com/train-images-idx3-ubyte.gz
+AttributeError: 'ellipsis' object has no attribute ...	A ... TODO placeholder is still in the code	Complete the TODO named in the traceback
+RuntimeError: mat1 and mat2 shapes cannot be multiplied (Nx3136 and ...)	The first Linear input size does not match the flattened feature map	Run test_cnn_shapes.py; after two 2x pools the map is 64x7x7 = 3136
+Error(s) in loading state_dict ... Missing key(s)/Unexpected key(s)	The architecture changed after the checkpoint was saved	Make CNN match the specification exactly, or retrain with train_cnn.py
+Process prints Killed during training	Out of memory	Lower the batch size (for example 64) or close other processes; check with free -h
+CNN epochs take more than 3 minutes	Slow or shared vCPUs	TRAIN_SUBSET=20000 python -u train_cnn.py, or EPOCHS=2
+Loss stuck near 2.30 and accuracy about 0.10	Softmax before CrossEntropyLoss, LR far too high, or missing zero_grad	Run overfit_batch.py and the Task 5 checklist
+Loss becomes nan	Learning rate too high or exploding gradients	Lower the LR; for RNNs use clip_grad_norm_
+Validation accuracy fluctuates or is lower than training accuracy for no clear reason	Evaluated in train mode (Dropout/BatchNorm active)	Call model.eval() and use torch.no_grad() for evaluation
+permission denied while trying to connect to the Docker daemon socket	User is not in the docker group	Use sudo docker ..., or sudo usermod -aG docker $USER and log in again
+docker run fails with port is already allocated	Port 8000 is in use or an old container still exists	sudo docker rm -f fmnist-api; sudo ss -ltnp | grep 8000
+API returns HTTP 500	Error in preprocess, often a float64 input or a leftover ...	sudo docker logs fmnist-api; fix serve/app.py, rebuild and rerun
+API agreement below 50/50	Training/serving skew in preprocessing	Use (x - 0.2860) / 0.3530 on raw [0,1] pixels exactly once
+curl: (7) Failed to connect to localhost port 8000	The container is still starting or has exited	sudo docker ps -a; sudo docker logs fmnist-api
+Challenge Extension
+Post-training quantisation with a release gate. Produce an INT8 version of the classifier and decide with data whether it may replace version 1.0.
+Requirements:
+1. Use onnxruntime.quantization.quantize_dynamic (weight type QuantType.QInt8) to create models/cnn_int8.onnx from models/cnn.onnx.
+2. Write eval_onnx.py. It must evaluate any ONNX model on the full 10,000-image test set, using batches from get_loaders() and the logits output, and print accuracy, file size in MB and mean batch-1 latency.
+3. Write a release gate in bash or Python that exits non-zero unless all of these hold: the INT8 accuracy drop is at most 1.0 percentage point, the file is at least 2x smaller, and the latency is not worse by more than 20%.
+4. If the gate passes, build fmnist-api:1.1 with the quantised model and run it on port 8001 alongside 1.0. Show with verify_api.py, adapted to take a URL argument, that it agrees with PyTorch on at least 49 of 50 images.
+5. Write three or four sentences explaining which layers dynamic quantisation actually affected in this network, and why the size reduction is dominated by one layer. Hint: look back at the Task 4 parameter breakdown.
+Validation Checklist
+Run this final script to check every task in one pass. The API container from Task 8 must be running.
+cat <<'EOF' > ~/dl-lab/validate.sh
+#!/usr/bin/env bash
+cd ~/dl-lab || exit 1
+source .venv/bin/activate
+pass=0; fail=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "[PASS] $desc"; pass=$((pass+1));
+  else echo "[FAIL] $desc"; fail=$((fail+1)); fi
+}
+check "Setup: torch 2.3.1 CPU build, no CUDA" \
+  python -c "import torch; assert torch.__version__.startswith('2.3.1') and not torch.cuda.is_available()"
+check "Task 1: manual gradient descent recovered w~3, b~2" \
+  python -c "import json; d=json.load(open('results/linreg.json')); assert abs(d['w']-3)<0.1 and abs(d['b']-2)<0.1"
+check "Task 2: data pipeline sample grid exists" test -s results/sample_grid.png
+check "Task 2: 55000/5000/10000 split" \
+  python -c "from common import get_loaders; t,v,s=get_loaders(); assert (len(t.dataset),len(v.dataset),len(s.dataset))==(55000,5000,10000)"
+check "Task 3: MLP test accuracy >= 0.85" \
+  python -c "import json; assert json.load(open('results/mlp_metrics.json'))['test_acc']>=0.85"
+check "Task 4: CNN architecture matches spec" python test_cnn_shapes.py
+check "Task 4: CNN test acc >= 0.88 and beats MLP" \
+  python -c "import json; c=json.load(open('results/cnn_metrics.json'))['test_acc']; m=json.load(open('results/mlp_metrics.json'))['test_acc']; assert c>=0.88 and c>m"
+check "Task 5: fixed training script val acc >= 0.82" \
+  python -c "assert float(open('results/debug_result.txt').read())>=0.82"
+check "Task 6: regularisation reduced the generalisation gap" \
+  python -c "import csv; r={x['name']:x for x in csv.DictReader(open('results/experiments.csv'))}; assert float(r['no_reg']['gap'])>float(r['reg_aug']['gap']) and 'early_stop' in r"
+check "Task 7: LSTM beats naive baseline by >= 20%" \
+  python -c "import json; d=json.load(open('results/lstm_metrics.json')); assert d['lstm_mse']<0.8*d['naive_mse']"
+check "Task 8: ONNX parity < 1e-4" \
+  python -c "import json; assert json.load(open('results/onnx_parity.json'))['max_abs_diff']<1e-4"
+check "Task 8: API /health responds" bash -c "curl -sf http://localhost:8000/health | grep -q ok"
+check "Task 8: API classifies test[0] as Ankle boot" \
+  bash -c "curl -sf -X POST http://localhost:8000/predict -H 'Content-Type: application/json' -d @results/request.json | jq -e '.class_id == 9'"
+check "Task 8: API rejects malformed input with 422" \
+  bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:8000/predict -H 'Content-Type: application/json' -d '{\"pixels\":[1]}')\" = 422 ]"
+check "Task 8: API agrees with PyTorch on 50/50 images" \
+  python -c "import json; a=json.load(open('results/api_agreement.json')); assert a['agree']==a['total']==50"
+echo "----------------------------------------"
+echo "Passed: $pass   Failed: $fail"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x ~/dl-lab/validate.sh
+~/dl-lab/validate.sh
+Expected output:
+[PASS] Setup: torch 2.3.1 CPU build, no CUDA
+[PASS] Task 1: manual gradient descent recovered w~3, b~2
+[PASS] Task 2: data pipeline sample grid exists
+[PASS] Task 2: 55000/5000/10000 split
+[PASS] Task 3: MLP test accuracy >= 0.85
+[PASS] Task 4: CNN architecture matches spec
+[PASS] Task 4: CNN test acc >= 0.88 and beats MLP
+[PASS] Task 5: fixed training script val acc >= 0.82
+[PASS] Task 6: regularisation reduced the generalisation gap
+[PASS] Task 7: LSTM beats naive baseline by >= 20%
+[PASS] Task 8: ONNX parity < 1e-4
+[PASS] Task 8: API /health responds
+[PASS] Task 8: API classifies test[0] as Ankle boot
+[PASS] Task 8: API rejects malformed input with 422
+[PASS] Task 8: API agrees with PyTorch on 50/50 images
+----------------------------------------
+Passed: 15   Failed: 0
+Cleanup
+# Stop and remove the inference service and images
+sudo docker rm -f fmnist-api fmnist-api-int8 2>/dev/null || true
+sudo docker rmi fmnist-api:1.0 fmnist-api:1.1 python:3.10-slim hello-world 2>/dev/null || true
+sudo docker system prune -f
+# Leave the virtual environment
+deactivate 2>/dev/null || true
+# Optional: remove all lab files (dataset, models, results, venv) - frees about 1.5 GB
+# rm -rf ~/dl-lab
+# Optional: remove Docker entirely
+# sudo apt-get purge -y docker.io && sudo apt-get autoremove -y
+Summary and Key Takeaways
+• Autograd is mechanical, not magic. Gradients accumulate until you clear them, and the update step must run outside the graph (torch.no_grad()). The learning rate decides between convergence and divergence.
+• The data pipeline decides result quality. Compute normalisation statistics on training data only, split validation from training with a fixed seed, apply augmentation only to training data, and check class balance and batch statistics before training.
+• The training loop is a fixed contract: zero_grad -> forward -> loss -> backward -> step for training, and eval() + no_grad() for evaluation. CrossEntropyLoss expects raw logits.
+• Architecture matters more than parameter count alone. The CNN uses convolution, pooling and batch normalisation to exploit spatial structure and cut the MLP's error by roughly a quarter. Shape tests and parameter accounting catch design errors before you spend compute.
+• Debug with sanity checks, not guesswork. Expect the initial loss to be about ln(C), make sure the model can overfit one batch, and know the signature failures: a loss floor of 1.46 means double softmax, nan means the LR is too high, and noisy validation means you forgot eval mode.
+• Measure overfitting as a gap. Dropout, weight decay, augmentation and cosine LR scheduling shrink the gap between clean training accuracy and validation accuracy. Early stopping saves compute with little loss in accuracy.
+• Recurrent models need sequence discipline. Use batch_first layouts, read the last-step output, split time series chronologically, clip gradients, and always compare against a naive baseline and the noise floor.
+• Deployment is part of deep learning. ONNX gives a framework-independent artefact with verifiable numerical parity. A small container with ONNX Runtime serves it without PyTorch. Automated agreement tests catch training/serving skew before users do.
+
+ 
