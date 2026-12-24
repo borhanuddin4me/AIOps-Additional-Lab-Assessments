@@ -1,0 +1,652 @@
+Implementing and Auditing CIS Controls on an Ubuntu 22.04 Host: Inventory, Hardening, Vulnerability Management and Logging with Evidence Collection
+Overview
+You are a junior security engineer at a small company, "Meridian Logistics". The company runs an Ubuntu 22.04 application server and is adopting the CIS Critical Security Controls (v8) as its baseline. Your task is to establish a measurable security posture and produce auditable evidence for an internal review.
+Over this lab you will map your work to the following CIS v8 controls:
+• Control 1 & 2 - Inventory of enterprise assets and software
+• Control 3 - Data protection (backup with restic)
+• Control 4 - Secure configuration (Lynis, OpenSCAP, ufw, password policy)
+• Control 7 - Continuous vulnerability management (Trivy, Grype, OpenVAS)
+• Control 8 - Audit log management (auditd, rsyslog/journald)
+• Control 10 - Malware defences (ClamAV)
+• Control 13 - Network monitoring (Suricata)
+• Container/cluster hardening - docker-bench-security, kube-bench on kind
+You will build an evidence/ directory as the single artefact an auditor reviews.
+Estimated time: 2.5-3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Build a software and network asset inventory using native and scanning tools (CIS 1-2).
+2. Harden a host and measure the improvement with Lynis and OpenSCAP (CIS 4).
+3. Enforce a password and firewall policy, and verify it (CIS 4).
+4. Run authenticated and image vulnerability scans and triage results (CIS 7).
+5. Configure auditd and centralised logging for security-relevant events (CIS 8).
+6. Add malware and network-threat detection (CIS 10, 13).
+7. Audit a container host and a Kubernetes cluster against CIS benchmarks.
+8. Collect structured, timestamped evidence for each control.
+Prerequisites
+• Ubuntu 22.04 LTS, SSH access as a non-root user with passwordless sudo.
+• Internet access for apt/pip/docker.
+• ~10 GB free disk, 4 GB+ RAM.
+• Comfort with bash, editing files via heredocs, and reading command output.
+Confirm your environment:
+lsb_release -a
+nproc; free -h; df -h /
+id; sudo -n true && echo "sudo OK"
+Expected (values vary):
+Distributor ID: Ubuntu
+Release:        22.04
+...
+sudo OK
+Lab Environment Setup
+Create a working directory and an evidence store used throughout the lab.
+mkdir -p ~/cis-lab/evidence
+cd ~/cis-lab
+export LAB=~/cis-lab
+export EV=$LAB/evidence
+echo "LAB=$LAB  EV=$EV"
+Create a small helper that stamps every evidence file with a control id and timestamp.
+cat <<'EOF' > ~/cis-lab/save-evidence.sh
+#!/usr/bin/env bash
+# Usage: ./save-evidence.sh <CONTROL-ID> <output-file-name> -- <command...>
+set -euo pipefail
+CTRL="$1"; NAME="$2"; shift 2
+[ "$1" = "--" ] && shift
+EVDIR="${EV:-$HOME/cis-lab/evidence}"
+mkdir -p "$EVDIR"
+OUT="$EVDIR/${CTRL}_${NAME}.txt"
+{
+  echo "=== CIS Control: $CTRL ==="
+  echo "=== Host: $(hostname)  Date: $(date -u +%FT%TZ) ==="
+  echo "=== Command: $* ==="
+  echo
+  "$@"
+} > "$OUT" 2>&1 || echo "(command exited non-zero; output saved)" >> "$OUT"
+echo "Saved: $OUT"
+EOF
+chmod +x ~/cis-lab/save-evidence.sh
+Install the base tooling now (container/vuln tools are installed in their own tasks).
+sudo apt-get update
+sudo apt-get install -y nmap lynis auditd audispd-plugins \
+  libpam-pwquality ufw clamav clamav-daemon jq curl ca-certificates \
+  python3-venv restic net-tools
+Expected (tail):
+Setting up lynis (...) ...
+Setting up auditd (...) ...
+...
+Verification:
+for b in nmap lynis auditctl pwscore ufw clamscan restic jq; do
+  command -v "$b" >/dev/null && echo "OK  $b" || echo "MISSING $b"
+done
+Expected:
+OK  nmap
+OK  lynis
+OK  auditctl
+OK  pwscore
+OK  ufw
+OK  clamscan
+OK  restic
+OK  jq
+
+Task 1 - Asset and Software Inventory (CIS Controls 1 & 2)
+CIS Control 1 and 2 require you to know what is running on the host and what software is installed. You will build an authoritative inventory.
+Step 1.1 - Hardware and OS snapshot
+cd ~/cis-lab
+./save-evidence.sh CIS01 os_snapshot -- bash -c 'uname -a; echo; lsb_release -a; echo; ip -brief addr; echo; lscpu | head -n 15'
+cat $EV/CIS01_os_snapshot.txt | head -n 20
+Expected (excerpt):
+=== CIS Control: CIS01 ===
+=== Host: ... Date: 2024-... ===
+Linux ... 5.15.0-... x86_64 GNU/Linux
+Distributor ID: Ubuntu
+Step 1.2 - Software inventory from the package database
+./save-evidence.sh CIS02 installed_packages -- \
+  dpkg-query -W -f='${Package}\t${Version}\t${Status}\n'
+wc -l $EV/CIS02_installed_packages.txt
+Expected:
+Saved: .../CIS02_installed_packages.txt
+NNNN .../CIS02_installed_packages.txt
+Step 1.3 - Running services and listening ports
+./save-evidence.sh CIS02 running_services -- systemctl list-units --type=service --state=running --no-pager
+sudo ss -tulpn | tee $EV/CIS02_listening_ports.txt
+Expected (excerpt):
+Netid State  Local Address:Port   Process
+tcp   LISTEN 0.0.0.0:22           users:(("sshd",...))
+Step 1.4 - Confirm the host view with an nmap self-scan
+The package DB shows what is installed; nmap shows what is reachable. Compare them.
+sudo nmap -sS -sV -O -p- 127.0.0.1 -oN $EV/CIS01_nmap_selfscan.txt
+grep -E "open|OS details" $EV/CIS01_nmap_selfscan.txt
+Expected (at least SSH):
+22/tcp open  ssh  OpenSSH 8.9p1 Ubuntu ...
+	Troubleshooting: if -O prints "OS detection performed on a loopback..." that is normal on localhost; OS fingerprinting is approximate on loopback.
+Verification
+ls -1 $EV | grep -E 'CIS0(1|2)_' 
+test -s $EV/CIS02_installed_packages.txt && echo "Package inventory present"
+grep -q "22/tcp open" $EV/CIS01_nmap_selfscan.txt && echo "SSH confirmed open"
+Expected:
+CIS01_nmap_selfscan.txt
+CIS01_os_snapshot.txt
+CIS02_installed_packages.txt
+CIS02_listening_ports.txt
+CIS02_running_services.txt
+Package inventory present
+SSH confirmed open
+
+Task 2 - Baseline Hardening Assessment with Lynis and OpenSCAP (CIS Control 4)
+You will measure the host's current hardening index, then re-measure after Task 3.
+Step 2.1 - First Lynis audit (baseline)
+cd ~/cis-lab
+sudo lynis audit system --quiet --no-colors | tee $EV/CIS04_lynis_before.txt
+grep -E "Hardening index" $EV/CIS04_lynis_before.txt
+Expected (number varies, typically 55-70 on a fresh host):
+  Hardening index : 62 [############        ]
+Record the number:
+LYNIS_BEFORE=$(grep -oE 'Hardening index : [0-9]+' $EV/CIS04_lynis_before.txt | grep -oE '[0-9]+')
+echo "Baseline hardening index: $LYNIS_BEFORE"
+Step 2.2 - Install the SCAP Security Guide and scanner
+sudo apt-get install -y libopenscap8 unzip
+mkdir -p ~/cis-lab/scap
+(cd ~/cis-lab/scap && curl -fsSLO --retry 5 --retry-all-errors https://github.com/ComplianceAsCode/content/releases/download/v0.1.72/scap-security-guide-0.1.72.zip \
+  && unzip -q -o scap-security-guide-0.1.72.zip 'scap-security-guide-0.1.72/ssg-ubuntu2204-ds.xml')
+ls ~/cis-lab/scap/scap-security-guide-0.1.72/ssg-ubuntu2204-ds.xml
+Ubuntu does not package SCAP content, so the data stream comes from the upstream SCAP Security Guide release (a download of about 190 MB).
+Expected (path to the Ubuntu 22.04 datastream):
+/home/ubuntu/cis-lab/scap/scap-security-guide-0.1.72/ssg-ubuntu2204-ds.xml
+Step 2.3 - Run an OpenSCAP evaluation against a CIS-aligned profile
+List available profiles first:
+DS=$HOME/cis-lab/scap/scap-security-guide-0.1.72/ssg-ubuntu2204-ds.xml
+oscap info "$DS" | grep -iE "Profile" | head -20
+Expected (excerpt - profile ids vary by package version):
+Profiles:
+  Title: CIS Ubuntu 22.04 Level 1 Server Benchmark
+    Id: xccdf_org.ssgproject.content_profile_cis_level1_server
+Run the Level 1 Server profile and generate an HTML+XML report:
+DS=$HOME/cis-lab/scap/scap-security-guide-0.1.72/ssg-ubuntu2204-ds.xml
+PROFILE=$(oscap info "$DS" | grep -oE 'xccdf_org.ssgproject.content_profile_cis_level1_server' | head -1)
+echo "Using profile: ${PROFILE:-NOT FOUND}"
+sudo oscap xccdf eval \
+  --profile "$PROFILE" \
+  --results $EV/CIS04_oscap_before_results.xml \
+  --report  $EV/CIS04_oscap_before_report.html \
+  "$DS" | tee $EV/CIS04_oscap_before_stdout.txt || true
+	Note: the command exits non-zero when rules fail - that is expected during a baseline. || true keeps the pipeline alive.
+Count pass/fail:
+echo "PASS: $(grep -c 'result.*pass'  $EV/CIS04_oscap_before_stdout.txt)"
+echo "FAIL: $(grep -c 'result.*fail'  $EV/CIS04_oscap_before_stdout.txt)"
+Expected (numbers vary):
+PASS: 70
+FAIL: 120
+	If PROFILE prints NOT FOUND, your package may name it cis_level1. Re-run the oscap info command in 2.3 and copy the exact Id: string.
+Verification
+test -s $EV/CIS04_lynis_before.txt && echo "Lynis baseline saved"
+test -s $EV/CIS04_oscap_before_report.html && echo "OpenSCAP report saved"
+grep -q "Hardening index" $EV/CIS04_lynis_before.txt && echo "Hardening index recorded"
+Expected:
+Lynis baseline saved
+OpenSCAP report saved
+Hardening index recorded
+
+Task 3 - Enforce Secure Configuration: Firewall and Password Policy (CIS Control 4)
+Now you remediate concrete findings: a default-deny firewall and a strong password policy. Then you re-measure Lynis to prove improvement.
+Step 3.1 - Default-deny firewall with ufw
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw limit 22/tcp comment 'SSH rate-limited'
+sudo ufw --force enable
+sudo ufw status verbose | tee $EV/CIS04_ufw_status.txt
+Expected:
+Status: active
+Default: deny (incoming), allow (outgoing), disabled (routed)
+To                         Action      From
+--                         ------      ----
+22/tcp                     LIMIT       Anywhere
+	Critical: the limit rule on 22/tcp keeps your SSH session reachable. Do not run ufw default deny incoming without it.
+Step 3.2 - Password quality with pwquality
+Create a policy file that enforces length and complexity.
+sudo tee /etc/security/pwquality.conf >/dev/null <<'EOF'
+# CIS Control 4 - password composition policy
+minlen = 14
+dcredit = -1
+ucredit = -1
+lcredit = -1
+ocredit = -1
+minclass = 4
+maxrepeat = 3
+retry = 3
+EOF
+cat /etc/security/pwquality.conf
+Ensure PAM uses pwquality (Ubuntu 22.04 wires this via libpam-pwquality; confirm):
+grep -n pam_pwquality /etc/pam.d/common-password
+Expected:
+password requisite pam_pwquality.so retry=3
+If the line is missing, add it:
+grep -q pam_pwquality /etc/pam.d/common-password || \
+  sudo sed -i '/pam_unix.so/i password requisite pam_pwquality.so retry=3' /etc/pam.d/common-password
+Step 3.3 - Test the policy (non-destructively)
+pwscore reads the same config and scores a candidate password without changing any account.
+echo 'password' | pwscore ; echo "exit=$?"
+echo 'Tr0ub4dour-X9!longenough' | pwscore ; echo "exit=$?"
+Expected:
+Password quality check failed:
+ The password is shorter than 14 characters
+exit=1
+92
+exit=0
+Save as evidence:
+cd ~/cis-lab
+./save-evidence.sh CIS04 password_policy_test -- bash -c \
+ 'echo "--- weak ---"; echo password | pwscore; echo "--- strong ---"; echo "Tr0ub4dour-X9!longenough" | pwscore'
+cp /etc/security/pwquality.conf $EV/CIS04_pwquality.conf
+Step 3.4 - Re-run Lynis and prove improvement
+sudo lynis audit system --quiet --no-colors | tee $EV/CIS04_lynis_after.txt
+LYNIS_AFTER=$(grep -oE 'Hardening index : [0-9]+' $EV/CIS04_lynis_after.txt | grep -oE '[0-9]+')
+echo "Before: ${LYNIS_BEFORE:-?}   After: $LYNIS_AFTER"
+Expected (the "after" number should be >= "before"; firewall + password hardening typically add several points):
+Before: 62   After: 67
+	If the index did not move, check ufw status is active and that common-password contains the pwquality line; Lynis checks both.
+Verification
+sudo ufw status | grep -q "Status: active" && echo "Firewall active"
+grep -q "minlen = 14" /etc/security/pwquality.conf && echo "Password policy set"
+echo 'short' | pwscore >/dev/null 2>&1 && echo "WEAK ACCEPTED (bad)" || echo "Weak password rejected (good)"
+test "$LYNIS_AFTER" -ge "${LYNIS_BEFORE:-0}" && echo "Hardening index did not regress"
+Expected:
+Firewall active
+Password policy set
+Weak password rejected (good)
+Hardening index did not regress
+
+Task 4 - Audit Logging and Centralised Log Management (CIS Control 8)
+CIS Control 8 requires capture and retention of security-relevant events. You will configure auditd rules and confirm journald/rsyslog retention.
+Step 4.1 - Add auditd rules for key events
+sudo tee /etc/audit/rules.d/cis.rules >/dev/null <<'EOF'
+## CIS Control 8 - audit security-relevant events
+# Watch identity files
+-w /etc/passwd -p wa -k identity
+-w /etc/group  -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/sudoers -p wa -k scope
+-w /etc/sudoers.d/ -p wa -k scope
+# Login/logout and session records
+-w /var/log/faillog -p wa -k logins
+-w /var/log/lastlog -p wa -k logins
+# Changes to system network environment
+-w /etc/hosts -p wa -k network
+# Record privilege escalation
+-a always,exit -F arch=b64 -S execve -F euid=0 -F auid>=1000 -F auid!=unset -k privileged
+# Make the config immutable until reboot (set last)
+-e 2
+EOF
+Load the rules:
+sudo augenrules --load
+sudo systemctl restart auditd
+sudo auditctl -l | tee $EV/CIS08_audit_rules.txt
+Expected (excerpt):
+-w /etc/passwd -p wa -k identity
+-w /etc/sudoers -p wa -k scope
+-a always,exit -F arch=b64 -S execve -F euid=0 -F auid>=1000 -F auid!=-1 -F key=privileged
+	If augenrules --load says "rules in error" because of -e 2, that is the immutability flag taking effect; auditctl -l still lists the loaded rules. To edit rules again you must reboot or change -e 2 to -e 1 before loading.
+Step 4.2 - Generate and capture an audited event
+Trigger the identity watch by touching /etc/passwd (a harmless no-op append of nothing via chmod):
+sudo touch -c /etc/passwd
+sudo ausearch -k identity --start recent | tail -n 20 | tee $EV/CIS08_identity_event.txt
+Expected (excerpt):
+type=SYSCALL ... comm="touch" exe="/usr/bin/touch" key="identity"
+Trigger the privileged rule:
+sudo id >/dev/null
+sudo ausearch -k privileged --start recent | tail -n 10 | tee $EV/CIS08_privileged_event.txt
+Step 4.3 - Configure journald persistence and retention
+sudo mkdir -p /var/log/journal
+sudo tee /etc/systemd/journald.conf.d/cis.conf >/dev/null <<'EOF'
+[Journal]
+Storage=persistent
+Compress=yes
+SystemMaxUse=500M
+MaxRetentionSec=1month
+EOF
+sudo systemctl restart systemd-journald
+journalctl --disk-usage | tee $EV/CIS08_journald_usage.txt
+Expected:
+Archived and active journals take up ... on disk.
+Step 4.4 - Prove rsyslog is receiving auth events
+sudo systemctl is-active rsyslog || sudo apt-get install -y rsyslog
+logger -p authpriv.notice "CIS-LAB test security event $(date -u +%FT%TZ)"
+sudo grep "CIS-LAB test security event" /var/log/auth.log | tee $EV/CIS08_rsyslog_authtest.txt
+Expected:
+... hostname user: CIS-LAB test security event 2024-...
+Verification
+sudo auditctl -l | grep -q identity && echo "auditd identity rule loaded"
+test -s $EV/CIS08_identity_event.txt && echo "identity event captured"
+grep -q "Storage=persistent" /etc/systemd/journald.conf.d/cis.conf && echo "journald persistent"
+grep -q "CIS-LAB test security event" $EV/CIS08_rsyslog_authtest.txt && echo "rsyslog capturing authpriv"
+Expected:
+auditd identity rule loaded
+identity event captured
+journald persistent
+rsyslog capturing authpriv
+
+Task 5 - Continuous Vulnerability Management (CIS Control 7)
+You will scan the OS and a container image, then run an authenticated network scan with OpenVAS/Greenbone in Docker. All are open-source.
+Step 5.1 - Install Trivy and Grype
+# Trivy (pinned)
+TRIVY_VER=0.69.3
+wget -q https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VER}/trivy_${TRIVY_VER}_Linux-64bit.deb
+sudo apt-get install -y ./trivy_${TRIVY_VER}_Linux-64bit.deb
+trivy --version
+# Grype (installer script, pinned)
+curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sudo sh -s -- -b /usr/local/bin v0.79.1
+grype version
+Expected:
+Version: 0.69.3
+...
+Application:   grype
+Version:       0.79.1
+Step 5.2 - Scan the host filesystem for vulnerable packages
+cd ~/cis-lab
+trivy rootfs --scanners vuln --severity HIGH,CRITICAL / \
+  --skip-dirs /proc,/sys,/dev,/run \
+  -f json -o $EV/CIS07_trivy_rootfs.json 2>/dev/null
+jq -r '[.Results[].Vulnerabilities // [] | length] | add // 0' $EV/CIS07_trivy_rootfs.json \
+  | xargs -I{} echo "HIGH/CRITICAL host vulns: {}"
+Expected (a number, often 0 on a freshly patched host):
+HIGH/CRITICAL host vulns: 0
+Step 5.3 - Scan a deliberately vulnerable image with both tools
+Install Docker if needed (the next tasks also need it):
+if ! command -v docker >/dev/null; then
+  curl -fsSL https://get.docker.com | sudo sh
+  sudo usermod -aG docker "$USER"
+  echo "NOTE: log out/in for docker group, or prefix docker with sudo in this session."
+fi
+sudo docker pull python:3.4-slim
+Scan the old image:
+cd ~/cis-lab
+sudo trivy image --severity HIGH,CRITICAL python:3.4-slim \
+  -f json -o $EV/CIS07_trivy_python34.json 2>/dev/null
+sudo grype python:3.4-slim -o json > $EV/CIS07_grype_python34.json 2>/dev/null
+echo "Trivy HIGH/CRIT: $(jq -r '[.Results[].Vulnerabilities // [] | length] | add // 0' $EV/CIS07_trivy_python34.json)"
+echo "Grype total:     $(jq -r '.matches | length' $EV/CIS07_grype_python34.json)"
+Expected (large numbers - this image is intentionally old):
+Trivy HIGH/CRIT: 140
+Grype total:     900
+	The two tools use different databases, so counts differ. Reporting from two scanners is good practice (defence in depth for CIS 7).
+Step 5.4 - Authenticated/network scan with Greenbone OpenVAS (Docker)
+Run the Greenbone Community containers via compose. This downloads feeds and may take 10-20 minutes on first run; you can start it and continue other reading.
+sudo apt-get install -y docker-compose-plugin
+cd ~/cis-lab
+curl -fsSL https://greenbone.github.io/docs/latest/_static/docker-compose.yml \
+  -o docker-compose-gvm.yml
+sudo docker compose -f docker-compose-gvm.yml -p greenbone pull
+sudo docker compose -f docker-compose-gvm.yml -p greenbone up -d
+Monitor feed sync (the scanner is not usable until feeds load):
+sudo docker compose -f docker-compose-gvm.yml -p greenbone logs -f gvmd 2>&1 | \
+  grep --line-buffered -m1 "Greenbone" || true
+While feeds sync, record that the service is up as partial evidence, and query the GVM API via the socket to prove the manager runs:
+cd ~/cis-lab
+./save-evidence.sh CIS07 openvas_containers -- sudo docker compose -f docker-compose-gvm.yml -p greenbone ps
+Expected (containers in Up/running state):
+NAME                 ... STATUS
+greenbone-gvmd-1     ... Up ...
+greenbone-openvas-1  ... Up ...
+greenbone-gsa-1      ... Up ...
+Set the admin password and run a headless scan via gvm-cli once feeds are current:
+sudo docker compose -f docker-compose-gvm.yml -p greenbone exec -u gvmd gvmd \
+  gvmd --user=admin --new-password=AdminPass123!
+	Full authenticated scanning from the CLI is the Challenge Extension. For this task, demonstrating the stack runs and the manager answers is the required evidence. If feed sync is slow, proceed - OpenVAS keeps syncing in the background.
+Verification
+test -s $EV/CIS07_trivy_python34.json && echo "Image scan (Trivy) saved"
+test -s $EV/CIS07_grype_python34.json && echo "Image scan (Grype) saved"
+sudo docker compose -f ~/cis-lab/docker-compose-gvm.yml -p greenbone ps \
+  | grep -q gvmd && echo "OpenVAS manager running"
+Expected:
+Image scan (Trivy) saved
+Image scan (Grype) saved
+OpenVAS manager running
+
+Task 6 - Malware and Network Threat Detection (CIS Controls 10 & 13)
+Step 6.1 - Update ClamAV signatures and scan with the EICAR test file
+sudo systemctl stop clamav-freshclam
+sudo freshclam
+sudo systemctl start clamav-freshclam
+Expected (excerpt):
+daily.cvd database is up-to-date ...
+main.cvd ...
+Create the harmless EICAR test string (industry-standard AV test, not real malware):
+cat <<'EOF' > ~/cis-lab/eicar.com
+X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*
+EOF
+cd ~/cis-lab
+clamscan ~/cis-lab/eicar.com | tee $EV/CIS10_clamav_eicar.txt
+Expected:
+/home/.../eicar.com: Win.Test.EICAR_HDB-1 FOUND
+...
+Infected files: 1
+Step 6.2 - Install and configure Suricata for network monitoring
+sudo apt-get install -y suricata
+sudo suricata-update
+# Find the primary interface
+IFACE=$(ip -o -4 route show to default | awk '{print $5}')
+echo "Monitoring interface: $IFACE"
+sudo sed -i "s/^\( *\)- interface:.*/\1- interface: ${IFACE}/" /etc/suricata/suricata.yaml
+sudo suricata -T -c /etc/suricata/suricata.yaml -v 2>&1 | tail -n 5
+Expected:
+... Configuration provided was successfully loaded. Exiting.
+Start Suricata:
+sudo systemctl enable --now suricata
+sleep 5
+sudo systemctl is-active suricata
+Expected:
+active
+Step 6.3 - Trigger a Suricata alert
+Suricata ships a rule that alerts on a specific test user-agent. Generate matching traffic (requires outbound HTTP; uses a public test endpoint over your own NIC):
+# Rule 2100498 alerts on the string "uid=0(root)" in any traffic. Send a plain-HTTP request
+# that carries that string in its User-Agent over the monitored interface.
+curl -s -A "uid=0(root) gid=0(root) groups=0(root)" http://example.com/ >/dev/null 2>&1 || true
+sleep 5
+sudo grep -i "alert" /var/log/suricata/fast.log 2>/dev/null | tail -n 5 \
+  | tee $EV/CIS13_suricata_alert.txt
+Expected (an alert line; exact signature text varies with the ruleset):
+... [**] [1:2100498:7] GPL ATTACK_RESPONSE id check returned root [**] ...
+	If fast.log is empty: confirm IFACE matches the interface that carried the curl, and check sudo tail /var/log/suricata/suricata.log for "all 1 packet processing threads ... initialised". Re-run the curl. Some networks block outbound plain HTTP to example.com; in that case copy the EICAR evidence and the passing suricata -T config test as your CIS 13 evidence.
+Save the config-validation evidence regardless:
+cd ~/cis-lab
+./save-evidence.sh CIS13 suricata_configtest -- sudo suricata -T -c /etc/suricata/suricata.yaml -v
+Verification
+grep -q "FOUND" $EV/CIS10_clamav_eicar.txt && echo "ClamAV detected EICAR"
+sudo systemctl is-active suricata | grep -q active && echo "Suricata running"
+grep -qi "successfully loaded" $EV/CIS13_suricata_configtest.txt && echo "Suricata config valid"
+Expected:
+ClamAV detected EICAR
+Suricata running
+Suricata config valid
+
+Task 7 - Container Host and Kubernetes Benchmark Auditing
+Step 7.1 - docker-bench-security
+cd ~/cis-lab
+git clone --depth 1 https://github.com/docker/docker-bench-security.git
+cd docker-bench-security
+sudo ./docker-bench-security.sh -l $EV/CIS_docker_bench.log 2>/dev/null | tail -n 20
+grep -E "Score|\[WARN\]" $EV/CIS_docker_bench.log | head -n 15
+Expected (excerpt):
+[INFO] 1 - Host Configuration
+[WARN] 1.1.1 - Ensure a separate partition for containers ...
+...
+[INFO] Checks: 100+
+[INFO] Score: 7
+Step 7.2 - Create a kind cluster
+# kind + kubectl, pinned
+curl -Lo ~/cis-lab/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+chmod +x ~/cis-lab/kind && sudo mv ~/cis-lab/kind /usr/local/bin/kind
+curl -LO "https://dl.k8s.io/release/v1.30.0/bin/linux/amd64/kubectl"
+chmod +x kubectl && sudo mv kubectl /usr/local/bin/kubectl
+sudo kind create cluster --name cis --image kindest/node:v1.30.0
+sudo kubectl --kubeconfig <(sudo kind get kubeconfig --name cis) get nodes
+Expected:
+NAME                STATUS   ROLES           AGE   VERSION
+cis-control-plane   Ready    control-plane   40s   v1.30.0
+Make a kubeconfig you can reuse:
+sudo kind get kubeconfig --name cis > ~/cis-lab/kind-kubeconfig
+export KUBECONFIG=~/cis-lab/kind-kubeconfig
+kubectl get ns
+Step 7.3 - Run kube-bench against the cluster
+Run kube-bench as a Job inside the cluster (the standard approach):
+cd ~/cis-lab
+kubectl apply -f https://raw.githubusercontent.com/aquasecurity/kube-bench/main/job.yaml
+kubectl wait --for=condition=complete job/kube-bench --timeout=180s
+POD=$(kubectl get pods --selector=job-name=kube-bench -o jsonpath='{.items[0].metadata.name}')
+kubectl logs "$POD" | tee $EV/CIS_kube_bench.txt | tail -n 25
+Expected (excerpt - kind is a dev cluster so expect FAILs/WARNs):
+[INFO] 1 Control Plane Security Configuration
+[FAIL] 1.2.5 Ensure that the --kubelet-certificate-authority argument is set ...
+== Summary ==
+XX checks PASS
+YY checks FAIL
+Record summary:
+grep -E "checks (PASS|FAIL|WARN)" $EV/CIS_kube_bench.txt | tee -a $EV/CIS_kube_bench_summary.txt
+Verification
+grep -qE "Score:|Checks:" $EV/CIS_docker_bench.log && echo "docker-bench produced results"
+kubectl --kubeconfig ~/cis-lab/kind-kubeconfig get nodes | grep -q Ready && echo "kind cluster Ready"
+grep -q "checks PASS" $EV/CIS_kube_bench.txt && echo "kube-bench produced results"
+Expected:
+docker-bench produced results
+kind cluster Ready
+kube-bench produced results
+
+Task 8 - Protect the Evidence with Encrypted Backup (CIS Control 3)
+Your evidence is itself an asset. Back it up with restic to a local encrypted repository.
+Step 8.1 - Initialise an encrypted restic repo
+cd ~/cis-lab
+export RESTIC_REPOSITORY=~/cis-lab/evidence-repo
+export RESTIC_PASSWORD='LabEvidence#2024!'
+restic init
+Expected:
+created restic repository ... at /home/.../cis-lab/evidence-repo
+Step 8.2 - Back up, verify integrity, and restore-test
+restic backup "$EV" --tag cis-evidence
+restic snapshots
+Expected:
+snapshot abcd1234 of [.../cis-lab/evidence] ...
+ID        Time                 Host  Tags          Paths
+abcd1234  2024-...             ...   cis-evidence  .../evidence
+Integrity check and a restore to a scratch dir:
+restic check
+SNAP=$(restic snapshots --json | jq -r '.[-1].short_id')
+rm -rf ~/cis-lab/restore-test
+restic restore "$SNAP" --target ~/cis-lab/restore-test
+ls ~/cis-lab/restore-test/*/evidence | head
+diff -r "$EV" "$(find ~/cis-lab/restore-test -type d -name evidence)" && echo "RESTORE MATCHES SOURCE"
+Expected:
+no errors were found
+restoring <Snapshot ...> to ...
+RESTORE MATCHES SOURCE
+Save backup evidence:
+cd ~/cis-lab
+./save-evidence.sh CIS03 restic_backup -- bash -c \
+  'export RESTIC_REPOSITORY=~/cis-lab/evidence-repo; export RESTIC_PASSWORD="LabEvidence#2024!"; restic snapshots; echo; restic check'
+Verification
+export RESTIC_REPOSITORY=~/cis-lab/evidence-repo
+export RESTIC_PASSWORD='LabEvidence#2024!'
+restic snapshots | grep -q cis-evidence && echo "Encrypted backup exists"
+restic check >/dev/null 2>&1 && echo "Repo integrity OK"
+test -d ~/cis-lab/restore-test && echo "Restore test performed"
+Expected:
+Encrypted backup exists
+Repo integrity OK
+Restore test performed
+
+Troubleshooting
+Symptom	Cause	Fix
+oscap xccdf eval exits with code 2	Rules failed (normal for a baseline)	Append `
+Profile id "NOT FOUND" in Task 2	ssg package names the profile differently	Run oscap info "$DS" | grep Id: and copy the exact id
+Lost SSH after ufw enable	deny incoming with no SSH allow rule	Access via console if available; otherwise always add ufw limit 22/tcp before enabling
+augenrules --load reports error with -e 2	Immutable flag set; rules locked until reboot	Expected; to edit again change -e 2 to -e 1, reload, then re-apply
+docker: permission denied	User not yet in docker group in this session	Prefix with sudo, or log out/in to pick up group membership
+Greenbone feeds never finish	Large feed download / low bandwidth	Let it run in background; the stack being Up is sufficient evidence for Task 5
+Suricata fast.log empty	Wrong interface or blocked test URL	Verify IFACE with ip route, re-check suricata.log, rely on suricata -T config test as evidence
+freshclam "locked" error	clamav-freshclam daemon holds the DB	sudo systemctl stop clamav-freshclam before manual freshclam, then start it again
+kubectl wait times out on kube-bench	Node still pulling image	Increase --timeout, or kubectl get pods and wait for Completed
+restic init "repository master key already exists"	Repo already initialised	Skip init; just restic backup
+Challenge Extension (optional, harder)
+Drive a full OpenVAS scan headlessly via gvm-cli and extract the report, then diff the vulnerable python:3.4-slim image count against a patched python:3.12-slim image.
+Starter with TODOs:
+cat <<'EOF' > ~/cis-lab/challenge-openvas.sh
+#!/usr/bin/env bash
+set -euo pipefail
+# Prereq: Greenbone feeds fully synced, admin password set to AdminPass123!
+GVM() { sudo docker compose -f ~/cis-lab/docker-compose-gvm.yml -p greenbone exec -T -u gvmd gvmd \
+        gvm-cli --gmp-username admin --gmp-password 'AdminPass123!' socket --xml "$1"; }
+# TODO 1: create a target for 127.0.0.1 and capture the returned target id
+#   Hint: <create_target><name>localhost</name><hosts>127.0.0.1</hosts>...</create_target>
+TARGET_ID=""   # set from GVM "<create_target>..." response
+# TODO 2: create a task using the "Full and fast" scan config id and the target id
+TASK_ID=""     # set from <create_task> response
+# TODO 3: start the task and poll <get_tasks> until status == Done
+# TODO 4: fetch <get_reports report_id=...> and save to evidence as XML
+echo "When complete, parse severities with: grep -c 'severity' <report.xml>"
+EOF
+chmod +x ~/cis-lab/challenge-openvas.sh
+echo "Edit the TODOs, then run: ~/cis-lab/challenge-openvas.sh"
+Expected result when solved: an XML report saved under $EV/CIS07_openvas_report.xml containing at least one <result> element, and a short comparison note showing python:3.12-slim has far fewer HIGH/CRITICAL findings than python:3.4-slim.
+Validation Checklist
+Run this to confirm every task produced its required evidence and state.
+cat <<'EOF' > ~/cis-lab/validate.sh
+#!/usr/bin/env bash
+EV=${EV:-$HOME/cis-lab/evidence}
+pass=0; fail=0
+chk(){ if eval "$2" >/dev/null 2>&1; then echo "PASS  $1"; pass=$((pass+1)); else echo "FAIL  $1"; fail=$((fail+1)); fi; }
+echo "== CIS Controls Lab Validation =="
+chk "T1 package inventory"        "test -s $EV/CIS02_installed_packages.txt"
+chk "T1 nmap self-scan SSH open"  "grep -q '22/tcp open' $EV/CIS01_nmap_selfscan.txt"
+chk "T2 lynis baseline"           "grep -q 'Hardening index' $EV/CIS04_lynis_before.txt"
+chk "T2 openscap report"          "test -s $EV/CIS04_oscap_before_report.html"
+chk "T3 firewall active"          "sudo ufw status | grep -q 'Status: active'"
+chk "T3 pwquality minlen 14"      "grep -q 'minlen = 14' /etc/security/pwquality.conf"
+chk "T3 weak pw rejected"         "! (echo short | pwscore)"
+chk "T3 lynis after exists"       "grep -q 'Hardening index' $EV/CIS04_lynis_after.txt"
+chk "T4 auditd identity rule"     "sudo auditctl -l | grep -q identity"
+chk "T4 identity event captured"  "test -s $EV/CIS08_identity_event.txt"
+chk "T4 journald persistent"      "grep -q 'Storage=persistent' /etc/systemd/journald.conf.d/cis.conf"
+chk "T4 rsyslog authpriv"         "grep -q 'CIS-LAB test security event' $EV/CIS08_rsyslog_authtest.txt"
+chk "T5 trivy image scan"         "test -s $EV/CIS07_trivy_python34.json"
+chk "T5 grype image scan"         "test -s $EV/CIS07_grype_python34.json"
+chk "T5 openvas manager up"       "sudo docker compose -f $HOME/cis-lab/docker-compose-gvm.yml -p greenbone ps | grep -q gvmd"
+chk "T6 clamav eicar FOUND"       "grep -q FOUND $EV/CIS10_clamav_eicar.txt"
+chk "T6 suricata config valid"    "grep -qi 'successfully loaded' $EV/CIS13_suricata_configtest.txt"
+chk "T7 docker-bench results"     "grep -qE 'Score:|Checks:' $EV/CIS_docker_bench.log"
+chk "T7 kube-bench results"       "grep -q 'checks PASS' $EV/CIS_kube_bench.txt"
+chk "T8 restic snapshot"          "RESTIC_REPOSITORY=$HOME/cis-lab/evidence-repo RESTIC_PASSWORD='LabEvidence#2024!' restic snapshots | grep -q cis-evidence"
+echo; echo "RESULT: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x ~/cis-lab/validate.sh
+~/cis-lab/validate.sh
+Expected (all pass):
+== CIS Controls Lab Validation ==
+PASS  T1 package inventory
+PASS  T1 nmap self-scan SSH open
+...
+PASS  T8 restic snapshot
+RESULT: 20 passed, 0 failed
+Cleanup
+# Stop and remove Greenbone stack
+sudo docker compose -f ~/cis-lab/docker-compose-gvm.yml -p greenbone down -v
+# Delete kind cluster
+sudo kind delete cluster --name cis
+# Remove kube-bench job artefacts (cluster already deleted, harmless if it errors)
+# Optional: remove pulled test image
+sudo docker rmi python:3.4-slim 2>/dev/null || true
+# Stop lab services if you do not want them persistent
+sudo systemctl disable --now suricata
+# Optionally revert firewall (keep SSH reachable!)
+# sudo ufw disable
+# Remove the restic test restore (keep the repo + evidence)
+rm -rf ~/cis-lab/restore-test
+echo "Evidence retained at: $EV"
+echo "Encrypted backup retained at: ~/cis-lab/evidence-repo"
+	Keep ~/cis-lab/evidence and evidence-repo if you must submit them. Delete the whole ~/cis-lab directory only when you no longer need the artefacts. Do not leave pwquality.conf or auditd rules in place on a shared machine without your instructor's agreement; to revert password policy, restore the default /etc/security/pwquality.conf from /usr/share/doc.
+Summary and Key Takeaways
+• Inventory first (CIS 1-2): dpkg, systemctl, ss and nmap give complementary views - installed vs. reachable. Controls you cannot measure, you cannot defend.
+• Measure, remediate, re-measure (CIS 4): Lynis and OpenSCAP turn "hardening" into a number. Applying a default-deny firewall and a pwquality policy visibly improves the Lynis hardening index and the OpenSCAP pass count.
+• Logging is evidence (CIS 8): auditd watches on identity/privilege files plus persistent journald and rsyslog give you the forensic trail auditors require.
+• Vulnerability management is continuous and multi-tool (CIS 7): Trivy and Grype disagree by design; running both, plus an authenticated OpenVAS scan, reduces blind spots.
+• Detection layers (CIS 10, 13): ClamAV (file) and Suricata (network) catch different threats; validating with EICAR and a benign test signature proves the pipeline works without using real malware.
+• Benchmark your platforms: docker-bench-security and kube-bench apply the same CIS mindset to container hosts and Kubernetes.
+• Protect your evidence (CIS 3): an encrypted, integrity-checked, restore-tested restic backup means your audit artefacts survive an incident.
+The single most transferable skill here is evidence collection: every control is only as credible as the timestamped, reproducible artefact that proves it. Your evidence/ directory, validated end-to-end by validate.sh, is exactly what a real CIS Controls assessment expects.
+
