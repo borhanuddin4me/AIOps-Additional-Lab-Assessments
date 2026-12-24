@@ -1,0 +1,1375 @@
+Python Selenium I: Automating a Web Application Through Selenium Grid
+Overview
+Scenario. You are the DevSysOps engineer for a small infrastructure team. Their internal web tool, OpsInventory, tracks servers, switches and licences. Each release is checked by hand, and regressions keep reaching production. Your job is to build an automated browser test suite with Python and Selenium WebDriver. It must run on a headless Linux build server that has no desktop.
+What you will build:
+• The application under test. OpsInventory is a containerised Flask app. It has a login, an inventory table, a create form, an asynchronously loaded report, a JavaScript confirm dialog, an iframe and a pop-out window.
+• A browser node. A Selenium Grid (standalone Chrome) runs in Docker. The browser runs inside the container, so you never need a GUI.
+• Python scripts. These exercise the core WebDriver skills: sessions, locators, element interaction, dropdowns, checkboxes, explicit waits, alerts, frames, windows, JavaScript execution, cookies and screenshots.
+• A test framework. This is a pytest + Page Object Model framework with fixtures, markers, screenshot-on-failure and a JUnit XML report that a CI server could consume.
+Architecture:
+ Your SSH shell (host)                      Docker network "selenium-lab_default"
+ +---------------------------+              +------------------------------------+
+ | Python venv               |  HTTP/W3C    |  chrome  (selenium/standalone)     |
+ | selenium 4.21 / pytest    |------------->|  :4444  Grid + ChromeDriver+Chrome |
+ | -> http://localhost:4444  |              |        |                           |
+ |                           |  REST (curl) |        | browser loads http://app:5000
+ | -> http://localhost:5000  |------------->|  app   (Flask OpsInventory) :5000  |
+ +---------------------------+              +------------------------------------+
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Explain the WebDriver architecture: client bindings, the W3C WebDriver HTTP protocol, drivers and Selenium Grid. You will drive a browser with raw curl calls.
+2. Create and close a webdriver.Remote session with ChromeOptions, navigate pages, read the title, URL and page source, and capture screenshots.
+3. Locate elements with By.ID, By.NAME, By.CSS_SELECTOR, By.XPATH, By.LINK_TEXT, By.PARTIAL_LINK_TEXT and By.TAG_NAME, and extract structured data from tables.
+4. Interact with forms: text and number inputs, Select dropdowns, checkboxes, and submission. Assert on the results.
+5. Diagnose timing failures (NoSuchElementException, TimeoutException) and fix them with WebDriverWait and expected_conditions instead of time.sleep.
+6. Handle JavaScript alerts and confirms, iframes, multiple windows, stale elements, cookies and execute_script.
+7. Structure tests with the Page Object Model and pytest fixtures and markers, and produce CI-ready artefacts (JUnit XML, failure screenshots).
+Prerequisites
+• Comfortable with the Linux shell, editing files with heredocs, and basic Python (functions, classes, imports).
+• Basic HTML knowledge: tags, id, class, attributes and forms.
+• An Ubuntu 22.04 server with sudo and internet access.
+Lab Environment Setup
+Step 1: Install base packages
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq file python3-venv python3-pip
+python3 --version
+Python 3.10.12
+Step 2: Install Docker Engine and the Compose plugin
+Skip this step if docker compose version already works.
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Group membership only applies to new logins. Disconnect your SSH session (exit) and reconnect. Then confirm:
+docker run --rm hello-world | grep "Hello from Docker"
+docker compose version
+Hello from Docker!
+Docker Compose version v2.x.x
+Step 3: Create the project layout and Python virtual environment
+mkdir -p ~/selenium-lab/{app,scripts/shots,framework/pages,framework/tests}
+cd ~/selenium-lab
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install selenium==4.21.0 pytest==8.2.2 requests==2.32.3
+python -c "import selenium, pytest, requests; print(selenium.__version__, pytest.__version__, requests.__version__)"
+4.21.0 8.2.2 2.32.3
+	Every later task assumes you are in ~/selenium-lab (or a subfolder) with the venv active. If your prompt does not start with (.venv), run source ~/selenium-lab/.venv/bin/activate.
+
+Task 1: Deploy the Application Under Test and a Selenium Grid
+You will containerise OpsInventory and run it next to a Selenium standalone Chrome node on the same Docker network. Inside that network, the browser reaches the app at http://app:5000. From the host, you reach the app at http://localhost:5000 and the Grid at http://localhost:4444.
+Step 1.1: Create the Flask application
+cat <<'EOF' > ~/selenium-lab/app/app.py
+import copy
+from functools import wraps
+from flask import (Flask, request, redirect, url_for, session, flash,
+                   jsonify, render_template_string)
+app = Flask(__name__)
+app.secret_key = "opsinventory-lab-key"
+USERS = {"admin": "s3cret"}
+PREFIX = {"Hardware": "HW", "Software": "SW", "Network": "NW"}
+SEED = [
+    {"sku": "HW-001", "name": "Rack Server R740", "category": "Hardware", "qty": 4,  "critical": True},
+    {"sku": "HW-002", "name": "Core Switch 48p",  "category": "Network",  "qty": 2,  "critical": True},
+    {"sku": "SW-001", "name": "Backup Agent",     "category": "Software", "qty": 25, "critical": False},
+    {"sku": "NW-001", "name": "Edge Firewall",    "category": "Network",  "qty": 1,  "critical": True},
+    {"sku": "HW-003", "name": "UPS 3kVA",         "category": "Hardware", "qty": 6,  "critical": False},
+]
+STATE = {"items": copy.deepcopy(SEED), "counter": 100}
+LAYOUT = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{{ title }} - OpsInventory</title>
+<style>
+ body { font-family: sans-serif; margin: 2em; }
+ nav a { margin-right: 1em; }
+ .flash { padding: .5em; margin: 1em 0; border: 1px solid #888; }
+ .flash.error { background: #fdd; } .flash.success { background: #dfd; }
+ table { border-collapse: collapse; } td, th { border: 1px solid #ccc; padding: .3em .6em; }
+ tr.critical td.crit { color: #b00; font-weight: bold; }
+ label { display: block; margin-top: .6em; }
+</style>
+</head>
+<body>
+<nav id="main-nav">
+{% if session.get('user') %}
+ <a href="/inventory">Inventory</a>
+ <a href="/add">Add item</a>
+ <a href="/reports">Reports</a>
+ <a href="/logout" id="logout-link">Logout</a>
+ <span id="current-user">{{ session['user'] }}</span>
+{% endif %}
+</nav>
+{% with msgs = get_flashed_messages(with_categories=true) %}
+{% for cat, m in msgs %}<div class="flash {{ cat }}" id="flash">{{ m }}</div>{% endfor %}
+{% endwith %}
+<main>{{ body|safe }}</main>
+</body>
+</html>"""
+LOGIN_BODY = """<h1>Sign in</h1>
+<form id="login-form" method="post" action="/login">
+ <label for="username">Username</label><input id="username" name="username" type="text">
+ <label for="password">Password</label><input id="password" name="password" type="password">
+ <button id="login-btn" type="submit">Sign in</button>
+</form>"""
+INVENTORY_BODY = """<h1>Inventory</h1>
+<p id="item-count">{{ items|length }} items</p>
+<table id="inventory-table">
+<thead><tr><th>SKU</th><th>Name</th><th>Category</th><th>Qty</th><th>Critical</th><th>Action</th></tr></thead>
+<tbody>
+{% for it in items %}
+<tr data-sku="{{ it.sku }}" class="{{ 'critical' if it.critical else '' }}">
+ <td class="sku">{{ it.sku }}</td><td class="name">{{ it.name }}</td>
+ <td class="category">{{ it.category }}</td><td class="qty">{{ it.qty }}</td>
+ <td class="crit">{{ 'yes' if it.critical else 'no' }}</td>
+ <td><form method="post" action="/delete/{{ it.sku }}" onsubmit="return confirm('Delete {{ it.sku }}?');">
+   <button type="submit" class="delete-btn">Delete</button></form></td>
+</tr>
+{% endfor %}
+</tbody>
+</table>"""
+ADD_BODY = """<h1>Add item</h1>
+<form id="add-form" method="post" action="/add">
+ <label for="name">Name</label><input id="name" name="name" type="text">
+ <label for="category">Category</label>
+ <select id="category" name="category">
+  <option value="">-- choose --</option>
+  <option value="Hardware">Hardware</option>
+  <option value="Software">Software</option>
+  <option value="Network">Network</option>
+ </select>
+ <label for="qty">Quantity</label><input id="qty" name="qty" type="number" value="1" min="0">
+ <label><input id="critical" name="critical" type="checkbox"> Critical asset</label>
+ <button id="save-btn" type="submit">Save</button>
+</form>"""
+REPORTS_BODY = """<h1>Reports</h1>
+<div id="report-status">Loading report...</div>
+<ul id="report-list"></ul>
+<div id="export-area"></div>
+<p><a id="popout-link" href="/widget" target="_blank">Open status in new window</a></p>
+<iframe id="status-frame" name="status-frame" src="/widget" width="400" height="80"></iframe>
+<script>
+setTimeout(function () {
+  fetch('/api/report').then(function (r) { return r.json(); }).then(function (d) {
+    document.getElementById('report-status').textContent = 'Report ready';
+    var ul = document.getElementById('report-list');
+    d.categories.forEach(function (c) {
+      var li = document.createElement('li');
+      li.className = 'report-row';
+      li.textContent = c.name + ': ' + c.qty;
+      ul.appendChild(li);
+    });
+    var b = document.createElement('button');
+    b.id = 'export-btn';
+    b.textContent = 'Export CSV';
+    b.onclick = function () { alert('Export queued: ' + d.total + ' units'); };
+    document.getElementById('export-area').appendChild(b);
+  });
+}, 3000);
+</script>"""
+WIDGET = """<!doctype html><html><head><meta charset="utf-8"><title>Status Widget</title></head>
+<body><p id="widget-status">All systems nominal</p></body></html>"""
+def page(title, body_tpl, **ctx):
+    body = render_template_string(body_tpl, **ctx)
+    return render_template_string(LAYOUT, title=title, body=body)
+def login_required(view):
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        if "user" not in session:
+            return redirect(url_for("login"))
+        return view(*args, **kwargs)
+    return wrapper
+@app.route("/")
+def index():
+    return redirect(url_for("inventory") if "user" in session else url_for("login"))
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        u = request.form.get("username", "")
+        p = request.form.get("password", "")
+        if u and USERS.get(u) == p:
+            session["user"] = u
+            flash(f"Welcome, {u}", "success")
+            return redirect(url_for("inventory"))
+        flash("Invalid username or password", "error")
+        return redirect(url_for("login"))
+    return page("Sign in", LOGIN_BODY)
+@app.route("/logout")
+def logout():
+    session.clear()
+    flash("You have been signed out", "info")
+    return redirect(url_for("login"))
+@app.route("/inventory")
+@login_required
+def inventory():
+    return page("Inventory", INVENTORY_BODY, items=STATE["items"])
+@app.route("/add", methods=["GET", "POST"])
+@login_required
+def add():
+    if request.method == "POST":
+        name = request.form.get("name", "").strip()
+        category = request.form.get("category", "")
+        if not name or category not in PREFIX:
+            flash("Name and category are required", "error")
+            return redirect(url_for("add"))
+        try:
+            qty = int(request.form.get("qty") or 0)
+        except ValueError:
+            qty = 0
+        STATE["counter"] += 1
+        sku = f"{PREFIX[category]}-{STATE['counter']}"
+        STATE["items"].append({"sku": sku, "name": name, "category": category,
+                               "qty": qty, "critical": "critical" in request.form})
+        flash(f"Item '{name}' added as {sku}", "success")
+        return redirect(url_for("inventory"))
+    return page("Add item", ADD_BODY)
+@app.route("/delete/<sku>", methods=["POST"])
+@login_required
+def delete(sku):
+    STATE["items"] = [i for i in STATE["items"] if i["sku"] != sku]
+    flash(f"Item {sku} deleted", "success")
+    return redirect(url_for("inventory"))
+@app.route("/reports")
+@login_required
+def reports():
+    return page("Reports", REPORTS_BODY)
+@app.route("/widget")
+def widget():
+    return WIDGET
+@app.route("/api/report")
+def api_report():
+    totals = {}
+    for it in STATE["items"]:
+        totals[it["category"]] = totals.get(it["category"], 0) + it["qty"]
+    cats = [{"name": k, "qty": v} for k, v in sorted(totals.items())]
+    return jsonify(categories=cats, total=sum(totals.values()))
+@app.route("/api/items")
+def api_items():
+    return jsonify(STATE["items"])
+@app.route("/api/reset", methods=["POST"])
+def api_reset():
+    STATE["items"] = copy.deepcopy(SEED)
+    STATE["counter"] = 100
+    return jsonify(status="reset", count=len(STATE["items"]))
+@app.route("/health")
+def health():
+    return "ok"
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000)
+EOF
+Step 1.2: Create the Dockerfile
+cat <<'EOF' > ~/selenium-lab/app/Dockerfile
+FROM python:3.10-slim
+WORKDIR /app
+RUN pip install --no-cache-dir flask==3.0.3 werkzeug==3.0.3
+COPY app.py .
+EXPOSE 5000
+CMD ["python", "app.py"]
+EOF
+Step 1.3: Create the Compose stack
+The Grid image is pinned to match the Python bindings (Selenium 4.21.0). Chrome needs a large /dev/shm, otherwise tabs crash. Two session slots allow some concurrency on a 2-vCPU machine.
+cat <<'EOF' > ~/selenium-lab/docker-compose.yml
+services:
+  app:
+    build: ./app
+    image: opsinventory:1.0
+    container_name: opsinv-app
+    ports:
+      - "5000:5000"
+chrome:
+    image: selenium/standalone-chrome:4.21.0-20240517
+    container_name: selenium-chrome
+    shm_size: "2gb"
+    ports:
+      - "4444:4444"
+    environment:
+      - SE_NODE_MAX_SESSIONS=2
+      - SE_NODE_OVERRIDE_MAX_SESSIONS=true
+      - SE_NODE_SESSION_TIMEOUT=120
+EOF
+Step 1.4: Start the stack and wait for the Grid
+The first pull downloads about 1.5 GB.
+cd ~/selenium-lab
+docker compose up -d --build
+until curl -sf http://localhost:4444/status | jq -e '.value.ready' > /dev/null; do echo "waiting for grid..."; sleep 3; done
+docker compose ps --format '{{.Service}} {{.State}}'
+app running
+chrome running
+Step 1.5: Explore the Grid and app from the terminal
+curl -s http://localhost:4444/status | jq '{ready: .value.ready, message: .value.message, slots: (.value.nodes[0].slots | length), browser: .value.nodes[0].slots[0].stereotype.browserName}'
+curl -s http://localhost:5000/health; echo
+curl -s http://localhost:5000/login | grep -o '<title>.*</title>'
+curl -s http://localhost:5000/api/items | jq -r '.[] | "\(.sku)  \(.name)"'
+{
+  "ready": true,
+  "message": "Selenium Grid ready.",
+  "slots": 2,
+  "browser": "chrome"
+}
+ok
+<title>Sign in - OpsInventory</title>
+HW-001  Rack Server R740
+HW-002  Core Switch 48p
+SW-001  Backup Agent
+NW-001  Edge Firewall
+HW-003  UPS 3kVA
+Verification
+curl -s -X POST http://localhost:5000/api/reset | jq -c .
+curl -s http://localhost:5000/api/report | jq -c .
+docker exec selenium-chrome curl -s -o /dev/null -w "%{http_code}\n" http://app:5000/login
+{"count":5,"status":"reset"}
+{"categories":[{"name":"Hardware","qty":10},{"name":"Network","qty":3},{"name":"Software","qty":25}],"total":38}
+200
+The last command proves that the browser container can resolve app and reach the application.
+
+Task 2: WebDriver Protocol and Your First Python Session
+Selenium's Python library is an HTTP client for the W3C WebDriver protocol. Before you write Python, you will drive Chrome with raw REST calls. This shows exactly what webdriver.Remote does for you.
+Step 2.1: Drive the browser with curl
+SID=$(curl -s -X POST http://localhost:4444/session \
+  -H 'Content-Type: application/json' \
+  -d '{"capabilities":{"alwaysMatch":{"browserName":"chrome"}}}' | jq -r '.value.sessionId')
+echo "Session: $SID"
+curl -s http://localhost:4444/status | jq '[.value.nodes[].slots[] | select(.session != null) | .session.sessionId]'
+curl -s -X POST http://localhost:4444/session/$SID/url \
+  -H 'Content-Type: application/json' -d '{"url":"http://app:5000/login"}' | jq -c .
+curl -s http://localhost:4444/session/$SID/title | jq -r .value
+curl -s -X POST http://localhost:4444/session/$SID/element \
+  -H 'Content-Type: application/json' -d '{"using":"css selector","value":"#login-btn"}' | jq -c .
+Session: 8b1f0c...e2
+[
+  "8b1f0c...e2"
+]
+{"value":null}
+Sign in - OpsInventory
+{"value":{"element-6066-11e4-a52e-4f735466cecf":"f.4C1A...d.e.3"}}
+The session now occupies one of the two Grid slots. Clients that forget to close sessions are a common cause of hanging pipelines. Close the session explicitly:
+curl -s -X DELETE http://localhost:4444/session/$SID | jq -c .
+curl -s http://localhost:4444/status | jq '[.value.nodes[].slots[] | select(.session != null)] | length'
+{"value":null}
+0
+Step 2.2: Create a shared configuration module
+Every script will reuse this module. URLs come from environment variables, so the same code can later run in CI.
+cat <<'EOF' > ~/selenium-lab/scripts/lab_config.py
+"""Shared settings and helpers for the OpsInventory Selenium scripts."""
+import os
+import requests
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+GRID_URL = os.getenv("GRID_URL", "http://localhost:4444")   # seen from the host
+BASE_URL = os.getenv("BASE_URL", "http://app:5000")         # seen from the browser
+API_URL = os.getenv("API_URL", "http://localhost:5000")     # seen from the host
+USERNAME = "admin"
+PASSWORD = "s3cret"
+def make_driver():
+    """Open a new Chrome session on the Selenium Grid."""
+    opts = webdriver.ChromeOptions()
+    opts.add_argument("--window-size=1280,900")
+    driver = webdriver.Remote(command_executor=GRID_URL, options=opts)
+    driver.set_page_load_timeout(30)
+    return driver
+def reset_data():
+    """Restore the seed inventory through the app's REST API."""
+    r = requests.post(f"{API_URL}/api/reset", timeout=5)
+    r.raise_for_status()
+    return r.json()
+def login(driver, username=USERNAME, password=PASSWORD):
+    """Sign in through the UI and wait until the inventory page is shown."""
+    driver.get(f"{BASE_URL}/login")
+    driver.find_element(By.ID, "username").send_keys(username)
+    driver.find_element(By.ID, "password").send_keys(password)
+    driver.find_element(By.ID, "login-btn").click()
+    WebDriverWait(driver, 10).until(EC.title_contains("Inventory"))
+EOF
+Step 2.3: Write the first session script
+cat <<'EOF' > ~/selenium-lab/scripts/first_session.py
+import sys
+from lab_config import BASE_URL, make_driver
+url = sys.argv[1] if len(sys.argv) > 1 else BASE_URL
+driver = make_driver()
+try:
+    caps = driver.capabilities
+    print("Session ID   :", driver.session_id)
+    print("Browser      :", caps["browserName"], caps["browserVersion"])
+    driver.get(url + "/")
+    print("Current URL  :", driver.current_url)
+    print("Page title   :", driver.title)
+    print("Login form in source:", 'id="login-form"' in driver.page_source)
+    driver.save_screenshot("shots/login.png")
+    print("Screenshot saved: shots/login.png")
+finally:
+    driver.quit()          # always release the Grid slot, even on errors
+    print("Session closed")
+EOF
+cd ~/selenium-lab/scripts
+python first_session.py
+Session ID   : 5d0e7c4b1a...
+Browser      : chrome 125.0.6422.xx
+Current URL  : http://app:5000/login
+Page title   : Sign in - OpsInventory
+Login form in source: True
+Screenshot saved: shots/login.png
+Session closed
+The request for / was redirected to /login, and the browser followed the redirect. The exact Chrome build depends on the image.
+Step 2.4: Troubleshooting exercise (the "localhost" trap)
+New users often point the browser at localhost. Run the script against that URL:
+python first_session.py http://localhost:5000
+selenium.common.exceptions.WebDriverException: Message: unknown error: net::ERR_CONNECTION_REFUSED
+...
+Session closed
+Why it fails: The URL is resolved by Chrome, and Chrome runs inside the selenium-chrome container. In that container, localhost is the container itself, where nothing listens on port 5000.
+Rule: Python talks to localhost:4444, but the browser must use http://app:5000. Notice also that Session closed still printed. The finally block released the Grid slot.
+Verification
+file shots/login.png
+curl -s http://localhost:4444/status | jq '[.value.nodes[].slots[] | select(.session != null)] | length'
+shots/login.png: PNG image data, 1280 x 7xx, 8-bit/color RGBA, non-interlaced
+0
+The height depends on the window decorations. Zero active sessions confirms that nothing leaked.
+
+Task 3: Locator Strategies and Table Data Extraction
+The team wants a script that logs in, reads the inventory table and prints a summary. You will practise every major locator strategy and choose the one that fits each element.
+Strategy	Use when
+By.ID	The element has a stable, unique id. This is the first choice.
+By.NAME	You are working with form fields.
+By.CSS_SELECTOR	You need structural or attribute selections. It is fast and readable.
+By.XPATH	You need text, ancestor or complex attribute logic.
+By.LINK_TEXT / By.PARTIAL_LINK_TEXT	You are locating <a> elements by their visible text.
+By.TAG_NAME	You are locating children of an already-found element.
+Step 3.1: Create the starter script
+cat <<'EOF' > ~/selenium-lab/scripts/inventory_report.py
+from selenium.webdriver.common.by import By
+from lab_config import BASE_URL, login, make_driver, reset_data
+reset_data()
+driver = make_driver()
+try:
+    login(driver)
+# TODO 1: By.ID - read the text of the element with id "current-user"
+    user = None
+    print(f"Logged in as: {user}")
+# TODO 2: By.CSS_SELECTOR - find ALL body rows of the table #inventory-table
+    rows = []
+    print(f"Rows found: {len(rows)}")
+total = 0
+    for row in rows:
+        # TODO 3: read the row's data-sku attribute with get_attribute()
+        sku = None
+        # TODO 4: By.TAG_NAME - collect the text of the first 5 <td> cells of this row
+        cells = []
+        assert sku == cells[0], "data-sku attribute must match the first cell"
+        total += int(cells[3])
+        print(" | ".join(cells))
+# TODO 5: By.XPATH - find table rows whose class contains 'critical'
+    critical = []
+    print(f"Critical items: {len(critical)}")
+    print(f"Total units: {total}")
+# TODO 6: By.CSS_SELECTOR - list the text of every <a> inside #main-nav
+    nav = []
+    print(f"Nav links: {nav}")
+# TODO 7: By.LINK_TEXT - get the absolute href of the "Add item" link
+    add_href = None
+    print(f"Add item href: {add_href}")
+# TODO 8: By.PARTIAL_LINK_TEXT - find the link containing "Log" and print its text
+    partial = None
+    print(f"Partial link match: {partial}")
+# TODO 9: By.NAME - open /add and read the "value" attribute of the field named qty
+    driver.get(f"{BASE_URL}/add")
+    default_qty = None
+    print(f"Default qty (By.NAME): {default_qty}")
+finally:
+    driver.quit()
+EOF
+Step 3.2: Complete the TODOs
+Specification:
+• Use find_element when exactly one match is expected. It raises NoSuchElementException if nothing matches.
+• Use find_elements for lists. It returns [] and never raises.
+• get_attribute("href") returns the absolute URL that the browser resolved.
+• Search for the cells relative to the row (row.find_elements(...)), not from driver.
+• Each cell value comes from .text.
+Run your version:
+cd ~/selenium-lab/scripts
+python inventory_report.py
+Expected output:
+Logged in as: admin
+Rows found: 5
+HW-001 | Rack Server R740 | Hardware | 4 | yes
+HW-002 | Core Switch 48p | Network | 2 | yes
+SW-001 | Backup Agent | Software | 25 | no
+NW-001 | Edge Firewall | Network | 1 | yes
+HW-003 | UPS 3kVA | Hardware | 6 | no
+Critical items: 3
+Total units: 38
+Nav links: ['Inventory', 'Add item', 'Reports', 'Logout']
+Add item href: http://app:5000/add
+Partial link match: Logout
+Default qty (By.NAME): 1
+Reference solution (compare after you have tried)
+cat <<'EOF' > ~/selenium-lab/scripts/inventory_report.py
+from selenium.webdriver.common.by import By
+from lab_config import BASE_URL, login, make_driver, reset_data
+reset_data()
+driver = make_driver()
+try:
+    login(driver)
+user = driver.find_element(By.ID, "current-user").text
+    print(f"Logged in as: {user}")
+rows = driver.find_elements(By.CSS_SELECTOR, "#inventory-table tbody tr")
+    print(f"Rows found: {len(rows)}")
+total = 0
+    for row in rows:
+        sku = row.get_attribute("data-sku")
+        cells = [td.text for td in row.find_elements(By.TAG_NAME, "td")[:5]]
+        assert sku == cells[0], "data-sku attribute must match the first cell"
+        total += int(cells[3])
+        print(" | ".join(cells))
+critical = driver.find_elements(
+        By.XPATH, "//table[@id='inventory-table']//tr[contains(@class,'critical')]")
+    print(f"Critical items: {len(critical)}")
+    print(f"Total units: {total}")
+nav = [a.text for a in driver.find_elements(By.CSS_SELECTOR, "#main-nav a")]
+    print(f"Nav links: {nav}")
+add_href = driver.find_element(By.LINK_TEXT, "Add item").get_attribute("href")
+    print(f"Add item href: {add_href}")
+partial = driver.find_element(By.PARTIAL_LINK_TEXT, "Log").text
+    print(f"Partial link match: {partial}")
+driver.get(f"{BASE_URL}/add")
+    default_qty = driver.find_element(By.NAME, "qty").get_attribute("value")
+    print(f"Default qty (By.NAME): {default_qty}")
+finally:
+    driver.quit()
+EOF
+Step 3.3: Locator debugging habit
+When a locator fails, test it in isolation before you touch the script. You can do this from the terminal against the static HTML:
+curl -s -c /tmp/cj -d 'username=admin&password=s3cret' http://localhost:5000/login -o /dev/null
+curl -s -b /tmp/cj http://localhost:5000/inventory | grep -c '<tr data-sku='
+5
+Verification
+python inventory_report.py | grep -E "Rows found|Critical items|Total units"
+Rows found: 5
+Critical items: 3
+Total units: 38
+
+Task 4: Form Interaction: Inputs, Dropdowns and Checkboxes
+The team's most-used workflow is adding new assets. You will automate it, including the positive case and a validation (negative) case.
+Key APIs for this task:
+• element.clear() and element.send_keys(...) for text and number inputs.
+• selenium.webdriver.support.ui.Select for <select> elements: select_by_visible_text, select_by_value, options, first_selected_option.
+• element.is_selected() before clicking a checkbox. Clicking toggles the state, so blind clicks are a classic bug.
+• element.click() to submit, followed by an explicit wait for the result. Waits are covered in depth in Task 5.
+Step 4.1: Create the starter
+cat <<'EOF' > ~/selenium-lab/scripts/add_item.py
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import Select, WebDriverWait
+from lab_config import BASE_URL, login, make_driver, reset_data
+FLASH = (By.ID, "flash")
+reset_data()
+driver = make_driver()
+wait = WebDriverWait(driver, 10)
+try:
+    login(driver)
+    driver.get(f"{BASE_URL}/add")
+qty = driver.find_element(By.ID, "qty")
+    print(f"Default qty value: {qty.get_attribute('value')}")
+# TODO 1: type "Spare SSD 1TB" into the #name field
+    # TODO 2: wrap #category in Select(), print all option texts,
+    #         choose "Hardware" by visible text, print the selected option text
+    category = None
+    print(f"Category options: {None}")
+    print(f"Selected category: {None}")
+# TODO 3: clear #qty and type 10
+    # TODO 4: make sure #critical is checked (only click if it is not selected yet)
+    crit = None
+    print(f"Critical checked: {None}")
+# TODO 5: click #save-btn, then wait for the FLASH element to be visible
+    flash = None
+    print(f"Flash: {None}")
+# TODO 6: use a CSS attribute selector to check that a row with data-sku HW-101 exists
+    print(f"Row present for HW-101: {None}")
+    print(f"Item count text: {driver.find_element(By.ID, 'item-count').text}")
+print("--- negative case ---")
+    # TODO 7: open /add, click Save without filling anything, wait for FLASH,
+    #         print its text and the current URL
+    print(f"Flash: {None}")
+    print(f"Still on: {None}")
+finally:
+    driver.quit()
+EOF
+Step 4.2: Complete and run it
+cd ~/selenium-lab/scripts
+python add_item.py
+Expected output:
+Default qty value: 1
+Category options: ['-- choose --', 'Hardware', 'Software', 'Network']
+Selected category: Hardware
+Critical checked: True
+Flash: Item 'Spare SSD 1TB' added as HW-101
+Row present for HW-101: True
+Item count text: 6 items
+--- negative case ---
+Flash: Name and category are required
+Still on: http://app:5000/add
+Reference solution
+cat <<'EOF' > ~/selenium-lab/scripts/add_item.py
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import Select, WebDriverWait
+from lab_config import BASE_URL, login, make_driver, reset_data
+FLASH = (By.ID, "flash")
+reset_data()
+driver = make_driver()
+wait = WebDriverWait(driver, 10)
+try:
+    login(driver)
+    driver.get(f"{BASE_URL}/add")
+qty = driver.find_element(By.ID, "qty")
+    print(f"Default qty value: {qty.get_attribute('value')}")
+driver.find_element(By.ID, "name").send_keys("Spare SSD 1TB")
+    category = Select(driver.find_element(By.ID, "category"))
+    print(f"Category options: {[o.text for o in category.options]}")
+    category.select_by_visible_text("Hardware")
+    print(f"Selected category: {category.first_selected_option.text}")
+qty.clear()
+    qty.send_keys("10")
+    crit = driver.find_element(By.ID, "critical")
+    if not crit.is_selected():
+        crit.click()
+    print(f"Critical checked: {crit.is_selected()}")
+driver.find_element(By.ID, "save-btn").click()
+    flash = wait.until(EC.visibility_of_element_located(FLASH))
+    print(f"Flash: {flash.text}")
+rows = driver.find_elements(By.CSS_SELECTOR, "tr[data-sku='HW-101']")
+    print(f"Row present for HW-101: {len(rows) == 1}")
+    print(f"Item count text: {driver.find_element(By.ID, 'item-count').text}")
+print("--- negative case ---")
+    driver.get(f"{BASE_URL}/add")
+    driver.find_element(By.ID, "save-btn").click()
+    flash = wait.until(EC.visibility_of_element_located(FLASH))
+    print(f"Flash: {flash.text}")
+    print(f"Still on: {driver.current_url}")
+finally:
+    driver.quit()
+EOF
+Step 4.3: Cross-check the UI result against the backend
+A UI test is stronger when you confirm its side effect through another channel:
+curl -s http://localhost:5000/api/items | jq -r '.[] | select(.sku=="HW-101") | "\(.sku) \(.name) \(.category) \(.qty) \(.critical)"'
+HW-101 Spare SSD 1TB Hardware 10 true
+Verification
+python add_item.py | grep -c -E "added as HW-101|Name and category are required"
+curl -s http://localhost:5000/api/items | jq length
+2
+6
+
+Task 5: Synchronisation: Diagnosing and Fixing Timing Failures
+The Reports page loads its data with JavaScript about 3 seconds after the page loads. This mirrors real single-page-app behaviour, and it is the most common cause of flaky Selenium suites.
+Step 5.1: Reproduce the failure
+cat <<'EOF' > ~/selenium-lab/scripts/reports_naive.py
+import os
+import time
+from selenium.webdriver.common.by import By
+from lab_config import BASE_URL, login, make_driver, reset_data
+reset_data()
+driver = make_driver()
+driver.implicitly_wait(float(os.getenv("IMPLICIT", "0")))
+try:
+    login(driver)
+    driver.get(f"{BASE_URL}/reports")
+    print("Status:", driver.find_element(By.ID, "report-status").text)
+    start = time.monotonic()
+    driver.find_element(By.ID, "export-btn").click()
+    print(f"Found and clicked export button after {time.monotonic() - start:.1f}s")
+finally:
+    driver.quit()
+EOF
+cd ~/selenium-lab/scripts
+python reports_naive.py 2>&1 | grep -E "^Status|NoSuchElementException"
+Status: Loading report...
+selenium.common.exceptions.NoSuchElementException: Message: no such element: Unable to locate element: {"method":"css selector","selector":"[id="export-btn"]"}
+Diagnosis: driver.get() returns when the load event fires. The button is created by JavaScript 3 seconds later. Selenium is faster than the page.
+Python translates By.ID into a CSS selector, which is why the message shows [id="export-btn"].
+Step 5.2: Try the implicit wait, and understand its limits
+IMPLICIT=5 python reports_naive.py
+Status: Loading report...
+Found and clicked export button after 3.0s
+This passes, but implicit waits have three weaknesses:
+• They apply globally to every find_element.
+• They only wait for presence. They do not wait for visibility, clickability or text.
+• They make find_elements slow when the expected result is "nothing found".
+The Selenium documentation warns against mixing implicit and explicit waits, because the timeouts can compound unpredictably. time.sleep(5) would also "work", but it is always slow and still breaks when the server is slower than 5 seconds. The professional approach is explicit waits with WebDriverWait and expected_conditions.
+Step 5.3: Write the explicit-wait version
+Specification for reports_wait.py:
+1. Log in and open /reports. Print the initial status text.
+2. Show what a too-short timeout does. Wait 1 second for #report-status to contain Report ready. Catch the TimeoutException and print the elapsed time.
+3. Wait up to 10 seconds (poll every 0.25 s) for the same condition. Print the elapsed time since the page loaded.
+4. Collect all #report-list li.report-row texts with presence_of_all_elements_located.
+5. Wait until #export-btn is clickable, then click it.
+6. Wait for the JavaScript alert with alert_is_present. Print its text, then accept it.
+7. Print the status text again. The page must be usable after the alert is closed.
+cat <<'EOF' > ~/selenium-lab/scripts/reports_wait.py
+import time
+from selenium.common.exceptions import TimeoutException
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+from lab_config import BASE_URL, login, make_driver, reset_data
+STATUS = (By.ID, "report-status")
+ROWS = (By.CSS_SELECTOR, "#report-list li.report-row")
+EXPORT = (By.ID, "export-btn")
+reset_data()
+driver = make_driver()
+try:
+    login(driver)
+    driver.get(f"{BASE_URL}/reports")
+    print(f"Status before: {driver.find_element(*STATUS).text}")
+    start = time.monotonic()
+# TODO 1: WebDriverWait(driver, 1) + EC.text_to_be_present_in_element(STATUS, "Report ready")
+    #         catch TimeoutException and print:
+    #         f"Short-timeout demo: TimeoutException after {time.monotonic()-start:.1f}s"
+# TODO 2: wait = WebDriverWait(driver, 10, poll_frequency=0.25); wait for the same condition
+    #         then print f"Report ready after {time.monotonic()-start:.1f}s"
+# TODO 3: rows = wait.until(EC.presence_of_all_elements_located(ROWS)); print their texts
+    #         as f"Rows: {[...]}"
+# TODO 4: wait for EXPORT to be clickable and click it
+# TODO 5: alert = wait.until(EC.alert_is_present()); print f"Alert text: {alert.text}"; accept it
+print(f"Status after alert: {driver.find_element(*STATUS).text}")
+finally:
+    driver.quit()
+EOF
+Complete the TODOs and run the script:
+python reports_wait.py
+Expected output (timings vary by about 0.2 s):
+Status before: Loading report...
+Short-timeout demo: TimeoutException after 1.0s
+Report ready after 3.0s
+Rows: ['Hardware: 10', 'Network: 3', 'Software: 25']
+Alert text: Export queued: 38 units
+Status after alert: Report ready
+Reference solution
+cat <<'EOF' > ~/selenium-lab/scripts/reports_wait.py
+import time
+from selenium.common.exceptions import TimeoutException
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+from lab_config import BASE_URL, login, make_driver, reset_data
+STATUS = (By.ID, "report-status")
+ROWS = (By.CSS_SELECTOR, "#report-list li.report-row")
+EXPORT = (By.ID, "export-btn")
+reset_data()
+driver = make_driver()
+try:
+    login(driver)
+    driver.get(f"{BASE_URL}/reports")
+    print(f"Status before: {driver.find_element(*STATUS).text}")
+    start = time.monotonic()
+try:
+        WebDriverWait(driver, 1).until(EC.text_to_be_present_in_element(STATUS, "Report ready"))
+        print("Short-timeout demo: report was unexpectedly ready")
+    except TimeoutException:
+        print(f"Short-timeout demo: TimeoutException after {time.monotonic()-start:.1f}s")
+wait = WebDriverWait(driver, 10, poll_frequency=0.25)
+    wait.until(EC.text_to_be_present_in_element(STATUS, "Report ready"))
+    print(f"Report ready after {time.monotonic()-start:.1f}s")
+rows = wait.until(EC.presence_of_all_elements_located(ROWS))
+    print(f"Rows: {[r.text for r in rows]}")
+wait.until(EC.element_to_be_clickable(EXPORT)).click()
+alert = wait.until(EC.alert_is_present())
+    print(f"Alert text: {alert.text}")
+    alert.accept()
+print(f"Status after alert: {driver.find_element(*STATUS).text}")
+finally:
+    driver.quit()
+EOF
+Step 5.4: Think it through
+Answer these questions in a notes file. You will reuse the answers in Task 7.
+cat <<'EOF' > ~/selenium-lab/scripts/waits_notes.txt
+1. Why does the explicit wait finish in ~3s instead of the full 10s timeout?
+2. What exception do you get if you call driver.find_element() while an alert is open?
+3. Which expected condition would you use to wait for a spinner to DISAPPEAR?
+EOF
+Answers to check yourself:
+1. WebDriverWait polls and returns as soon as the condition is truthy.
+2. UnexpectedAlertPresentException.
+3. EC.invisibility_of_element_located(locator).
+Verification
+python reports_wait.py | grep -E "TimeoutException|Export queued: 38 units"
+Short-timeout demo: TimeoutException after 1.0s
+Alert text: Export queued: 38 units
+
+Task 6: Alerts, Stale Elements, Frames, Windows, JavaScript and Cookies
+Real applications mix browsing contexts. In this task you write one script that handles all of them. Each section maps to a specific WebDriver API.
+Context	API
+JS confirm()	EC.alert_is_present(), alert.dismiss(), alert.accept()
+DOM replaced after navigation	EC.staleness_of(el), StaleElementReferenceException
+<iframe>	EC.frame_to_be_available_and_switch_to_it, switch_to.default_content()
+New tab or window	current_window_handle, window_handles, switch_to.window(), close()
+JavaScript	execute_script("return ...")
+Session state	get_cookie, delete_all_cookies
+Step 6.1: Create the script
+The windows section is left for you to implement.
+cat <<'EOF' > ~/selenium-lab/scripts/advanced.py
+from selenium.common.exceptions import StaleElementReferenceException
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+from lab_config import BASE_URL, login, make_driver, reset_data
+reset_data()
+driver = make_driver()
+wait = WebDriverWait(driver, 10)
+try:
+    login(driver)
+# --- 1. Confirm dialog: dismiss -----------------------------------------
+    row_xpath = "//tr[@data-sku='SW-001']"
+    driver.find_element(By.XPATH, row_xpath + "//button[contains(@class,'delete-btn')]").click()
+    alert = wait.until(EC.alert_is_present())
+    print(f"Confirm text: {alert.text}")
+    alert.dismiss()
+    print(f"After dismiss, SW-001 rows: {len(driver.find_elements(By.XPATH, row_xpath))}")
+# --- 2. Confirm dialog: accept, and observe a stale element -------------
+    row = driver.find_element(By.XPATH, row_xpath)
+    row.find_element(By.CSS_SELECTOR, "button.delete-btn").click()
+    wait.until(EC.alert_is_present()).accept()
+    wait.until(EC.staleness_of(row))
+    flash = wait.until(EC.visibility_of_element_located((By.ID, "flash")))
+    print(f"Flash: {flash.text}")
+    try:
+        _ = row.text
+        print("Old row reference still valid (unexpected)")
+    except StaleElementReferenceException:
+        print("Old row reference is stale (page was reloaded)")
+# --- 3. JavaScript execution --------------------------------------------
+    count = driver.execute_script(
+        "return document.querySelectorAll('#inventory-table tbody tr').length;")
+    print(f"Rows via JavaScript: {count}")
+# --- 4. iframe ----------------------------------------------------------
+    driver.get(f"{BASE_URL}/reports")
+    wait.until(EC.frame_to_be_available_and_switch_to_it((By.ID, "status-frame")))
+    print(f"Inside iframe: {driver.find_element(By.ID, 'widget-status').text}")
+    driver.switch_to.default_content()
+    print(f"Back in main page, heading: {driver.find_element(By.TAG_NAME, 'h1').text}")
+# --- 5. Multiple windows (YOUR TURN) ------------------------------------
+    # TODO a: store driver.current_window_handle as main
+    # TODO b: click the link with id "popout-link" (it opens target=_blank)
+    # TODO c: wait until EC.number_of_windows_to_be(2)
+    # TODO d: switch to the handle that is not main, wait for title "Status Widget"
+    #         and print f"New window title: {driver.title}"
+    # TODO e: close the new window, switch back to main and print
+    #         f"Windows open: {len(driver.window_handles)}, current title: {driver.title}"
+# --- 6. Cookies ---------------------------------------------------------
+    cookie = driver.get_cookie("session")
+    print(f"Session cookie present: {cookie is not None}, httpOnly: {cookie['httpOnly']}")
+    driver.delete_all_cookies()
+    driver.get(f"{BASE_URL}/inventory")
+    print(f"After deleting cookies, title: {driver.title}")
+finally:
+    driver.quit()
+EOF
+Step 6.2: Implement the TODOs and run
+cd ~/selenium-lab/scripts
+python advanced.py
+Expected output:
+Confirm text: Delete SW-001?
+After dismiss, SW-001 rows: 1
+Flash: Item SW-001 deleted
+Old row reference is stale (page was reloaded)
+Rows via JavaScript: 4
+Inside iframe: All systems nominal
+Back in main page, heading: Reports
+New window title: Status Widget
+Windows open: 1, current title: Reports - OpsInventory
+Session cookie present: True, httpOnly: True
+After deleting cookies, title: Sign in - OpsInventory
+Reference for section 5
+    main = driver.current_window_handle
+    driver.find_element(By.ID, "popout-link").click()
+    wait.until(EC.number_of_windows_to_be(2))
+    new = [h for h in driver.window_handles if h != main][0]
+    driver.switch_to.window(new)
+    wait.until(EC.title_is("Status Widget"))
+    print(f"New window title: {driver.title}")
+    driver.close()
+    driver.switch_to.window(main)
+    print(f"Windows open: {len(driver.window_handles)}, current title: {driver.title}")
+Replace the TODO comments with these lines, keeping the same 4-space indentation inside the try: block.
+Step 6.3: Troubleshooting exercise
+Two common mistakes are worth reproducing on purpose:
+• Forgetting to leave the frame. Comment out driver.switch_to.default_content(). The h1 lookup now raises NoSuchElementException, because the search happens inside the iframe document.
+• Forgetting to switch back after close(). If you skip driver.switch_to.window(main), the next command raises NoSuchWindowException: no such window: target window already closed.
+Restore the correct lines after you have seen each error.
+Verification
+python advanced.py | grep -E "Rows via JavaScript: 4|New window title: Status Widget|Windows open: 1|title: Sign in"
+curl -s http://localhost:4444/status | jq '[.value.nodes[].slots[] | select(.session != null)] | length'
+Rows via JavaScript: 4
+New window title: Status Widget
+Windows open: 1, current title: Reports - OpsInventory
+After deleting cookies, title: Sign in - OpsInventory
+0
+
+Task 7: Page Object Model Test Suite with pytest
+Scripts with inline locators do not scale. When a developer renames #save-btn, you want to change one line, not twenty. You will now build a maintainable suite with these parts:
+• pages/: one class per page. Each class holds the page's locators and actions. Pages never contain assertions.
+• conftest.py: fixtures for the driver (with guaranteed quit()), the base URL, data reset and a logged-in state. It also has a hook that saves a screenshot when a test fails.
+• tests/: readable tests that use only page objects.
+• pytest.ini: markers, import path and default options.
+Step 7.1: Framework configuration and fixtures
+cd ~/selenium-lab/framework
+cat <<'EOF' > pytest.ini
+[pytest]
+pythonpath = .
+testpaths = tests
+addopts = -ra
+markers =
+    smoke: fast critical-path checks run on every commit
+EOF
+cat <<'EOF' > conftest.py
+import os
+import pytest
+import requests
+from selenium import webdriver
+from pages.login_page import LoginPage
+GRID_URL = os.getenv("GRID_URL", "http://localhost:4444")
+BASE_URL = os.getenv("BASE_URL", "http://app:5000")
+API_URL = os.getenv("API_URL", "http://localhost:5000")
+@pytest.fixture(scope="session")
+def base_url():
+    return BASE_URL
+@pytest.fixture(autouse=True)
+def reset_data():
+    """Every test starts from the same known seed data."""
+    r = requests.post(f"{API_URL}/api/reset", timeout=5)
+    r.raise_for_status()
+@pytest.fixture
+def driver():
+    opts = webdriver.ChromeOptions()
+    opts.add_argument("--window-size=1280,900")
+    drv = webdriver.Remote(command_executor=GRID_URL, options=opts)
+    drv.set_page_load_timeout(30)
+    yield drv
+    drv.quit()
+@pytest.fixture
+def logged_in(driver, base_url):
+    """Return an InventoryPage for an authenticated admin user."""
+    return LoginPage(driver, base_url).open().login_expect_success("admin", "s3cret")
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Save a screenshot when the test body fails (runs before driver teardown)."""
+    outcome = yield
+    report = outcome.get_result()
+    if report.when == "call" and report.failed:
+        drv = item.funcargs.get("driver")
+        if drv is not None:
+            os.makedirs("artifacts", exist_ok=True)
+            path = os.path.join("artifacts", f"{item.name}.png")
+            drv.save_screenshot(path)
+            print(f"\nScreenshot saved to {path}")
+EOF
+Step 7.2: Page objects
+cd ~/selenium-lab/framework
+touch pages/__init__.py
+cat <<'EOF' > pages/base_page.py
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+class BasePage:
+    PATH = "/"
+    FLASH = (By.ID, "flash")
+def __init__(self, driver, base_url, timeout=10):
+        self.driver = driver
+        self.base_url = base_url
+        self.wait = WebDriverWait(driver, timeout)
+def open(self):
+        self.driver.get(self.base_url + self.PATH)
+        return self
+def find(self, locator):
+        return self.wait.until(EC.visibility_of_element_located(locator))
+def click(self, locator):
+        self.wait.until(EC.element_to_be_clickable(locator)).click()
+def type_into(self, locator, text):
+        el = self.find(locator)
+        el.clear()
+        if text:
+            el.send_keys(text)
+def flash_text(self):
+        return self.find(self.FLASH).text
+@property
+    def title(self):
+        return self.driver.title
+EOF
+cat <<'EOF' > pages/inventory_page.py
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from pages.base_page import BasePage
+class InventoryPage(BasePage):
+    PATH = "/inventory"
+    TABLE = (By.ID, "inventory-table")
+    ROWS = (By.CSS_SELECTOR, "#inventory-table tbody tr")
+    COUNT = (By.ID, "item-count")
+def skus(self):
+        self.find(self.TABLE)
+        return [r.get_attribute("data-sku") for r in self.driver.find_elements(*self.ROWS)]
+def item_count(self):
+        return int(self.find(self.COUNT).text.split()[0])
+def delete(self, sku, accept=True):
+        row = self.find((By.CSS_SELECTOR, f"tr[data-sku='{sku}']"))
+        row.find_element(By.CSS_SELECTOR, "button.delete-btn").click()
+        alert = self.wait.until(EC.alert_is_present())
+        text = alert.text
+        if accept:
+            alert.accept()
+            self.wait.until(EC.staleness_of(row))
+        else:
+            alert.dismiss()
+        return text
+EOF
+cat <<'EOF' > pages/login_page.py
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from pages.base_page import BasePage
+from pages.inventory_page import InventoryPage
+class LoginPage(BasePage):
+    PATH = "/login"
+    USERNAME = (By.ID, "username")
+    PASSWORD = (By.ID, "password")
+    SUBMIT = (By.ID, "login-btn")
+def login(self, username, password):
+        self.type_into(self.USERNAME, username)
+        self.type_into(self.PASSWORD, password)
+        self.click(self.SUBMIT)
+        return self
+def login_expect_success(self, username, password):
+        self.login(username, password)
+        self.wait.until(EC.title_contains("Inventory"))
+        return InventoryPage(self.driver, self.base_url)
+EOF
+cat <<'EOF' > pages/reports_page.py
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+from pages.base_page import BasePage
+class ReportsPage(BasePage):
+    PATH = "/reports"
+    STATUS = (By.ID, "report-status")
+    ROWS = (By.CSS_SELECTOR, "#report-list li.report-row")
+    EXPORT = (By.ID, "export-btn")
+def wait_until_ready(self, timeout=10):
+        WebDriverWait(self.driver, timeout).until(
+            EC.text_to_be_present_in_element(self.STATUS, "Report ready"))
+        return self
+def rows(self):
+        return [e.text for e in self.driver.find_elements(*self.ROWS)]
+def export(self):
+        self.click(self.EXPORT)
+        alert = self.wait.until(EC.alert_is_present())
+        text = alert.text
+        alert.accept()
+        return text
+EOF
+Step 7.3: Your page object: AddItemPage
+Specification:
+• fill(name, category, qty=1, critical=False):
+• Types the name only if it is non-empty.
+• Selects the category by visible text only if it is non-empty.
+• Always replaces the quantity.
+• Leaves the checkbox in exactly the requested state.
+• Returns self.
+• save() clicks the Save button and returns self.
+• Use the inherited helpers (find, click, type_into). Do not call driver.find_element directly.
+cat <<'EOF' > pages/add_item_page.py
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import Select
+from pages.base_page import BasePage
+class AddItemPage(BasePage):
+    PATH = "/add"
+    NAME = (By.ID, "name")
+    CATEGORY = (By.ID, "category")
+    QTY = (By.ID, "qty")
+    CRITICAL = (By.ID, "critical")
+    SAVE = (By.ID, "save-btn")
+def fill(self, name, category, qty=1, critical=False):
+        # TODO 1: type name (only if not empty) using self.type_into
+        # TODO 2: select category by visible text (only if not empty) using Select(self.find(...))
+        # TODO 3: replace quantity with str(qty)
+        # TODO 4: click the checkbox only if its is_selected() differs from `critical`
+        return self
+def save(self):
+        # TODO 5: click the Save button
+        return self
+EOF
+Reference solution
+cat <<'EOF' > ~/selenium-lab/framework/pages/add_item_page.py
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import Select
+from pages.base_page import BasePage
+class AddItemPage(BasePage):
+    PATH = "/add"
+    NAME = (By.ID, "name")
+    CATEGORY = (By.ID, "category")
+    QTY = (By.ID, "qty")
+    CRITICAL = (By.ID, "critical")
+    SAVE = (By.ID, "save-btn")
+def fill(self, name, category, qty=1, critical=False):
+        if name:
+            self.type_into(self.NAME, name)
+        if category:
+            Select(self.find(self.CATEGORY)).select_by_visible_text(category)
+        self.type_into(self.QTY, str(qty))
+        box = self.find(self.CRITICAL)
+        if box.is_selected() != critical:
+            box.click()
+        return self
+def save(self):
+        self.click(self.SAVE)
+        return self
+EOF
+Step 7.4: Tests
+cd ~/selenium-lab/framework
+cat <<'EOF' > tests/test_login.py
+import pytest
+from pages.login_page import LoginPage
+@pytest.mark.smoke
+def test_valid_login(driver, base_url):
+    inventory = LoginPage(driver, base_url).open().login_expect_success("admin", "s3cret")
+    assert inventory.title == "Inventory - OpsInventory"
+    assert inventory.flash_text() == "Welcome, admin"
+@pytest.mark.parametrize("username,password", [
+    ("admin", "wrong"),
+    ("nobody", "s3cret"),
+    ("", ""),
+])
+def test_invalid_login(driver, base_url, username, password):
+    page = LoginPage(driver, base_url).open().login(username, password)
+    assert page.flash_text() == "Invalid username or password"
+    assert driver.current_url.endswith("/login")
+EOF
+cat <<'EOF' > tests/test_inventory.py
+import pytest
+SEED_SKUS = ["HW-001", "HW-002", "SW-001", "NW-001", "HW-003"]
+@pytest.mark.smoke
+def test_seed_rows(logged_in):
+    assert logged_in.skus() == SEED_SKUS
+    assert logged_in.item_count() == 5
+def test_delete_cancel(logged_in):
+    assert logged_in.delete("SW-001", accept=False) == "Delete SW-001?"
+    assert "SW-001" in logged_in.skus()
+def test_delete_accept(logged_in):
+    logged_in.delete("SW-001", accept=True)
+    assert logged_in.flash_text() == "Item SW-001 deleted"
+    assert "SW-001" not in logged_in.skus()
+    assert logged_in.item_count() == 4
+EOF
+cat <<'EOF' > tests/test_add_item.py
+from pages.add_item_page import AddItemPage
+from pages.inventory_page import InventoryPage
+def test_add_valid_item(logged_in, driver, base_url):
+    page = AddItemPage(driver, base_url).open()
+    page.fill("Spare SSD 1TB", "Hardware", qty=10, critical=True).save()
+    assert page.flash_text() == "Item 'Spare SSD 1TB' added as HW-101"
+    inventory = InventoryPage(driver, base_url)
+    assert "HW-101" in inventory.skus()
+    assert inventory.item_count() == 6
+def test_add_requires_fields(logged_in, driver, base_url):
+    page = AddItemPage(driver, base_url).open().save()
+    assert page.flash_text() == "Name and category are required"
+    assert driver.current_url.endswith("/add")
+EOF
+cat <<'EOF' > tests/test_reports.py
+from pages.reports_page import ReportsPage
+def test_report_rows(logged_in, driver, base_url):
+    page = ReportsPage(driver, base_url).open().wait_until_ready()
+    assert page.rows() == ["Hardware: 10", "Network: 3", "Software: 25"]
+def test_export_alert(logged_in, driver, base_url):
+    page = ReportsPage(driver, base_url).open().wait_until_ready()
+    assert page.export() == "Export queued: 38 units"
+EOF
+Step 7.5: Run the suite
+cd ~/selenium-lab/framework
+pytest -v --junitxml=artifacts/junit.xml
+Expected output (key lines):
+tests/test_add_item.py::test_add_valid_item PASSED
+tests/test_add_item.py::test_add_requires_fields PASSED
+tests/test_inventory.py::test_seed_rows PASSED
+tests/test_inventory.py::test_delete_cancel PASSED
+tests/test_inventory.py::test_delete_accept PASSED
+tests/test_login.py::test_valid_login PASSED
+tests/test_login.py::test_invalid_login[admin-wrong] PASSED
+tests/test_login.py::test_invalid_login[nobody-s3cret] PASSED
+tests/test_login.py::test_invalid_login[-] PASSED
+tests/test_reports.py::test_report_rows PASSED
+tests/test_reports.py::test_export_alert PASSED
+--------------- generated xml file: /home/<user>/selenium-lab/framework/artifacts/junit.xml ---------------
+============================== 11 passed in 35.xxs ==============================
+If test_add_valid_item fails with AssertionError or TimeoutException, your AddItemPage TODOs are incomplete. Compare your code with the specification in Step 7.3.
+Run only the smoke subset:
+pytest -m smoke -q
+..                                                                       [100%]
+2 passed, 9 deselected in 6.xxs
+Step 7.6: Prove screenshot-on-failure works
+cat <<'EOF' > tests/test_demo_failure.py
+def test_wrong_title(logged_in):
+    assert logged_in.title == "Wrong Title"
+EOF
+pytest tests/test_demo_failure.py -q 2>&1 | grep -E "Screenshot saved|AssertionError|1 failed"
+file artifacts/test_wrong_title.png
+rm tests/test_demo_failure.py
+Screenshot saved to artifacts/test_wrong_title.png
+E       AssertionError: assert 'Inventory - OpsInventory' == 'Wrong Title'
+FAILED tests/test_demo_failure.py::test_wrong_title - AssertionError: assert 'Inventory - OpsInventory' == 'Wrong Title'
+1 failed in 3.xxs
+artifacts/test_wrong_title.png: PNG image data, 1280 x 7xx, 8-bit/color RGBA, non-interlaced
+Verification
+cd ~/selenium-lab/framework
+pytest -q --junitxml=artifacts/junit.xml | tail -1
+grep -o -E '(tests|failures|errors)="[0-9]+"' artifacts/junit.xml | head -3
+grep -c "find_element" tests/*.py
+11 passed in 35.xxs
+errors="0"
+failures="0"
+tests="11"
+tests/test_add_item.py:0
+tests/test_inventory.py:0
+tests/test_login.py:0
+tests/test_reports.py:0
+The grep exits with status 1 because nothing matched. That is expected. It proves the tests contain no raw locators: all locators live in page objects.
+
+Troubleshooting
+Symptom	Cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your user is not in the docker group in the current login.	Run sudo usermod -aG docker $USER, then disconnect and reconnect SSH.
+manifest for selenium/standalone-chrome:4.21.0-20240517 not found	The tag was removed or mistyped.	List the tags with curl -s "https://hub.docker.com/v2/repositories/selenium/standalone-chrome/tags?page_size=25&name=4.21" | jq -r '.results[].name', pick a 4.21.x tag and update the compose file.
+MaxRetryError ... localhost:4444 ... Connection refused	The Grid container is not up yet, or it crashed.	Run docker compose ps and docker compose logs chrome | tail -30, then wait with the until curl ... /status loop.
+net::ERR_CONNECTION_REFUSED on driver.get	The browser was sent to localhost:5000, which is inside the Chrome container.	Use BASE_URL=http://app:5000. Check with docker exec selenium-chrome curl -s http://app:5000/health.
+Script hangs at webdriver.Remote(...) for minutes	Both Grid slots are held by leaked sessions, so the request is queued.	List sessions with curl -s localhost:4444/status | jq '[.value.nodes[].slots[].session.sessionId]' and run curl -X DELETE localhost:4444/session/<id> for each. Always call quit() in finally or a fixture.
+session deleted because of page crash or tab crashed	/dev/shm is too small for Chrome.	Keep shm_size: "2gb" in the compose file and recreate with docker compose up -d --force-recreate chrome.
+NoSuchElementException on content that appears later	The element is created by JavaScript after page load.	Use WebDriverWait with a suitable expected_conditions (presence, visibility, clickable, text).
+TimeoutException even though the element exists	The wrong condition was used (for example visibility on a hidden element), the element is in an iframe, or the locator has a typo.	Check the locator against driver.page_source. Switch into the frame first, or relax the condition.
+StaleElementReferenceException	The page reloaded or the DOM node was re-rendered after you found the element.	Re-locate the element after navigation. Use EC.staleness_of(old) to detect the reload.
+UnexpectedAlertPresentException	A command was sent while an alert or confirm was open.	Handle it with WebDriverWait(...).until(EC.alert_is_present()), then call accept() or dismiss().
+NoSuchWindowException: target window already closed	driver.close() was called without switching to a remaining handle.	Call driver.switch_to.window(main_handle) after close().
+ElementClickInterceptedException	Another element overlaps the target (for example a banner or a small window).	Set a larger window size, scroll with execute_script("arguments[0].scrollIntoView()", el), or wait for the overlay to disappear.
+ModuleNotFoundError: No module named 'pages'	pytest was run outside framework/, or pythonpath = . is missing.	Run cd ~/selenium-lab/framework and check pytest.ini.
+ModuleNotFoundError: No module named 'lab_config'	A script was run from outside scripts/.	Run cd ~/selenium-lab/scripts first.
+Tests pass alone but fail together	State leaks between tests (items deleted or added).	Keep the autouse reset_data fixture, and never depend on test order.
+Bind for 0.0.0.0:4444 failed: port is already allocated	Another Grid or container is using the port.	Find it with docker ps --format '{{.Names}} {{.Ports}}', then stop it or change the host port.
+Challenge Extension
+Cross-browser and parallel execution. Extend the framework so that the same suite runs on Chrome and Firefox, in parallel.
+Requirements:
+1. Add a firefox service to docker-compose.yml using selenium/standalone-firefox:4.21.0-20240517. Set shm_size: "2gb" and publish host port 4445:4444.
+2. In conftest.py, add a command-line option with pytest_addoption: --browser with choices chrome and firefox, defaulting to chrome. The driver fixture must:
+• Build webdriver.ChromeOptions() or webdriver.FirefoxOptions().
+• Connect to http://localhost:4444 or http://localhost:4445 respectively.
+• Firefox options do not accept --window-size. Call drv.set_window_size(1280, 900) instead.
+3. Install pytest-xdist==3.6.1 in the venv. Run with -n 2.
+4. Because tests now run concurrently against shared state, the global reset_data fixture is no longer safe. Mark the state-changing tests with a new marker serial. Run them in a separate non-parallel pass:
+• pytest -m "not serial" -n 2
+• pytest -m serial
+• Explain in a comment why this split is needed.
+5. Produce separate JUnit files: artifacts/junit-chrome.xml and artifacts/junit-firefox.xml.
+Acceptance criteria:
+pytest --browser=firefox -q | tail -1
+grep -o 'tests="[0-9]*"' artifacts/junit-firefox.xml | head -1
+These should show all tests passing on Firefox and tests="11" in the JUnit file. Also watch the run from a second SSH session with watch -n1 "curl -s localhost:4444/status | jq '[.value.nodes[].slots[] | select(.session!=null)] | length'". During the parallel pass you should see 2 concurrent sessions on the Chrome Grid.
+Validation Checklist
+Create and run this script to check every task in one go:
+cat <<'EOF' > ~/selenium-lab/validate.sh
+#!/usr/bin/env bash
+cd ~/selenium-lab || exit 1
+source .venv/bin/activate
+PASS=0; FAIL=0
+check() {
+  local desc="$1"; shift
+  if bash -c "$*" > /dev/null 2>&1; then
+    echo "[PASS] $desc"; PASS=$((PASS+1))
+  else
+    echo "[FAIL] $desc"; FAIL=$((FAIL+1))
+  fi
+}
+echo "== Environment =="
+check "selenium 4.21.0 in venv"        "python -c 'import selenium,sys; sys.exit(selenium.__version__!=\"4.21.0\")'"
+check "app container running"          "docker compose ps --format '{{.Service}} {{.State}}' | grep -q '^app running'"
+check "chrome container running"       "docker compose ps --format '{{.Service}} {{.State}}' | grep -q '^chrome running'"
+check "grid reports ready"             "curl -sf http://localhost:4444/status | jq -e '.value.ready'"
+check "app health endpoint"            "curl -sf http://localhost:5000/health | grep -q ok"
+check "browser can reach app:5000"     "docker exec selenium-chrome curl -sf http://app:5000/health"
+echo "== Task 2 =="
+check "first_session.py runs"          "cd scripts && python first_session.py | grep -q 'Page title   : Sign in - OpsInventory'"
+check "login screenshot is a PNG"      "file scripts/shots/login.png | grep -q 'PNG image data'"
+echo "== Task 3 =="
+check "table extraction"               "cd scripts && python inventory_report.py | grep -q 'Critical items: 3'"
+check "link text locator"              "cd scripts && python inventory_report.py | grep -q 'Add item href: http://app:5000/add'"
+echo "== Task 4 =="
+check "form add item"                  "cd scripts && python add_item.py | grep -q \"added as HW-101\""
+check "backend has HW-101"             "curl -s http://localhost:5000/api/items | jq -e '.[] | select(.sku==\"HW-101\" and .critical==true)'"
+echo "== Task 5 =="
+check "explicit wait + alert"          "cd scripts && python reports_wait.py | grep -q 'Alert text: Export queued: 38 units'"
+echo "== Task 6 =="
+check "frames/windows/JS/cookies"      "cd scripts && python advanced.py | grep -q 'Windows open: 1, current title: Reports - OpsInventory'"
+echo "== Task 7 =="
+check "AddItemPage implemented"        "! grep -q 'TODO' framework/pages/add_item_page.py"
+check "pytest suite: 11 passed"        "cd framework && pytest -q -p no:cacheprovider --junitxml=artifacts/junit.xml | tail -1 | grep -qE '^11 passed'"
+check "junit report has 0 failures"    "grep -q 'failures=\"0\"' framework/artifacts/junit.xml"
+check "no leaked grid sessions"        "test \$(curl -s http://localhost:4444/status | jq '[.value.nodes[].slots[] | select(.session != null)] | length') -eq 0"
+echo
+echo "Result: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/selenium-lab/validate.sh
+~/selenium-lab/validate.sh
+Expected output:
+== Environment ==
+[PASS] selenium 4.21.0 in venv
+[PASS] app container running
+[PASS] chrome container running
+[PASS] grid reports ready
+[PASS] app health endpoint
+[PASS] browser can reach app:5000
+== Task 2 ==
+[PASS] first_session.py runs
+[PASS] login screenshot is a PNG
+== Task 3 ==
+[PASS] table extraction
+[PASS] link text locator
+== Task 4 ==
+[PASS] form add item
+[PASS] backend has HW-101
+== Task 5 ==
+[PASS] explicit wait + alert
+== Task 6 ==
+[PASS] frames/windows/JS/cookies
+== Task 7 ==
+[PASS] AddItemPage implemented
+[PASS] pytest suite: 11 passed
+[PASS] junit report has 0 failures
+[PASS] no leaked grid sessions
+Result: 18 passed, 0 failed
+Cleanup
+Stop and remove the containers, the network and the locally built app image:
+cd ~/selenium-lab
+docker compose down --rmi local
+Optionally, remove the Selenium images to reclaim about 1.5 GB (more if you did the Challenge):
+docker image rm selenium/standalone-chrome:4.21.0-20240517
+docker image rm selenium/standalone-firefox:4.21.0-20240517 2>/dev/null || true
+Finally, leave the venv and delete the project:
+deactivate
+rm -rf ~/selenium-lab /tmp/cj
+docker ps -a --format '{{.Names}}' | grep -E 'opsinv|selenium' || echo "No lab containers left"
+No lab containers left
+Summary and Key Takeaways
+• WebDriver is an HTTP protocol. You drove Chrome with curl against /session, /url, /title and /element. Python's webdriver.Remote wraps exactly those calls. Selenium Grid lets the browser live in a container, so a server with no desktop can still run real browser tests.
+• Know where the browser runs. The host talks to localhost:4444, but the browser resolves URLs from inside its own container. Most "connection refused" errors in containerised Selenium come from mixing these up.
+• Always release sessions. Use try/finally: driver.quit() or a yield fixture. Leaked sessions fill Grid slots and silently stall pipelines.
+• Prefer stable locators. The order of preference is ID, then name, then CSS, then XPath. Use find_elements when "none" is a valid answer. Scope searches to a parent element. Use attributes such as data-sku for robust row targeting.
+• Forms need deliberate handling. Use clear() before send_keys(), Select for dropdowns, and check is_selected() before toggling checkboxes. Verify results in the UI and through the backend API.
+• Synchronise with explicit waits. WebDriverWait plus expected_conditions returns as soon as the condition holds. Avoid time.sleep and avoid mixing implicit and explicit waits.
+• Context switching is explicit. Alerts, iframes and windows each need a switch and, where relevant, a switch back. Stale elements mean the DOM changed, so re-locate them.
+• The Page Object Model and pytest fixtures make a suite maintainable and CI-ready.
+• Locators live in one place.
+• Data is reset before every test.
+• Failures produce screenshots.
+• JUnit XML feeds any CI server.
+• Markers such as smoke give fast feedback on every commit.
+
+ 
