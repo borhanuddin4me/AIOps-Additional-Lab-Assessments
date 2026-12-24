@@ -1,0 +1,799 @@
+Building a Containerized Elastic SOC Pipeline: Ingesting Linux Security Logs, Writing EQL/KQL Detections and Investigating Simulated SSH Brute-Force and Privilege-Escalation Attacks via the Elasticsearch and Kibana APIs
+Overview
+In this lab you build a small but realistic Security Operations Centre (SOC) ingestion and detection pipeline entirely from the command line. You will stand up a single-node Elasticsearch 8.x cluster and Kibana (used only through its REST API) in Docker, forward Linux authentication and auditd security logs into Elasticsearch using Filebeat and Logstash, then generate two attacker behaviours against a victim container: an SSH brute-force and a sudo-based privilege escalation.
+With real telemetry flowing, you will investigate the attacks using the Elasticsearch Query DSL, EQL (Event Query Language) and ES|QL, then codify your findings as a Kibana Detection Engine rule via the API and confirm it generates alerts. This mirrors the day-to-day work of an Elastic SOC engineer: ingest, normalise, hunt, detect, and operationalise.
+Estimated time: 2.5 - 3 hours.
+What you will build:
++-------------+     +-----------+     +---------------+     +--------------+
+|  victim     |     | Filebeat  |     |  Logstash     |     | Elasticsearch|
+|  sshd +     +---->+ (system + +---->+ (parse/enrich +---->+ (single node)|
+|  auditd     |     |  auditd)  |     |   ECS)        |     |     + Kibana |
++------+------+     +-----------+     +---------------+     +------+-------+
+       ^                                                           |
+       |  hydra brute-force / sudo abuse                           v
+   attacker shell  ------------------------------->  curl/jq hunting + Detection API
+Learning Objectives
+By the end of this lab you will be able to:
+1. Deploy a single-node Elasticsearch + Kibana stack with Docker Compose and manage it via API only.
+2. Configure Filebeat system and auditd modules plus a Logstash pipeline to normalise Linux security logs into an Elastic index.
+3. Generate controlled, lab-scoped SSH brute-force and privilege-escalation activity for analysis.
+4. Hunt across security data with Query DSL, KQL-style queries, EQL sequences and ES|QL.
+5. Create, enable and test a Kibana Detection Engine rule through the REST API.
+6. Troubleshoot ingestion, mapping and authentication problems common in Elastic SOC deployments.
+Prerequisites
+• The provided Ubuntu 22.04 server reachable over SSH as a non-root user with passwordless sudo.
+• Familiarity with bash, editing files, and basic JSON.
+• Outbound internet access for apt, pip, docker pull.
+Lab Environment Setup
+Step 1 - Install base tooling
+sudo apt-get update
+sudo apt-get install -y curl jq git ca-certificates gnupg lsb-release \
+  python3-venv python3-pip hydra nmap auditd
+Expected (tail):
+...
+Setting up hydra ...
+Setting up auditd ...
+Step 2 - Install Docker Engine and Compose plugin
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | \
+  sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
+https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | \
+  sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Apply the new group membership without logging out:
+newgrp docker <<'EOF'
+docker version --format '{{.Server.Version}}'
+EOF
+Expected (version may differ slightly):
+27.x.x
+	If newgrp behaves oddly in your terminal, simply log out and back in via SSH, then run docker ps to confirm non-root Docker access.
+Step 3 - Raise the vm.max_map_count kernel setting
+Elasticsearch requires this or it will refuse to start.
+sudo sysctl -w vm.max_map_count=262144
+echo 'vm.max_map_count=262144' | sudo tee /etc/sysctl.d/99-elastic.conf
+Expected:
+vm.max_map_count = 262144
+vm.max_map_count=262144
+Step 4 - Create the lab directory
+mkdir -p ~/elk-soc && cd ~/elk-soc
+mkdir -p logstash/pipeline filebeat certs victim
+echo "Lab root: $(pwd)"
+Expected:
+Lab root: /home/<user>/elk-soc
+Verification
+docker ps >/dev/null && echo "docker OK"
+sysctl vm.max_map_count | grep -q 262144 && echo "sysctl OK"
+command -v hydra jq curl nmap >/dev/null && echo "tools OK"
+Expected:
+docker OK
+sysctl OK
+tools OK
+
+Task 1 - Deploy the Elasticsearch and Kibana stack
+You will run Elasticsearch 8.14.3 in single-node mode with the Basic licence and security enabled. Kibana is included because the Detection Engine API lives behind it; you will never use its web UI.
+Step 1 - Pin versions and create an environment file
+cd ~/elk-soc
+cat <<'EOF' > .env
+STACK_VERSION=8.14.3
+ELASTIC_PASSWORD=Sup3rSecretLab!
+KIBANA_PASSWORD=Kib4naLabPass!
+CLUSTER_NAME=soc-lab
+ES_MEM_LIMIT=2147483648
+KB_MEM_LIMIT=1073741824
+EOF
+cat .env
+Expected:
+STACK_VERSION=8.14.3
+ELASTIC_PASSWORD=Sup3rSecretLab!
+...
+Step 2 - Write the compose file
+cat <<'EOF' > docker-compose.yml
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    container_name: es01
+    environment:
+      - node.name=es01
+      - cluster.name=${CLUSTER_NAME}
+      - discovery.type=single-node
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - bootstrap.memory_lock=true
+      - xpack.security.enabled=true
+      - xpack.security.http.ssl.enabled=false
+      - xpack.license.self_generated.type=basic
+      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    mem_limit: ${ES_MEM_LIMIT}
+    ports:
+      - "9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -u elastic:${ELASTIC_PASSWORD} http://localhost:9200 | grep -q cluster_name"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+kibana:
+    image: docker.elastic.co/kibana/kibana:${STACK_VERSION}
+    container_name: kib01
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    environment:
+      - SERVERNAME=kibana
+      - ELASTICSEARCH_HOSTS=http://es01:9200
+      - ELASTICSEARCH_USERNAME=kibana_system
+      - ELASTICSEARCH_PASSWORD=${KIBANA_PASSWORD}
+      - XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=a7f8c2e1b94d6350f1a2c3d4e5f60718
+      - XPACK_SECURITY_ENCRYPTIONKEY=b1c2d3e4f5061728394a5b6c7d8e9f00
+      - XPACK_REPORTING_ENCRYPTIONKEY=c0d1e2f3a4b5061728394a5b6c7d8e9f
+    mem_limit: ${KB_MEM_LIMIT}
+    ports:
+      - "5601:5601"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:5601/api/status | grep -q available"]
+      interval: 15s
+      timeout: 10s
+      retries: 40
+networks:
+  default:
+    name: soc-net
+EOF
+echo "compose written"
+Step 3 - Start Elasticsearch only and wait for it to be healthy
+docker compose up -d elasticsearch
+echo "Waiting for Elasticsearch..."
+until curl -s -u elastic:Sup3rSecretLab! http://localhost:9200 | grep -q cluster_name; do
+  sleep 5; echo -n "."
+done
+echo; curl -s -u elastic:Sup3rSecretLab! http://localhost:9200 | jq '.version.number,.cluster_name'
+Expected:
+Waiting for Elasticsearch...
+.....
+"8.14.3"
+"soc-lab"
+Step 4 - Set the password for the kibana_system account
+Kibana authenticates with a built-in service account that has no usable password by default.
+curl -s -u elastic:Sup3rSecretLab! -X POST \
+  "http://localhost:9200/_security/user/kibana_system/_password" \
+  -H 'Content-Type: application/json' \
+  -d '{"password":"Kib4naLabPass!"}'
+echo "---done---"
+Expected:
+{}
+---done---
+Step 5 - Start Kibana
+docker compose up -d kibana
+echo "Kibana is starting (first start can take 1-2 minutes)..."
+until curl -s http://localhost:5601/api/status | grep -q '"level":"available"'; do
+  sleep 10; echo -n "."
+done
+echo; curl -s http://localhost:5601/api/status | jq '.status.overall.level'
+Expected:
+Kibana is starting ...
+.......
+"available"
+Verification
+curl -s -u elastic:Sup3rSecretLab! http://localhost:9200/_cluster/health | jq '.status'
+docker ps --format '{{.Names}}\t{{.Status}}' | grep -E 'es01|kib01'
+Expected (status may be green or yellow; yellow is normal for a single node):
+"yellow"
+es01    Up ... (healthy)
+kib01   Up ... (healthy)
+
+Task 2 - Deploy a victim host and generate real auth and auditd logs
+Rather than reading the lab server's own logs, you will run a dedicated "victim" container that runs sshd and auditd, giving you an isolated, repeatable attack surface whose logs are bind-mounted to the host for Filebeat.
+Step 1 - Create directories that will hold the victim's logs
+cd ~/elk-soc
+mkdir -p victim/log/audit
+touch victim/log/auth.log victim/log/audit/audit.log
+echo "log dirs ready"
+Step 2 - Build a small victim image with sshd and auditd
+cat <<'EOF' > victim/Dockerfile
+FROM ubuntu:22.04
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y \
+      openssh-server auditd sudo rsyslog && \
+    rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /var/run/sshd && \
+    useradd -m -s /bin/bash analyst && echo 'analyst:Analyst123' | chpasswd && \
+    useradd -m -s /bin/bash lowpriv && echo 'lowpriv:LowPriv123' | chpasswd && \
+    echo 'analyst ALL=(ALL) ALL' > /etc/sudoers.d/analyst
+# auth logging goes to /var/log/auth.log
+RUN sed -i 's/^#*LogLevel.*/LogLevel VERBOSE/' /etc/ssh/sshd_config
+COPY start.sh /start.sh
+RUN chmod +x /start.sh
+EXPOSE 22
+CMD ["/start.sh"]
+EOF
+cat <<'EOF' > victim/start.sh
+#!/bin/bash
+set -e
+# rsyslog writes sshd messages into /var/log/auth.log
+service rsyslog start
+# auditd needs to run in the foreground-friendly way inside a container
+mkdir -p /var/log/audit
+auditd -n &
+sleep 2
+# add audit rules: track execve and sudoers/passwd changes
+auditctl -a always,exit -F arch=b64 -S execve -k exec_track || true
+auditctl -w /etc/passwd -p wa -k passwd_change || true
+auditctl -w /etc/sudoers.d/ -p wa -k sudoers_change || true
+auditctl -w /usr/bin/sudo -p x -k sudo_exec || true
+/usr/sbin/sshd -D
+EOF
+echo "victim files written"
+Step 3 - Build and run the victim, bind-mounting its logs to the host
+cd ~/elk-soc
+docker build -t soc-victim ./victim
+docker run -d --name victim \
+  --network soc-net \
+  --cap-add=AUDIT_CONTROL --cap-add=AUDIT_READ \
+  -p 2222:22 \
+  -v "$(pwd)/victim/log/auth.log:/var/log/auth.log" \
+  -v "$(pwd)/victim/log/audit:/var/log/audit" \
+  soc-victim
+sleep 5
+docker ps --format '{{.Names}}: {{.Status}}' | grep victim
+Expected:
+victim: Up 5 seconds
+	If the build is slow, that is only the one-time apt install inside the image.
+Step 4 - Confirm the victim is writing logs
+Perform a legitimate SSH login to seed data (the host's OpenSSH client is used):
+sudo apt-get install -y sshpass >/dev/null
+sshpass -p 'Analyst123' ssh -o StrictHostKeyChecking=no -p 2222 analyst@127.0.0.1 'id; echo logged-in'
+Expected:
+uid=1000(analyst) gid=1000(analyst) groups=1000(analyst)
+logged-in
+Now inspect the bind-mounted auth log on the host:
+tail -n 3 ~/elk-soc/victim/log/auth.log
+Expected (something like):
+... sshd[..]: Accepted password for analyst from 172.x.x.x port ...
+... sshd[..]: pam_unix(sshd:session): session opened for user analyst ...
+Verification
+test -s ~/elk-soc/victim/log/auth.log && echo "auth.log populated"
+docker exec victim auditctl -l | grep -q exec_track && echo "audit rules loaded"
+Expected:
+auth.log populated
+audit rules loaded
+	If auditctl -l prints No rules, the container lacks audit capabilities. Re-run the docker run command, ensuring the two --cap-add flags are present.
+
+Task 3 - Build the Filebeat + Logstash ingestion pipeline
+You will send logs through Logstash so you can normalise them into clean Elastic Common Schema (ECS)-style fields and control the target index.
+Step 1 - Write the Logstash pipeline
+Logstash listens on a Beats input, tags SSH auth events, extracts the source IP and outcome, and writes to a soc-logs-* index.
+cd ~/elk-soc
+cat <<'EOF' > logstash/pipeline/soc.conf
+input {
+  beats {
+    port => 5044
+  }
+}
+filter {
+  # Normalise the module name set by Filebeat
+  if [event][module] == "system" and [fileset][name] == "auth" {
+    mutate { add_field => { "[event][category]" => "authentication" } }
+grok {
+      match => {
+        "message" => [
+          "%{DATA}sshd\[%{NUMBER:[process][pid]}\]: %{WORD:[event][action]} password for (invalid user )?%{USERNAME:[user][name]} from %{IP:[source][ip]} port %{NUMBER:[source][port]}",
+          "%{DATA}sshd\[%{NUMBER:[process][pid]}\]: Failed password for (invalid user )?%{USERNAME:[user][name]} from %{IP:[source][ip]} port %{NUMBER:[source][port]}"
+        ]
+      }
+      tag_on_failure => ["_grok_auth_nomatch"]
+    }
+if [event][action] == "Accepted" {
+      mutate { add_field => { "[event][outcome]" => "success" } }
+    } else if "Failed" in [message] {
+      mutate {
+        add_field => {
+          "[event][outcome]" => "failure"
+          "[event][action]" => "ssh_login"
+        }
+      }
+    }
+  }
+if [event][module] == "auditd" {
+    mutate { add_field => { "[event][category]" => "process" } }
+  }
+}
+output {
+  elasticsearch {
+    hosts => ["http://es01:9200"]
+    user  => "elastic"
+    password => "Sup3rSecretLab!"
+    index => "soc-logs-%{+YYYY.MM.dd}"
+  }
+}
+EOF
+echo "pipeline written"
+Step 2 - Start Logstash as a container on the same network
+docker run -d --name logstash \
+  --network soc-net \
+  -p 5044:5044 \
+  -v "$(pwd)/logstash/pipeline/soc.conf:/usr/share/logstash/pipeline/soc.conf:ro" \
+  -e "LS_JAVA_OPTS=-Xms512m -Xmx512m" \
+  -e "xpack.monitoring.enabled=false" \
+  docker.elastic.co/logstash/logstash:8.14.3
+echo "Waiting for Logstash beats input..."
+sleep 25
+docker logs logstash 2>&1 | grep -i "Starting server on port" | tail -n 1
+Expected (one line similar to):
+[.. INFO .. ][org.logstash.beats.Server] Starting server on port: 5044
+Step 3 - Write the Filebeat configuration
+Filebeat reads the bind-mounted victim logs and ships to Logstash. Modules give it parsing hints and ECS field mapping.
+cat <<'EOF' > filebeat/filebeat.yml
+filebeat.modules:
+  - module: system
+    auth:
+      enabled: true
+      var.paths: ["/hostlogs/auth.log"]
+    syslog:
+      enabled: false
+  - module: auditd
+    log:
+      enabled: true
+      var.paths: ["/hostlogs/audit/audit.log"]
+output.logstash:
+  hosts: ["logstash:5044"]
+logging.level: info
+EOF
+echo "filebeat config written"
+Step 4 - Run Filebeat
+The config file must be owned by root and not group/world writable, or Filebeat refuses to load it.
+cd ~/elk-soc
+sudo chown root:root filebeat/filebeat.yml
+chmod go-w filebeat/filebeat.yml
+docker run -d --name filebeat \
+  --network soc-net \
+  --user root \
+  -v "$(pwd)/filebeat/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro" \
+  -v "$(pwd)/victim/log:/hostlogs:ro" \
+  docker.elastic.co/beats/filebeat:8.14.3 \
+  filebeat -e -strict.perms=false
+sleep 20
+docker logs filebeat 2>&1 | grep -iE "Harvester started|Connection to backoff|Non-zero" | tail -n 5
+Expected (you should see harvester lines for the two files):
+... Harvester started for paths: [/hostlogs/auth.log]
+... Harvester started for paths: [/hostlogs/audit/audit.log]
+Step 5 - Confirm documents are arriving
+Generate one more login so there is fresh data, then query the index:
+sshpass -p 'Analyst123' ssh -o StrictHostKeyChecking=no -p 2222 analyst@127.0.0.1 'echo seed-login'
+sleep 10
+curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:9200/soc-logs-*/_count" | jq
+Expected (count greater than zero):
+{
+  "count": 7,
+  "_shards": { "total": 1, "successful": 1, ... }
+}
+Verification
+curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:9200/soc-logs-*/_search?size=1&q=event.category:authentication" \
+  | jq '.hits.hits[0]._source | {module:.event.module, action:.event.action, outcome:.event.outcome, src:.source.ip, user:.user.name}'
+Expected (field values depend on which event matched; outcome should be success or failure):
+{
+  "module": "system",
+  "action": "Accepted",
+  "outcome": "success",
+  "src": "172.18.0.1",
+  "user": "analyst"
+}
+	If _count stays at 0: check docker logs logstash for grok or output errors, confirm auth.log on the host is non-empty, and confirm all four containers (es01, logstash, filebeat, victim) share network soc-net via docker network inspect soc-net.
+
+Task 4 - Simulate the attacks
+Now you will generate the two incidents a SOC engineer must detect.
+Step 1 - Reconnaissance scan (optional context)
+nmap -p 2222 -sV --open 127.0.0.1 | grep -A2 "PORT"
+Expected:
+PORT     STATE SERVICE VERSION
+2222/tcp open  ssh     OpenSSH ...
+Step 2 - Create a wordlist and run an SSH brute-force with hydra
+The lowpriv account exists with password LowPriv123. Hydra will try several wrong passwords then succeed, producing a cluster of failed logins followed by one success - the classic brute-force signature.
+cat <<'EOF' > ~/elk-soc/passwords.txt
+123456
+password
+root123
+admin
+letmein
+qwerty
+LowPriv123
+EOF
+hydra -l lowpriv -P ~/elk-soc/passwords.txt -t 4 -f \
+  ssh://127.0.0.1:2222 2>&1 | tail -n 5
+Expected (password found on the last valid attempt):
+[2222][ssh] host: 127.0.0.1   login: lowpriv   password: LowPriv123
+1 of 1 target successfully completed, 1 valid password found
+Step 3 - Simulate privilege escalation
+Log in as analyst (a sudoer) and perform sensitive, auditable actions: run sudo, read /etc/shadow, and modify a sudoers file. These trigger your auditd rules.
+sshpass -p 'Analyst123' ssh -o StrictHostKeyChecking=no -p 2222 analyst@127.0.0.1 '
+  sudo id;
+  sudo cat /etc/shadow | head -n 1 >/dev/null;
+  echo "lowpriv ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/lowpriv >/dev/null;
+  echo "escalation-done"
+'
+Expected:
+uid=0(root) gid=0(root) groups=0(root)
+escalation-done
+Step 4 - Wait for the logs to flow
+echo "Allowing Filebeat/Logstash to ship events..."
+sleep 20
+curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:9200/soc-logs-*/_count?q=event.outcome:failure" | jq '.count'
+Expected (several failed logins from the brute-force):
+6
+Verification
+# Confirm we have failures AND a success for lowpriv
+curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:9200/soc-logs-*/_search?size=0" \
+  -H 'Content-Type: application/json' -d '{
+    "query": {"bool":{"must":[{"term":{"user.name":"lowpriv"}}]}},
+    "aggs": {"by_outcome": {"terms": {"field":"event.outcome"}}}
+  }' | jq '.aggregations.by_outcome.buckets'
+Expected (both buckets present):
+[
+  { "key": "failure", "doc_count": 6 },
+  { "key": "success", "doc_count": 1 }
+]
+	If event.outcome returns a "fielddata is disabled" error, the field was mapped as text. Logstash should write it as a keyword via the default dynamic mapping. Query GET /soc-logs-*/_mapping/field/event.outcome and, if needed, use event.outcome.keyword in the aggregation.
+
+Task 5 - Hunt with Query DSL and ES|QL
+Now you investigate like a SOC analyst, moving from raw search to analytics.
+Step 1 - Count failed logins per source IP (Query DSL aggregation)
+curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:9200/soc-logs-*/_search?size=0" \
+  -H 'Content-Type: application/json' -d '{
+    "query": { "term": { "event.outcome": "failure" } },
+    "aggs": {
+      "by_src": {
+        "terms": { "field": "source.ip", "size": 5 },
+        "aggs": { "by_user": { "terms": { "field": "user.name", "size": 5 } } }
+      }
+    }
+  }' | jq '.aggregations.by_src.buckets'
+Expected:
+[
+  {
+    "key": "172.18.0.1",
+    "doc_count": 6,
+    "by_user": { "buckets": [ { "key": "lowpriv", "doc_count": 6 } ] }
+  }
+]
+Step 2 - Hunt with ES|QL
+ES|QL is Elastic's piped query language, ideal for ad-hoc SOC analytics. Use the _query endpoint.
+curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:9200/_query?format=txt" \
+  -H 'Content-Type: application/json' -d '{
+    "query": "FROM soc-logs-* | WHERE event.outcome == \"failure\" | STATS fails = COUNT(*) BY source.ip, user.name | SORT fails DESC"
+  }'
+Expected (tabular output):
+     fails      |   source.ip   |   user.name
+---------------+---------------+---------------
+6              |172.18.0.1     |lowpriv
+Step 3 - Find the success that followed the failures (pivot)
+curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:9200/soc-logs-*/_search?size=1&sort=@timestamp:desc" \
+  -H 'Content-Type: application/json' -d '{
+    "query": { "bool": { "must": [
+      { "term": { "user.name": "lowpriv" } },
+      { "term": { "event.outcome": "success" } }
+    ] } }
+  }' | jq '.hits.hits[0]._source | {time:."@timestamp", user:.user.name, src:.source.ip, action:.event.action}'
+Expected:
+{
+  "time": "2024-...Z",
+  "user": "lowpriv",
+  "src": "172.18.0.1",
+  "action": "Accepted"
+}
+Verification
+# One command proving the brute-force shape: many failures then a success for the same user+IP
+curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:9200/_query?format=txt" \
+  -H 'Content-Type: application/json' -d '{
+    "query": "FROM soc-logs-* | WHERE user.name == \"lowpriv\" | STATS c = COUNT(*) BY event.outcome | SORT event.outcome"
+  }'
+Expected:
+       c       | event.outcome
+---------------+---------------
+6              |failure
+1              |success
+
+Task 6 - Detect the brute-force with an EQL sequence
+EQL lets you express ordered behaviour: N failures from a source followed by a success. You will run the detection logic first as an EQL query, then (Task 7) convert it to a scheduled rule.
+Step 1 - Confirm the data has the fields EQL needs
+EQL requires an event.category and a timestamp. You already set event.category to authentication in Logstash.
+curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:9200/soc-logs-*/_search?size=0" \
+  -H 'Content-Type: application/json' -d '{
+    "aggs": {"cats":{"terms":{"field":"event.category"}}}
+  }' | jq '.aggregations.cats.buckets'
+Expected (authentication present):
+[
+  { "key": "authentication", "doc_count": 8 },
+  { "key": "process", "doc_count": 3 }
+]
+Step 2 - Write and run the EQL sequence
+The query: within one source IP, see three failed logins followed by a successful one.
+curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:9200/soc-logs-*/_eql/search" \
+  -H 'Content-Type: application/json' -d '{
+    "query": "sequence by source.ip with maxspan=10m [ authentication where event.outcome == \"failure\" ] [ authentication where event.outcome == \"failure\" ] [ authentication where event.outcome == \"failure\" ] [ authentication where event.outcome == \"success\" ]"
+  }' | jq '.hits.sequences | length'
+Expected (at least one matching sequence):
+1
+If you want to see the matched events:
+curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:9200/soc-logs-*/_eql/search" \
+  -H 'Content-Type: application/json' -d '{
+    "query": "sequence by source.ip with maxspan=10m [ authentication where event.outcome == \"failure\" ] [ authentication where event.outcome == \"failure\" ] [ authentication where event.outcome == \"failure\" ] [ authentication where event.outcome == \"success\" ]"
+  }' | jq '.hits.sequences[0].events[] | {outcome:._source.event.outcome, user:._source.user.name}'
+Expected:
+{ "outcome": "failure", "user": "lowpriv" }
+{ "outcome": "failure", "user": "lowpriv" }
+{ "outcome": "failure", "user": "lowpriv" }
+{ "outcome": "success", "user": "lowpriv" }
+Step 3 - Your turn: write a privilege-escalation EQL query
+The victim ran sudo and modified /etc/sudoers.d/. Filebeat's auditd module maps sudo execution and file watches. Complete the query below so it returns the sudoers_change activity.
+Specification:
+• Use the _eql/search endpoint on soc-logs-*.
+• Match process category events where the auditd key equals sudoers_change.
+• The auditd key is stored at field auditd.log.key (Filebeat auditd module), falling back to tags if absent.
+Starter (edit the TODO):
+cat <<'EOF' > ~/elk-soc/privesc_eql.sh
+#!/bin/bash
+curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:9200/soc-logs-*/_eql/search" \
+  -H 'Content-Type: application/json' -d '{
+    "query": "process where TODO"
+  }' | jq '.hits.events | length'
+EOF
+chmod +x ~/elk-soc/privesc_eql.sh
+echo "edit privesc_eql.sh"
+First discover the correct field name in your data:
+curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:9200/soc-logs-*/_search?size=1&q=event.module:auditd" \
+  -H 'Content-Type: application/json' | jq '.hits.hits[0]._source.auditd'
+Expected (you should see a key or similar field; names may vary by module version):
+{
+  "log": {
+    "key": "sudoers_change",
+    ...
+  }
+}
+Now set the TODO so it matches that key, for example:
+process where auditd.log.key == "sudoers_change"
+Run it:
+~/elk-soc/privesc_eql.sh
+Expected result (at least one matching event):
+1
+	If your auditd field name differs (some module versions use auditd.data.key), adjust the query accordingly - this field-discovery step is deliberate: knowing where data lands is core SOC-engineer work.
+Verification
+# Brute-force sequence present
+BF=$(curl -s -u elastic:Sup3rSecretLab! "http://localhost:9200/soc-logs-*/_eql/search" \
+  -H 'Content-Type: application/json' -d '{"query":"sequence by source.ip with maxspan=10m [ authentication where event.outcome == \"failure\" ] [ authentication where event.outcome == \"failure\" ] [ authentication where event.outcome == \"success\" ]"}' | jq '.hits.sequences | length')
+echo "bruteforce sequences: $BF"
+[ "$BF" -ge 1 ] && echo "EQL brute-force OK"
+Expected:
+bruteforce sequences: 1
+EQL brute-force OK
+
+Task 7 - Operationalise: create a Detection Engine rule via the Kibana API
+You will now turn your brute-force EQL hunt into a persistent detection rule that writes alerts to the .alerts-security.alerts-* index. All interaction is through the Kibana REST API.
+Step 1 - Confirm the Detection Engine is initialised
+The alerts index must exist before rules can fire. Trigger its setup:
+curl -s -u elastic:Sup3rSecretLab! -X POST \
+  "http://localhost:5601/api/detection_engine/index" \
+  -H 'kbn-xsrf: true' -H 'Content-Type: application/json' | jq
+Expected:
+{ "acknowledged": true }
+Step 2 - Create the rule
+This EQL rule runs every 5 minutes over the last 30 minutes.
+curl -s -u elastic:Sup3rSecretLab! -X POST \
+  "http://localhost:5601/api/detection_engine/rules" \
+  -H 'kbn-xsrf: true' -H 'Content-Type: application/json' -d '{
+    "rule_id": "lab-ssh-bruteforce-eql",
+    "name": "SSH Brute Force Followed by Success (Lab)",
+    "description": "Detects 3+ failed SSH logins followed by a success from the same source IP within 10 minutes.",
+    "risk_score": 73,
+    "severity": "high",
+    "type": "eql",
+    "language": "eql",
+    "index": ["soc-logs-*"],
+    "query": "sequence by source.ip with maxspan=10m [ authentication where event.outcome == \"failure\" ] [ authentication where event.outcome == \"failure\" ] [ authentication where event.outcome == \"failure\" ] [ authentication where event.outcome == \"success\" ]",
+    "interval": "5m",
+    "from": "now-30m",
+    "enabled": true,
+    "tags": ["lab","brute-force","ssh"]
+  }' | jq '{id:.id, rule_id:.rule_id, enabled:.enabled, name:.name}'
+Expected:
+{
+  "id": "xxxxxxxx-xxxx-...",
+  "rule_id": "lab-ssh-bruteforce-eql",
+  "enabled": true,
+  "name": "SSH Brute Force Followed by Success (Lab)"
+}
+Step 3 - Force the rule to run and generate fresh matching data
+The rule looks back 30 minutes, so re-run the brute-force to guarantee data inside the window, then wait for a rule execution cycle.
+hydra -l lowpriv -P ~/elk-soc/passwords.txt -t 4 -f ssh://127.0.0.1:2222 2>&1 | tail -n 1
+echo "Waiting ~90s for ship + rule execution..."
+sleep 90
+Check the rule's execution status:
+curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:5601/api/detection_engine/rules?rule_id=lab-ssh-bruteforce-eql" \
+  -H 'kbn-xsrf: true' | jq '{last_status:.execution_summary.last_execution.status, message:.execution_summary.last_execution.message}'
+Expected (status should be succeeded; the message may mention generated alerts):
+{
+  "last_status": "succeeded",
+  "message": "Rule execution completed successfully"
+}
+Step 4 - Query the alerts index
+curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:9200/.alerts-security.alerts-default/_search?size=2" \
+  -H 'Content-Type: application/json' -d '{
+    "query": { "term": { "kibana.alert.rule.rule_id": "lab-ssh-bruteforce-eql" } }
+  }' | jq '.hits.total.value'
+Expected (one or more alerts):
+1
+	If the count is 0 but the rule succeeded: your latest brute-force events may have fallen outside the now-30m window due to timezone/clock skew between host and containers, or the rule has not yet executed again. Re-run Step 3, or temporarily widen from to now-6h by updating the rule (see below), then re-run.
+Updating the lookback window (if needed):
+curl -s -u elastic:Sup3rSecretLab! -X PATCH \
+  "http://localhost:5601/api/detection_engine/rules" \
+  -H 'kbn-xsrf: true' -H 'Content-Type: application/json' -d '{
+    "rule_id": "lab-ssh-bruteforce-eql", "from": "now-6h"
+  }' | jq '.from'
+Verification
+ALERTS=$(curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:9200/.alerts-security.alerts-default/_count" \
+  -H 'Content-Type: application/json' -d '{"query":{"term":{"kibana.alert.rule.rule_id":"lab-ssh-bruteforce-eql"}}}' | jq '.count')
+echo "brute-force alerts: $ALERTS"
+[ "$ALERTS" -ge 1 ] && echo "Detection rule OK"
+Expected:
+brute-force alerts: 1
+Detection rule OK
+
+Task 8 - Create a privilege-escalation detection rule (apply what you learned)
+Now codify the privilege-escalation activity from Task 4/6 into a second rule. This time you write most of it.
+Specification:
+• Rule type: query (KQL/Lucene), language: kuery.
+• Index: soc-logs-*.
+• Detect auditd events whose key is sudoers_change (use the field name you discovered in Task 6, Step 3).
+• Severity medium, risk_score 47, rule_id = lab-sudoers-change, enabled, interval 5m, from now-6h.
+Starter (replace both TODO markers):
+cat <<'EOF' > ~/elk-soc/create_privesc_rule.sh
+#!/bin/bash
+curl -s -u elastic:Sup3rSecretLab! -X POST \
+  "http://localhost:5601/api/detection_engine/rules" \
+  -H 'kbn-xsrf: true' -H 'Content-Type: application/json' -d '{
+    "rule_id": "lab-sudoers-change",
+    "name": "Modification of sudoers.d Files (Lab)",
+    "description": "Detects writes to /etc/sudoers.d captured by auditd.",
+    "risk_score": 47,
+    "severity": "medium",
+    "type": "query",
+    "language": "kuery",
+    "index": ["soc-logs-*"],
+    "query": "TODO_KQL_QUERY_HERE",
+    "interval": "5m",
+    "from": "now-6h",
+    "enabled": true,
+    "tags": ["lab","privilege-escalation"]
+  }' | jq '{rule_id:.rule_id, enabled:.enabled, errors:.error}'
+EOF
+chmod +x ~/elk-soc/create_privesc_rule.sh
+echo "edit create_privesc_rule.sh and set the KQL query"
+A correct KQL query looks like (adjust field name to your data):
+event.module : "auditd" and auditd.log.key : "sudoers_change"
+Run your script:
+~/elk-soc/create_privesc_rule.sh
+Expected:
+{
+  "rule_id": "lab-sudoers-change",
+  "enabled": true,
+  "errors": null
+}
+Re-trigger the activity and wait for a rule cycle:
+sshpass -p 'Analyst123' ssh -o StrictHostKeyChecking=no -p 2222 analyst@127.0.0.1 \
+  'echo "lowpriv ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/lowpriv2 >/dev/null; echo done'
+echo "Waiting ~90s..."
+sleep 90
+Verification
+curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:5601/api/detection_engine/rules?rule_id=lab-sudoers-change" \
+  -H 'kbn-xsrf: true' | jq '.execution_summary.last_execution.status'
+PA=$(curl -s -u elastic:Sup3rSecretLab! \
+  "http://localhost:9200/.alerts-security.alerts-default/_count" \
+  -H 'Content-Type: application/json' -d '{"query":{"term":{"kibana.alert.rule.rule_id":"lab-sudoers-change"}}}' | jq '.count')
+echo "privesc alerts: $PA"
+[ "$PA" -ge 1 ] && echo "Privesc rule OK"
+Expected:
+"succeeded"
+privesc alerts: 1
+Privesc rule OK
+
+Troubleshooting
+Symptom	Likely cause	Fix
+es01 exits immediately, logs mention max virtual memory areas vm.max_map_count	Kernel setting too low	sudo sysctl -w vm.max_map_count=262144 and recreate with docker compose up -d
+Kibana status never reaches available	kibana_system password not set	Re-run Task 1 Step 4, then docker restart kib01
+_count on soc-logs-* stays 0	Logstash grok/output error, or containers on different networks	docker logs logstash; verify all containers in docker network inspect soc-net
+Filebeat log: config file must be owned by the user identifier (uid=0)	File perms on filebeat.yml	sudo chown root:root filebeat/filebeat.yml && chmod go-w filebeat/filebeat.yml, add -strict.perms=false
+auditctl -l shows No rules in victim	Missing audit capabilities	Re-run docker run with --cap-add=AUDIT_CONTROL --cap-add=AUDIT_READ
+Aggregation error Fielddata is disabled	Field mapped as text	Use the .keyword subfield, e.g. event.outcome.keyword
+EQL sequence returns empty	event.category not set, or events outside maxspan	Confirm event.category: authentication exists; re-run attack so events cluster in time
+Rule succeeded but no alerts	Matching data outside from window / clock skew	Widen from to now-6h via PATCH, re-trigger attack
+hydra reports connection refused	Victim not up or wrong port	`docker ps
+Kibana API returns 401	Wrong credentials	Use elastic:Sup3rSecretLab! from .env
+Challenge Extension
+Create a threshold detection rule via the API that fires when a single source.ip produces 5 or more event.outcome: failure authentication events in the lookback window, grouped by source.ip. Use "type": "threshold" with a threshold object containing field: ["source.ip"] and value: 5. Then enrich your investigation by running an ES|QL query that correlates the brute-forced source.ip with any process-category events from the same host, demonstrating lateral movement reasoning. Confirm the threshold rule generates an alert distinct from your EQL rule's alerts (filter alerts by kibana.alert.rule.rule_id).
+Validation Checklist
+Run this script to confirm every task succeeded:
+cat <<'EOF' > ~/elk-soc/validate.sh
+#!/bin/bash
+ES="http://localhost:9200"; KB="http://localhost:5601"
+AUTH="elastic:Sup3rSecretLab!"; PASS=0; FAIL=0
+chk(){ if eval "$2"; then echo "PASS - $1"; PASS=$((PASS+1)); else echo "FAIL - $1"; FAIL=$((FAIL+1)); fi; }
+chk "ES cluster reachable" \
+  "curl -s -u $AUTH $ES | grep -q cluster_name"
+chk "Kibana available" \
+  "curl -s $KB/api/status | grep -q '\"level\":\"available\"'"
+chk "4 lab containers running" \
+  "[ \$(docker ps --format '{{.Names}}' | grep -Ec 'es01|kib01|logstash|filebeat|victim') -ge 5 ]"
+chk "soc-logs documents present" \
+  "[ \$(curl -s -u $AUTH $ES/soc-logs-*/_count | jq .count) -gt 0 ]"
+chk "failed logins ingested" \
+  "[ \$(curl -s -u $AUTH '$ES/soc-logs-*/_count?q=event.outcome:failure' | jq .count) -gt 0 ]"
+chk "auditd process events ingested" \
+  "[ \$(curl -s -u $AUTH '$ES/soc-logs-*/_count?q=event.module:auditd' | jq .count) -gt 0 ]"
+chk "EQL brute-force sequence matches" \
+  "[ \$(curl -s -u $AUTH $ES/soc-logs-*/_eql/search -H 'Content-Type: application/json' -d '{\"query\":\"sequence by source.ip with maxspan=10m [ authentication where event.outcome == \\\"failure\\\" ] [ authentication where event.outcome == \\\"success\\\" ]\"}' | jq '.hits.sequences | length') -ge 1 ]"
+chk "brute-force rule exists" \
+  "curl -s -u $AUTH '$KB/api/detection_engine/rules?rule_id=lab-ssh-bruteforce-eql' -H 'kbn-xsrf: true' | grep -q lab-ssh-bruteforce-eql"
+chk "brute-force alerts generated" \
+  "[ \$(curl -s -u $AUTH $ES/.alerts-security.alerts-default/_count -H 'Content-Type: application/json' -d '{\"query\":{\"term\":{\"kibana.alert.rule.rule_id\":\"lab-ssh-bruteforce-eql\"}}}' | jq .count) -ge 1 ]"
+chk "privesc rule exists" \
+  "curl -s -u $AUTH '$KB/api/detection_engine/rules?rule_id=lab-sudoers-change' -H 'kbn-xsrf: true' | grep -q lab-sudoers-change"
+chk "privesc alerts generated" \
+  "[ \$(curl -s -u $AUTH $ES/.alerts-security.alerts-default/_count -H 'Content-Type: application/json' -d '{\"query\":{\"term\":{\"kibana.alert.rule.rule_id\":\"lab-sudoers-change\"}}}' | jq .count) -ge 1 ]"
+echo "-----------------------------"
+echo "PASS=$PASS FAIL=$FAIL"
+[ "$FAIL" -eq 0 ] && echo "ALL CHECKS PASSED"
+EOF
+chmod +x ~/elk-soc/validate.sh
+~/elk-soc/validate.sh
+Expected (final lines):
+...
+PASS - privesc alerts generated
+-----------------------------
+PASS=11 FAIL=0
+ALL CHECKS PASSED
+Cleanup
+cd ~/elk-soc
+docker rm -f filebeat logstash victim >/dev/null 2>&1
+docker compose down -v
+docker network rm soc-net 2>/dev/null
+# Optional: remove images to reclaim disk
+docker rmi soc-victim \
+  docker.elastic.co/elasticsearch/elasticsearch:8.14.3 \
+  docker.elastic.co/kibana/kibana:8.14.3 \
+  docker.elastic.co/logstash/logstash:8.14.3 \
+  docker.elastic.co/beats/filebeat:8.14.3 2>/dev/null
+echo "Cleanup complete. Lab files remain in ~/elk-soc"
+# To remove everything: rm -rf ~/elk-soc
+Expected:
+Cleanup complete. Lab files remain in ~/elk-soc
+Summary and Key Takeaways
+• You deployed a complete, containerised Elastic SOC pipeline - Elasticsearch, Kibana, Logstash and Filebeat - driven entirely from the terminal and exercised through REST APIs.
+• You ingested real Linux security telemetry (sshd auth and auditd), normalising it into ECS-style fields with a Logstash pipeline, and learned where module-specific fields land.
+• You generated and investigated two attacker behaviours: an SSH brute-force (failures followed by a success) and a sudo/sudoers privilege escalation.
+• You hunted across the data with Query DSL aggregations, ES|QL analytics and EQL sequences - the three complementary query styles an Elastic SOC engineer uses daily.
+• You operationalised detections by creating EQL and KQL rules through the Kibana Detection Engine API and verified that they produced alerts in .alerts-security.alerts-*.
+• You practised the troubleshooting that defines real SOC work: kernel prerequisites, service-account passwords, file permissions, field mappings and detection lookback windows.
+Key transferable skill: the loop of ingest -> normalise -> hunt -> detect -> validate is identical whether you run one node in Docker or a production Elastic SIEM, and knowing the APIs behind the UI makes your detections reproducible, reviewable and automatable.
+
+From <https://lms.alnafi.com/xblock/block-v1:alnafi+aiops_assess_lab+aiops_assess_lab_2026+type@vertical+block@vertical10?exam_access=&recheck_access=1&show_bookmark=0&show_title=0&view=student_view> 
+
