@@ -1,0 +1,1457 @@
+Python Programming for Machine Learning: Building a Customer Churn Prediction Toolkit
+Overview
+Scenario: You are a junior ML engineer at NorthWave Telecom. The analytics team has exported a customer dataset. It is messy: it has missing values, numbers stored as text, inconsistent category labels, data-entry outliers and duplicate rows. The retention team wants a churn model that flags at least 75% of customers who are about to leave. They also want a small HTTP service so that the CRM can request predictions.
+You will build a small, tested Python package called mlkit. It contains NumPy utilities, a pandas cleaning module, headless visualisations, scikit-learn pipelines, hyperparameter search, a tuned decision threshold, a persisted model artefact, a batch prediction CLI and a FastAPI service. You will exercise the service with curl.
+What you will build:
+~/churn-lab/
+  pyproject.toml, requirements.txt, requirements.lock
+  scripts/      generate_data.py, vectorize_demo.py, eda.py, plots.py, broken_train.py
+  mlkit/        numops.py, data_io.py, clean.py, features.py, train.py, tune.py, predict.py, api.py
+  tests/        test_numops.py, test_clean.py, test_pipeline.py, test_threshold.py
+  data/         raw/, processed/, new_customers.csv, api_request.json
+  reports/      figures/*.png, metrics.json, predictions.csv
+  models/       churn_model.joblib, model_metadata.json
+  validate.sh
+Estimated time: 2.5 to 3 hours.
+Task	Topic	Time
+1	Reproducible project, virtual environment, pinned dependencies, synthetic data	20 min
+2	NumPy vectorisation, broadcasting, numerically stable functions (TDD)	20 min
+3	pandas loading pitfalls and exploratory data analysis	20 min
+4	Writing a tested data-cleaning module	25 min
+5	Headless visualisation with matplotlib	15 min
+6	scikit-learn pipelines, ColumnTransformer, cross-validation	25 min
+7	Hyperparameter search, threshold tuning, model persistence	25 min
+8	Batch inference CLI and a FastAPI prediction service	25 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Create a reproducible Python ML project with a virtual environment, pinned dependencies, an editable local package and a lock file.
+2. Write vectorised NumPy code and use broadcasting correctly. You will also diagnose shape errors and implement numerically stable functions such as the sigmoid and log loss.
+3. Load real-world CSV data with pandas while avoiding silent type and NA-parsing traps. You will profile data quality with dtypes, isna, duplicated, value_counts and groupby.
+4. Implement data-cleaning functions as pure, unit-tested functions using pytest.
+5. Produce publication-ready charts on a headless server with the matplotlib Agg backend.
+6. Build leakage-free scikit-learn Pipeline/ColumnTransformer workflows with imputation, scaling and one-hot encoding. You will evaluate them with stratified cross-validation and appropriate metrics.
+7. Tune models with GridSearchCV, choose a business-driven decision threshold from out-of-fold predictions, and persist models with versioned metadata.
+8. Serve a model through a CLI and a REST API and validate the API's input handling.
+Prerequisites
+• Comfortable with the Linux shell: cd, ls, nano or vim, pipes, background processes.
+• Python basics: functions, modules, lists and dicts, exceptions.
+• Basic ML concepts: features and target, train and test split, classification, overfitting, ROC AUC, precision and recall.
+• SSH access to the Ubuntu 22.04 lab server with sudo rights and internet access.
+Lab Environment Setup
+1. Update the package index and install the system packages. You need the Python venv support, pip, file (to inspect PNGs), curl and jq.
+sudo apt-get update
+sudo apt-get install -y python3.10-venv python3-pip file curl jq
+2. Confirm the Python version.
+python3 --version
+Python 3.10.12
+Any 3.10.x patch version is fine.
+3. Check your resources. The lab needs about 1.5 GB of free disk and runs fine in 4 GB of RAM.
+nproc; free -h | head -2; df -h ~ | tail -1
+Task 1: Reproducible Project, Virtual Environment and Synthetic Dataset
+Real ML work starts with an environment you can rebuild exactly. In this task you will:
+• pin the library versions,
+• install the project as an editable package so that every script can import mlkit,
+• generate a deterministic, deliberately dirty dataset.
+Steps
+1. Create the project skeleton.
+mkdir -p ~/churn-lab/{scripts,mlkit,tests,data/raw,data/processed,reports/figures,models}
+cd ~/churn-lab
+touch mlkit/__init__.py
+2. Create and activate a virtual environment, then upgrade pip. The pip version that ships with Ubuntu 22.04 is too old for modern editable installs.
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip==24.0
+which python
+/home/<you>/churn-lab/.venv/bin/python
+3. Write a pinned requirements.txt.
+cat <<'EOF' > requirements.txt
+numpy==1.26.4
+pandas==2.2.2
+scipy==1.13.1
+scikit-learn==1.5.1
+matplotlib==3.8.4
+joblib==1.4.2
+pytest==8.2.2
+fastapi==0.110.3
+pydantic==2.7.4
+uvicorn==0.29.0
+EOF
+pip install -r requirements.txt
+The final line of the install output should look similar to this:
+Successfully installed ... matplotlib-3.8.4 numpy-1.26.4 pandas-2.2.2 ... scikit-learn-1.5.1 ...
+4. Make the project an installable package. With an editable install, scripts/*.py, pytest and uvicorn can all import mlkit from any working directory. Without it, you would hit ModuleNotFoundError.
+cat <<'EOF' > pyproject.toml
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "mlkit"
+version = "0.1.0"
+description = "NorthWave churn modelling toolkit"
+requires-python = ">=3.10"
+[tool.setuptools]
+packages = ["mlkit"]
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+EOF
+pip install -e .
+Successfully installed mlkit-0.1.0
+The explicit packages = ["mlkit"] setting matters. Without it, setuptools sees scripts/, tests/, data/ and so on, and aborts with "Multiple top-level packages discovered in a flat-layout".
+5. Check dependency consistency and freeze a lock file.
+pip check
+pip freeze --exclude-editable > requirements.lock
+wc -l requirements.lock
+No broken requirements found.
+The lock file will contain roughly 30 to 40 lines, including transitive dependencies such as threadpoolctl and starlette.
+6. Create the data generator. It simulates customers, computes churn from a known logistic relationship, and then injects data-quality problems in exact, disjoint amounts so that you can verify your cleaning later.
+cat <<'EOF' > scripts/generate_data.py
+"""Generate a deterministic, deliberately messy telecom churn dataset."""
+from pathlib import Path
+import numpy as np
+import pandas as pd
+N = 5000
+OUT = Path("data/raw/customers.csv")
+def main() -> None:
+    rng = np.random.default_rng(42)
+tenure = rng.integers(1, 73, size=N)
+    monthly = np.clip(rng.normal(70, 25, size=N), 18, 150).round(2)
+    total = (tenure * monthly * rng.uniform(0.95, 1.05, size=N)).round(2)
+    contract = rng.choice(["Month-to-month", "One year", "Two year"], size=N, p=[0.55, 0.25, 0.20])
+    internet = rng.choice(["DSL", "Fiber optic", "None"], size=N, p=[0.35, 0.45, 0.20])
+    payment = rng.choice(["Electronic check", "Mailed check", "Bank transfer", "Credit card"],
+                         size=N, p=[0.35, 0.20, 0.225, 0.225])
+    support_calls = rng.poisson(2, size=N)
+    senior = rng.binomial(1, 0.16, size=N)
+logit = (-1.0
+             + 1.5 * (contract == "Month-to-month")
+             - 0.8 * (contract == "Two year")
+             - 0.04 * tenure
+             + 0.015 * (monthly - 70)
+             + 0.35 * support_calls
+             + 0.6 * (internet == "Fiber optic")
+             + 0.3 * senior)
+    prob = 1.0 / (1.0 + np.exp(-logit))
+    churn = np.where(rng.random(N) < prob, "Yes", "No")
+df = pd.DataFrame({
+        "customer_id": [f"C{10000 + i}" for i in range(N)],
+        "tenure_months": tenure,
+        "monthly_charges": monthly,
+        "total_charges": total,
+        "contract": contract,
+        "internet_service": internet,
+        "payment_method": payment,
+        "support_calls": support_calls,
+        "senior_citizen": senior,
+        "churn": churn,
+    })
+# ---- inject data-quality problems (disjoint row sets, exact counts) ----
+    perm = rng.permutation(N)
+    idx_missing, idx_blank = perm[:150], perm[150:250]
+    idx_outlier, idx_case = perm[250:270], perm[270:470]
+df["total_charges"] = df["total_charges"].map(lambda v: f"{v:.2f}")   # numbers as text
+    df.loc[idx_blank, "total_charges"] = " "                               # blank strings
+    df.loc[idx_missing, "monthly_charges"] = np.nan                       # true missing values
+    df.loc[idx_outlier, "monthly_charges"] = 9999.0                       # data-entry errors
+    messy = {"Month-to-month": "month-to-month ", "One year": "ONE YEAR", "Two year": " two year"}
+    df.loc[idx_case, "contract"] = df.loc[idx_case, "contract"].map(messy)  # inconsistent labels
+    dups = df.iloc[perm[470:520]]                                          # 50 exact duplicates
+    df = pd.concat([df, dups], ignore_index=True)
+    df = df.sample(frac=1.0, random_state=42).reset_index(drop=True)
+OUT.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(OUT, index=False)
+    print(f"Wrote {OUT}")
+    print(f"rows={len(df)} columns={df.shape[1]}")
+    print("injected: missing_monthly=150 blank_total=100 outliers=20 messy_contract=200 duplicates=50")
+    print(f"churn_rate={(df['churn'] == 'Yes').mean():.3f}")
+if __name__ == "__main__":
+    main()
+EOF
+python scripts/generate_data.py
+Wrote data/raw/customers.csv
+rows=5050 columns=10
+injected: missing_monthly=150 blank_total=100 outliers=20 messy_contract=200 duplicates=50
+churn_rate=0.3xx
+The seed fixes the exact churn rate. It will be close to 0.36; any value between 0.30 and 0.42 is expected.
+7. Prove that the generator is reproducible. Running it twice must produce byte-identical files.
+sha256sum data/raw/customers.csv > /tmp/run1.sha
+python scripts/generate_data.py > /dev/null
+sha256sum -c /tmp/run1.sha
+head -3 data/raw/customers.csv
+data/raw/customers.csv: OK
+customer_id,tenure_months,monthly_charges,total_charges,contract,internet_service,payment_method,support_calls,senior_citizen,churn
+C1....,..,..,..,...
+Verification
+python -c "import numpy, pandas, sklearn, matplotlib, fastapi; print(numpy.__version__, pandas.__version__, sklearn.__version__, matplotlib.__version__, fastapi.__version__)"
+python -c "import mlkit, sys; print('mlkit from', mlkit.__file__)"
+wc -l data/raw/customers.csv
+1.26.4 2.2.2 1.5.1 3.8.4 0.110.3
+mlkit from /home/<you>/churn-lab/mlkit/__init__.py
+5051 data/raw/customers.csv
+The line count is 5050 data rows plus 1 header line.
+Task 2: NumPy Vectorisation, Broadcasting and Numerically Stable Functions
+ML code depends on fast, correct array maths. In this task you will work test-first:
+1. Write unit tests.
+2. Watch them fail.
+3. Implement three functions that you will reuse later: standardize, sigmoid and log_loss.
+Steps
+1. Create the starter module. Leave the TODOs in place for now.
+cat <<'EOF' > mlkit/numops.py
+"""Vectorised numerical helpers used across the toolkit."""
+import numpy as np
+def standardize(X):
+    """Column-wise z-score standardisation.
+Spec:
+      - Accept any array-like of shape (n_samples, n_features); convert to float.
+      - mean and std are computed per COLUMN (axis=0) with broadcasting, no Python loops.
+      - Columns with std == 0 must not produce NaN/inf: replace their std with 1.0.
+      - Return a tuple (Z, mean, std) where std is the "safe" std actually used,
+        so the same transform can be re-applied to new data.
+    """
+    # TODO: implement
+    raise NotImplementedError("TODO: standardize")
+def sigmoid(z):
+    """Numerically stable logistic function 1 / (1 + exp(-z)).
+Spec:
+      - Works for scalars and arrays of any shape.
+      - Must NOT emit overflow warnings for very large |z| (e.g. -1000).
+      - Hint: 1/(1+exp(-z)) == exp(-log(1+exp(-z))) == exp(-np.logaddexp(0, -z)).
+    """
+    # TODO: implement
+    raise NotImplementedError("TODO: sigmoid")
+def log_loss(y_true, p, eps=1e-15):
+    """Mean binary cross-entropy.
+Spec:
+      - Clip p into [eps, 1 - eps] so log(0) never happens.
+      - Return a Python float equal to -mean(y*log(p) + (1-y)*log(1-p)).
+    """
+    # TODO: implement
+    raise NotImplementedError("TODO: log_loss")
+EOF
+2. Create the tests. They specify the behaviour exactly.
+cat <<'EOF' > tests/test_numops.py
+import warnings
+import numpy as np
+import pytest
+from sklearn.metrics import log_loss as sk_log_loss
+from mlkit.numops import log_loss, sigmoid, standardize
+def test_sigmoid_zero():
+    assert sigmoid(0.0) == pytest.approx(0.5)
+def test_sigmoid_extremes_no_warnings():
+    z = np.array([-1000.0, 0.0, 1000.0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")          # any RuntimeWarning fails the test
+        out = sigmoid(z)
+    assert out[0] == pytest.approx(0.0, abs=1e-12)
+    assert out[1] == pytest.approx(0.5)
+    assert out[2] == pytest.approx(1.0)
+def test_sigmoid_preserves_shape():
+    z = np.zeros((4, 3))
+    assert sigmoid(z).shape == (4, 3)
+def test_standardize_mean_std():
+    rng = np.random.default_rng(1)
+    X = rng.normal(loc=[0, 50, -10], scale=[1, 5, 20], size=(1000, 3))
+    Z, mean, std = standardize(X)
+    assert Z.shape == X.shape
+    np.testing.assert_allclose(Z.mean(axis=0), 0.0, atol=1e-10)
+    np.testing.assert_allclose(Z.std(axis=0), 1.0, atol=1e-10)
+    np.testing.assert_allclose(mean, X.mean(axis=0))
+def test_standardize_constant_column():
+    X = np.array([[1.0, 5.0], [2.0, 5.0], [3.0, 5.0]])
+    Z, mean, std = standardize(X)
+    assert np.all(np.isfinite(Z))
+    assert np.all(Z[:, 1] == 0.0)
+    assert std[1] == 1.0
+def test_log_loss_matches_sklearn():
+    y = np.array([0, 1, 1, 0, 1])
+    p = np.array([0.1, 0.8, 0.6, 0.3, 0.99])
+    assert log_loss(y, p) == pytest.approx(sk_log_loss(y, p))
+    assert np.isfinite(log_loss(np.array([1, 0]), np.array([0.0, 1.0])))
+EOF
+python -m pytest -q tests/test_numops.py
+FFFFFF                                                                   [100%]
+...
+6 failed in 0.xxs
+All six tests fail with NotImplementedError. This is the expected red phase of test-driven development.
+3. Your turn. Open mlkit/numops.py with nano mlkit/numops.py and implement the three functions according to their docstrings. Do not use Python loops. Re-run the tests until they all pass.
+python -m pytest -q tests/test_numops.py
+......                                                                   [100%]
+6 passed in 0.xxs
+If you are stuck, the reference solution below passes all tests:
+cat <<'EOF' > mlkit/numops.py
+"""Vectorised numerical helpers used across the toolkit."""
+import numpy as np
+def standardize(X):
+    """Column-wise z-score standardisation. Returns (Z, mean, safe_std)."""
+    X = np.asarray(X, dtype=float)
+    mean = X.mean(axis=0)                       # shape (n_features,)
+    std = X.std(axis=0)
+    std = np.where(std == 0, 1.0, std)          # avoid division by zero
+    return (X - mean) / std, mean, std          # (n,d) - (d,) broadcasts row-wise
+def sigmoid(z):
+    """Numerically stable logistic function."""
+    z = np.asarray(z, dtype=float)
+    return np.exp(-np.logaddexp(0.0, -z))
+def log_loss(y_true, p, eps=1e-15):
+    """Mean binary cross-entropy with clipping."""
+    y = np.asarray(y_true, dtype=float)
+    p = np.clip(np.asarray(p, dtype=float), eps, 1 - eps)
+    return float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
+EOF
+4. Measure why vectorisation matters, and reproduce a classic broadcasting bug.
+cat <<'EOF' > scripts/vectorize_demo.py
+"""Compare pure-Python and NumPy standardisation; demonstrate a broadcasting error."""
+import time
+import numpy as np
+from mlkit.numops import standardize
+def standardize_loop(rows):
+    n, d = len(rows), len(rows[0])
+    means = [sum(r[j] for r in rows) / n for j in range(d)]
+    stds = [(sum((r[j] - means[j]) ** 2 for r in rows) / n) ** 0.5 for j in range(d)]
+    return [[(r[j] - means[j]) / stds[j] for j in range(d)] for r in rows]
+rng = np.random.default_rng(0)
+X = rng.normal(loc=50, scale=10, size=(200_000, 5))
+rows = X.tolist()
+t0 = time.perf_counter()
+Z_loop = standardize_loop(rows)
+t_loop = time.perf_counter() - t0
+t0 = time.perf_counter()
+Z_vec, mean, std = standardize(X)
+t_vec = time.perf_counter() - t0
+print(f"X shape: {X.shape}, mean shape: {mean.shape}, std shape: {std.shape}")
+print(f"pure Python: {t_loop:.3f}s  NumPy: {t_vec:.4f}s  speedup: {t_loop / t_vec:.0f}x")
+print("results match:", np.allclose(np.array(Z_loop), Z_vec))
+# A common bug: centring each ROW with axis=1 but forgetting keepdims
+try:
+    X - X.mean(axis=1)
+except ValueError as err:
+    print("broadcasting error:", err)
+print("row-wise fix shape:", (X - X.mean(axis=1, keepdims=True)).shape)
+EOF
+python scripts/vectorize_demo.py
+X shape: (200000, 5), mean shape: (5,), std shape: (5,)
+pure Python: 0.9xxs  NumPy: 0.01xxs  speedup: 60x
+results match: True
+broadcasting error: operands could not be broadcast together with shapes (200000,5) (200000,) 
+row-wise fix shape: (200000, 5)
+Timings depend on the CPU. A speedup of 20x or more is normal.
+Why the error happens: NumPy aligns shapes from the right. (200000, 5) and (200000,) compare 5 against 200000, and those do not match. keepdims=True gives shape (200000, 1), which broadcasts correctly across the columns.
+Verification
+python -m pytest -q tests/test_numops.py
+python -c "from mlkit.numops import sigmoid; import numpy as np; print(sigmoid(np.array([-1000., 0., 1000.])))"
+6 passed in 0.xxs
+[0.  0.5 1. ]
+Task 3: pandas Loading Pitfalls and Exploratory Data Analysis
+You need to load the data correctly before you can trust any statistic. This task exposes two silent traps:
+• pandas 2.x treats the literal string None as missing by default.
+• Numbers containing blank strings load as text.
+It then profiles the data-quality problems.
+Steps
+1. Create a safe loader. keep_default_na=False with na_values=[""] means only genuinely empty fields become NaN. The category value None ("no internet service") is preserved.
+cat <<'EOF' > mlkit/data_io.py
+"""Safe CSV loading for customer data."""
+import pandas as pd
+def read_customers(path):
+    """Read a customer CSV.
+Only empty fields are treated as missing. pandas' default NA list contains
+    strings such as "None", "NA" and "null", which are legitimate category values here.
+    """
+    return pd.read_csv(path, keep_default_na=False, na_values=[""], dtype={"customer_id": str})
+EOF
+2. Create the EDA script. The final block is a TODO for you.
+cat <<'EOF' > scripts/eda.py
+"""Exploratory data-quality report for the raw churn data."""
+import pandas as pd
+from mlkit.data_io import read_customers
+RAW = "data/raw/customers.csv"
+naive = pd.read_csv(RAW)
+print("== Naive pd.read_csv ==")
+print("internet_service missing:", int(naive["internet_service"].isna().sum()))
+print("internet_service values:", sorted(naive["internet_service"].dropna().unique()))
+df = read_customers(RAW)
+print("\n== Safe read_customers ==")
+print("shape:", df.shape)
+print("internet_service values:", sorted(df["internet_service"].unique()))
+print("\ndtypes:\n" + df.dtypes.to_string())
+print("\nmissing per column:\n" + df.isna().sum().to_string())
+print("\nexact duplicate rows:", int(df.duplicated().sum()))
+print("blank-string total_charges:", int((df["total_charges"].str.strip() == "").sum()))
+print("non-numeric total_charges:", int(pd.to_numeric(df["total_charges"], errors="coerce").isna().sum()))
+print("\ncontract value counts:\n" + df["contract"].value_counts().to_string())
+print("\nmonthly_charges summary:\n" + df["monthly_charges"].describe().round(2).to_string())
+print("monthly_charges > 200:", int((df["monthly_charges"] > 200).sum()))
+churn_flag = df["churn"].eq("Yes")
+print("\nchurn rate by RAW contract label:\n"
+      + churn_flag.groupby(df["contract"]).mean().round(3).to_string())
+# TODO 1: print the churn rate by internet_service, sorted descending, rounded to 3 dp
+# TODO 2: print the median tenure_months for churners vs non-churners (group by churn)
+EOF
+python scripts/eda.py
+Key lines of the expected output (counts marked ~ vary slightly with the seed):
+== Naive pd.read_csv ==
+internet_service missing: ~1000
+internet_service values: ['DSL', 'Fiber optic']
+== Safe read_customers ==
+shape: (5050, 10)
+internet_service values: ['DSL', 'Fiber optic', 'None']
+dtypes:
+customer_id          object
+tenure_months         int64
+monthly_charges     float64
+total_charges        object
+contract             object
+internet_service     object
+payment_method       object
+support_calls         int64
+senior_citizen        int64
+churn                object
+missing per column:
+customer_id           0
+tenure_months         0
+monthly_charges     150
+total_charges         0
+...
+exact duplicate rows: 50
+blank-string total_charges: 100
+non-numeric total_charges: 100
+contract value counts:
+Month-to-month     ~2650
+One year           ~1200
+Two year            ~950
+month-to-month      ~110
+ONE YEAR             ~50
+ two year            ~40
+monthly_charges summary:
+count    4900.00
+mean     ~110
+...
+max      9999.00
+monthly_charges > 200: 20
+Interpret these findings:
+• None is not missing. The naive read silently turned about 20% of a valid category into NaN.
+• total_charges is object. 100 blank strings forced the whole column to text, and isna() reports 0 missing because " " is not NaN.
+• Six contract labels for three real categories. The churn rate is split across "month-to-month " and "Month-to-month".
+• The mean of monthly_charges is inflated. 20 values of 9999 push it well above the typical value of about 70. The median is robust; the mean is not.
+3. Your turn: complete the two TODOs at the end of scripts/eda.py. Use groupby (or a boolean Series grouped by a column) and .median().
+Expected result: Fiber optic has the highest churn rate. Churners have a clearly lower median tenure than non-churners, roughly 25 months versus 40 or more months.
+If you are stuck, this reference replaces the two TODO lines:
+python - <<'EOF'
+from pathlib import Path
+p = Path("scripts/eda.py")
+src = p.read_text()
+src = src.replace(
+    "# TODO 1: print the churn rate by internet_service, sorted descending, rounded to 3 dp\n",
+    'print("\\nchurn rate by internet_service:\\n"\n'
+    '      + churn_flag.groupby(df["internet_service"]).mean().sort_values(ascending=False).round(3).to_string())\n')
+src = src.replace(
+    "# TODO 2: print the median tenure_months for churners vs non-churners (group by churn)\n",
+    'print("\\nmedian tenure by churn:\\n" + df.groupby("churn")["tenure_months"].median().to_string())\n')
+p.write_text(src)
+print("eda.py updated")
+EOF
+python scripts/eda.py | tail -9
+churn rate by internet_service:
+internet_service
+Fiber optic    0.4xx
+DSL            0.3xx
+None           0.3xx
+median tenure by churn:
+churn
+No     4x.0
+Yes    2x.0
+Verification
+python scripts/eda.py | grep -E "shape|exact duplicate|blank-string|monthly_charges > 200"
+shape: (5050, 10)
+exact duplicate rows: 50
+blank-string total_charges: 100
+monthly_charges > 200: 20
+Task 4: A Tested Data-Cleaning Module
+You will now turn the EDA findings into small, pure functions with unit tests. A deliberate design decision here: cleaning does not impute missing values. Imputation statistics must be learned from training data only, so imputation happens inside the model pipeline in Task 6. That keeps information from the test set out of training (data leakage).
+Steps
+1. Create the starter module. The main() function is complete; the five functions are your TODOs.
+cat <<'EOF' > mlkit/clean.py
+"""Deterministic cleaning rules for NorthWave customer data."""
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from mlkit.data_io import read_customers
+CONTRACT_MAP = {"month-to-month": "Month-to-month", "one year": "One year", "two year": "Two year"}
+MONTHLY_MIN, MONTHLY_MAX = 0.0, 200.0
+RAW_PATH = Path("data/raw/customers.csv")
+CLEAN_PATH = Path("data/processed/customers_clean.csv")
+def normalize_contract(s: pd.Series) -> pd.Series:
+    """TODO: strip whitespace, lower-case, map through CONTRACT_MAP.
+    Missing values stay missing. Any NON-missing value that cannot be mapped must raise
+    ValueError("Unknown contract values: [...]") listing the sorted offending raw values."""
+    raise NotImplementedError("TODO: normalize_contract")
+def coerce_numeric(s: pd.Series) -> pd.Series:
+    """TODO: convert to float; anything unparseable (e.g. ' ') becomes NaN."""
+    raise NotImplementedError("TODO: coerce_numeric")
+def mask_outliers(s: pd.Series, lower: float, upper: float) -> pd.Series:
+    """TODO: convert to numeric first, then replace values outside [lower, upper] with NaN.
+    Existing NaN stays NaN."""
+    raise NotImplementedError("TODO: mask_outliers")
+def encode_target(s: pd.Series) -> pd.Series:
+    """TODO: map 'Yes'->1, 'No'->0 (ignore case and surrounding spaces), return int dtype.
+    Raise ValueError if any value cannot be mapped."""
+    raise NotImplementedError("TODO: encode_target")
+def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    """TODO: return a NEW cleaned DataFrame (never modify the input):
+      1. drop exact duplicate rows
+      2. normalise 'contract'
+      3. coerce 'total_charges' to numeric
+      4. mask 'monthly_charges' outside [MONTHLY_MIN, MONTHLY_MAX]
+      5. encode 'churn' ONLY if the column exists (inference data has no target)
+      6. reset the index"""
+    raise NotImplementedError("TODO: clean_dataframe")
+def main() -> None:
+    raw = read_customers(RAW_PATH)
+    clean = clean_dataframe(raw)
+    CLEAN_PATH.parent.mkdir(parents=True, exist_ok=True)
+    clean.to_csv(CLEAN_PATH, index=False)
+    na = clean.isna().sum()
+    print(f"Raw rows: {len(raw)}")
+    print(f"Duplicates removed: {len(raw) - len(clean)}")
+    print(f"Rows after cleaning: {len(clean)}")
+    print("Missing values after cleaning (imputed later inside the model pipeline):")
+    print(na[na > 0].to_string())
+    print(f"Contract categories: {sorted(clean['contract'].unique())}")
+    print(f"total_charges dtype: {clean['total_charges'].dtype}")
+    print(f"Churn rate: {clean['churn'].mean():.3f}")
+    print(f"Saved {CLEAN_PATH}")
+if __name__ == "__main__":
+    main()
+EOF
+2. Create the tests.
+cat <<'EOF' > tests/test_clean.py
+import numpy as np
+import pandas as pd
+import pytest
+from mlkit.clean import (clean_dataframe, coerce_numeric, encode_target,
+                         mask_outliers, normalize_contract)
+def test_normalize_contract():
+    s = pd.Series(["month-to-month ", "ONE YEAR", " two year", "Two year"])
+    assert normalize_contract(s).tolist() == ["Month-to-month", "One year", "Two year", "Two year"]
+def test_normalize_contract_unknown_raises():
+    with pytest.raises(ValueError, match="weekly"):
+        normalize_contract(pd.Series(["weekly", "One year"]))
+def test_coerce_numeric():
+    out = coerce_numeric(pd.Series(["10.5", " ", "3"]))
+    assert out.iloc[0] == 10.5 and np.isnan(out.iloc[1]) and out.iloc[2] == 3.0
+def test_mask_outliers():
+    out = mask_outliers(pd.Series([50.0, 9999.0, np.nan, -5.0]), 0, 200)
+    assert out.iloc[0] == 50.0
+    assert out.iloc[1:].isna().all()
+def test_encode_target():
+    assert encode_target(pd.Series(["Yes", "No", " yes "])).tolist() == [1, 0, 1]
+    with pytest.raises(ValueError):
+        encode_target(pd.Series(["Maybe"]))
+def test_clean_dataframe():
+    raw = pd.DataFrame({
+        "customer_id": ["C1", "C2", "C2", "C3"],
+        "tenure_months": [1, 2, 2, 3],
+        "monthly_charges": [50.0, 9999.0, 9999.0, np.nan],
+        "total_charges": ["50.00", " ", " ", "300.10"],
+        "contract": ["ONE YEAR", "month-to-month ", "month-to-month ", "Two year"],
+        "internet_service": ["DSL", "None", "None", "Fiber optic"],
+        "payment_method": ["Mailed check"] * 4,
+        "support_calls": [0, 1, 1, 2],
+        "senior_citizen": [0, 0, 0, 1],
+        "churn": ["No", "Yes", "Yes", "No"],
+    })
+    before = raw.copy()
+    out = clean_dataframe(raw)
+    pd.testing.assert_frame_equal(raw, before)          # input must not be mutated
+    assert len(out) == 3
+    assert out["contract"].tolist() == ["One year", "Month-to-month", "Two year"]
+    assert out["churn"].tolist() == [0, 1, 0]
+    assert out["monthly_charges"].isna().sum() == 2
+    assert out["total_charges"].isna().sum() == 1
+    assert out["total_charges"].dtype == float
+EOF
+python -m pytest -q tests/test_clean.py
+6 failed in 0.xxs
+3. Your turn: implement the five functions in mlkit/clean.py. Use these tools:
+• .str.strip(), .str.lower() and .map() for the text columns,
+• pd.to_numeric(..., errors="coerce") for numeric conversion,
+• Series.where() for masking,
+• df.copy() and drop_duplicates() in clean_dataframe.
+Re-run the tests until you see 6 passed.
+Reference implementation (replace only the five functions; keep the constants, imports and main()):
+python - <<'EOF'
+from pathlib import Path
+p = Path("mlkit/clean.py")
+src = p.read_text()
+start = src.index("def normalize_contract")
+end = src.index("def main()")
+impl = '''def normalize_contract(s: pd.Series) -> pd.Series:
+    """Strip, lower-case and map contract labels to canonical values."""
+    out = s.str.strip().str.lower().map(CONTRACT_MAP)
+    unknown = s.notna() & out.isna()
+    if unknown.any():
+        raise ValueError(f"Unknown contract values: {sorted(s[unknown].unique().tolist())}")
+    return out
+def coerce_numeric(s: pd.Series) -> pd.Series:
+    """Convert to float; unparseable values become NaN."""
+    return pd.to_numeric(s, errors="coerce").astype(float)
+def mask_outliers(s: pd.Series, lower: float, upper: float) -> pd.Series:
+    """Replace values outside [lower, upper] with NaN."""
+    s = pd.to_numeric(s, errors="coerce").astype(float)
+    return s.where((s >= lower) & (s <= upper))
+def encode_target(s: pd.Series) -> pd.Series:
+    """Map Yes/No to 1/0."""
+    out = s.astype(str).str.strip().str.lower().map({"yes": 1, "no": 0})
+    if out.isna().any():
+        raise ValueError(f"Unknown target values: {sorted(s[out.isna()].astype(str).unique().tolist())}")
+    return out.astype(int)
+def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    """Apply all cleaning rules and return a new DataFrame."""
+    out = df.copy().drop_duplicates()
+    out["contract"] = normalize_contract(out["contract"])
+    out["total_charges"] = coerce_numeric(out["total_charges"])
+    out["monthly_charges"] = mask_outliers(out["monthly_charges"], MONTHLY_MIN, MONTHLY_MAX)
+    if "churn" in out.columns:
+        out["churn"] = encode_target(out["churn"])
+    return out.reset_index(drop=True)
+'''
+p.write_text(src[:start] + impl + src[end:])
+print("clean.py updated")
+EOF
+python -m pytest -q tests/test_clean.py
+6 passed in 0.xxs
+4. Run the cleaning job on the real data.
+python -m mlkit.clean
+Raw rows: 5050
+Duplicates removed: 50
+Rows after cleaning: 5000
+Missing values after cleaning (imputed later inside the model pipeline):
+monthly_charges    170
+total_charges      100
+Contract categories: ['Month-to-month', 'One year', 'Two year']
+total_charges dtype: float64
+Churn rate: 0.3xx
+Saved data/processed/customers_clean.csv
+Check the arithmetic: monthly_charges has 170 missing values, which is the 150 original NaN values plus the 20 masked outliers.
+Verification
+python -m pytest -q tests/test_numops.py tests/test_clean.py
+python -c "
+from mlkit.data_io import read_customers
+d = read_customers('data/processed/customers_clean.csv')
+print(len(d), d['contract'].nunique(), sorted(d['churn'].unique()), d['internet_service'].isna().sum(), d['monthly_charges'].max())"
+12 passed in 0.xxs
+5000 3 [0, 1] 0 150.0
+Task 5: Headless Visualisation with matplotlib
+There is no display on the server, so plots must be rendered straight to files with the non-interactive Agg backend. You will also print the numbers behind each chart. That way you can interpret the results in the terminal, and the PNGs become report artefacts.
+Steps
+1. Create the plotting script. The fourth figure is your TODO.
+cat <<'EOF' > scripts/plots.py
+"""Generate EDA figures on a headless server."""
+from pathlib import Path
+import matplotlib
+matplotlib.use("Agg")                      # must be set before importing pyplot
+import matplotlib.pyplot as plt
+from mlkit.data_io import read_customers
+FIG_DIR = Path("reports/figures")
+NUMERIC = ["tenure_months", "monthly_charges", "total_charges", "support_calls", "senior_citizen", "churn"]
+def save(fig, name):
+    path = FIG_DIR / name
+    fig.tight_layout()
+    fig.savefig(path, dpi=100)
+    plt.close(fig)                         # free memory: essential in loops/batch jobs
+    print(f"saved {path}")
+def tenure_hist(df):
+    fig, ax = plt.subplots(figsize=(10, 6))
+    for value, label in [(0, "Stayed"), (1, "Churned")]:
+        ax.hist(df.loc[df["churn"] == value, "tenure_months"], bins=24, alpha=0.6, label=label)
+    ax.set(title="Tenure distribution by churn", xlabel="Tenure (months)", ylabel="Customers")
+    ax.legend()
+    save(fig, "tenure_by_churn.png")
+def churn_by_contract(df):
+    rates = df.groupby("contract")["churn"].mean().sort_values(ascending=False)
+    fig, ax = plt.subplots(figsize=(10, 6))
+    ax.bar(rates.index, rates.values, color="steelblue")
+    for i, v in enumerate(rates.values):
+        ax.text(i, v + 0.01, f"{v:.1%}", ha="center")
+    ax.set(title="Churn rate by contract type", ylabel="Churn rate", ylim=(0, 1))
+    save(fig, "churn_by_contract.png")
+    return rates
+def correlation_heatmap(df):
+    corr = df[NUMERIC].corr()
+    fig, ax = plt.subplots(figsize=(10, 6))
+    im = ax.imshow(corr.values, cmap="coolwarm", vmin=-1, vmax=1)
+    ax.set_xticks(range(len(NUMERIC)), labels=NUMERIC, rotation=45, ha="right")
+    ax.set_yticks(range(len(NUMERIC)), labels=NUMERIC)
+    for i in range(len(NUMERIC)):
+        for j in range(len(NUMERIC)):
+            ax.text(j, i, f"{corr.iat[i, j]:.2f}", ha="center", va="center", fontsize=8)
+    fig.colorbar(im, ax=ax)
+    ax.set_title("Correlation matrix (numeric features and target)")
+    save(fig, "correlation_heatmap.png")
+    return corr
+def monthly_box(df):
+    """TODO: save 'monthly_by_churn.png' (figsize 10x6) containing a box plot of
+    monthly_charges for churn==0 vs churn==1 (drop NaN first!), with x labels
+    'Stayed' and 'Churned', a title and a y-axis label. Return the median
+    monthly_charges per churn group as a Series."""
+    raise NotImplementedError("TODO: monthly_box")
+def main():
+    FIG_DIR.mkdir(parents=True, exist_ok=True)
+    df = read_customers("data/processed/customers_clean.csv")
+    tenure_hist(df)
+    print("\nchurn rate by contract:\n" + churn_by_contract(df).round(3).to_string())
+    corr = correlation_heatmap(df)
+    print("\ncorrelation with churn:\n" + corr["churn"].drop("churn").sort_values().round(3).to_string())
+    print(f"\ncorr(tenure, total_charges) = {corr.loc['tenure_months', 'total_charges']:.3f}")
+    print("\nmedian monthly_charges by churn:\n" + monthly_box(df).round(2).to_string())
+if __name__ == "__main__":
+    main()
+EOF
+2. Your turn: implement monthly_box. Note that ax.boxplot fails or draws nothing useful on data that contains NaN, which is why the spec says to drop it first. If you are stuck, use this reference:
+python - <<'EOF'
+from pathlib import Path
+p = Path("scripts/plots.py")
+src = p.read_text()
+start = src.index("def monthly_box(df):")
+end = src.index("def main():")
+impl = '''def monthly_box(df):
+    groups = [df.loc[df["churn"] == v, "monthly_charges"].dropna() for v in (0, 1)]
+    fig, ax = plt.subplots(figsize=(10, 6))
+    ax.boxplot(groups, labels=["Stayed", "Churned"])
+    ax.set(title="Monthly charges by churn", ylabel="Monthly charges")
+    save(fig, "monthly_by_churn.png")
+    return df.groupby("churn")["monthly_charges"].median()
+'''
+p.write_text(src[:start] + impl + src[end:])
+print("plots.py updated")
+EOF
+3. Generate the figures.
+python scripts/plots.py
+saved reports/figures/tenure_by_churn.png
+saved reports/figures/churn_by_contract.png
+churn rate by contract:
+contract
+Month-to-month    0.5xx
+One year          0.2xx
+Two year          0.1xx
+saved reports/figures/correlation_heatmap.png
+correlation with churn:
+tenure_months     -0.2xx
+...
+support_calls      0.2xx
+corr(tenure, total_charges) = 0.8xx
+saved reports/figures/monthly_by_churn.png
+median monthly_charges by churn:
+churn
+0    6x.xx
+1    7x.xx
+Interpretation:
+• Month-to-month customers churn far more often than customers on two-year contracts.
+• Tenure is negatively correlated with churn, and support calls are positively correlated.
+• tenure_months and total_charges are strongly collinear. Keep this in mind when you read the linear-model coefficients in Task 6.
+Verification
+file reports/figures/*.png
+reports/figures/churn_by_contract.png:   PNG image data, 1000 x 600, 8-bit/color RGBA, non-interlaced
+reports/figures/correlation_heatmap.png: PNG image data, 1000 x 600, 8-bit/color RGBA, non-interlaced
+reports/figures/monthly_by_churn.png:    PNG image data, 1000 x 600, 8-bit/color RGBA, non-interlaced
+reports/figures/tenure_by_churn.png:     PNG image data, 1000 x 600, 8-bit/color RGBA, non-interlaced
+You should see four PNG files at 1000 x 600 pixels (10 x 6 inches at 100 dpi).
+Task 6: scikit-learn Pipelines, ColumnTransformer and Cross-Validation
+You will first see why raw DataFrames cannot go straight into an estimator. Then you will build a leakage-free preprocessing pipeline and compare two models with stratified 5-fold cross-validation.
+Steps
+1. Reproduce the errors that a naive approach produces.
+cat <<'EOF' > scripts/broken_train.py
+"""Show why raw DataFrames break scikit-learn estimators."""
+from sklearn.linear_model import LogisticRegression
+from mlkit.data_io import read_customers
+df = read_customers("data/processed/customers_clean.csv")
+y = df["churn"]
+attempts = {
+    "all columns": df.drop(columns=["churn"]),
+    "numeric only": df[["tenure_months", "monthly_charges", "total_charges", "support_calls", "senior_citizen"]],
+}
+for label, X in attempts.items():
+    try:
+        LogisticRegression(max_iter=1000).fit(X, y)
+        print(f"{label} -> OK")
+    except ValueError as err:
+        print(f"{label} -> ValueError: {str(err).splitlines()[0]}")
+EOF
+python scripts/broken_train.py
+all columns -> ValueError: could not convert string to float: 'C1....'
+numeric only -> ValueError: Input X contains NaN.
+The exact customer ID in the first message varies. The errors tell you what is missing:
+• Text features need encoding, and identifiers such as customer_id must be excluded entirely.
+• Missing values need imputing.
+If you did the imputation and scaling on the full dataset before splitting, the test fold statistics would leak into training. A Pipeline fits these steps on each training fold only.
+2. Create the feature module. build_preprocessor is your TODO.
+cat <<'EOF' > mlkit/features.py
+"""Feature definitions and the preprocessing pipeline."""
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+NUMERIC_FEATURES = ["tenure_months", "monthly_charges", "total_charges", "support_calls", "senior_citizen"]
+CATEGORICAL_FEATURES = ["contract", "internet_service", "payment_method"]
+TARGET = "churn"
+def build_preprocessor() -> ColumnTransformer:
+    """TODO: return a ColumnTransformer with two branches:
+      'num' -> Pipeline[SimpleImputer(strategy='median'), StandardScaler()] on NUMERIC_FEATURES
+      'cat' -> Pipeline[SimpleImputer(strategy='most_frequent'),
+                        OneHotEncoder(handle_unknown='ignore', sparse_output=False)] on CATEGORICAL_FEATURES
+      remainder='drop' (so customer_id and anything else is discarded)
+    Name the steps: 'impute', 'scale', 'onehot'."""
+    raise NotImplementedError("TODO: build_preprocessor")
+def build_pipeline(classifier) -> Pipeline:
+    """Full model: preprocessing followed by a classifier."""
+    return Pipeline([("prep", build_preprocessor()), ("clf", classifier)])
+EOF
+3. Create pipeline tests. They are self-contained and use their own small synthetic data.
+cat <<'EOF' > tests/test_pipeline.py
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import LogisticRegression
+from mlkit.features import build_pipeline
+def make_frame(n=200, seed=0):
+    rng = np.random.default_rng(seed)
+    df = pd.DataFrame({
+        "customer_id": [f"T{i}" for i in range(n)],
+        "tenure_months": rng.integers(1, 72, n),
+        "monthly_charges": rng.uniform(20, 120, n),
+        "total_charges": rng.uniform(20, 8000, n),
+        "support_calls": rng.poisson(2, n),
+        "senior_citizen": rng.integers(0, 2, n),
+        "contract": rng.choice(["Month-to-month", "One year", "Two year"], n),
+        "internet_service": rng.choice(["DSL", "Fiber optic", "None"], n),
+        "payment_method": rng.choice(["Electronic check", "Mailed check"], n),
+    })
+    df.loc[:9, "monthly_charges"] = np.nan
+    y = (df["contract"] == "Month-to-month").astype(int)
+    return df, y
+def test_pipeline_handles_nan_unknown_and_extra_columns():
+    X, y = make_frame()
+    pipe = build_pipeline(LogisticRegression(max_iter=1000)).fit(X, y)
+    X_new = X.head(3).copy()
+    X_new.loc[X_new.index[0], "internet_service"] = "Satellite"   # unseen category
+    proba = pipe.predict_proba(X_new)
+    assert proba.shape == (3, 2)
+    assert np.allclose(proba.sum(axis=1), 1.0)
+    assert "customer_id" not in " ".join(pipe.named_steps["prep"].get_feature_names_out())
+def test_pipeline_learns_signal():
+    X, y = make_frame()
+    pipe = build_pipeline(LogisticRegression(max_iter=1000)).fit(X, y)
+    assert pipe.score(X, y) > 0.95
+EOF
+4. Your turn: implement build_preprocessor, then run python -m pytest -q tests/test_pipeline.py until you see 2 passed. If you are stuck, use the reference:
+python - <<'EOF'
+from pathlib import Path
+p = Path("mlkit/features.py")
+src = p.read_text()
+start = src.index("def build_preprocessor")
+end = src.index("def build_pipeline")
+impl = '''def build_preprocessor() -> ColumnTransformer:
+    """Impute + scale numeric features; impute + one-hot encode categorical features."""
+    numeric = Pipeline([
+        ("impute", SimpleImputer(strategy="median")),
+        ("scale", StandardScaler()),
+    ])
+    categorical = Pipeline([
+        ("impute", SimpleImputer(strategy="most_frequent")),
+        ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+    ])
+    return ColumnTransformer(
+        [("num", numeric, NUMERIC_FEATURES), ("cat", categorical, CATEGORICAL_FEATURES)],
+        remainder="drop",
+    )
+'''
+p.write_text(src[:start] + impl + src[end:])
+print("features.py updated")
+EOF
+python -m pytest -q tests/test_pipeline.py
+2 passed in 0.xxs
+5. See why handle_unknown="ignore" matters. The default encoder fails on categories it has not seen during fitting, and production data will eventually contain them.
+python -c "
+from sklearn.preprocessing import OneHotEncoder
+enc = OneHotEncoder().fit([['DSL'], ['Fiber optic']])
+try:
+    enc.transform([['Satellite']])
+except ValueError as e:
+    print('ValueError:', e)
+print(OneHotEncoder(handle_unknown='ignore').fit([['DSL'], ['Fiber optic']]).transform([['Satellite']]).toarray())"
+ValueError: Found unknown categories ['Satellite'] in column 0 during transform
+[[0. 0.]]
+6. Create the training and evaluation module.
+cat <<'EOF' > mlkit/train.py
+"""Train and compare baseline models with stratified cross-validation."""
+import json
+from pathlib import Path
+import pandas as pd
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score, precision_score,
+                             recall_score, roc_auc_score)
+from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
+from mlkit.data_io import read_customers
+from mlkit.features import CATEGORICAL_FEATURES, NUMERIC_FEATURES, TARGET, build_pipeline
+CLEAN_PATH = "data/processed/customers_clean.csv"
+def load_xy(path=CLEAN_PATH):
+    df = read_customers(path)
+    return df[NUMERIC_FEATURES + CATEGORICAL_FEATURES], df[TARGET]
+def split(X, y):
+    """Hold out 20% as a test set, preserving the churn ratio (stratify)."""
+    return train_test_split(X, y, test_size=0.2, stratify=y, random_state=42)
+def evaluate(model, X_test, y_test, threshold=0.5):
+    proba = model.predict_proba(X_test)[:, 1]
+    pred = (proba >= threshold).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y_test, pred).ravel()
+    return {
+        "threshold": round(float(threshold), 4),
+        "accuracy": round(float(accuracy_score(y_test, pred)), 4),
+        "precision": round(float(precision_score(y_test, pred, zero_division=0)), 4),
+        "recall": round(float(recall_score(y_test, pred)), 4),
+        "f1": round(float(f1_score(y_test, pred)), 4),
+        "roc_auc": round(float(roc_auc_score(y_test, proba)), 4),
+        "confusion_matrix": {"tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp)},
+    }
+def main():
+    X, y = load_xy()
+    X_train, X_test, y_train, y_test = split(X, y)
+    print(f"train={X_train.shape} test={X_test.shape} "
+          f"train_churn_rate={y_train.mean():.3f} test_churn_rate={y_test.mean():.3f}")
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    candidates = {
+        "logistic_regression": LogisticRegression(max_iter=1000),
+        "random_forest": RandomForestClassifier(n_estimators=200, min_samples_leaf=5,
+                                                random_state=42, n_jobs=2),
+    }
+    report = {}
+    for name, clf in candidates.items():
+        pipe = build_pipeline(clf)
+        scores = cross_val_score(pipe, X_train, y_train, cv=cv, scoring="roc_auc")
+        pipe.fit(X_train, y_train)
+        metrics = evaluate(pipe, X_test, y_test)
+        report[name] = {"cv_roc_auc_mean": round(float(scores.mean()), 4),
+                        "cv_roc_auc_std": round(float(scores.std()), 4),
+                        "test": metrics}
+        print(f"\n[{name}] cv_roc_auc={scores.mean():.4f} +/- {scores.std():.4f}")
+        print(f"[{name}] test: " + ", ".join(f"{k}={metrics[k]}"
+                                            for k in ["accuracy", "precision", "recall", "f1", "roc_auc"]))
+        if name == "logistic_regression":
+            names = pipe.named_steps["prep"].get_feature_names_out()
+            coefs = pd.Series(pipe.named_steps["clf"].coef_[0], index=names)
+            top = coefs.reindex(coefs.abs().sort_values(ascending=False).index).head(6)
+            print("Top coefficients by magnitude:\n" + top.round(3).to_string())
+    Path("reports").mkdir(exist_ok=True)
+    Path("reports/metrics.json").write_text(json.dumps(report, indent=2))
+    print("\nSaved reports/metrics.json")
+if __name__ == "__main__":
+    main()
+EOF
+python -m mlkit.train
+train=(4000, 8) test=(1000, 8) train_churn_rate=0.3xx test_churn_rate=0.3xx
+[logistic_regression] cv_roc_auc=0.8xxx +/- 0.01xx
+[logistic_regression] test: accuracy=0.7xxx, precision=0.6xxx, recall=0.5xxx, f1=0.6xxx, roc_auc=0.8xxx
+Top coefficients by magnitude:
+cat__contract_Month-to-month    ...
+num__tenure_months              -...
+cat__contract_Two year          -...
+num__support_calls               ...
+...
+[random_forest] cv_roc_auc=0.7xxx +/- 0.01xx
+[random_forest] test: accuracy=0.7xxx, ...
+Saved reports/metrics.json
+Expected ranges are:
+• ROC AUC for both models: 0.75 to 0.88.
+• Logistic regression usually matches or beats the random forest here. The data was generated from a logistic relationship, so a correctly specified simple model wins. This is a useful reminder that more complex models are not automatically better.
+• Coefficient signs should make business sense: month-to-month contracts and support calls are positive (they increase churn), while tenure and two-year contracts are negative.
+• Because total_charges is collinear with tenure, its coefficient can be unstable. Collinearity hurts interpretability of the coefficients, not the predictions.
+Note also that recall at the default 0.5 threshold is well below the 75% target the retention team asked for. You will fix that in Task 7.
+Verification
+python -m pytest -q
+jq '{lr: .logistic_regression.test.roc_auc, rf: .random_forest.test.roc_auc}' reports/metrics.json
+14 passed in x.xxs
+{
+  "lr": 0.8xxx,
+  "rf": 0.7xxx
+}
+Task 7: Hyperparameter Search, Threshold Tuning and Model Persistence
+In this task you will:
+• search jointly over model families and hyperparameters,
+• choose a decision threshold that meets the recall target using out-of-fold predictions on the training set (the test set stays untouched until the final evaluation),
+• save the model together with metadata that makes it reproducible.
+Steps
+1. Create the tuning module. choose_threshold is your TODO.
+cat <<'EOF' > mlkit/tune.py
+"""Grid search, recall-driven threshold selection and model persistence."""
+import json
+import platform
+from datetime import datetime, timezone
+from pathlib import Path
+import joblib
+import numpy as np
+import pandas as pd
+import sklearn
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import precision_recall_curve
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_val_predict
+from mlkit.features import CATEGORICAL_FEATURES, NUMERIC_FEATURES, build_pipeline
+from mlkit.train import evaluate, load_xy, split
+TARGET_RECALL = 0.75
+MODEL_PATH = Path("models/churn_model.joblib")
+META_PATH = Path("models/model_metadata.json")
+def choose_threshold(y_true, scores, target_recall):
+    """TODO: return the HIGHEST probability threshold whose recall is >= target_recall.
+Use sklearn.metrics.precision_recall_curve(y_true, scores) -> (precision, recall, thresholds).
+    recall has one more element than thresholds; recall[i] belongs to thresholds[i].
+    Thresholds are increasing and recall is non-increasing, so pick the last index i
+    with recall[i] >= target_recall. Return a Python float."""
+    raise NotImplementedError("TODO: choose_threshold")
+def describe(params):
+    clf = type(params["clf"]).__name__
+    rest = ", ".join(f"{k.split('__', 1)[1]}={v}" for k, v in sorted(params.items()) if k != "clf")
+    return f"{clf}({rest})"
+def main():
+    X, y = load_xy()
+    X_train, X_test, y_train, y_test = split(X, y)
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+param_grid = [
+        {"clf": [LogisticRegression(max_iter=1000)],
+         "clf__C": [0.01, 0.1, 1.0, 10.0],
+         "clf__class_weight": [None, "balanced"]},
+        {"clf": [RandomForestClassifier(n_estimators=200, random_state=42, n_jobs=1)],
+         "clf__max_depth": [6, None],
+         "clf__min_samples_leaf": [1, 10]},
+    ]
+    search = GridSearchCV(build_pipeline(LogisticRegression(max_iter=1000)), param_grid,
+                          scoring="roc_auc", cv=cv, n_jobs=2)
+    search.fit(X_train, y_train)
+results = pd.DataFrame(search.cv_results_)
+    results["candidate"] = results["params"].map(describe)
+    top = results.sort_values("rank_test_score")[
+        ["rank_test_score", "candidate", "mean_test_score", "std_test_score"]].head(5)
+    print(f"Evaluated {len(results)} candidates x {cv.get_n_splits()} folds")
+    print(top.to_string(index=False, float_format=lambda v: f"{v:.4f}"))
+best = search.best_estimator_
+    print(f"\nBest: {describe(search.best_params_)}  cv_roc_auc={search.best_score_:.4f}")
+oof = cross_val_predict(best, X_train, y_train, cv=cv, method="predict_proba", n_jobs=2)[:, 1]
+    threshold = choose_threshold(y_train.to_numpy(), oof, TARGET_RECALL)
+    print(f"Threshold for recall >= {TARGET_RECALL} (out-of-fold, train only): {threshold:.4f}")
+test_default = evaluate(best, X_test, y_test, threshold=0.5)
+    test_tuned = evaluate(best, X_test, y_test, threshold=threshold)
+    for label, m in [("default 0.50", test_default), ("tuned", test_tuned)]:
+        print(f"test @ {label:>12}: precision={m['precision']:.3f} recall={m['recall']:.3f} "
+              f"f1={m['f1']:.3f} roc_auc={m['roc_auc']:.3f} cm={m['confusion_matrix']}")
+MODEL_PATH.parent.mkdir(exist_ok=True)
+    joblib.dump(best, MODEL_PATH)
+    meta = {
+        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "python": platform.python_version(),
+        "sklearn": sklearn.__version__,
+        "numpy": np.__version__,
+        "pandas": pd.__version__,
+        "features": {"numeric": NUMERIC_FEATURES, "categorical": CATEGORICAL_FEATURES},
+        "best_candidate": describe(search.best_params_),
+        "cv_roc_auc": round(float(search.best_score_), 4),
+        "target_recall": TARGET_RECALL,
+        "threshold": round(float(threshold), 6),
+        "test_metrics_default_threshold": test_default,
+        "test_metrics_tuned_threshold": test_tuned,
+    }
+    META_PATH.write_text(json.dumps(meta, indent=2))
+    print(f"\nSaved {MODEL_PATH} and {META_PATH}")
+if __name__ == "__main__":
+    main()
+EOF
+2. Create a unit test for the threshold logic. The tiny dataset makes the correct answer easy to work out by hand:
+• With threshold 0.8, only one of the two positives is caught, so recall is 0.5.
+• With 0.35, both are caught, so recall is 1.0.
+cat <<'EOF' > tests/test_threshold.py
+import numpy as np
+import pytest
+from mlkit.tune import choose_threshold
+def test_choose_threshold():
+    y = np.array([0, 0, 1, 1])
+    scores = np.array([0.1, 0.4, 0.35, 0.8])
+    assert choose_threshold(y, scores, 1.0) == pytest.approx(0.35)
+    assert choose_threshold(y, scores, 0.5) == pytest.approx(0.8)
+    assert isinstance(choose_threshold(y, scores, 0.5), float)
+EOF
+3. Your turn: implement choose_threshold and make python -m pytest -q tests/test_threshold.py pass. If you are stuck, use the reference:
+python - <<'EOF'
+from pathlib import Path
+p = Path("mlkit/tune.py")
+src = p.read_text()
+start = src.index("def choose_threshold")
+end = src.index("def describe")
+impl = '''def choose_threshold(y_true, scores, target_recall):
+    """Highest threshold whose recall is >= target_recall."""
+    _, recall, thresholds = precision_recall_curve(y_true, scores)
+    ok = np.where(recall[:-1] >= target_recall)[0]
+    return float(thresholds[ok[-1]])
+'''
+p.write_text(src[:start] + impl + src[end:])
+print("tune.py updated")
+EOF
+python -m pytest -q tests/test_threshold.py
+1 passed in 0.xxs
+4. Run the search. It takes 30 to 90 seconds on 2 vCPUs.
+time python -m mlkit.tune
+Evaluated 12 candidates x 5 folds
+ rank_test_score                                              candidate  mean_test_score  std_test_score
+               1  LogisticRegression(C=..., class_weight=...)                    0.8xxx          0.01xx
+               2  LogisticRegression(...)                                        0.8xxx          0.01xx
+...
+Best: LogisticRegression(C=..., class_weight=...)  cv_roc_auc=0.8xxx
+Threshold for recall >= 0.75 (out-of-fold, train only): 0.3xxx
+test @ default 0.50: precision=0.6xx recall=0.5xx f1=0.6xx roc_auc=0.8xx cm={...}
+test @        tuned: precision=0.5xx recall=0.7xx f1=0.6xx roc_auc=0.8xx cm={...}
+Saved models/churn_model.joblib and models/model_metadata.json
+Things to notice:
+• Logistic regression candidates usually take the top ranks. The exact C and class_weight chosen may differ.
+• The tuned threshold usually lies between 0.2 and 0.45.
+• ROC AUC is identical at both thresholds, because AUC does not depend on the threshold.
+• Lowering the threshold trades precision for recall. On the untouched test set, recall should now land near 0.75. That is the business requirement. Small deviations are expected, because the threshold was chosen on different data.
+5. Inspect the metadata, and prove that the artefact loads in a fresh process.
+jq '{best_candidate, sklearn, threshold, tuned_recall: .test_metrics_tuned_threshold.recall}' models/model_metadata.json
+python -c "
+import joblib
+from mlkit.train import load_xy
+m = joblib.load('models/churn_model.joblib')
+X, y = load_xy()
+print(type(m).__name__, [s for s, _ in m.steps])
+print(m.predict_proba(X.head(3))[:, 1].round(4))"
+ls -lh models/
+{
+  "best_candidate": "LogisticRegression(...)",
+  "sklearn": "1.5.1",
+  "threshold": 0.3...,
+  "tuned_recall": 0.7...
+}
+Pipeline ['prep', 'clf']
+[0.xxxx 0.xxxx 0.xxxx]
+ls -lh should list churn_model.joblib and model_metadata.json.
+Because the persisted object is the whole pipeline, the imputers, scaler and encoder travel with the classifier. Callers pass raw cleaned columns, not engineered features. The sklearn version is recorded because joblib/pickle artefacts are only guaranteed to load correctly with the same library version.
+Verification
+python -m pytest -q
+jq -e '.test_metrics_tuned_threshold.recall >= 0.65 and .cv_roc_auc >= 0.70' models/model_metadata.json
+15 passed in x.xxs
+true
+Task 8: Batch Inference CLI and a FastAPI Prediction Service
+You will now deliver the model in two forms:
+• a command-line batch scorer for the CRM's nightly export,
+• a REST API, tested with curl, that includes input validation.
+Steps
+1. Create the shared inference module and its CLI. It reuses the training-time cleaning rules and the metadata threshold.
+cat <<'EOF' > mlkit/predict.py
+"""Batch inference using the persisted pipeline and tuned threshold."""
+import argparse
+import json
+from pathlib import Path
+import joblib
+import pandas as pd
+from mlkit.clean import clean_dataframe
+from mlkit.data_io import read_customers
+from mlkit.features import CATEGORICAL_FEATURES, NUMERIC_FEATURES
+REQUIRED = NUMERIC_FEATURES + CATEGORICAL_FEATURES
+def load_artifacts(model_path="models/churn_model.joblib", meta_path="models/model_metadata.json"):
+    model = joblib.load(model_path)
+    meta = json.loads(Path(meta_path).read_text())
+    return model, meta
+def predict_frame(model, df: pd.DataFrame, threshold: float) -> pd.DataFrame:
+    missing = [c for c in REQUIRED if c not in df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns: {missing}")
+    clean = clean_dataframe(df)
+    proba = model.predict_proba(clean[REQUIRED])[:, 1]
+    out = pd.DataFrame({"customer_id": clean.get("customer_id", pd.Series(range(len(clean))))})
+    out["churn_probability"] = proba.round(4)
+    out["churn_pred"] = (proba >= threshold).astype(int)
+    return out
+def main():
+    parser = argparse.ArgumentParser(description="Score customers for churn risk")
+    parser.add_argument("--input", required=True)
+    parser.add_argument("--output", required=True)
+    args = parser.parse_args()
+    model, meta = load_artifacts()
+    preds = predict_frame(model, read_customers(args.input), meta["threshold"])
+    preds.to_csv(args.output, index=False)
+    print(f"threshold={meta['threshold']:.4f} model={meta['best_candidate']}")
+    print(preds.to_string(index=False))
+    print(f"Saved {len(preds)} predictions to {args.output}")
+if __name__ == "__main__":
+    main()
+EOF
+2. Create a batch of new customers. The batch includes the same kinds of messiness as before: a blank total, a missing monthly charge, a badly formatted contract and an internet type the model has never seen.
+cat <<'EOF' > data/new_customers.csv
+customer_id,tenure_months,monthly_charges,total_charges,contract,internet_service,payment_method,support_calls,senior_citizen
+N0001,2,95.50,191.00,Month-to-month,Fiber optic,Electronic check,5,0
+N0002,60,45.20,2712.00,Two year,DSL,Bank transfer,0,0
+N0003,12,70.00, ,one year,None,Mailed check,2,1
+N0004,1,,85.00,month-to-month ,Fiber optic,Electronic check,6,1
+N0005,30,80.00,2400.00,One year,Satellite,Credit card,1,0
+EOF
+python -m mlkit.predict --input data/new_customers.csv --output reports/predictions.csv
+threshold=0.3xxx model=LogisticRegression(...)
+customer_id  churn_probability  churn_pred
+      N0001             0.9xxx           1
+      N0002             0.0xxx           0
+      N0003             0.xxxx           x
+      N0004             0.9xxx           1
+      N0005             0.xxxx           x
+Saved 5 predictions to reports/predictions.csv
+N0001 and N0004 should score high (above 0.7): new, month-to-month, fibre customers with many support calls. N0002 should score low (below 0.2): long tenure on a two-year contract.
+3. Create the API. Pydantic validates types and ranges and returns HTTP 422 automatically. Business-rule failures from the cleaning code are mapped to HTTP 400.
+cat <<'EOF' > mlkit/api.py
+"""REST API for churn predictions. Run from the project root."""
+from typing import List, Optional
+import pandas as pd
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+from mlkit.predict import load_artifacts, predict_frame
+MODEL, META = load_artifacts()
+app = FastAPI(title="NorthWave Churn API", version="1.0.0")
+class Customer(BaseModel):
+    customer_id: str
+    tenure_months: int = Field(ge=0, le=120)
+    monthly_charges: Optional[float] = Field(default=None, ge=0)
+    total_charges: Optional[float] = Field(default=None, ge=0)
+    contract: str
+    internet_service: str
+    payment_method: str
+    support_calls: int = Field(ge=0)
+    senior_citizen: int = Field(ge=0, le=1)
+@app.get("/health")
+def health():
+    return {"status": "ok", "model": META["best_candidate"], "threshold": META["threshold"],
+            "sklearn": META["sklearn"]}
+@app.post("/predict")
+def predict(customers: List[Customer]):
+    df = pd.DataFrame([c.model_dump() for c in customers])
+    try:
+        out = predict_frame(MODEL, df, META["threshold"])
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err))
+    return {"threshold": META["threshold"], "predictions": out.to_dict(orient="records")}
+EOF
+4. Start the server in the background and check its health.
+nohup uvicorn mlkit.api:app --host 127.0.0.1 --port 8000 > uvicorn.log 2>&1 &
+echo $! > uvicorn.pid
+sleep 4
+tail -2 uvicorn.log
+curl -s http://127.0.0.1:8000/health | jq
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+{
+  "status": "ok",
+  "model": "LogisticRegression(...)",
+  "threshold": 0.3...,
+  "sklearn": "1.5.1"
+}
+5. Send a valid prediction request. The second customer has a null monthly charge.
+cat <<'EOF' > data/api_request.json
+[
+  {"customer_id": "A100", "tenure_months": 3, "monthly_charges": 99.9, "total_charges": 300.0,
+   "contract": "Month-to-month", "internet_service": "Fiber optic",
+   "payment_method": "Electronic check", "support_calls": 4, "senior_citizen": 1},
+  {"customer_id": "A200", "tenure_months": 70, "monthly_charges": null, "total_charges": 4100.0,
+   "contract": "two year", "internet_service": "DSL",
+   "payment_method": "Credit card", "support_calls": 0, "senior_citizen": 0}
+]
+EOF
+curl -s -X POST http://127.0.0.1:8000/predict \
+     -H 'Content-Type: application/json' -d @data/api_request.json | jq
+{
+  "threshold": 0.3...,
+  "predictions": [
+    { "customer_id": "A100", "churn_probability": 0.9..., "churn_pred": 1 },
+    { "customer_id": "A200", "churn_probability": 0.0..., "churn_pred": 0 }
+  ]
+}
+6. Test the error handling. A well-behaved API must reject bad input with clear status codes.
+# Schema violation: senior_citizen must be 0 or 1 -> 422 from pydantic
+curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8000/predict \
+  -H 'Content-Type: application/json' \
+  -d '[{"customer_id":"B1","tenure_months":5,"monthly_charges":50,"total_charges":250,"contract":"One year","internet_service":"DSL","payment_method":"Mailed check","support_calls":1,"senior_citizen":3}]'
+# Business-rule violation: unknown contract -> 400 from our cleaning code
+curl -s -X POST http://127.0.0.1:8000/predict \
+  -H 'Content-Type: application/json' \
+  -d '[{"customer_id":"B2","tenure_months":5,"monthly_charges":50,"total_charges":250,"contract":"weekly","internet_service":"DSL","payment_method":"Mailed check","support_calls":1,"senior_citizen":0}]' | jq
+# Unseen category is tolerated (handle_unknown="ignore") -> 200
+curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8000/predict \
+  -H 'Content-Type: application/json' \
+  -d '[{"customer_id":"B3","tenure_months":5,"monthly_charges":50,"total_charges":250,"contract":"One year","internet_service":"Satellite","payment_method":"Mailed check","support_calls":1,"senior_citizen":0}]'
+422
+{
+  "detail": "Unknown contract values: ['weekly']"
+}
+200
+The API also publishes a machine-readable OpenAPI description, which you can inspect without a browser:
+curl -s http://127.0.0.1:8000/openapi.json | jq '.paths | keys'
+[
+  "/health",
+  "/predict"
+]
+Leave the server running for the Validation Checklist.
+Verification
+wc -l reports/predictions.csv
+curl -s -X POST http://127.0.0.1:8000/predict -H 'Content-Type: application/json' \
+     -d @data/api_request.json | jq '.predictions | length'
+python -m pytest -q
+6 reports/predictions.csv
+2
+15 passed in x.xxs
+The predictions file has 6 lines: 5 predictions plus the header.
+Troubleshooting
+Symptom	Cause	Fix
+The virtual environment was not created successfully because ensurepip is not available	The python3.10-venv package is missing	sudo apt-get install -y python3.10-venv, then rm -rf .venv and recreate it
+pip install -e . fails with Multiple top-level packages discovered in a flat-layout	setuptools auto-discovery sees scripts/, tests/, data/	Keep [tool.setuptools] packages = ["mlkit"] in pyproject.toml
+ModuleNotFoundError: No module named 'mlkit'	The venv is not active, or the editable install was skipped	source ~/churn-lab/.venv/bin/activate && pip install -e .
+which python shows /usr/bin/python	The venv is not activated in this shell (common after reconnecting over SSH)	cd ~/churn-lab && source .venv/bin/activate
+internet_service has about 1000 unexpected NaN values	pandas 2.x treats the string "None" as NA by default	Always load through mlkit.data_io.read_customers (keep_default_na=False)
+total_charges is object; isna() reports 0	Blank strings " " are not NaN	pd.to_numeric(s, errors="coerce")
+operands could not be broadcast together with shapes (n,d) (n,)	Row-wise reduction without keepdims	Use X.mean(axis=1, keepdims=True) or reshape with [:, None]
+RuntimeWarning: overflow encountered in exp	Naive 1/(1+np.exp(-z)) on large negative z	Use np.exp(-np.logaddexp(0, -z)) or scipy.special.expit
+ValueError: could not convert string to float	Raw text columns or IDs passed to an estimator	Use the ColumnTransformer; select only the feature columns
+ValueError: Input X contains NaN	The estimator does not accept missing values	Put SimpleImputer inside the pipeline
+Found unknown categories [...] during transform	OneHotEncoder default handle_unknown="error"	OneHotEncoder(handle_unknown="ignore")
+ConvergenceWarning: lbfgs failed to converge	Unscaled features or too few iterations	Keep StandardScaler; raise max_iter
+InconsistentVersionWarning when loading the joblib file	The model was saved with a different scikit-learn version	Reinstall from requirements.lock, or retrain with python -m mlkit.tune
+Grid search is very slow or the process is killed (OOM)	Too many parallel workers for 2 vCPU / 4 GB	Set n_jobs=1 in GridSearchCV and cross_val_predict
+TclError: no display name or cannot connect to X server	An interactive matplotlib backend is in use	Call matplotlib.use("Agg") before importing pyplot, or export MPLBACKEND=Agg
+boxplot draws empty boxes	NaN values in the input series	.dropna() each group first
+[Errno 98] address already in use from uvicorn	A previous server is still running	kill $(cat uvicorn.pid) or pkill -f "uvicorn mlkit.api"
+curl: (7) Failed to connect to 127.0.0.1 port 8000	The server is not running or crashed on startup	tail -n 30 uvicorn.log. Typical causes are a missing models/ (run Task 7) or starting from the wrong directory (start from ~/churn-lab)
+API returns HTTP 500	An unhandled exception in prediction code	Read the traceback in uvicorn.log; reproduce it with predict_frame in a Python shell
+Challenge Extension
+Implement logistic regression from scratch with NumPy and benchmark it against scikit-learn.
+Create mlkit/gd_logreg.py containing a class GDLogisticRegression with this specification:
+• __init__(self, lr=0.1, n_iter=2000, l2=0.0).
+• fit(X, y):
+• accepts a dense float array (use the fitted preprocessor's output),
+• initialises the weights w and bias b to zero,
+• performs full-batch gradient descent using mlkit.numops.sigmoid. The gradients are dw = X.T @ (p - y) / n + l2 * w and db = mean(p - y).
+• records mlkit.numops.log_loss every 100 iterations in self.loss_history_,
+• returns self.
+• predict_proba(X) returns an (n, 2) array, matching the scikit-learn convention.
+• No Python loops over samples; only the iteration loop is allowed.
+Then write scripts/compare_gd.py. It should:
+1. Load and split the data with mlkit.train.load_xy and split.
+2. Fit build_preprocessor() on the training set only, and transform both sets.
+3. Train your model and LogisticRegression(max_iter=1000) on the same matrices.
+4. Print both test ROC AUC values and the first and last values of loss_history_.
+5. Save a loss curve to reports/figures/gd_loss.png using the Agg backend.
+Success criteria:
+• The loss decreases monotonically.
+• Your test AUC is within 0.01 of scikit-learn's.
+• A new test tests/test_gd_logreg.py checks that predict_proba rows sum to 1 and that the model reaches more than 0.95 accuracy on a linearly separable toy dataset.
+As a stretch goal, add L2 regularisation and show how l2 affects the norm of w.
+Validation Checklist
+Create and run a single script that checks every task. It starts a temporary API server if one is not already running.
+cd ~/churn-lab
+cat <<'EOF' > validate.sh
+#!/usr/bin/env bash
+# Final validation for the churn lab
+cd "$(dirname "$0")" || exit 1
+PY=.venv/bin/python
+PASS=0; FAIL=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "[PASS] $desc"; PASS=$((PASS+1))
+  else echo "[FAIL] $desc"; FAIL=$((FAIL+1)); fi
+}
+check "Task 1: venv has scikit-learn 1.5.1 and pandas 2.2.2" \
+  $PY -c "import sys, sklearn, pandas; sys.exit(not (sklearn.__version__=='1.5.1' and pandas.__version__=='2.2.2'))"
+check "Task 1: mlkit importable (editable install)" $PY -c "import mlkit"
+check "Task 1: requirements.lock exists" test -s requirements.lock
+check "Task 1: raw dataset has 5050 rows" \
+  $PY -c "import sys; from mlkit.data_io import read_customers as r; sys.exit(len(r('data/raw/customers.csv'))!=5050)"
+check "Task 2: NumPy tests pass" $PY -m pytest -q tests/test_numops.py
+check "Task 3: EDA script runs" $PY scripts/eda.py
+check "Task 4: cleaning tests pass" $PY -m pytest -q tests/test_clean.py
+check "Task 4: processed data = 5000 rows, 3 contracts, 0/1 target, no NaN in internet_service" \
+  $PY -c "
+import sys
+from mlkit.data_io import read_customers
+d = read_customers('data/processed/customers_clean.csv')
+ok = len(d)==5000 and d['contract'].nunique()==3 and set(d['churn'].unique())=={0,1} \
+     and d['internet_service'].isna().sum()==0 and d['monthly_charges'].max()<=200
+sys.exit(not ok)"
+check "Task 5: four 1000x600 PNG figures" \
+  bash -c 'test "$(file reports/figures/*.png | grep -c "PNG image data, 1000 x 600")" -ge 4'
+check "Task 6: pipeline tests pass" $PY -m pytest -q tests/test_pipeline.py
+check "Task 6: metrics.json has 2 models with test ROC AUC >= 0.70" \
+  $PY -c "
+import json, sys
+m = json.load(open('reports/metrics.json'))
+sys.exit(not (len(m)==2 and all(v['test']['roc_auc']>=0.70 for v in m.values())))"
+check "Task 7: threshold test passes" $PY -m pytest -q tests/test_threshold.py
+check "Task 7: metadata records version, threshold and tuned recall >= 0.65" \
+  $PY -c "
+import json, sys
+m = json.load(open('models/model_metadata.json'))
+sys.exit(not (m['sklearn']=='1.5.1' and 0<m['threshold']<1 and m['test_metrics_tuned_threshold']['recall']>=0.65))"
+check "Task 7: persisted model loads and predicts" \
+  $PY -c "
+import joblib
+from mlkit.train import load_xy
+X, _ = load_xy(); joblib.load('models/churn_model.joblib').predict_proba(X.head(5))"
+check "Task 8: predictions.csv has 5 rows" \
+  $PY -c "import sys, pandas as pd; sys.exit(len(pd.read_csv('reports/predictions.csv'))!=5)"
+VAL_PID=""
+if ! curl -sf http://127.0.0.1:8000/health >/dev/null 2>&1; then
+  .venv/bin/uvicorn mlkit.api:app --host 127.0.0.1 --port 8000 >/tmp/validate_uvicorn.log 2>&1 &
+  VAL_PID=$!; sleep 5
+fi
+check "Task 8: API /health returns ok" bash -c 'curl -sf http://127.0.0.1:8000/health | jq -e ".status==\"ok\""'
+check "Task 8: API /predict returns 2 predictions" \
+  bash -c 'curl -sf -X POST http://127.0.0.1:8000/predict -H "Content-Type: application/json" -d @data/api_request.json | jq -e ".predictions | length == 2"'
+check "Task 8: API rejects invalid payload with 422" \
+  bash -c 'test "$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:8000/predict -H "Content-Type: application/json" -d "[{\"customer_id\":\"x\"}]")" = 422'
+[ -n "$VAL_PID" ] && kill "$VAL_PID"
+echo
+echo "Passed: $PASS  Failed: $FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x validate.sh
+./validate.sh
+[PASS] Task 1: venv has scikit-learn 1.5.1 and pandas 2.2.2
+[PASS] Task 1: mlkit importable (editable install)
+[PASS] Task 1: requirements.lock exists
+[PASS] Task 1: raw dataset has 5050 rows
+[PASS] Task 2: NumPy tests pass
+[PASS] Task 3: EDA script runs
+[PASS] Task 4: cleaning tests pass
+[PASS] Task 4: processed data = 5000 rows, 3 contracts, 0/1 target, no NaN in internet_service
+[PASS] Task 5: four 1000x600 PNG figures
+[PASS] Task 6: pipeline tests pass
+[PASS] Task 6: metrics.json has 2 models with test ROC AUC >= 0.70
+[PASS] Task 7: threshold test passes
+[PASS] Task 7: metadata records version, threshold and tuned recall >= 0.65
+[PASS] Task 7: persisted model loads and predicts
+[PASS] Task 8: predictions.csv has 5 rows
+[PASS] Task 8: API /health returns ok
+[PASS] Task 8: API /predict returns 2 predictions
+[PASS] Task 8: API rejects invalid payload with 422
+Passed: 18  Failed: 0
+Cleanup
+1. Stop the API server.
+cd ~/churn-lab
+kill "$(cat uvicorn.pid)" 2>/dev/null; rm -f uvicorn.pid
+pgrep -f "uvicorn mlkit.api" || echo "API stopped"
+API stopped
+2. Leave the virtual environment.
+deactivate
+3. Optionally, reclaim disk space. The venv uses about 500 MB. You can delete it and keep your code, which can be rebuilt with pip install -r requirements.lock && pip install -e .. Alternatively, remove the whole project.
+rm -rf ~/churn-lab/.venv            # keep code, data and models
+# rm -rf ~/churn-lab                # remove everything
+rm -f /tmp/run1.sha /tmp/validate_uvicorn.log
+Summary and Key Takeaways
+• Reproducibility is engineered, not hoped for. You pinned versions, froze a lock file, installed the project as an editable package and seeded every random operation. You proved determinism with a checksum.
+• Vectorise and respect shapes. NumPy broadcasting gave an order-of-magnitude speedup over pure Python. Reading broadcast errors from right-aligned shapes is a core debugging skill. Numerically stable formulations (logaddexp, clipping) prevent silent inf and NaN values.
+• Loading is part of cleaning. pandas defaults silently converted a valid category ("None") to NaN, and blank strings forced a numeric column to text. Always check dtypes, isna, duplicated and value_counts before modelling.
+• Cleaning code is production code. Small, pure, unit-tested functions that do not mutate their inputs let the same rules run in training, batch scoring and the API.
+• Pipelines prevent leakage and deployment bugs. Imputation, scaling and encoding live inside a Pipeline/ColumnTransformer. They are refit on every CV fold and saved with the model, and they tolerate unseen categories.
+• Evaluate the way the business decides. Stratified CV and ROC AUC rank the models. The operating threshold was chosen from out-of-fold training predictions to hit a recall target, and the test set was used only once for an honest estimate.
+• Simple can win. Logistic regression matched or beat a random forest on data with a linear signal. Always benchmark a simple baseline.
+• Ship artefacts with metadata, and validate inputs at the boundary. The joblib pipeline plus a JSON record of versions, features, threshold and metrics makes the model auditable. Pydantic (422) and business-rule checks (400) give API callers clear, actionable errors.
+
+ 
