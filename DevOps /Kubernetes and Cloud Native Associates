@@ -1,0 +1,1446 @@
+Kubernetes and Cloud Native Associates: Building, Securing and Observing a Cloud Native Service on a Local Kubernetes Cluster
+Overview
+Scenario. You have joined the platform team at NimbusRetail. The team is moving a small Python "shop" backend from a single VM to Kubernetes. Your lead asks you to build a proof-of-concept on a local multi-node cluster that shows the team's cloud native practices working together:
+• a containerised application built from source
+• declarative deployment with configuration, secrets, health probes and resource limits
+• service discovery and DNS
+• safe rolling updates, rollbacks and fault diagnosis
+• scheduling controls and persistent storage
+• least-privilege access (RBAC), Pod Security Admission and NetworkPolicy
+• metrics, Prometheus monitoring and horizontal autoscaling, installed with Helm
+Everything runs on one Ubuntu 22.04 server through SSH. You use kind (Kubernetes-in-Docker) with three nodes and Calico as the CNI, so NetworkPolicy is actually enforced.
+What you will build
+Component	Tool / Object	Namespace
+3-node cluster (1 control plane, 2 workers)	kind v0.23.0, Kubernetes v1.30.0, Calico v3.28.0	-
+cloudnative-demo app image (v1.0 and v2.0)	Docker, Python 3.12, Flask, gunicorn	-
+App Deployment, Services, ConfigMap, Secret	Kubernetes core objects	shop
+Test clients	curl / busybox pods	tools
+StatefulSet with PVCs, batch Job	local-path storage, taints, affinity	data
+RBAC, Pod Security, NetworkPolicy	Role, RoleBinding, PSA labels, Calico	shop
+metrics-server, Prometheus, HPA	Helm v3.15.2	kube-system, monitoring, shop
+Alignment with the KCNA exam domains
+KCNA domain	Where it is covered
+Kubernetes Fundamentals (architecture, API, resources, scheduling)	Tasks 1, 2, 4, 6
+Container Orchestration (runtime, networking, security, storage, troubleshooting)	Tasks 3, 4, 5, 6, 7
+Cloud Native Architecture (autoscaling, declarative design, open standards)	Tasks 3, 8
+Cloud Native Observability (metrics, Prometheus)	Task 8
+Cloud Native Application Delivery (rollouts, Helm, declarative config)	Tasks 5, 8
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Build a multi-node Kubernetes cluster with kind, install a CNI plugin, and explain the role of each control plane component.
+2. Query the Kubernetes API directly and inspect etcd, the container runtime and leader-election leases.
+3. Build an OCI image that runs as a non-root user and load it into cluster nodes.
+4. Write Deployments with ConfigMaps, Secrets, probes, resource requests and limits, and security contexts. Expose them with ClusterIP and NodePort Services and verify cluster DNS.
+5. Perform and roll back rolling updates. Diagnose ImagePullBackOff, CreateContainerConfigError and empty Service endpoints.
+6. Control placement with labels, nodeSelector, node affinity, taints and tolerations. Diagnose Pending pods. Use StatefulSets with PersistentVolumeClaims.
+7. Apply least privilege with ServiceAccounts and RBAC, enforce Pod Security Standards, and isolate traffic with NetworkPolicy.
+8. Install software with Helm, collect resource metrics, scrape application metrics with Prometheus, query PromQL through the API, and autoscale with an HPA.
+Prerequisites
+• Comfortable with Linux shell basics: files, sudo, systemctl, editing files.
+• Basic understanding of containers (image vs container) and YAML syntax.
+• Conceptual awareness of what Pods, Deployments and Services are. The lab deepens this knowledge.
+• Server resources: 2 vCPU, at least 4 GB RAM (8 GB recommended), and at least 15 GB free disk.
+Check your resources before you start:
+nproc; free -h | grep Mem; df -h / | tail -1
+2
+Mem:           7.7Gi       450Mi       6.5Gi ...
+/dev/sda1        29G  4.1G   25G  15% /
+Lab Environment Setup
+Step 1: Base packages and kernel limits for multi-node kind
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq git
+kind runs every node as a container. Multi-node clusters can exhaust the default inotify limits, which causes "too many open files" errors in kubelet. Raise the limits persistently:
+cat <<'EOF' | sudo tee /etc/sysctl.d/99-kind.conf
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+EOF
+sudo sysctl --system | grep inotify
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+Step 2: Install Docker Engine from the official repository
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin
+sudo usermod -aG docker "$USER"
+Group membership only applies to new logins. Log out of SSH and log back in, then confirm:
+docker run --rm hello-world | grep "Hello from Docker"
+Hello from Docker!
+Step 3: Create the lab workspace
+mkdir -p ~/kcna-lab/{app,k8s,scripts}
+cd ~/kcna-lab
+All later file paths are relative to ~/kcna-lab unless stated otherwise.
+Task 1: Build a Multi-Node Cluster with a Policy-Capable CNI
+Estimated time: 20 minutes.
+You install pinned versions of kubectl, kind and helm. Then you create a cluster without the default CNI and install Calico, which enforces NetworkPolicy.
+Step 1.1: Install the CLI tools (pinned)
+cd ~/kcna-lab
+curl -fsSLo kubectl "https://dl.k8s.io/release/v1.30.2/bin/linux/amd64/kubectl"
+sudo install -m 0755 kubectl /usr/local/bin/kubectl && rm kubectl
+curl -fsSLo kind "https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64"
+sudo install -m 0755 kind /usr/local/bin/kind && rm kind
+curl -fsSL "https://get.helm.sh/helm-v3.15.2-linux-amd64.tar.gz" | tar xz
+sudo install -m 0755 linux-amd64/helm /usr/local/bin/helm && rm -rf linux-amd64
+kubectl version --client; kind version; helm version --short
+Client Version: v1.30.2
+Kustomize Version: v5.0.4-0.20230601165947-6ce0bf390ce3
+kind v0.23.0 go1.21.10 linux/amd64
+v3.15.2+g1a500d5
+Optional: enable kubectl completion and a short alias for this shell and future logins.
+echo 'source <(kubectl completion bash)' >> ~/.bashrc
+echo 'alias k=kubectl; complete -o default -F __start_kubectl k' >> ~/.bashrc
+source ~/.bashrc
+Step 1.2: Write the cluster configuration
+cat <<'EOF' > ~/kcna-lab/k8s/kind-config.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: kcna
+networking:
+  disableDefaultCNI: true        # we install Calico ourselves
+  podSubnet: 192.168.0.0/16      # Calico's default IP pool
+nodes:
+- role: control-plane
+  image: kindest/node:v1.30.0
+  extraPortMappings:
+  - containerPort: 30080         # NodePort used in Task 4
+    hostPort: 30080
+    protocol: TCP
+- role: worker
+  image: kindest/node:v1.30.0
+- role: worker
+  image: kindest/node:v1.30.0
+EOF
+Step 1.3: Create the cluster
+kind create cluster --config ~/kcna-lab/k8s/kind-config.yaml
+Creating cluster "kcna" ...
+ ✓ Ensuring node image (kindest/node:v1.30.0)
+ ✓ Preparing nodes
+ ✓ Writing configuration
+ ✓ Starting control-plane
+ ✓ Installing StorageClass
+ ✓ Joining worker nodes
+Set kubectl context to "kind-kcna"
+Check the nodes:
+kubectl get nodes
+NAME                 STATUS     ROLES           AGE   VERSION
+kcna-control-plane   NotReady   control-plane   60s   v1.30.0
+kcna-worker          NotReady   <none>          40s   v1.30.0
+kcna-worker2         NotReady   <none>          40s   v1.30.0
+NotReady is expected at this point. Kubelet reports the node network as not ready until a CNI plugin is installed. Confirm the reason:
+kubectl describe node kcna-worker | grep -i "networkready\|cni"
+  Ready            False   ...   KubeletNotReady   container runtime network not ready: NetworkReady=false reason:NetworkPluginNotReady message:Network plugin returns error: cni plugin not initialized
+Step 1.4: Install Calico v3.28.0
+kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.28.0/manifests/calico.yaml
+kubectl -n kube-system rollout status daemonset/calico-node --timeout=300s
+kubectl wait --for=condition=Ready nodes --all --timeout=300s
+daemon set "calico-node" successfully rolled out
+node/kcna-control-plane condition met
+node/kcna-worker condition met
+node/kcna-worker2 condition met
+Verification
+kubectl get nodes -o wide
+kubectl -n kube-system get pods -l k8s-app=calico-node -o wide
+kubectl get pods -n kube-system -l k8s-app=kube-dns
+NAME                 STATUS   ROLES           AGE   VERSION   INTERNAL-IP   ...   CONTAINER-RUNTIME
+kcna-control-plane   Ready    control-plane   5m    v1.30.0   172.18.0.4    ...   containerd://1.7.15
+kcna-worker          Ready    <none>          5m    v1.30.0   172.18.0.3    ...   containerd://1.7.15
+kcna-worker2         Ready    <none>          5m    v1.30.0   172.18.0.2    ...   containerd://1.7.15
+NAME                READY   STATUS    RESTARTS   AGE   ...   NODE
+calico-node-xxxxx   1/1     Running   0          3m    ...   kcna-control-plane
+calico-node-yyyyy   1/1     Running   0          3m    ...   kcna-worker
+calico-node-zzzzz   1/1     Running   0          3m    ...   kcna-worker2
+coredns-...   1/1   Running   ...
+coredns-...   1/1   Running   ...
+All three nodes should be Ready, and both CoreDNS pods should be Running. CoreDNS stays Pending until a CNI exists, so this confirms Calico works. IP addresses and the minor containerd version may differ.
+Task 2: Explore the Architecture and the Kubernetes API
+Estimated time: 20 minutes.
+KCNA expects you to know what each component does and how everything goes through the API server. You will inspect the components directly.
+Step 2.1: Control plane components
+kubectl -n kube-system get pods -o wide | grep -E "apiserver|etcd|scheduler|controller-manager|kube-proxy"
+etcd-kcna-control-plane                      1/1  Running ... kcna-control-plane
+kube-apiserver-kcna-control-plane            1/1  Running ... kcna-control-plane
+kube-controller-manager-kcna-control-plane   1/1  Running ... kcna-control-plane
+kube-proxy-xxxxx                             1/1  Running ... kcna-control-plane
+kube-proxy-yyyyy                             1/1  Running ... kcna-worker
+kube-proxy-zzzzz                             1/1  Running ... kcna-worker2
+kube-scheduler-kcna-control-plane            1/1  Running ... kcna-control-plane
+The control plane components are static pods. The kubelet reads them from files on the node, not from the API server:
+docker exec kcna-control-plane ls /etc/kubernetes/manifests
+etcd.yaml
+kube-apiserver.yaml
+kube-controller-manager.yaml
+kube-scheduler.yaml
+Step 2.2: The container runtime (CRI) on a node
+Each kind node runs containerd. crictl talks to it over the Container Runtime Interface:
+docker exec kcna-worker crictl info | jq -r '.status.conditions[] | "\(.type)=\(.status)"'
+docker exec kcna-worker crictl ps --output table | head -5
+RuntimeReady=true
+NetworkReady=true
+CONTAINER       IMAGE           CREATED         STATE     NAME          ATTEMPT   POD ID   POD
+...             ...             ...             Running   calico-node   0         ...      calico-node-...
+...             ...             ...             Running   kube-proxy    0         ...      kube-proxy-...
+Step 2.3: Leader election and controller health
+The scheduler and controller manager use Lease objects for leader election:
+kubectl -n kube-system get lease kube-scheduler kube-controller-manager
+kubectl get --raw='/readyz?verbose' | tail -3
+NAME                      HOLDER                                                         AGE
+kube-scheduler            kcna-control-plane_3c1d...                                     10m
+kube-controller-manager   kcna-control-plane_9a7e...                                     10m
+[+]poststarthook/apiservice-openapiv3-controller ok
+[+]shutdown ok
+readyz check passed
+Step 2.4: Talk to the API directly
+Everything kubectl does is a REST call. Increase verbosity to see the calls:
+kubectl get ns default -v=6 2>&1 | grep -E "GET https"
+kubectl get --raw /api/v1/namespaces/default | jq '{kind, name: .metadata.name, phase: .status.phase}'
+I0612 ... round_trippers.go:553] GET https://127.0.0.1:4xxxx/api/v1/namespaces/default 200 OK in 5 milliseconds
+{
+  "kind": "Namespace",
+  "name": "default",
+  "phase": "Active"
+}
+Explore resource types, API groups and field documentation:
+kubectl api-resources --namespaced=false | head -8
+kubectl api-resources --api-group=apps
+kubectl explain deployment.spec.strategy.rollingUpdate
+NAME                  SHORTNAMES   APIVERSION                     NAMESPACED   KIND
+componentstatuses     cs           v1                             false        ComponentStatus
+namespaces            ns           v1                             false        Namespace
+nodes                 no           v1                             false        Node
+persistentvolumes     pv           v1                             false        PersistentVolume
+...
+NAME                  SHORTNAMES   APIVERSION   NAMESPACED   KIND
+controllerrevisions                apps/v1      true         ControllerRevision
+daemonsets            ds           apps/v1      true         DaemonSet
+deployments           deploy       apps/v1      true         Deployment
+replicasets           rs           apps/v1      true         ReplicaSet
+statefulsets          sts          apps/v1      true         StatefulSet
+...
+FIELDS:
+  maxSurge	<IntOrString>
+  maxUnavailable	<IntOrString>
+Step 2.5: Look inside etcd
+The API server is the only component that talks to etcd. The etcd image ships etcdctl, so you can list the stored keys:
+kubectl -n kube-system exec etcd-kcna-control-plane -- etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  get /registry/namespaces --prefix --keys-only
+/registry/namespaces/default
+/registry/namespaces/kube-node-lease
+/registry/namespaces/kube-public
+/registry/namespaces/kube-system
+/registry/namespaces/local-path-storage
+Step 2.6: Record your findings
+Save the answers that you will check in the final validation:
+{
+  echo "k8s_version=$(kubectl get node kcna-control-plane -o jsonpath='{.status.nodeInfo.kubeletVersion}')"
+  echo "runtime=$(kubectl get node kcna-worker -o jsonpath='{.status.nodeInfo.containerRuntimeVersion}')"
+  echo "static_pods=$(docker exec kcna-control-plane ls /etc/kubernetes/manifests | wc -l)"
+  echo "scheduler_leader=$(kubectl -n kube-system get lease kube-scheduler -o jsonpath='{.spec.holderIdentity}' | cut -d_ -f1)"
+  echo "api_groups=$(kubectl api-versions | wc -l)"
+} > ~/kcna-lab/task2-answers.txt
+cat ~/kcna-lab/task2-answers.txt
+k8s_version=v1.30.0
+runtime=containerd://1.7.15
+static_pods=4
+scheduler_leader=kcna-control-plane
+api_groups=2x
+Verification
+grep -c "=" ~/kcna-lab/task2-answers.txt
+kubectl get componentstatuses 2>/dev/null | tail -n +2 | awk '{print $1, $2}'
+5
+controller-manager Healthy
+scheduler Healthy
+etcd-0 Healthy
+componentstatuses is deprecated, but it still answers in v1.30. The modern equivalent is the /readyz endpoint you queried in Step 2.3.
+Concept check: Which component chooses a node for a new Pod? Which component makes the Pod's containers actually start? Which component turns a Service into packet-forwarding rules? (Answers: kube-scheduler, kubelet with the CRI runtime, kube-proxy.)
+Task 3: Containerise the Application
+Estimated time: 20 minutes.
+You build the shop backend as an OCI image that follows cloud native practices:
+• configuration through environment variables
+• separate liveness and readiness endpoints
+• Prometheus metrics
+• a non-root numeric UID
+Step 3.1: Application source
+cat <<'EOF' > ~/kcna-lab/app/requirements.txt
+flask==3.0.3
+gunicorn==22.0.0
+prometheus-client==0.20.0
+EOF
+cat <<'EOF' > ~/kcna-lab/app/app.py
+import math
+import os
+import socket
+import time
+from flask import Flask, Response, jsonify
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+app = Flask(__name__)
+VERSION = os.environ.get("APP_VERSION", "dev")
+REQUESTS = Counter("app_requests_total", "Total HTTP requests", ["endpoint"])
+WORK_SECONDS = Histogram("app_work_duration_seconds", "Time spent in /work")
+@app.route("/")
+def index():
+    REQUESTS.labels(endpoint="/").inc()
+    return jsonify(
+        app="cloudnative-demo",
+        version=VERSION,
+        message=os.environ.get("APP_MESSAGE", "hello"),
+        pod=socket.gethostname(),
+        token_configured=bool(os.environ.get("API_TOKEN")),
+    )
+@app.route("/healthz")
+def healthz():
+    # Liveness: the process is alive and serving HTTP.
+    return Response("ok\n", mimetype="text/plain")
+@app.route("/readyz")
+def readyz():
+    # Readiness: only accept traffic once required configuration exists.
+    if not os.environ.get("API_TOKEN"):
+        return Response("missing API_TOKEN\n", status=503, mimetype="text/plain")
+    return Response("ready\n", mimetype="text/plain")
+@app.route("/work")
+def work():
+    # Burns about 200 ms of CPU so we can trigger autoscaling.
+    REQUESTS.labels(endpoint="/work").inc()
+    with WORK_SECONDS.time():
+        end = time.time() + 0.2
+        n = 0
+        while time.time() < end:
+            n += math.isqrt(123456789)
+    return jsonify(pod=socket.gethostname(), iterations=n)
+@app.route("/metrics")
+def metrics():
+    return Response(generate_latest(), content_type=CONTENT_TYPE_LATEST)
+EOF
+Step 3.2: Dockerfile
+cat <<'EOF' > ~/kcna-lab/app/Dockerfile
+FROM python:3.12.4-slim
+ARG APP_VERSION=1.0
+ENV APP_VERSION=${APP_VERSION} \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY app.py .
+# Numeric UID so Kubernetes can verify runAsNonRoot
+USER 10001
+EXPOSE 8080
+CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--workers", "1", "--threads", "4", \
+     "--worker-tmp-dir", "/tmp", "--access-logfile", "-", "app:app"]
+EOF
+Step 3.3: Build and test locally with Docker
+cd ~/kcna-lab/app
+docker build --build-arg APP_VERSION=1.0 -t cloudnative-demo:1.0 .
+docker image inspect cloudnative-demo:1.0 --format 'User={{.Config.User}} Env={{.Config.Env}}'
+...
+ => naming to docker.io/library/cloudnative-demo:1.0
+User=10001 Env=[PATH=... APP_VERSION=1.0 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1]
+Run the image and test the readiness behaviour with and without the token:
+docker run -d --name demo-test -p 8080:8080 cloudnative-demo:1.0
+sleep 3
+curl -s -o /dev/null -w "readyz without token: %{http_code}\n" localhost:8080/readyz
+docker rm -f demo-test
+docker run -d --name demo-test -p 8080:8080 -e API_TOKEN=local -e APP_MESSAGE="local test" cloudnative-demo:1.0
+sleep 3
+curl -s -o /dev/null -w "readyz with token: %{http_code}\n" localhost:8080/readyz
+curl -s localhost:8080/
+curl -s localhost:8080/metrics | grep '^app_requests_total'
+docker rm -f demo-test
+readyz without token: 503
+demo-test
+readyz with token: 200
+{"app":"cloudnative-demo","message":"local test","pod":"5c0a1e2b7f3d","token_configured":true,"version":"1.0"}
+app_requests_total{endpoint="/"} 1.0
+demo-test
+Step 3.4: Make the image available to the cluster
+The cluster nodes have their own containerd image store. They cannot see your local Docker images, and the image is not in any registry. kind load copies it into every node:
+kind load docker-image cloudnative-demo:1.0 --name kcna
+Image: "cloudnative-demo:1.0" with ID "sha256:..." not yet present on node "kcna-worker2", loading...
+Image: "cloudnative-demo:1.0" with ID "sha256:..." not yet present on node "kcna-control-plane", loading...
+Image: "cloudnative-demo:1.0" with ID "sha256:..." not yet present on node "kcna-worker", loading...
+Verification
+for n in kcna-control-plane kcna-worker kcna-worker2; do
+  echo -n "$n: "; docker exec "$n" crictl images | grep cloudnative-demo
+done
+kcna-control-plane: docker.io/library/cloudnative-demo   1.0   1a2b3c4d5e6f   5xMB
+kcna-worker: docker.io/library/cloudnative-demo   1.0   1a2b3c4d5e6f   5xMB
+kcna-worker2: docker.io/library/cloudnative-demo   1.0   1a2b3c4d5e6f   5xMB
+The image name is normalised to docker.io/library/.... This matters in Task 5.
+Task 4: Deploy the Application with Configuration, Probes and Services
+Estimated time: 30 minutes.
+Step 4.1: Namespaces, ConfigMap and Secret
+kubectl create namespace shop
+kubectl create namespace tools
+kubectl create namespace data
+kubectl -n shop create configmap demo-config --from-literal=APP_MESSAGE="Welcome to the NimbusRetail shop"
+kubectl -n shop create secret generic demo-secret --from-literal=API_TOKEN="s3cr3t-token-123"
+Secrets are only base64-encoded, not encrypted. Anyone with get secrets permission can read them:
+kubectl -n shop get secret demo-secret -o jsonpath='{.data.API_TOKEN}' | base64 -d; echo
+s3cr3t-token-123
+Step 4.2: Write the Deployment (your turn)
+Specification. Complete the starter below so the Deployment:
+1. Is named demo in namespace shop, with 3 replicas and labels app: demo, tier: backend on the Deployment, the selector and the Pod template.
+2. Uses a RollingUpdate strategy with maxSurge: 1 and maxUnavailable: 0.
+3. Runs container app from image cloudnative-demo:1.0 with imagePullPolicy: IfNotPresent, exposing port 8080 named http.
+4. Loads all keys from ConfigMap demo-config with envFrom, and sets API_TOKEN from key API_TOKEN of Secret demo-secret. This must be the first and only entry under env.
+5. Has a readiness probe on /readyz and a liveness probe on /healthz, both against port http.
+6. Requests cpu: 100m, memory: 64Mi and is limited to cpu: 500m, memory: 128Mi.
+7. Is compliant with the restricted Pod Security Standard:
+• runAsNonRoot: true
+• seccompProfile: RuntimeDefault
+• allowPrivilegeEscalation: false
+• drop ALL capabilities
+• also set readOnlyRootFilesystem: true and mount an emptyDir at /tmp
+8. Has Pod annotations so Prometheus can find it later: prometheus.io/scrape: "true", prometheus.io/port: "8080".
+cat <<'EOF' > ~/kcna-lab/k8s/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: shop
+  labels:
+    app: demo
+    tier: backend
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    # TODO: rollingUpdate with maxSurge 1 and maxUnavailable 0
+  selector:
+    matchLabels:
+      app: demo
+      tier: backend
+  template:
+    metadata:
+      labels:
+        app: demo
+        tier: backend
+      annotations:
+        # TODO: prometheus.io/scrape and prometheus.io/port (values must be strings)
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        # TODO: seccompProfile RuntimeDefault
+      containers:
+      - name: app
+        image: cloudnative-demo:1.0
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 8080
+        envFrom:
+        # TODO: configMapRef demo-config
+        env:
+        # TODO: API_TOKEN from secretKeyRef demo-secret / API_TOKEN
+        readinessProbe:
+          # TODO: httpGet /readyz on port http, periodSeconds 5
+        livenessProbe:
+          # TODO: httpGet /healthz on port http, initialDelaySeconds 5, periodSeconds 10
+        resources:
+          # TODO: requests and limits as specified
+        securityContext:
+          # TODO: allowPrivilegeEscalation, readOnlyRootFilesystem, capabilities drop ALL
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: tmp
+        emptyDir: {}
+EOF
+Validate your work against the API server without creating anything:
+kubectl apply --dry-run=server -f ~/kcna-lab/k8s/deployment.yaml
+deployment.apps/demo created (server dry run)
+Reference solution. Compare it with your version, or use it if you get stuck. It overwrites the file.
+cat <<'EOF' > ~/kcna-lab/k8s/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: shop
+  labels:
+    app: demo
+    tier: backend
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: demo
+      tier: backend
+  template:
+    metadata:
+      labels:
+        app: demo
+        tier: backend
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: app
+        image: cloudnative-demo:1.0
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 8080
+        envFrom:
+        - configMapRef:
+            name: demo-config
+        env:
+        - name: API_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: demo-secret
+              key: API_TOKEN
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: http
+          periodSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          requests:
+            cpu: 100m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 128Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: tmp
+        emptyDir: {}
+EOF
+Apply it:
+kubectl apply -f ~/kcna-lab/k8s/deployment.yaml
+kubectl -n shop annotate deployment/demo kubernetes.io/change-cause="v1.0 initial release" --overwrite
+kubectl -n shop rollout status deployment/demo --timeout=120s
+kubectl -n shop get pods -o wide -l app=demo
+deployment.apps/demo created
+deployment.apps/demo annotated
+deployment "demo" successfully rolled out
+NAME                    READY   STATUS    RESTARTS   AGE   IP               NODE
+demo-6d8f7c9b5d-4kq2x   1/1     Running   0          20s   192.168.x.x      kcna-worker
+demo-6d8f7c9b5d-9wz7m   1/1     Running   0          20s   192.168.x.x      kcna-worker2
+demo-6d8f7c9b5d-tl5hp   1/1     Running   0          20s   192.168.x.x      kcna-worker
+Look at the object hierarchy: Deployment, then ReplicaSet, then Pods. Each level records its owner:
+kubectl -n shop get deploy,rs,pods -l app=demo
+kubectl -n shop get pod -l app=demo -o jsonpath='{.items[0].metadata.ownerReferences[0].kind}{"\n"}'
+ReplicaSet
+Step 4.3: Services
+cat <<'EOF' > ~/kcna-lab/k8s/services.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo
+  namespace: shop
+spec:
+  type: ClusterIP
+  selector:
+    app: demo
+    tier: backend
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-nodeport
+  namespace: shop
+spec:
+  type: NodePort
+  selector:
+    app: demo
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+    nodePort: 30080
+EOF
+kubectl apply -f ~/kcna-lab/k8s/services.yaml
+kubectl -n shop get svc
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=demo
+NAME            TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)        AGE
+demo            ClusterIP   10.96.123.45    <none>        80/TCP         2s
+demo-nodeport   NodePort    10.96.200.17    <none>        80:30080/TCP   2s
+NAME         ADDRESSTYPE   PORTS   ENDPOINTS                                   AGE
+demo-xxxxx   IPv4          8080    192.168.x.x,192.168.y.y,192.168.z.z         2s
+Step 4.4: Reach the app three ways
+(a) NodePort from the host. kind maps host port 30080 to the control-plane node.
+for i in $(seq 1 6); do curl -s localhost:30080/ | jq -r '.pod'; done | sort | uniq -c
+      2 demo-6d8f7c9b5d-4kq2x
+      2 demo-6d8f7c9b5d-9wz7m
+      2 demo-6d8f7c9b5d-tl5hp
+The counts vary, because kube-proxy picks a backend at random for each connection.
+(b) Port-forward from your shell to the Service.
+kubectl -n shop port-forward svc/demo 18080:80 >/dev/null 2>&1 &
+sleep 2
+curl -s localhost:18080/metrics | grep '^app_requests_total'
+kill %1
+app_requests_total{endpoint="/"} 2.0
+(c) Cluster DNS from another namespace. Create a long-lived client pod labelled role=frontend (you need it in later tasks):
+kubectl -n tools run client --image=curlimages/curl:8.8.0 --labels=role=frontend \
+  --restart=Never --command -- sleep 86400
+kubectl -n tools wait --for=condition=Ready pod/client --timeout=90s
+kubectl -n tools exec client -- cat /etc/resolv.conf
+kubectl -n tools exec client -- curl -s http://demo.shop.svc.cluster.local/
+kubectl -n tools run dnscheck --image=busybox:1.36 --restart=Never --rm -i -- nslookup demo.shop.svc.cluster.local
+search tools.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:5
+{"app":"cloudnative-demo","message":"Welcome to the NimbusRetail shop","pod":"demo-6d8f7c9b5d-9wz7m","token_configured":true,"version":"1.0"}
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+Name:	demo.shop.svc.cluster.local
+Address: 10.96.123.45
+pod "dnscheck" deleted
+The search list explains why a pod in tools must use at least demo.shop. The short name demo would resolve to demo.tools.svc.cluster.local.
+Verification
+kubectl -n shop get deploy demo -o jsonpath='{.status.readyReplicas}/{.spec.replicas} ready{"\n"}'
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=demo -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{" "}{end}{"\n"}' | wc -w
+kubectl -n tools exec client -- curl -s http://demo.shop/ | jq -r '.message'
+3/3 ready
+3
+Welcome to the NimbusRetail shop
+Task 5: Rolling Updates, Rollbacks and Troubleshooting
+Estimated time: 30 minutes.
+Step 5.1: A failed rollout
+A colleague pushes a new image tag before the image is available to the nodes:
+kubectl -n shop set image deployment/demo app=cloudnative-demo:2.0
+kubectl -n shop annotate deployment/demo kubernetes.io/change-cause="v2.0 attempt" --overwrite
+kubectl -n shop rollout status deployment/demo --timeout=60s
+deployment.apps/demo image updated
+Waiting for deployment "demo" rollout to finish: 1 out of 3 new replicas have been updated...
+error: timed out waiting for the condition
+Diagnose the failure:
+kubectl -n shop get pods -l app=demo
+NEWPOD=$(kubectl -n shop get pods -l app=demo --field-selector=status.phase=Pending -o name | head -1)
+kubectl -n shop describe "$NEWPOD" | sed -n '/Events:/,$p' | tail -6
+NAME                    READY   STATUS             RESTARTS   AGE
+demo-6d8f7c9b5d-4kq2x   1/1     Running            0          15m
+demo-6d8f7c9b5d-9wz7m   1/1     Running            0          15m
+demo-6d8f7c9b5d-tl5hp   1/1     Running            0          15m
+demo-7b9c8d6f4-hx2lp    0/1     ImagePullBackOff   0          70s
+Warning  Failed     ...  kubelet  Failed to pull image "cloudnative-demo:2.0": ... pull access denied, repository does not exist or may require authorization ...
+  Warning  Failed     ...  kubelet  Error: ErrImagePull
+  Normal   BackOff    ...  kubelet  Back-off pulling image "cloudnative-demo:2.0"
+  Warning  Failed     ...  kubelet  Error: ImagePullBackOff
+The tag is not on the node, so the kubelet tries docker.io/library/cloudnative-demo:2.0 and fails. Note that all 3 old pods are still serving, because maxUnavailable: 0 protected availability. Confirm the service still works, then roll back:
+curl -s localhost:30080/ | jq -r '.version'
+kubectl -n shop rollout undo deployment/demo
+kubectl -n shop rollout status deployment/demo --timeout=90s
+1.0
+deployment.apps/demo rolled back
+deployment "demo" successfully rolled out
+Step 5.2: A successful rollout
+Build v2.0, load it into the nodes, and roll out again while you watch traffic:
+cd ~/kcna-lab/app
+docker build --build-arg APP_VERSION=2.0 -t cloudnative-demo:2.0 .
+kind load docker-image cloudnative-demo:2.0 --name kcna
+kubectl -n shop set image deployment/demo app=cloudnative-demo:2.0
+kubectl -n shop annotate deployment/demo kubernetes.io/change-cause="v2.0 release" --overwrite
+for i in $(seq 1 20); do curl -s -m 2 localhost:30080/ | jq -r '.version'; sleep 1; done | sort | uniq -c
+kubectl -n shop rollout status deployment/demo --timeout=120s
+      9 1.0
+     11 2.0
+deployment "demo" successfully rolled out
+Both versions answer during the rollout, and no requests fail. Your counts will differ. Now check the rollout history:
+kubectl -n shop rollout history deployment/demo
+deployment.apps/demo
+REVISION  CHANGE-CAUSE
+3         v1.0 initial release
+4         v2.0 release
+The rollback reused the revision-1 ReplicaSet as revision 3. The second 2.0 rollout reused the revision-2 template, which became revision 4.
+Keep your declarative source in sync with the cluster. This is the GitOps habit: the file, not the live object, is the source of truth.
+sed -i 's#cloudnative-demo:1.0#cloudnative-demo:2.0#' ~/kcna-lab/k8s/deployment.yaml
+kubectl diff -f ~/kcna-lab/k8s/deployment.yaml; echo "diff exit code: $?"
+diff exit code: 0
+If you see a diff only in metadata.annotations (change-cause), that is acceptable.
+Step 5.3: Troubleshooting scenario: "the shop is down"
+The following script simulates an incident: a colleague "refactored" two objects. Run it, then diagnose using only cluster commands. Do not look back at the script while you diagnose.
+cat <<'EOF' > ~/kcna-lab/scripts/incident.sh
+#!/usr/bin/env bash
+set -euo pipefail
+kubectl -n shop patch deployment demo --type json \
+  -p '[{"op":"replace","path":"/spec/template/spec/containers/0/env/0/valueFrom/secretKeyRef/key","value":"token"}]'
+kubectl -n shop patch service demo --type merge -p '{"spec":{"selector":{"app":"demo-app"}}}'
+echo "Incident injected."
+EOF
+chmod +x ~/kcna-lab/scripts/incident.sh
+~/kcna-lab/scripts/incident.sh
+Symptom reported by the frontend team:
+kubectl -n tools exec client -- curl -sS -m 5 http://demo.shop/
+curl: (7) Failed to connect to demo.shop port 80 after 3 ms: Couldn't connect to server
+command terminated with exit code 7
+Your job: find both faults and fix them so that demo has 3 ready pods on image 2.0 and the client gets an answer. Use this systematic approach:
+kubectl -n shop get pods -l app=demo
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=demo
+kubectl -n shop get svc demo -o jsonpath='{.spec.selector}{"\n"}'
+kubectl -n shop get pods --show-labels
+kubectl -n shop describe pod <pod-in-error> | sed -n '/Events:/,$p'
+curl -s localhost:30080/ | jq -r .version   # why does this one still work?
+Expected observations (key lines):
+demo-5f6b...-q8z2n   0/1   CreateContainerConfigError   0   40s
+...
+ENDPOINTS: <unset>
+{"app":"demo-app","tier":"backend"}
+  Warning  Failed  ...  kubelet  Error: couldn't find key token in Secret shop/demo-secret
+2.0
+Interpretation:
+• Fault 1: the new Pod template references a Secret key that does not exist. The container cannot even be created. The old pods keep running.
+• Fault 2: the demo Service selector matches no pods, so it has no endpoints. demo-nodeport uses its own, correct selector, which is why it still works.
+Reference fix. Try it yourself first.
+kubectl -n shop patch service demo --type merge -p '{"spec":{"selector":{"app":"demo"}}}'
+kubectl -n shop patch deployment demo --type json \
+  -p '[{"op":"replace","path":"/spec/template/spec/containers/0/env/0/valueFrom/secretKeyRef/key","value":"API_TOKEN"}]'
+kubectl -n shop rollout status deployment/demo --timeout=120s
+An alternative fix is to re-apply the declarative source: kubectl apply -f ~/kcna-lab/k8s/deployment.yaml -f ~/kcna-lab/k8s/services.yaml.
+Verification
+kubectl -n shop get deploy demo -o jsonpath='{.spec.template.spec.containers[0].image} {.status.readyReplicas}{"\n"}'
+kubectl -n shop get svc demo -o jsonpath='{.spec.selector}{"\n"}'
+kubectl -n tools exec client -- curl -s http://demo.shop/ | jq -r '.version'
+cloudnative-demo:2.0 3
+{"app":"demo","tier":"backend"}
+2.0
+Task 6: Scheduling Controls and Persistent Storage
+Estimated time: 25 minutes.
+The team wants:
+• the stateful "ledger" component only on SSD nodes
+• one worker dedicated to batch jobs
+• proof that data survives Pod restarts
+Step 6.1: Label and taint nodes
+kubectl label node kcna-worker disktype=ssd
+kubectl label node kcna-worker2 disktype=hdd
+kubectl taint node kcna-worker2 dedicated=batch:NoSchedule
+kubectl get nodes -L disktype
+kubectl describe node kcna-worker2 | grep Taints
+NAME                 STATUS   ROLES           AGE   VERSION   DISKTYPE
+kcna-control-plane   Ready    control-plane   40m   v1.30.0
+kcna-worker          Ready    <none>          40m   v1.30.0   ssd
+kcna-worker2         Ready    <none>          40m   v1.30.0   hdd
+Taints:             dedicated=batch:NoSchedule
+NoSchedule does not evict running pods. Existing demo pods on kcna-worker2 stay where they are.
+Step 6.2: Diagnose a Pending Pod (resource requests)
+cat <<'EOF' > ~/kcna-lab/k8s/hog.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hog
+  namespace: data
+spec:
+  containers:
+  - name: hog
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+    resources:
+      requests:
+        cpu: "8"
+        memory: 64Mi
+EOF
+kubectl apply -f ~/kcna-lab/k8s/hog.yaml
+sleep 5
+kubectl -n data get pod hog
+kubectl -n data describe pod hog | grep -A2 FailedScheduling
+kubectl describe node kcna-worker | sed -n '/Allocated resources/,/Events/p' | head -8
+NAME   READY   STATUS    RESTARTS   AGE
+hog    0/1     Pending   0          5s
+  Warning  FailedScheduling  ...  default-scheduler  0/3 nodes are available: 1 Insufficient cpu, 1 node(s) had untolerated taint {dedicated: batch}, 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }. preemption: 0/3 nodes are available: ...
+Allocated resources:
+  Resource           Requests     Limits
+  --------           --------     ------
+  cpu                550m (27%)   1 (50%)
+  memory             ...
+The scheduler reports each node's blocking reason. Requests are what the scheduler counts, not actual usage. Remove the pod:
+kubectl -n data delete pod hog --now
+Step 6.3: A batch Job on the dedicated node (your turn)
+Specification. Job batch-report in namespace data must:
+• run only on nodes labelled disktype=hdd
+• tolerate the taint dedicated=batch:NoSchedule
+• print the node it ran on, using the Downward API (spec.nodeName)
+Apply the starter as-is first. It is valid YAML, but the toleration is missing.
+cat <<'EOF' > ~/kcna-lab/k8s/job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: batch-report
+  namespace: data
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        disktype: hdd
+      # TODO: add a toleration for key=dedicated, operator=Equal, value=batch, effect=NoSchedule
+      containers:
+      - name: report
+        image: busybox:1.36
+        command: ["sh", "-c", "echo report generated on $NODE_NAME at $(date -u); sleep 5"]
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+EOF
+kubectl apply -f ~/kcna-lab/k8s/job.yaml
+sleep 5
+kubectl -n data get pods -l job-name=batch-report
+kubectl -n data describe pods -l job-name=batch-report | grep FailedScheduling
+NAME                 READY   STATUS    RESTARTS   AGE
+batch-report-xxxxx   0/1     Pending   0          5s
+  Warning  FailedScheduling  ...  0/3 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) had untolerated taint {dedicated: batch}, 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }...
+Now complete the TODO. A Job's Pod template is immutable, so you must delete the Job and re-create it:
+kubectl apply -f ~/kcna-lab/k8s/job.yaml   # try it: observe the "field is immutable" error
+kubectl -n data delete job batch-report
+Reference for the TODO. Insert it at the same indentation as nodeSelector:
+      tolerations:
+      - key: dedicated
+        operator: Equal
+        value: batch
+        effect: NoSchedule
+# after editing job.yaml:
+kubectl apply -f ~/kcna-lab/k8s/job.yaml
+kubectl -n data wait --for=condition=complete job/batch-report --timeout=120s
+kubectl -n data logs job/batch-report
+job.batch/batch-report condition met
+report generated on kcna-worker2 at Wed Jun 12 10:41:07 UTC 2024
+Step 6.4: A StatefulSet with persistent volumes (your turn)
+kind provides a default StorageClass called standard, backed by rancher.io/local-path. It uses WaitForFirstConsumer binding.
+kubectl get storageclass
+NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  45m
+Specification. StatefulSet ledger in data:
+• 2 replicas
+• a headless Service named ledger
+• a 100Mi PVC per replica mounted at /data
+• a required node affinity for disktype In [ssd]
+• on every start, each pod appends a line to /data/history.log
+cat <<'EOF' > ~/kcna-lab/k8s/ledger.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledger
+  namespace: data
+spec:
+  clusterIP: None
+  selector:
+    app: ledger
+  ports:
+  - name: tcp
+    port: 7000
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ledger
+  namespace: data
+spec:
+  serviceName: ledger
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ledger
+  template:
+    metadata:
+      labels:
+        app: ledger
+    spec:
+      # TODO: affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution
+      #       with a nodeSelectorTerm matching disktype In [ssd]
+      containers:
+      - name: ledger
+        image: busybox:1.36
+        command: ["sh", "-c", "echo \"$(date -u) start pod=$(hostname) node=$NODE_NAME\" >> /data/history.log; exec sleep 86400"]
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        volumeMounts:
+        - name: ledger-data
+          mountPath: /data
+  volumeClaimTemplates:
+  - metadata:
+      name: ledger-data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: standard
+      resources:
+        requests:
+          storage: 100Mi
+EOF
+Reference for the TODO. Place it under template.spec, at the same level as containers:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: disktype
+                operator: In
+                values: ["ssd"]
+kubectl apply -f ~/kcna-lab/k8s/ledger.yaml
+kubectl -n data rollout status statefulset/ledger --timeout=180s
+kubectl -n data get pods -l app=ledger -o wide
+kubectl -n data get pvc
+partitioned roll out complete: 2 new pods have been updated...
+NAME       READY   STATUS    RESTARTS   AGE   IP            NODE
+ledger-0   1/1     Running   0          30s   192.168.x.x   kcna-worker
+ledger-1   1/1     Running   0          20s   192.168.x.x   kcna-worker
+NAME                   STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   AGE
+ledger-data-ledger-0   Bound    pvc-1f2e...                                100Mi      RWO            standard       30s
+ledger-data-ledger-1   Bound    pvc-8a7b...                                100Mi      RWO            standard       20s
+Prove the stable identity and the persistence. Delete ledger-0 and watch it come back with the same name and the same volume:
+kubectl -n data delete pod ledger-0
+kubectl -n data wait --for=condition=Ready pod/ledger-0 --timeout=120s
+kubectl -n data exec ledger-0 -- cat /data/history.log
+kubectl -n tools run dnscheck --image=busybox:1.36 --restart=Never --rm -i -- nslookup ledger-0.ledger.data.svc.cluster.local
+Wed Jun 12 10:45:01 UTC 2024 start pod=ledger-0 node=kcna-worker
+Wed Jun 12 10:46:12 UTC 2024 start pod=ledger-0 node=kcna-worker
+...
+Name:	ledger-0.ledger.data.svc.cluster.local
+Address: 192.168.x.x
+Step 6.5: Remove the batch taint
+Remove the taint so the autoscaling in Task 8 can use both workers. The node labels stay.
+kubectl taint node kcna-worker2 dedicated=batch:NoSchedule-
+node/kcna-worker2 untainted
+Verification
+kubectl -n data get job batch-report -o jsonpath='succeeded={.status.succeeded}{"\n"}'
+kubectl -n data get pods -l job-name=batch-report -o jsonpath='{.items[0].spec.nodeName}{"\n"}'
+kubectl -n data get pods -l app=ledger -o jsonpath='{range .items[*]}{.metadata.name}={.spec.nodeName}{"\n"}{end}'
+kubectl -n data get pvc --no-headers | awk '{print $1, $2}'
+kubectl -n data exec ledger-0 -- wc -l /data/history.log
+succeeded=1
+kcna-worker2
+ledger-0=kcna-worker
+ledger-1=kcna-worker
+ledger-data-ledger-0 Bound
+ledger-data-ledger-1 Bound
+2 /data/history.log
+Task 7: Security: RBAC, Pod Security Admission and NetworkPolicy
+Estimated time: 30 minutes.
+Step 7.1: A least-privilege CI identity (your turn)
+Specification. ServiceAccount ci-deployer in shop may:
+• get, list, watch on pods and pods/log
+• get, list, watch, patch, update on deployments (API group apps)
+• nothing else. In particular, no access to secrets and no access to other namespaces.
+cat <<'EOF' > ~/kcna-lab/k8s/rbac.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-deployer
+  namespace: shop
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: deployer
+  namespace: shop
+rules:
+- apiGroups: [""]
+  resources: ["pods", "pods/log"]
+  verbs: ["get", "list", "watch"]
+# TODO: second rule for deployments in apiGroup "apps"
+#       with verbs get, list, watch, patch, update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-deployer-binding
+  namespace: shop
+subjects:
+- kind: ServiceAccount
+  name: ci-deployer
+  namespace: shop
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: deployer
+EOF
+Reference for the TODO:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "watch", "patch", "update"]
+kubectl apply -f ~/kcna-lab/k8s/rbac.yaml
+SA=system:serviceaccount:shop:ci-deployer
+for check in "get pods -n shop" "patch deployments -n shop" "delete deployments -n shop" \
+             "get secrets -n shop" "list pods -n kube-system"; do
+  printf "%-32s %s\n" "$check" "$(kubectl auth can-i $check --as=$SA)"
+done
+get pods -n shop                 yes
+patch deployments -n shop        yes
+delete deployments -n shop       no
+get secrets -n shop              no
+list pods -n kube-system         no
+Now act as the ServiceAccount against the raw API with a short-lived bound token:
+TOKEN=$(kubectl -n shop create token ci-deployer --duration=1h)
+APISERVER=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ~/kcna-lab/ca.crt
+curl -s --cacert ~/kcna-lab/ca.crt -H "Authorization: Bearer $TOKEN" \
+  "$APISERVER/api/v1/namespaces/shop/pods" | jq -r '.items[].metadata.name'
+curl -s --cacert ~/kcna-lab/ca.crt -H "Authorization: Bearer $TOKEN" \
+  "$APISERVER/api/v1/namespaces/shop/secrets" | jq -r '.code, .message'
+curl -s --cacert ~/kcna-lab/ca.crt -X PATCH -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/merge-patch+json" \
+  -d '{"metadata":{"annotations":{"lab/patched-by":"ci-deployer"}}}' \
+  "$APISERVER/apis/apps/v1/namespaces/shop/deployments/demo" | jq -r '.metadata.annotations["lab/patched-by"]'
+demo-7b9c8d6f4-...
+demo-7b9c8d6f4-...
+demo-7b9c8d6f4-...
+403
+secrets is forbidden: User "system:serviceaccount:shop:ci-deployer" cannot list resource "secrets" in API group "" in the namespace "shop"
+ci-deployer
+Step 7.2: Enforce Pod Security Standards
+Preview first. A server-side dry run shows which existing pods would violate a level:
+kubectl label --dry-run=server --overwrite ns data pod-security.kubernetes.io/enforce=restricted
+Warning: existing pods in namespace "data" violate the new PodSecurity enforce level "restricted:latest"
+Warning: ledger-0 (and 2 other pods): allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
+namespace/data labeled (server dry run)
+Now enforce restricted on shop. Your Deployment was written to comply, so you should see no warnings:
+kubectl label --overwrite ns shop \
+  pod-security.kubernetes.io/enforce=restricted \
+  pod-security.kubernetes.io/enforce-version=v1.30 \
+  pod-security.kubernetes.io/warn=restricted
+namespace/shop labeled
+Prove that enforcement works by trying to start a typical root-based image with default settings:
+kubectl -n shop run bad --image=nginx:1.27
+Error from server (Forbidden): pods "bad" is forbidden: violates PodSecurity "restricted:v1.30": allowPrivilegeEscalation != false (container "bad" must set securityContext.allowPrivilegeEscalation=false), unrestricted capabilities (container "bad" must set securityContext.capabilities.drop=["ALL"]), runAsNonRoot != true (pod or container "bad" must set securityContext.runAsNonRoot=true), seccompProfile (pod or container "bad" must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")
+Prove that compliant workloads still start:
+kubectl -n shop rollout restart deployment/demo
+kubectl -n shop rollout status deployment/demo --timeout=120s
+deployment.apps/demo restarted
+deployment "demo" successfully rolled out
+Step 7.3: Default-deny networking
+cat <<'EOF' > ~/kcna-lab/k8s/netpol-deny.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+EOF
+kubectl apply -f ~/kcna-lab/k8s/netpol-deny.yaml
+kubectl -n tools exec client -- curl -sS -m 5 http://demo.shop/ ; echo "exit=$?"
+networkpolicy.networking.k8s.io/default-deny-ingress created
+curl: (28) Connection timed out after 5002 milliseconds
+command terminated with exit code 28
+exit=28
+A timeout, rather than "connection refused", is the typical signature of NetworkPolicy dropping packets. The demo-nodeport path from the host is now blocked as well, because that traffic also enters the pods from outside the namespace.
+Step 7.4: Allow only the frontend (your turn)
+Specification. NetworkPolicy allow-frontend in shop:
+• selects pods with app: demo
+• allows ingress only from pods labelled role: frontend that are also in namespace tools. This is a single from element that combines namespaceSelector and podSelector.
+• allows ingress only on TCP port 8080, the container port, not the Service port 80
+cat <<'EOF' > ~/kcna-lab/k8s/netpol-frontend.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-frontend
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app: demo
+  policyTypes: ["Ingress"]
+  ingress:
+  - from:
+    # TODO: ONE list item containing both
+    #   namespaceSelector: matchLabels kubernetes.io/metadata.name: tools
+    #   podSelector:       matchLabels role: frontend
+    ports:
+    # TODO: TCP 8080
+EOF
+Reference solution:
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: tools
+      podSelector:
+        matchLabels:
+          role: frontend
+    ports:
+    - protocol: TCP
+      port: 8080
+If you write - namespaceSelector and - podSelector as two list items, the rule becomes an OR: it allows any pod in tools, plus any role=frontend pod in the shop namespace. That is a classic mistake.
+kubectl apply -f ~/kcna-lab/k8s/netpol-frontend.yaml
+kubectl -n tools exec client -- curl -s -m 5 http://demo.shop/ | jq -r '.version'
+kubectl -n tools run intruder --image=curlimages/curl:8.8.0 --restart=Never --rm -i \
+  --command -- curl -sS -m 5 http://demo.shop/
+2.0
+curl: (28) Connection timed out after 5001 milliseconds
+pod "intruder" deleted
+pod tools/intruder terminated (Error)
+Verification
+kubectl auth can-i patch deployments -n shop --as=system:serviceaccount:shop:ci-deployer
+kubectl auth can-i get secrets -n shop --as=system:serviceaccount:shop:ci-deployer
+kubectl get ns shop -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}{"\n"}'
+kubectl -n shop get networkpolicy
+kubectl -n tools exec client -- curl -s -m 5 http://demo.shop/ | jq -r '.app'
+yes
+no
+restricted
+NAME                   POD-SELECTOR   AGE
+allow-frontend         app=demo       1m
+default-deny-ingress   <none>         3m
+cloudnative-demo
+Task 8: Observability and Autoscaling with Helm
+Estimated time: 35 minutes.
+Step 8.1: Install metrics-server with Helm
+kind's kubelets use self-signed serving certificates, so metrics-server needs --kubelet-insecure-tls. Use this flag in labs only.
+helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+helm install metrics-server metrics-server/metrics-server --version 3.12.1 \
+  -n kube-system --set 'args={--kubelet-insecure-tls}'
+kubectl -n kube-system rollout status deployment/metrics-server --timeout=180s
+sleep 45
+kubectl top nodes
+kubectl -n shop top pods
+deployment "metrics-server" successfully rolled out
+NAME                 CPU(cores)   CPU%   MEMORY(bytes)   MEMORY%
+kcna-control-plane   210m         10%    800Mi           10%
+kcna-worker          90m          4%     600Mi           7%
+kcna-worker2         70m          3%     500Mi           6%
+NAME                    CPU(cores)   MEMORY(bytes)
+demo-...                2m           30Mi
+...
+If you see error: metrics not available yet, wait another 30 seconds and retry.
+Step 8.2: Install Prometheus with Helm and manage the release
+Use a minimal values file so the stack fits a small VM:
+cat <<'EOF' > ~/kcna-lab/k8s/prometheus-values.yaml
+alertmanager:
+  enabled: false
+prometheus-pushgateway:
+  enabled: false
+prometheus-node-exporter:
+  enabled: false
+kube-state-metrics:
+  enabled: true
+server:
+  retention: 6h
+  persistentVolume:
+    enabled: false
+EOF
+helm install prometheus prometheus-community/prometheus --version 25.21.0 \
+  -n monitoring --create-namespace -f ~/kcna-lab/k8s/prometheus-values.yaml
+kubectl -n monitoring rollout status deployment/prometheus-server --timeout=300s
+kubectl -n monitoring get pods
+deployment "prometheus-server" successfully rolled out
+NAME                                            READY   STATUS    RESTARTS   AGE
+prometheus-kube-state-metrics-6b8d...           1/1     Running   0          70s
+prometheus-server-5f7c...                       2/2     Running   0          70s
+Practise release management. Upgrade a value, then inspect the release history and the values in use:
+helm upgrade prometheus prometheus-community/prometheus --version 25.21.0 \
+  -n monitoring -f ~/kcna-lab/k8s/prometheus-values.yaml --set server.retention=12h
+kubectl -n monitoring rollout status deployment/prometheus-server --timeout=300s
+helm -n monitoring history prometheus
+helm -n monitoring get values prometheus | grep retention
+helm list -A
+REVISION  UPDATED   STATUS      CHART              APP VERSION  DESCRIPTION
+1         ...       superseded  prometheus-25.21.0 v2.52.0      Install complete
+2         ...       deployed    prometheus-25.21.0 v2.52.0      Upgrade complete
+  retention: 12h
+NAME            NAMESPACE    REVISION  ...  STATUS    CHART                 APP VERSION
+metrics-server  kube-system  1         ...  deployed  metrics-server-3.12.1 0.7.1
+prometheus      monitoring   2         ...  deployed  prometheus-25.21.0    v2.52.0
+helm rollback prometheus 1 -n monitoring would restore revision 1. You do not need to run it.
+Step 8.3: Troubleshoot missing application metrics
+The Prometheus chart scrapes pods annotated prometheus.io/scrape: "true". Use the API server's service proxy to call the Prometheus HTTP API. The default scrape interval is 1 minute, so wait about 90 seconds after the install finishes:
+sleep 90
+PROM="/api/v1/namespaces/monitoring/services/prometheus-server:80/proxy"
+kubectl get --raw "$PROM/api/v1/targets?state=active" | \
+  jq -r '.data.activeTargets[] | select(.labels.namespace=="shop") | "\(.labels.pod)  \(.health)  \(.lastError)"'
+demo-7b9c8d6f4-abcde  down  Get "http://192.168.x.x:8080/metrics": context deadline exceeded
+demo-7b9c8d6f4-fghij  down  Get "http://192.168.y.y:8080/metrics": context deadline exceeded
+demo-7b9c8d6f4-klmno  down  Get "http://192.168.z.z:8080/metrics": context deadline exceeded
+If health shows unknown, the first scrape has not happened yet. Wait and re-run the command.
+Diagnose: Prometheus discovered the pods (so the annotations work), but its scrapes time out. Which object from Task 7 explains this? Write the fix: NetworkPolicy allow-monitoring in shop that admits TCP 8080 to app: demo pods from any pod in namespace monitoring.
+cat <<'EOF' > ~/kcna-lab/k8s/netpol-monitoring.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-monitoring
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app: demo
+  policyTypes: ["Ingress"]
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+    ports:
+    - protocol: TCP
+      port: 8080
+EOF
+kubectl apply -f ~/kcna-lab/k8s/netpol-monitoring.yaml
+sleep 75
+kubectl get --raw "$PROM/api/v1/targets?state=active" | \
+  jq -r '.data.activeTargets[] | select(.labels.namespace=="shop") | "\(.labels.pod)  \(.health)"'
+demo-7b9c8d6f4-abcde  up
+demo-7b9c8d6f4-fghij  up
+demo-7b9c8d6f4-klmno  up
+NetworkPolicies are additive. Traffic is allowed if any policy that selects the pod allows it.
+Step 8.4: Configure a HorizontalPodAutoscaler (your turn)
+Specification. HPA demo in shop (autoscaling/v2):
+• targets Deployment demo
+• min 2, max 6 replicas
+• scales on average CPU utilisation of 50% of requests
+• uses a scale-down stabilisation window of 60 seconds, so the lab does not have to wait 5 minutes
+cat <<'EOF' > ~/kcna-lab/k8s/hpa.yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: demo
+  namespace: shop
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: demo
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+  # TODO: one metric of type Resource for cpu, target type Utilization, averageUtilization 50
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 60
+EOF
+Reference for the TODO:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 50
+kubectl apply -f ~/kcna-lab/k8s/hpa.yaml
+sleep 30
+kubectl -n shop get hpa demo
+NAME   REFERENCE         TARGETS       MINPODS   MAXPODS   REPLICAS   AGE
+demo   Deployment/demo   cpu: 2%/50%   2         6         3          30s
+The HPA now owns the replica count. Do not re-apply deployment.yaml while the HPA is active without first removing replicas: from it, or you will fight the autoscaler.
+Step 8.5: Generate load and watch it scale
+The load generator must carry role=frontend in namespace tools, otherwise your NetworkPolicy blocks it.
+kubectl -n tools run load --image=busybox:1.36 --labels=role=frontend --restart=Never -- \
+  /bin/sh -c 'while true; do wget -q -O- http://demo.shop.svc.cluster.local/work >/dev/null; done'
+for i in $(seq 1 12); do kubectl -n shop get hpa demo --no-headers; sleep 15; done
+demo   Deployment/demo   cpu: 3%/50%     2   6   3   2m
+demo   Deployment/demo   cpu: 241%/50%   2   6   3   2m
+demo   Deployment/demo   cpu: 241%/50%   2   6   6   3m
+demo   Deployment/demo   cpu: 158%/50%   2   6   6   3m
+...
+Why does it stay at 6 even though the target is still above 50%? Look at maxReplicas. Check the HPA's own record and the Prometheus view of the traffic:
+kubectl -n shop describe hpa demo | sed -n '/Events:/,$p' | tail -3
+kubectl -n shop get pods -l app=demo -o wide
+Q=$(jq -rn --arg q 'sum by (endpoint) (rate(app_requests_total{namespace="shop"}[2m]))' '$q|@uri')
+kubectl get --raw "$PROM/api/v1/query?query=$Q" | jq -r '.data.result[] | "\(.metric.endpoint) \(.value[1])"'
+Q=$(jq -rn --arg q 'kube_deployment_status_replicas{namespace="shop",deployment="demo"}' '$q|@uri')
+kubectl get --raw "$PROM/api/v1/query?query=$Q" | jq -r '.data.result[0].value[1]'
+  Normal  SuccessfulRescale  ...  horizontal-pod-autoscaler  New size: 6; reason: cpu resource utilization (percentage of request) above target
+...
+/work 4.6
+6
+The /work request rate and the replica count, as reported by kube-state-metrics, should be non-zero and 6. Exact numbers vary. If / is missing from the first query, that just means no / requests happened in the window.
+Stop the load and watch the scale-down. With the 60-second window this takes roughly 1.5 to 3 minutes:
+kubectl -n tools delete pod load --now
+for i in $(seq 1 10); do kubectl -n shop get hpa demo --no-headers; sleep 20; done
+demo   Deployment/demo   cpu: 1%/50%   2   6   6   8m
+...
+demo   Deployment/demo   cpu: 2%/50%   2   6   2   10m
+Verification
+kubectl top nodes --no-headers | wc -l
+kubectl -n shop get hpa demo -o jsonpath='min={.spec.minReplicas} max={.spec.maxReplicas} current={.status.currentReplicas}{"\n"}'
+Q=$(jq -rn --arg q 'count(up{namespace="shop"} == 1)' '$q|@uri')
+kubectl get --raw "$PROM/api/v1/query?query=$Q" | jq -r '.data.result[0].value[1]'
+helm list -A --short
+3
+min=2 max=6 current=2
+2
+metrics-server
+prometheus
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your user's new docker group membership is not active yet	Log out of SSH and back in, then check with id | grep docker
+kind create cluster fails, or kubelet logs too many open files	inotify limits too low for multi-node kind	Re-run the sysctl step in Environment Setup, then kind delete cluster --name kcna and recreate
+Nodes stay NotReady after the Calico install	calico-node not ready (image pull still in progress or felix error)	kubectl -n kube-system logs ds/calico-node -c calico-node | tail. If the log mentions RPF / rp_filter, run kubectl -n kube-system set env ds/calico-node FELIX_IGNORELOOSERPF=true
+CoreDNS pods Pending	No CNI yet	Finish Step 1.4
+Docker Hub toomanyrequests during pulls	Anonymous pull rate limit	Wait and retry. You can pre-pull with docker pull and kind load docker-image
+ErrImagePull / ImagePullBackOff for cloudnative-demo	Image was not loaded with kind load, tag mismatch, or the :latest tag implies imagePullPolicy: Always	kind load docker-image cloudnative-demo:<tag> --name kcna. Use explicit tags with IfNotPresent
+CreateContainerConfigError	The referenced ConfigMap or Secret (or one of its keys) is missing	kubectl describe pod shows the key. Fix the reference or create the key
+container has runAsNonRoot and image has non-numeric user	Image USER is a name, not a UID	Use a numeric USER in the Dockerfile or set runAsUser
+Pod CrashLoopBackOff with Read-only file system	readOnlyRootFilesystem: true without a writable /tmp	Mount an emptyDir at /tmp (already in the reference manifest)
+Service reachable by NodePort but not by ClusterIP name (or neither)	Selector does not match the pod labels, or pods are not Ready	Compare kubectl get svc -o jsonpath='{.spec.selector}' with kubectl get pods --show-labels. Check endpointslices
+Pod Pending with Insufficient cpu	Requests exceed node allocatable	Lower the requests or free capacity. Check with kubectl describe node (Allocated resources)
+Pod Pending with untolerated taint or didn't match node affinity/selector	Missing toleration, wrong node label	kubectl get nodes -L disktype, kubectl describe node | grep Taints
+field is immutable when re-applying a Job	Job Pod templates cannot change	kubectl delete job <name> then apply again
+Forbidden: violates PodSecurity "restricted"	Pod spec lacks the restricted securityContext fields	Add runAsNonRoot, seccompProfile, allowPrivilegeEscalation: false, capabilities.drop: [ALL]
+Allowed client still times out after creating the allow policy	Policy uses Service port 80 instead of container port 8080, wrong labels, or the selectors are written as two separate list items	Use port: 8080. Check kubectl -n tools get pod client --show-labels
+kubectl top: metrics not available yet	metrics-server still collecting, or kubelet TLS error	Wait 60 seconds. kubectl -n kube-system logs deploy/metrics-server should show no x509 errors (the --kubelet-insecure-tls arg must be set)
+HPA TARGETS shows <unknown>/50%	Missing CPU requests on pods, or metrics-server not ready	Ensure resources.requests.cpu is set. Check kubectl -n kube-system get apiservice v1beta1.metrics.k8s.io
+HPA never scales up during load	Load generator blocked by NetworkPolicy (no role=frontend label)	kubectl -n tools logs load. Recreate it with --labels=role=frontend
+Prometheus target down with context deadline exceeded	NetworkPolicy blocks the monitoring namespace	Apply allow-monitoring (Step 8.3)
+helm install fails with chart ... version not found	Stale repo index	helm repo update, then helm search repo prometheus-community/prometheus --versions | head
+port-forward: address already in use	An earlier port-forward is still running	jobs, then kill %1, or choose a different local port
+Challenge Extension
+Scenario: maintenance on kcna-worker without dropping traffic.
+Ops must patch kcna-worker. Make the demo service survive a node drain, and explain what happens to the ledger.
+Requirements
+1. Add a topologySpreadConstraints entry to the demo Deployment with these settings, so replicas spread across nodes:
+• topologyKey: kubernetes.io/hostname
+• maxSkew: 1
+• whenUnsatisfiable: ScheduleAnyway
+Keep the Deployment PSA-compliant, and remember the HPA owns replicas.
+2. Create a PodDisruptionBudget demo-pdb in shop with minAvailable: 2 selecting app: demo.
+3. While a loop in the client pod requests http://demo.shop/ once per second, drain the node:
+kubectl drain kcna-worker --ignore-daemonsets --delete-emptydir-data --timeout=180s
+4. Record the results:
+• How many client requests failed during the drain? The target is 0.
+• Why does the drain output show eviction retries ("Cannot evict pod as it would violate the pod's disruption budget")?
+• What state are ledger-0 and ledger-1 in after the drain, and why? Use kubectl -n data describe pod ledger-0. Consider both the node affinity and the local-path PersistentVolume's nodeAffinity (kubectl get pv -o yaml | grep -A6 nodeAffinity).
+5. Run kubectl uncordon kcna-worker and confirm the ledger pods return, with their history.log files intact.
+Hints
+• Run the request loop in the background:
+kubectl -n tools exec client -- sh -c 'for i in $(seq 1 180); do curl -s -m 2 -o /dev/null -w "%{http_code}\n" http://demo.shop/ ; sleep 1; done' > ~/kcna-lab/drain-results.txt &
+• Count the results with sort ~/kcna-lab/drain-results.txt | uniq -c.
+Success criteria
+• kubectl -n shop get pdb demo-pdb shows ALLOWED DISRUPTIONS of at least 0 before the drain.
+• drain-results.txt contains only 200 lines.
+• After the uncordon, kubectl -n data exec ledger-0 -- wc -l /data/history.log reports one more line than before.
+Validation Checklist
+Save and run this script to check every task. Every line should report PASS.
+cat <<'EOF' > ~/kcna-lab/scripts/validate.sh
+#!/usr/bin/env bash
+PASS=0; FAIL=0
+PROM="/api/v1/namespaces/monitoring/services/prometheus-server:80/proxy"
+SA="system:serviceaccount:shop:ci-deployer"
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "[PASS] $desc"; PASS=$((PASS+1))
+  else echo "[FAIL] $desc"; FAIL=$((FAIL+1)); fi
+}
+t1_nodes()    { [ "$(kubectl get nodes --no-headers | grep -cw Ready)" -eq 3 ]; }
+t1_calico()   { kubectl -n kube-system rollout status ds/calico-node --timeout=10s; }
+t2_answers()  { [ "$(grep -c '=' ~/kcna-lab/task2-answers.txt)" -ge 5 ]; }
+t3_image()    { docker exec kcna-worker crictl images | grep -q 'cloudnative-demo.*2\.0'; }
+t4_ready()    { [ "$(kubectl -n shop get deploy demo -o jsonpath='{.status.availableReplicas}')" -ge 2 ]; }
+t4_probes()   { kubectl -n shop get deploy demo -o jsonpath='{.spec.template.spec.containers[0].readinessProbe.httpGet.path}' | grep -q readyz; }
+t4_dns()      { kubectl -n tools exec client -- curl -s -m 5 http://demo.shop.svc.cluster.local/ | grep -q cloudnative-demo; }
+t5_image()    { [ "$(kubectl -n shop get deploy demo -o jsonpath='{.spec.template.spec.containers[0].image}')" = "cloudnative-demo:2.0" ]; }
+t5_secret()   { [ "$(kubectl -n shop get deploy demo -o jsonpath='{.spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.key}')" = "API_TOKEN" ]; }
+t5_selector() { [ "$(kubectl -n shop get svc demo -o jsonpath='{.spec.selector.app}')" = "demo" ]; }
+t5_version()  { kubectl -n tools exec client -- curl -s -m 5 http://demo.shop/ | grep -q '"version":"2.0"'; }
+t6_job()      { [ "$(kubectl -n data get job batch-report -o jsonpath='{.status.succeeded}')" = "1" ] && \
+                [ "$(kubectl -n data get pods -l job-name=batch-report -o jsonpath='{.items[0].spec.nodeName}')" = "kcna-worker2" ]; }
+t6_sts()      { [ "$(kubectl -n data get sts ledger -o jsonpath='{.status.readyReplicas}')" = "2" ]; }
+t6_pvc()      { [ "$(kubectl -n data get pvc --no-headers | grep -c Bound)" -eq 2 ]; }
+t6_affinity() { kubectl -n data get sts ledger -o jsonpath='{.spec.template.spec.affinity.nodeAffinity}' | grep -q ssd; }
+t6_untaint()  { ! kubectl get node kcna-worker2 -o jsonpath='{.spec.taints}' | grep -q dedicated; }
+t7_rbac_yes() { kubectl auth can-i patch deployments -n shop --as="$SA"; }
+t7_rbac_no()  { ! kubectl auth can-i get secrets -n shop --as="$SA"; }
+t7_psa()      { [ "$(kubectl get ns shop -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')" = "restricted" ]; }
+t7_netpol()   { kubectl -n shop get networkpolicy default-deny-ingress allow-frontend allow-monitoring; }
+t8_metrics()  { kubectl top nodes; }
+t8_hpa()      { [ "$(kubectl -n shop get hpa demo -o jsonpath='{.spec.maxReplicas}')" = "6" ]; }
+t8_prom()     { kubectl get --raw "$PROM/api/v1/targets?state=active" | \
+                jq -e '[.data.activeTargets[] | select(.labels.namespace=="shop" and .health=="up")] | length >= 2'; }
+echo "== Task 1: cluster";       check "3 nodes Ready" t1_nodes; check "Calico DaemonSet ready" t1_calico
+echo "== Task 2: architecture";  check "answers file complete" t2_answers
+echo "== Task 3: image";         check "cloudnative-demo:2.0 present on worker" t3_image
+echo "== Task 4: deployment";    check "demo has >=2 available replicas" t4_ready
+                                 check "readiness probe on /readyz" t4_probes
+                                 check "DNS + ClusterIP from tools/client" t4_dns
+echo "== Task 5: rollouts";      check "deployment image is 2.0" t5_image
+                                 check "secret key reference fixed" t5_secret
+                                 check "service selector fixed" t5_selector
+                                 check "client receives version 2.0" t5_version
+echo "== Task 6: scheduling";    check "batch Job succeeded on kcna-worker2" t6_job
+                                 check "ledger StatefulSet 2/2 ready" t6_sts
+                                 check "2 PVCs Bound" t6_pvc
+                                 check "ledger requires disktype=ssd" t6_affinity
+                                 check "batch taint removed" t6_untaint
+echo "== Task 7: security";      check "ci-deployer can patch deployments" t7_rbac_yes
+                                 check "ci-deployer cannot read secrets" t7_rbac_no
+                                 check "shop enforces restricted PSA" t7_psa
+                                 check "3 NetworkPolicies present" t7_netpol
+echo "== Task 8: observability"; check "metrics-server serving" t8_metrics
+                                 check "HPA demo max=6" t8_hpa
+                                 check "Prometheus scrapes shop pods (up)" t8_prom
+echo; echo "Result: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/kcna-lab/scripts/validate.sh
+~/kcna-lab/scripts/validate.sh
+== Task 1: cluster
+[PASS] 3 nodes Ready
+[PASS] Calico DaemonSet ready
+== Task 2: architecture
+[PASS] answers file complete
+...
+== Task 8: observability
+[PASS] metrics-server serving
+[PASS] HPA demo max=6
+[PASS] Prometheus scrapes shop pods (up)
+Result: 22 passed, 0 failed
+Cleanup
+Stop any background jobs, delete the cluster (this removes all node containers and volumes), and remove the lab images:
+jobs -p | xargs -r kill
+kind delete cluster --name kcna
+docker image rm cloudnative-demo:1.0 cloudnative-demo:2.0
+docker image prune -f
+Deleting cluster "kcna" ...
+Deleted nodes: ["kcna-worker" "kcna-control-plane" "kcna-worker2"]
+Optional: remove the lab files and tools.
+rm -rf ~/kcna-lab
+sudo rm -f /usr/local/bin/kind /usr/local/bin/kubectl /usr/local/bin/helm
+rm -rf ~/.kube ~/.cache/helm ~/.config/helm
+Summary and Key Takeaways
+• Architecture: the API server is the single front door, and only it talks to etcd. The scheduler places Pods. Controllers reconcile desired state and use Leases for leader election. The kubelet and a CRI runtime (containerd) run containers. kube-proxy implements Services. A CNI plugin (Calico) provides pod networking and enforces NetworkPolicy. Without a CNI, nodes stay NotReady.
+• Declarative objects: a Deployment manages ReplicaSets, which manage Pods. Configuration belongs in ConfigMaps and Secrets. Secrets are only base64-encoded, so protect them with RBAC.
+• Health: readiness gates traffic and liveness restarts broken containers. Combined with maxUnavailable: 0, a bad rollout leaves the old version serving. rollout undo and rollout history give fast, auditable recovery.
+• Troubleshooting method: check status, then events (describe), then logs, then labels/selectors and endpoints, then policies.
+• ImagePullBackOff means an image problem.
+• CreateContainerConfigError means a configuration reference problem.
+• Empty endpoints mean a selector or readiness problem.
+• Pending means scheduling constraints.
+• Scheduling: requests (not usage) drive placement. Taints repel and tolerations permit. nodeSelector and affinity attract. StatefulSets give stable names, stable DNS and per-replica PVCs. Local volumes pin pods to nodes.
+• Security in layers: RBAC ServiceAccounts with short-lived tokens and least privilege. Pod Security Admission enforces the restricted profile at admission time. NetworkPolicy defaults to allow, so start from default-deny and add explicit, additive allows that target container ports.
+• Observability and elasticity: metrics-server feeds kubectl top and the HPA. Prometheus discovers targets through the Kubernetes API and scrapes /metrics. PromQL turns counters into rates. Security policies must account for monitoring traffic.
+• Delivery: Helm packages and versions releases (install, upgrade, history, rollback). Keeping manifests as the source of truth, and checking for drift with kubectl diff, is the foundation of GitOps.
+
+ 
