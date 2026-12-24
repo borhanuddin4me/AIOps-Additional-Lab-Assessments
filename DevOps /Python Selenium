@@ -1,0 +1,1446 @@
+Python Selenium: Cross-Browser UI Test Automation on a Headless Selenium Grid
+Overview
+Scenario. You are on the DevOps team at Northwind Ops. Developers built TaskBoard, a small internal web app for tracking operational tasks. Each release has been checked by hand in a browser, and regressions keep reaching production. Your job is to build an automated browser regression suite in Python with Selenium WebDriver. The suite must run with no desktop on any Linux build agent, against both Chrome and Firefox, in parallel, and produce reports a CI system can consume.
+What you will build.
+• A containerised TaskBoard application that serves as the system under test. It has a login form, a task table, a dropdown, a delayed AJAX widget and a JavaScript confirm dialog.
+• A Selenium Grid 4 (hub, Chrome node and Firefox node) running in Docker Compose. You will operate it through its REST/GraphQL API and the raw W3C WebDriver protocol.
+• Stand-alone Selenium scripts that practise locator strategies, interactions, explicit waits, Select dropdowns and alerts.
+• A pytest framework built on the Page Object Model, with fixtures, a --browser option, markers, screenshot-on-failure, HTML and JUnit reports, and parallel execution with pytest-xdist.
+• A containerised test runner and a CI pipeline script (run_ci.sh) that brings up the stack, waits for readiness, runs a smoke gate and then the full cross-browser suite, and returns a meaningful exit code.
+Why a Grid instead of a local browser? On Ubuntu 22.04, Chromium and Firefox ship as snaps, which work poorly on headless servers. The official Selenium container images bundle the browser, the matching driver and a virtual display (Xvfb). This is the same pattern real CI pipelines use.
+Estimated time: 2.5 to 3 hours.
+Task	Topic	Time
+1	Build and containerise the system under test	15 min
+2	Deploy Selenium Grid 4 and speak raw WebDriver	20 min
+3	First Remote WebDriver session, screenshots, session leaks	20 min
+4	Locator strategies and element interactions	25 min
+5	Synchronisation: explicit waits, dropdowns, alerts	25 min
+6	pytest framework with the Page Object Model	30 min
+7	Failure artifacts, HTML/JUnit reports, parallel runs	20 min
+8	Containerised test runner and CI pipeline script	20 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Deploy and inspect a Selenium Grid 4 (hub and nodes) with Docker Compose, and query its status and GraphQL endpoints with curl and jq.
+2. Explain the W3C WebDriver protocol by driving a browser session with raw HTTP calls.
+3. Create webdriver.Remote sessions for Chrome and Firefox using browser Options, and always release them correctly.
+4. Locate elements with By.ID, By.NAME, By.CSS_SELECTOR, By.XPATH and By.TAG_NAME, and interact with them using send_keys, click, clear and text.
+5. Synchronise with dynamic pages using WebDriverWait and expected_conditions, and explain why implicit waits and time.sleep cause flaky tests.
+6. Handle <select> dropdowns with Select, and JavaScript confirm() dialogs with the Alert API.
+7. Structure a maintainable suite with the Page Object Model, pytest fixtures, custom command-line options, markers and parametrisation.
+8. Capture screenshots and page source on failure, generate HTML and JUnit XML reports, and run tests in parallel across a Grid.
+9. Package the suite as a container and integrate it into a CI-style pipeline with readiness checks and correct exit codes.
+10. Diagnose common Selenium failures, including NoSuchElementException, TimeoutException, connection errors, leaked sessions and the "localhost inside a container" problem.
+Prerequisites
+• Comfortable with the Linux shell: navigating files, editing with nano or vim, environment variables.
+• Basic Python 3: functions, classes, imports, exceptions.
+• Basic HTML and CSS: elements, attributes, id and class.
+• Basic Docker concepts: image, container, port mapping.
+• The lab server described in the environment: Ubuntu 22.04, sudo, Internet access, about 4-8 GB RAM and about 10 GB of free disk for container images.
+Lab Environment Setup
+Step 1: Install base packages
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq file python3-venv python3-pip
+python3 --version
+jq --version
+Expected output (versions may differ slightly):
+Python 3.10.12
+jq-1.6
+Step 2: Install Docker Engine and the Compose plugin
+These steps use Docker's official apt repository.
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Group membership only takes effect in a new login session. Type exit, reconnect over SSH, and then confirm Docker works without sudo:
+docker run --rm hello-world | grep "Hello from Docker"
+docker compose version
+Expected output:
+Hello from Docker!
+Docker Compose version v2.x.x
+Step 3: Create the project layout and Python virtual environment
+mkdir -p ~/selenium-lab/{app,scripts,solutions,artifacts,framework/pages,framework/tests}
+cd ~/selenium-lab
+python3 -m venv .venv
+source .venv/bin/activate
+cat <<'EOF' > framework/requirements.txt
+selenium==4.18.1
+pytest==8.0.2
+pytest-html==4.1.1
+pytest-xdist==3.5.0
+EOF
+pip install --upgrade pip
+pip install -r framework/requirements.txt
+python -c "import selenium; print('selenium', selenium.__version__)"
+Expected output:
+selenium 4.18.1
+	Every time you open a new SSH session, run cd ~/selenium-lab && source .venv/bin/activate before continuing.
+Step 4: Pre-pull the Selenium images
+The images are large, about 3 GB in total, so start the downloads now. The Grid image tags are pinned to match the Python client version.
+docker pull selenium/hub:4.18.1-20240224
+docker pull selenium/node-chrome:4.18.1-20240224
+docker pull selenium/node-firefox:4.18.1-20240224
+docker images | grep selenium
+Expected output (sizes approximate):
+selenium/node-firefox   4.18.1-20240224   ...   1.3GB
+selenium/node-chrome    4.18.1-20240224   ...   1.4GB
+selenium/hub            4.18.1-20240224   ...   420MB
+Task 1: Build and Containerise the System Under Test
+In this task you build TaskBoard, a Flask application. It stores each user's tasks in that user's own signed session cookie. Because of this, parallel browser sessions never interfere with each other, which is an important property for parallel testing later.
+Step 1: Create the application
+cat <<'EOF' > ~/selenium-lab/app/app.py
+"""TaskBoard - a tiny web app used as the system under test."""
+import os
+from flask import Flask, jsonify, redirect, render_template, request, session, url_for
+from jinja2 import DictLoader
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "lab-only-secret-key")
+USERS = {"admin": "s3cret"}
+DEFAULT_TASKS = [
+    {"title": "Patch web servers", "priority": "high"},
+    {"title": "Rotate log files", "priority": "low"},
+]
+TEMPLATES = {
+    "base.html": """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>TaskBoard - {% block title %}{% endblock %}</title></head>
+<body>
+<nav id="nav">
+  <a id="home-link" href="/">Home</a>
+  {% if session.get("user") %}
+  <a id="tasks-link" href="/tasks">Tasks</a>
+  <a id="logout" href="/logout">Logout</a>
+  <span id="current-user">{{ session["user"] }}</span>
+  {% else %}
+  <a id="login-link" href="/login">Login</a>
+  {% endif %}
+</nav>
+<main>{% block content %}{% endblock %}</main>
+</body>
+</html>""",
+    "home.html": """{% extends "base.html" %}
+{% block title %}Home{% endblock %}
+{% block content %}
+<h1>Welcome to TaskBoard</h1>
+<p class="lead">A tiny task tracker used as the system under test.</p>
+{% endblock %}""",
+    "login.html": """{% extends "base.html" %}
+{% block title %}Login{% endblock %}
+{% block content %}
+<h1>Sign in</h1>
+{% if error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
+<form id="login-form" method="post" action="/login">
+  <label for="username">Username</label>
+  <input id="username" name="username" type="text">
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password">
+  <button id="login-btn" class="btn btn-primary" type="submit">Sign in</button>
+</form>
+{% endblock %}""",
+    "tasks.html": """{% extends "base.html" %}
+{% block title %}Tasks{% endblock %}
+{% block content %}
+<h1>My Tasks</h1>
+{% if error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
+<form id="add-form" method="post" action="/tasks">
+  <input id="task-title" name="title" type="text" placeholder="Task title">
+  <select id="priority" name="priority">
+    <option value="low">Low</option>
+    <option value="medium" selected>Medium</option>
+    <option value="high">High</option>
+  </select>
+  <button id="add-task" type="submit">Add task</button>
+</form>
+<table id="task-table">
+  <thead><tr><th>Title</th><th>Priority</th></tr></thead>
+  <tbody>
+  {% for t in tasks %}
+    <tr class="task-row"><td class="task-title">{{ t.title }}</td><td class="task-priority">{{ t.priority }}</td></tr>
+  {% else %}
+    <tr id="empty-row"><td colspan="2">No tasks</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+<button id="load-stats" type="button">Load statistics</button>
+<div id="stats"></div>
+<form id="clear-form" method="post" action="/tasks/clear">
+  <button id="clear-all" type="button">Delete all tasks</button>
+</form>
+<script>
+document.getElementById("load-stats").addEventListener("click", function () {
+  var box = document.getElementById("stats");
+  box.textContent = "Loading...";
+  setTimeout(function () {
+    fetch("/api/stats").then(function (r) { return r.json(); }).then(function (d) {
+      box.innerHTML = 'Total tasks: <span id="stats-total">' + d.total +
+        '</span>, high priority: <span id="stats-high">' + d.high + '</span>';
+    });
+  }, 2500);
+});
+document.getElementById("clear-all").addEventListener("click", function () {
+  if (confirm("Delete all tasks?")) {
+    document.getElementById("clear-form").submit();
+  }
+});
+</script>
+{% endblock %}""",
+}
+app.jinja_loader = DictLoader(TEMPLATES)
+@app.route("/healthz")
+def healthz():
+    return "ok"
+@app.route("/")
+def home():
+    return render_template("home.html")
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    error = None
+    if request.method == "POST":
+        user = request.form.get("username", "")
+        pw = request.form.get("password", "")
+        if pw and USERS.get(user) == pw:
+            session.clear()
+            session["user"] = user
+            session["tasks"] = [dict(t) for t in DEFAULT_TASKS]
+            return redirect(url_for("tasks"))
+        error = "Invalid username or password"
+    return render_template("login.html", error=error)
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("home"))
+@app.route("/tasks", methods=["GET", "POST"])
+def tasks():
+    if "user" not in session:
+        return redirect(url_for("login"))
+    error = None
+    items = session.get("tasks", [])
+    if request.method == "POST":
+        title = request.form.get("title", "").strip()
+        priority = request.form.get("priority", "medium")
+        if not title:
+            error = "Title is required"
+        else:
+            items.append({"title": title, "priority": priority})
+            session["tasks"] = items
+            return redirect(url_for("tasks"))
+    return render_template("tasks.html", tasks=items, error=error)
+@app.route("/tasks/clear", methods=["POST"])
+def clear_tasks():
+    if "user" not in session:
+        return redirect(url_for("login"))
+    session["tasks"] = []
+    return redirect(url_for("tasks"))
+@app.route("/api/stats")
+def stats():
+    if "user" not in session:
+        return jsonify(error="unauthorised"), 401
+    items = session.get("tasks", [])
+    return jsonify(total=len(items), high=sum(1 for t in items if t["priority"] == "high"))
+EOF
+Step 2: Create the Dockerfile
+cat <<'EOF' > ~/selenium-lab/app/Dockerfile
+FROM python:3.10-slim
+WORKDIR /app
+RUN pip install --no-cache-dir flask==3.0.2 werkzeug==3.0.1 gunicorn==21.2.0
+COPY app.py .
+EXPOSE 5000
+CMD ["gunicorn", "-w", "2", "-b", "0.0.0.0:5000", "app:app"]
+EOF
+Step 3: Create a first Compose file containing only the app
+cat <<'EOF' > ~/selenium-lab/docker-compose.yml
+services:
+  webapp:
+    build: ./app
+    image: taskboard:lab
+    ports:
+      - "5000:5000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+EOF
+cd ~/selenium-lab
+docker compose up -d --build webapp
+sleep 8
+docker compose ps
+Expected output (key columns):
+NAME                  IMAGE           ...   STATUS                    PORTS
+selenium-lab-webapp-1 taskboard:lab   ...   Up 10 seconds (healthy)   0.0.0.0:5000->5000/tcp
+Step 4: Explore the app with curl
+You have no browser, so use curl to understand the pages before automating them.
+curl -s http://localhost:5000/ | grep -E "<title>|<h1>"
+curl -s http://localhost:5000/login | grep -E "<input|<button"
+Expected output:
+<head><meta charset="utf-8"><title>TaskBoard - Home</title></head>
+<h1>Welcome to TaskBoard</h1>
+  <input id="username" name="username" type="text">
+  <input id="password" name="password" type="password">
+  <button id="login-btn" class="btn btn-primary" type="submit">Sign in</button>
+Verification
+curl -s http://localhost:5000/healthz; echo
+curl -s -c /tmp/jar -o /dev/null -w '%{http_code} %{redirect_url}\n' \
+  -d username=admin -d password=s3cret http://localhost:5000/login
+curl -s -b /tmp/jar http://localhost:5000/api/stats
+Expected output:
+ok
+302 http://localhost:5000/tasks
+{"high":1,"total":2}
+Task 2: Deploy Selenium Grid 4 and Speak Raw WebDriver
+Selenium Grid 4 routes WebDriver sessions to browser nodes. In this task you add a hub and two nodes, each allowed to run two concurrent sessions.
+Step 1: Extend the Compose file with the Grid
+cat <<'EOF' > ~/selenium-lab/docker-compose.yml
+services:
+  webapp:
+    build: ./app
+    image: taskboard:lab
+    ports:
+      - "5000:5000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+selenium-hub:
+    image: selenium/hub:4.18.1-20240224
+    ports:
+      - "4444:4444"
+chrome:
+    image: selenium/node-chrome:4.18.1-20240224
+    shm_size: "1gb"
+    depends_on:
+      - selenium-hub
+    environment:
+      SE_EVENT_BUS_HOST: selenium-hub
+      SE_EVENT_BUS_PUBLISH_PORT: "4442"
+      SE_EVENT_BUS_SUBSCRIBE_PORT: "4443"
+      SE_NODE_MAX_SESSIONS: "2"
+      SE_NODE_OVERRIDE_MAX_SESSIONS: "true"
+firefox:
+    image: selenium/node-firefox:4.18.1-20240224
+    shm_size: "1gb"
+    depends_on:
+      - selenium-hub
+    environment:
+      SE_EVENT_BUS_HOST: selenium-hub
+      SE_EVENT_BUS_PUBLISH_PORT: "4442"
+      SE_EVENT_BUS_SUBSCRIBE_PORT: "4443"
+      SE_NODE_MAX_SESSIONS: "2"
+      SE_NODE_OVERRIDE_MAX_SESSIONS: "true"
+EOF
+cd ~/selenium-lab
+docker compose up -d
+Points to note about this configuration:
+• shm_size matters. Browsers use /dev/shm heavily, and Docker's default of 64 MB makes Chrome tabs crash.
+• Nodes register with the hub over an event bus on ports 4442 and 4443. These ports stay inside the Compose network.
+• All services share one Docker network. Browsers inside the nodes therefore reach the app at http://webapp:5000, not localhost:5000.
+Step 2: Wait for readiness and inspect the Grid
+for i in $(seq 1 30); do
+  if curl -sf http://localhost:4444/status | jq -e '.value.ready' >/dev/null; then echo "Grid ready"; break; fi
+  sleep 2
+done
+curl -s http://localhost:4444/status | jq -r '.value.ready, .value.message, (.value.nodes | length)'
+curl -s http://localhost:4444/status | jq -r '.value.nodes[] | "\(.slots[0].stereotype.browserName) slots=\(.slots | length) \(.availability)"'
+Expected output (node order may vary):
+Grid ready
+true
+Selenium Grid ready.
+2
+chrome slots=2 UP
+firefox slots=2 UP
+Step 3: Query the GraphQL endpoint
+curl -s -X POST -H "Content-Type: application/json" \
+  --data '{"query":"{ grid { totalSlots nodeCount maxSession sessionCount } }"}' \
+  http://localhost:4444/graphql | jq
+Expected output:
+{
+  "data": {
+    "grid": {
+      "totalSlots": 4,
+      "nodeCount": 2,
+      "maxSession": 4,
+      "sessionCount": 0
+    }
+  }
+}
+Step 4: Drive a browser with raw W3C WebDriver HTTP calls
+Selenium's Python client is "just" an HTTP client for this protocol. Doing it by hand once helps you understand every error message you will see later.
+SID=$(curl -s -X POST http://localhost:4444/session -H 'Content-Type: application/json' \
+  -d '{"capabilities":{"alwaysMatch":{"browserName":"chrome"}}}' | jq -r '.value.sessionId')
+echo "Session: $SID"
+curl -s -X POST http://localhost:4444/session/$SID/url -H 'Content-Type: application/json' \
+  -d '{"url":"http://webapp:5000/"}'; echo
+curl -s http://localhost:4444/session/$SID/title; echo
+curl -s -X POST http://localhost:4444/session/$SID/element -H 'Content-Type: application/json' \
+  -d '{"using":"css selector","value":"h1"}'; echo
+curl -s -X DELETE http://localhost:4444/session/$SID; echo
+Expected output (IDs differ):
+Session: 3f1c0e5b7d1a4c2e9b6f0a8d2c4e6f10
+{"value":null}
+{"value":"TaskBoard - Home"}
+{"value":{"element-6066-11e4-a52e-4f735466cecf":"F2A1...ELEMENT_ID..."}}
+{"value":null}
+Verification
+docker compose ps --services --status running | sort
+curl -s -X POST -H "Content-Type: application/json" \
+  --data '{"query":"{ grid { totalSlots sessionCount } }"}' http://localhost:4444/graphql | jq -c '.data.grid'
+Expected output:
+chrome
+firefox
+selenium-hub
+webapp
+{"totalSlots":4,"sessionCount":0}
+Task 3: First Remote WebDriver Session, Screenshots and Session Leaks
+Step 1: Write the first Python Selenium script
+cat <<'EOF' > ~/selenium-lab/scripts/first_session.py
+"""Task 3: open a Remote WebDriver session, inspect capabilities, take a screenshot."""
+import os
+import pathlib
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options as ChromeOptions
+GRID_URL = os.getenv("GRID_URL", "http://localhost:4444")
+APP_URL = os.getenv("APP_URL", "http://webapp:5000")
+OUT = pathlib.Path("artifacts")
+OUT.mkdir(exist_ok=True)
+options = ChromeOptions()
+options.add_argument("--window-size=1280,900")
+driver = webdriver.Remote(command_executor=GRID_URL, options=options)
+try:
+    caps = driver.capabilities
+    print("session id :", driver.session_id)
+    print("browser    :", caps["browserName"], caps["browserVersion"])
+    print("platform   :", caps.get("platformName"))
+    driver.get(f"{APP_URL}/")
+    print("title      :", driver.title)
+    print("url        :", driver.current_url)
+    driver.save_screenshot(str(OUT / "home.png"))
+    print("screenshot :", OUT / "home.png")
+finally:
+    driver.quit()
+EOF
+cd ~/selenium-lab
+python scripts/first_session.py
+Expected output (IDs and versions differ):
+session id : 7b0d3c9e2f4a4b6c8d1e3f5a7b9c0d2e
+browser    : chrome 122.0.6261.94
+platform   : linux
+title      : TaskBoard - Home
+url        : http://webapp:5000/
+screenshot : artifacts/home.png
+The try/finally: driver.quit() pattern is essential. Without it, any exception leaves a browser running on the Grid and holding a slot.
+Step 2: Troubleshooting exercise, part 1: "localhost" inside a container
+A very common mistake is pointing the browser at localhost. Run the script with the wrong URL:
+APP_URL=http://localhost:5000 python scripts/first_session.py 2>&1 | grep -E "WebDriverException|ERR_" | head -2
+Expected output:
+selenium.common.exceptions.WebDriverException: Message: unknown error: net::ERR_CONNECTION_REFUSED
+Why this fails: the Python script runs on the host, but the browser runs inside the chrome container. Inside that container, localhost means the container itself. Always use the Compose service name (webapp) for URLs the browser will open.
+Step 3: Troubleshooting exercise, part 2: diagnose and fix a leaked session
+cat <<'EOF' > ~/selenium-lab/scripts/leak.py
+"""Deliberately forgets driver.quit() to simulate a crashed test."""
+import os
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+driver = webdriver.Remote(command_executor=os.getenv("GRID_URL", "http://localhost:4444"), options=Options())
+driver.get("http://webapp:5000/")
+print("leaked session:", driver.session_id)
+EOF
+python scripts/leak.py
+curl -s -X POST -H "Content-Type: application/json" \
+  --data '{"query":"{ grid { sessionCount } }"}' http://localhost:4444/graphql | jq -c '.data.grid'
+Expected output:
+leaked session: 1a2b3c4d5e6f...
+{"sessionCount":1}
+The Python process has exited, but the browser is still running. It will only be reclaimed after the node's session timeout, which defaults to 300 s. Find the session through the status API and delete it:
+curl -s http://localhost:4444/status | jq -r '.value.nodes[].slots[] | select(.session != null) | .session.sessionId'
+for SID in $(curl -s http://localhost:4444/status | jq -r '.value.nodes[].slots[] | select(.session != null) | .session.sessionId'); do
+  curl -s -X DELETE http://localhost:4444/session/$SID; echo
+done
+Expected output:
+1a2b3c4d5e6f...
+{"value":null}
+Verification
+file artifacts/home.png
+curl -s -X POST -H "Content-Type: application/json" \
+  --data '{"query":"{ grid { sessionCount } }"}' http://localhost:4444/graphql | jq -c '.data.grid'
+Expected output:
+artifacts/home.png: PNG image data, 1280 x 7xx, 8-bit/color RGBA, non-interlaced
+{"sessionCount":0}
+The PNG height can vary because it is the browser viewport. The key words are PNG image data.
+Task 4: Locator Strategies and Element Interactions
+You will complete a script that logs in, reads data from the task table and exercises the negative login path. It uses five different locator strategies.
+Step 1: Inspect the DOM you need to target
+You have no DevTools, so use curl and grep (or driver.page_source) to discover locators.
+curl -s -b /tmp/jar http://localhost:5000/tasks | grep -nE 'id="|class="' | head -20
+Expected output (excerpt):
+5:  <a id="home-link" href="/">Home</a>
+...
+21:<table id="task-table">
+25:    <tr class="task-row"><td class="task-title">Patch web servers</td><td class="task-priority">high</td></tr>
+Step 2: Create the starter script
+cat <<'EOF' > ~/selenium-lab/scripts/login_flow.py
+"""Task 4: locator strategies and basic interactions."""
+import os
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+GRID_URL = os.getenv("GRID_URL", "http://localhost:4444")
+APP_URL = os.getenv("APP_URL", "http://webapp:5000")
+def main():
+    driver = webdriver.Remote(command_executor=GRID_URL, options=Options())
+    driver.implicitly_wait(2)  # acceptable for this simple script; Task 5 explains why we drop it
+    try:
+        driver.get(f"{APP_URL}/login")
+        print(f"[1] title on /login: {driver.title}")
+# TODO 1: locate the username field By.ID "username" and type "admin"
+        # TODO 2: locate the password field By.NAME "password" and type "s3cret"
+        # TODO 3: click the submit button with the CSS selector "#login-form button[type='submit']"
+print(f"[2] after login URL: {driver.current_url}")
+# TODO 4: read the text of the page heading using By.TAG_NAME "h1"
+        heading = None
+        print(f"[3] heading: {heading}")
+# TODO 5: read the text of the element with ID "current-user"
+        user = None
+        print(f"[4] logged in as: {user}")
+# TODO 6: use driver.find_elements with the XPath
+        #         //table[@id='task-table']/tbody/tr[@class='task-row']
+        rows = []
+        print(f"[5] task rows: {len(rows)}")
+# TODO 7: from rows[0] (search relative to the row element!) read the text of
+        #         "td.task-title" and "td.task-priority" using By.CSS_SELECTOR
+        first_title, first_prio = None, None
+        print(f"[6] first task: {first_title} ({first_prio})")
+# Negative path: log out, then try a wrong password
+        driver.get(f"{APP_URL}/logout")
+        driver.get(f"{APP_URL}/login")
+        # TODO 8: log in as admin / wrong-password, then read the text of "div.error"
+        error = None
+        print(f"[7] negative login error: {error}")
+    finally:
+        driver.quit()
+if __name__ == "__main__":
+    main()
+EOF
+Specification:
+• Use exactly the locator strategy each TODO names. The point is to practise all of them.
+• In TODO 7, call find_element on the row WebElement rather than on driver, so the search is scoped to that row.
+• Do not add time.sleep() anywhere.
+Step 3: Complete the TODOs and run
+cd ~/selenium-lab
+nano scripts/login_flow.py
+python scripts/login_flow.py
+Expected output when the script is complete:
+[1] title on /login: TaskBoard - Login
+[2] after login URL: http://webapp:5000/tasks
+[3] heading: My Tasks
+[4] logged in as: admin
+[5] task rows: 2
+[6] first task: Patch web servers (high)
+[7] negative login error: Invalid username or password
+If you get stuck, compare with this reference implementation:
+cat <<'EOF' > ~/selenium-lab/solutions/login_flow_ref.py
+"""Reference solution for Task 4."""
+import os
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+GRID_URL = os.getenv("GRID_URL", "http://localhost:4444")
+APP_URL = os.getenv("APP_URL", "http://webapp:5000")
+def main():
+    driver = webdriver.Remote(command_executor=GRID_URL, options=Options())
+    driver.implicitly_wait(2)
+    try:
+        driver.get(f"{APP_URL}/login")
+        print(f"[1] title on /login: {driver.title}")
+        driver.find_element(By.ID, "username").send_keys("admin")
+        driver.find_element(By.NAME, "password").send_keys("s3cret")
+        driver.find_element(By.CSS_SELECTOR, "#login-form button[type='submit']").click()
+        print(f"[2] after login URL: {driver.current_url}")
+        heading = driver.find_element(By.TAG_NAME, "h1").text
+        print(f"[3] heading: {heading}")
+        user = driver.find_element(By.ID, "current-user").text
+        print(f"[4] logged in as: {user}")
+        rows = driver.find_elements(By.XPATH, "//table[@id='task-table']/tbody/tr[@class='task-row']")
+        print(f"[5] task rows: {len(rows)}")
+        first_title = rows[0].find_element(By.CSS_SELECTOR, "td.task-title").text
+        first_prio = rows[0].find_element(By.CSS_SELECTOR, "td.task-priority").text
+        print(f"[6] first task: {first_title} ({first_prio})")
+        driver.get(f"{APP_URL}/logout")
+        driver.get(f"{APP_URL}/login")
+        driver.find_element(By.ID, "username").send_keys("admin")
+        driver.find_element(By.NAME, "password").send_keys("wrong-password")
+        driver.find_element(By.ID, "login-btn").click()
+        error = driver.find_element(By.CSS_SELECTOR, "div.error").text
+        print(f"[7] negative login error: {error}")
+    finally:
+        driver.quit()
+if __name__ == "__main__":
+    main()
+EOF
+Step 4: Troubleshooting exercise: a broken locator
+Run a lookup with a typo in the ID and read the error carefully:
+python - <<'EOF'
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+d = webdriver.Remote(command_executor="http://localhost:4444", options=Options())
+try:
+    d.get("http://webapp:5000/login")
+    d.find_element(By.CSS_SELECTOR, "#user-name")
+except Exception as e:
+    print(type(e).__name__, "|", e.msg.splitlines()[0])
+    print("inputs on page:", [i.get_attribute("id") for i in d.find_elements(By.TAG_NAME, "input")])
+finally:
+    d.quit()
+EOF
+Expected output:
+NoSuchElementException | no such element: Unable to locate element: {"method":"css selector","selector":"#user-name"}
+inputs on page: ['username', 'password']
+Diagnostic approach: the message tells you the exact strategy and selector that failed. Listing the candidate elements from the live DOM then shows you the right value.
+Verification
+python scripts/login_flow.py | tee /tmp/task4.txt
+grep -c "^\[[1-7]\]" /tmp/task4.txt
+grep -F "[7] negative login error: Invalid username or password" /tmp/task4.txt
+grep -c "None" /tmp/task4.txt
+Expected output: the full seven-line listing, then 7, then the [7] line, then 0. A count of 0 for None means every TODO is filled.
+Task 5: Synchronisation: Explicit Waits, Dropdowns and Alerts
+TaskBoard's "Load statistics" button shows Loading... and only renders the result about 2.5 s later via fetch(). This is the classic source of flaky UI tests. In this task you prove the failure exists and then fix it properly.
+Step 1: Create the script
+cat <<'EOF' > ~/selenium-lab/scripts/dynamic.py
+"""Task 5: synchronisation, dropdowns and JavaScript alerts."""
+import os
+import time
+import uuid
+from selenium import webdriver
+from selenium.common.exceptions import NoSuchElementException
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.select import Select
+from selenium.webdriver.support.ui import WebDriverWait
+GRID_URL = os.getenv("GRID_URL", "http://localhost:4444")
+APP_URL = os.getenv("APP_URL", "http://webapp:5000")
+STATS_TIMEOUT = float(os.getenv("STATS_TIMEOUT", "10"))
+def login(driver, wait):
+    driver.get(f"{APP_URL}/login")
+    driver.find_element(By.ID, "username").send_keys("admin")
+    driver.find_element(By.ID, "password").send_keys("s3cret")
+    driver.find_element(By.ID, "login-btn").click()
+    wait.until(EC.url_contains("/tasks"))
+def main():
+    driver = webdriver.Remote(command_executor=GRID_URL, options=Options())
+    driver.implicitly_wait(0)  # explicit waits only - never mix implicit and explicit waits
+    wait = WebDriverWait(driver, timeout=10, poll_frequency=0.25)
+    try:
+        login(driver, wait)
+# 1. Dropdown handling with Select, then wait for the new row after the page reload
+        title = f"Upgrade kernel {uuid.uuid4().hex[:6]}"
+        driver.find_element(By.ID, "task-title").send_keys(title)
+        dropdown = Select(driver.find_element(By.ID, "priority"))
+        dropdown.select_by_visible_text("High")
+        chosen = dropdown.first_selected_option.get_attribute("value")
+        driver.find_element(By.ID, "add-task").click()
+        row = wait.until(EC.visibility_of_element_located(
+            (By.XPATH, f"//tr[td[@class='task-title' and normalize-space()='{title}']]")))
+        prio = row.find_element(By.CSS_SELECTOR, "td.task-priority").text
+        print(f"[1] added task '{title}' with priority {prio} (dropdown value: {chosen})")
+# 2. The naive approach: look for the result immediately
+        driver.find_element(By.ID, "load-stats").click()
+        try:
+            driver.find_element(By.ID, "stats-total")
+            print("[2] naive lookup succeeded (unexpected)")
+        except NoSuchElementException as exc:
+            status = driver.find_element(By.ID, "stats").text
+            print(f"[2] naive lookup failed: {type(exc).__name__}; #stats says '{status}'")
+# 3. The correct approach: an explicit wait for a specific condition
+        start = time.monotonic()
+        WebDriverWait(driver, STATS_TIMEOUT).until(
+            EC.visibility_of_element_located((By.ID, "stats-total")))
+        waited = time.monotonic() - start
+        print(f"[3] stats after explicit wait ({waited:.1f}s): {driver.find_element(By.ID, 'stats').text}")
+# 4. JavaScript confirm(): read the text, then dismiss (Cancel)
+        driver.find_element(By.ID, "clear-all").click()
+        alert = wait.until(EC.alert_is_present())
+        text = alert.text
+        alert.dismiss()
+        rows = driver.find_elements(By.CSS_SELECTOR, "tr.task-row")
+        print(f"[4] alert text: '{text}' -> dismissed, rows: {len(rows)}")
+# 5. JavaScript confirm(): accept (OK) and wait for the page to show the empty state
+        driver.find_element(By.ID, "clear-all").click()
+        wait.until(EC.alert_is_present()).accept()
+        empty = wait.until(EC.visibility_of_element_located((By.ID, "empty-row")))
+        print(f"[5] alert accepted, empty row text: {empty.text}")
+    finally:
+        driver.quit()
+if __name__ == "__main__":
+    main()
+EOF
+cd ~/selenium-lab
+python scripts/dynamic.py
+Expected output (task suffix and timing vary):
+[1] added task 'Upgrade kernel 4f9a1c' with priority high (dropdown value: high)
+[2] naive lookup failed: NoSuchElementException; #stats says 'Loading...'
+[3] stats after explicit wait (2.4s): Total tasks: 3, high priority: 2
+[4] alert text: 'Delete all tasks?' -> dismissed, rows: 3
+[5] alert accepted, empty row text: No tasks
+Notes on the techniques used:
+• WebDriverWait polls a condition every poll_frequency seconds. It returns as soon as the condition is true, and raises TimeoutException when the timeout expires. The script waited only about 2.4 s, not the full 10 s.
+• time.sleep(3) would also "work", but it always wastes the full 3 s and still fails when the server is slower than usual.
+• An implicit wait applies globally to every find_element. Mixing it with explicit waits can make timeouts add up unpredictably, which is why this script sets it to 0.
+Step 2: Troubleshooting exercise: timeout too short
+Simulate an under-sized wait, as happens when a backend gets slower in a staging environment:
+STATS_TIMEOUT=1 python scripts/dynamic.py 2>&1 | grep -E "^\[|TimeoutException" | head -4
+Expected output:
+[1] added task 'Upgrade kernel 9c2d7e' with priority high (dropdown value: high)
+[2] naive lookup failed: NoSuchElementException; #stats says 'Loading...'
+selenium.common.exceptions.TimeoutException: Message: 
+TimeoutException with an empty message means "the condition never became true in time". Fix it by sizing the timeout to the worst realistic latency, not the typical one.
+Step 3: Your turn: a custom wait condition
+until() accepts any callable that takes the driver and returns a truthy value. Append this experiment and complete the TODO:
+cat <<'EOF' > ~/selenium-lab/scripts/custom_wait.py
+"""Task 5 extension: a custom wait condition."""
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+d = webdriver.Remote(command_executor="http://localhost:4444", options=Options())
+try:
+    d.get("http://webapp:5000/login")
+    d.find_element(By.ID, "username").send_keys("admin")
+    d.find_element(By.ID, "password").send_keys("s3cret")
+    d.find_element(By.ID, "login-btn").click()
+    WebDriverWait(d, 10).until(lambda drv: drv.current_url.endswith("/tasks"))
+    d.find_element(By.ID, "load-stats").click()
+    # TODO: replace None with a lambda that returns True only when the text of
+    #       the element with ID "stats" starts with "Total tasks:"
+    condition = None
+    WebDriverWait(d, 10).until(condition)
+    print("custom wait ok:", d.find_element(By.ID, "stats").text)
+finally:
+    d.quit()
+EOF
+nano ~/selenium-lab/scripts/custom_wait.py
+python ~/selenium-lab/scripts/custom_wait.py
+Expected output:
+custom wait ok: Total tasks: 2, high priority: 1
+Hint: lambda drv: drv.find_element(By.ID, "stats").text.startswith("Total tasks:")
+Verification
+python scripts/dynamic.py | grep -E "^\[2\]|^\[5\]"
+python scripts/custom_wait.py
+Expected output:
+[2] naive lookup failed: NoSuchElementException; #stats says 'Loading...'
+[5] alert accepted, empty row text: No tasks
+custom wait ok: Total tasks: 2, high priority: 1
+Task 6: A pytest Framework with the Page Object Model
+Scripts do not scale. In this task you build a framework in which:
+• Page objects own the locators and the interactions for each page.
+• Tests contain only intent and assertions.
+• Fixtures manage the driver lifecycle.
+• Command-line options select the browser.
+Step 1: Project configuration and fixtures
+cd ~/selenium-lab/framework
+cat <<'EOF' > pytest.ini
+[pytest]
+testpaths = tests
+pythonpath = .
+addopts = -ra
+markers =
+    smoke: fast critical-path checks run as a pipeline gate
+EOF
+cat <<'EOF' > conftest.py
+import os
+import pytest
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options as ChromeOptions
+from selenium.webdriver.firefox.options import Options as FirefoxOptions
+def pytest_addoption(parser):
+    parser.addoption("--browser", default=os.getenv("BROWSER", "chrome"), choices=["chrome", "firefox"])
+    parser.addoption("--grid-url", default=os.getenv("GRID_URL", "http://localhost:4444"))
+    parser.addoption("--app-url", default=os.getenv("APP_URL", "http://webapp:5000"))
+def _options(browser):
+    if browser == "chrome":
+        opts = ChromeOptions()
+        opts.add_argument("--window-size=1280,900")
+    else:
+        opts = FirefoxOptions()
+        opts.add_argument("--width=1280")
+        opts.add_argument("--height=900")
+    return opts
+@pytest.fixture(scope="session")
+def browser_name(request):
+    return request.config.getoption("--browser")
+@pytest.fixture(scope="session")
+def base_url(request):
+    return request.config.getoption("--app-url").rstrip("/")
+@pytest.fixture
+def driver(request, browser_name):
+    drv = webdriver.Remote(command_executor=request.config.getoption("--grid-url"),
+                           options=_options(browser_name))
+    drv.implicitly_wait(0)
+    yield drv
+    drv.quit()
+EOF
+Step 2: Base and login page objects
+touch pages/__init__.py
+cat <<'EOF' > pages/base_page.py
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+class BasePage:
+    path = "/"
+def __init__(self, driver, base_url, timeout=10):
+        self.driver = driver
+        self.base_url = base_url
+        self.wait = WebDriverWait(driver, timeout)
+def open(self):
+        self.driver.get(self.base_url + self.path)
+        return self
+def find(self, locator):
+        return self.wait.until(EC.visibility_of_element_located(locator))
+def click(self, locator):
+        self.wait.until(EC.element_to_be_clickable(locator)).click()
+def type(self, locator, text):
+        element = self.find(locator)
+        element.clear()
+        element.send_keys(text)
+@property
+    def title(self):
+        return self.driver.title
+EOF
+cat <<'EOF' > pages/login_page.py
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from .base_page import BasePage
+from .tasks_page import TasksPage
+class LoginPage(BasePage):
+    path = "/login"
+    USERNAME = (By.ID, "username")
+    PASSWORD = (By.NAME, "password")
+    SUBMIT = (By.CSS_SELECTOR, "#login-form button[type='submit']")
+    ERROR = (By.CSS_SELECTOR, "div.error")
+def _submit(self, user, password):
+        self.type(self.USERNAME, user)
+        self.type(self.PASSWORD, password)
+        self.click(self.SUBMIT)
+def login_as(self, user, password):
+        self._submit(user, password)
+        self.wait.until(EC.url_contains("/tasks"))
+        return TasksPage(self.driver, self.base_url)
+def login_expecting_error(self, user, password):
+        self._submit(user, password)
+        return self
+def error_text(self):
+        return self.find(self.ERROR).text
+EOF
+Step 3: Complete the TasksPage page object
+cat <<'EOF' > pages/tasks_page.py
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.select import Select
+from .base_page import BasePage
+class TasksPage(BasePage):
+    path = "/tasks"
+    HEADING = (By.TAG_NAME, "h1")
+    CURRENT_USER = (By.ID, "current-user")
+    TITLE_INPUT = (By.ID, "task-title")
+    PRIORITY = (By.ID, "priority")
+    ADD = (By.ID, "add-task")
+    ROW_TITLES = (By.CSS_SELECTOR, "#task-table tbody tr.task-row td.task-title")
+    EMPTY_ROW = (By.ID, "empty-row")
+    LOAD_STATS = (By.ID, "load-stats")
+    STATS_TOTAL = (By.ID, "stats-total")
+    STATS_HIGH = (By.ID, "stats-high")
+    CLEAR_ALL = (By.ID, "clear-all")
+    ERROR = (By.CSS_SELECTOR, "div.error")
+def heading(self):
+        return self.find(self.HEADING).text
+def current_user(self):
+        return self.find(self.CURRENT_USER).text
+def task_titles(self):
+        return [e.text for e in self.driver.find_elements(*self.ROW_TITLES)]
+def submit_empty_title(self):
+        self.find(self.TITLE_INPUT).clear()
+        self.click(self.ADD)
+        return self.find(self.ERROR).text
+def add_task(self, title, priority_label="Medium"):
+        # TODO 1: type `title` into TITLE_INPUT (use self.type)
+        # TODO 2: choose `priority_label` in the PRIORITY dropdown by visible text (Select)
+        # TODO 3: click ADD
+        # TODO 4: wait until a <td class="task-title"> whose normalised text equals `title`
+        #         is visible (use self.find with an XPath locator)
+        return self
+def load_stats(self):
+        # TODO 5: click LOAD_STATS, wait for STATS_TOTAL and STATS_HIGH to be visible,
+        #         and return {"total": <int>, "high": <int>}
+        raise NotImplementedError
+def clear_all(self, accept=True):
+        # TODO 6: click CLEAR_ALL, wait for the alert (EC.alert_is_present), store its text,
+        #         accept() if accept is True (then wait for EMPTY_ROW), otherwise dismiss().
+        #         Return the alert text.
+        raise NotImplementedError
+EOF
+Specification for TasksPage:
+Method	Behaviour	Returns
+add_task(title, priority_label)	Fills the form, selects the priority by visible text ("Low", "Medium" or "High"), submits, and waits for the new row	self
+load_stats()	Clicks the button and waits for the asynchronous result. No sleep	e.g. {"total": 3, "high": 2}
+clear_all(accept)	Handles the confirm dialog. When accept=True, waits for the empty-state row	the alert text, "Delete all tasks?"
+Step 4: Write the tests
+cat <<'EOF' > tests/test_login.py
+import pytest
+from pages.login_page import LoginPage
+@pytest.mark.smoke
+def test_home_title(driver, base_url):
+    driver.get(base_url + "/")
+    assert driver.title == "TaskBoard - Home"
+@pytest.mark.smoke
+def test_valid_login(driver, base_url):
+    tasks = LoginPage(driver, base_url).open().login_as("admin", "s3cret")
+    assert tasks.heading() == "My Tasks"
+    assert tasks.current_user() == "admin"
+@pytest.mark.parametrize("user,password", [
+    ("admin", "wrong"),
+    ("nobody", "s3cret"),
+    ("", ""),
+])
+def test_invalid_login(driver, base_url, user, password):
+    page = LoginPage(driver, base_url).open().login_expecting_error(user, password)
+    assert page.error_text() == "Invalid username or password"
+    assert driver.current_url.endswith("/login")
+EOF
+cat <<'EOF' > tests/test_tasks.py
+import os
+import uuid
+import pytest
+from pages.login_page import LoginPage
+@pytest.fixture
+def tasks_page(driver, base_url):
+    return LoginPage(driver, base_url).open().login_as("admin", "s3cret")
+def test_default_tasks(tasks_page):
+    assert tasks_page.task_titles() == ["Patch web servers", "Rotate log files"]
+def test_add_task(tasks_page):
+    title = f"Deploy release {uuid.uuid4().hex[:6]}"
+    tasks_page.add_task(title, "High")
+    assert title in tasks_page.task_titles()
+def test_empty_title_rejected(tasks_page):
+    assert tasks_page.submit_empty_title() == "Title is required"
+def test_stats_after_adding_high_task(tasks_page):
+    tasks_page.add_task(f"Renew TLS certs {uuid.uuid4().hex[:6]}", "High")
+    assert tasks_page.load_stats() == {"total": 3, "high": 2}
+def test_cancel_delete_keeps_tasks(tasks_page):
+    assert tasks_page.clear_all(accept=False) == "Delete all tasks?"
+    assert len(tasks_page.task_titles()) == 2
+def test_delete_all(tasks_page):
+    tasks_page.clear_all(accept=True)
+    assert tasks_page.task_titles() == []
+def test_intentional_failure(tasks_page):
+    if os.getenv("FAIL_DEMO") != "1":
+        pytest.skip("set FAIL_DEMO=1 to demonstrate failure artifacts")
+    assert tasks_page.heading() == "My Projects"
+EOF
+Step 5: Complete the TODOs and run against Chrome
+nano pages/tasks_page.py
+pytest --browser chrome -v
+Expected output when the page object is complete (order and timings vary):
+tests/test_login.py::test_home_title PASSED
+tests/test_login.py::test_valid_login PASSED
+tests/test_login.py::test_invalid_login[admin-wrong] PASSED
+tests/test_login.py::test_invalid_login[nobody-s3cret] PASSED
+tests/test_login.py::test_invalid_login[-] PASSED
+tests/test_tasks.py::test_default_tasks PASSED
+tests/test_tasks.py::test_add_task PASSED
+tests/test_tasks.py::test_empty_title_rejected PASSED
+tests/test_tasks.py::test_stats_after_adding_high_task PASSED
+tests/test_tasks.py::test_cancel_delete_keeps_tasks PASSED
+tests/test_tasks.py::test_delete_all PASSED
+tests/test_tasks.py::test_intentional_failure SKIPPED (set FAIL_DEMO=1 ...)
+...
+=================== 11 passed, 1 skipped in 4x.xxs ===================
+If you are stuck, here is the reference implementation:
+cat <<'EOF' > ~/selenium-lab/solutions/tasks_page_ref.py
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.select import Select
+from .base_page import BasePage
+class TasksPage(BasePage):
+    path = "/tasks"
+    HEADING = (By.TAG_NAME, "h1")
+    CURRENT_USER = (By.ID, "current-user")
+    TITLE_INPUT = (By.ID, "task-title")
+    PRIORITY = (By.ID, "priority")
+    ADD = (By.ID, "add-task")
+    ROW_TITLES = (By.CSS_SELECTOR, "#task-table tbody tr.task-row td.task-title")
+    EMPTY_ROW = (By.ID, "empty-row")
+    LOAD_STATS = (By.ID, "load-stats")
+    STATS_TOTAL = (By.ID, "stats-total")
+    STATS_HIGH = (By.ID, "stats-high")
+    CLEAR_ALL = (By.ID, "clear-all")
+    ERROR = (By.CSS_SELECTOR, "div.error")
+def heading(self):
+        return self.find(self.HEADING).text
+def current_user(self):
+        return self.find(self.CURRENT_USER).text
+def task_titles(self):
+        return [e.text for e in self.driver.find_elements(*self.ROW_TITLES)]
+def submit_empty_title(self):
+        self.find(self.TITLE_INPUT).clear()
+        self.click(self.ADD)
+        return self.find(self.ERROR).text
+def add_task(self, title, priority_label="Medium"):
+        self.type(self.TITLE_INPUT, title)
+        Select(self.find(self.PRIORITY)).select_by_visible_text(priority_label)
+        self.click(self.ADD)
+        self.find((By.XPATH, f"//td[@class='task-title' and normalize-space()='{title}']"))
+        return self
+def load_stats(self):
+        self.click(self.LOAD_STATS)
+        total = self.find(self.STATS_TOTAL).text
+        high = self.find(self.STATS_HIGH).text
+        return {"total": int(total), "high": int(high)}
+def clear_all(self, accept=True):
+        self.click(self.CLEAR_ALL)
+        alert = self.wait.until(EC.alert_is_present())
+        text = alert.text
+        if accept:
+            alert.accept()
+            self.find(self.EMPTY_ROW)
+        else:
+            alert.dismiss()
+        return text
+EOF
+# Only if you want to use the reference:
+# cp ~/selenium-lab/solutions/tasks_page_ref.py ~/selenium-lab/framework/pages/tasks_page.py
+Step 6: Cross-browser run and marker selection
+pytest --browser firefox -q
+pytest --browser chrome -m smoke -q
+Expected output:
+...........s                                                    [100%]
+11 passed, 1 skipped in 5x.xxs
+..                                                              [100%]
+2 passed, 10 deselected in x.xxs
+Verification
+cd ~/selenium-lab/framework
+grep -c "TODO" pages/tasks_page.py
+pytest --browser chrome -q 2>&1 | tail -1
+pytest --browser firefox -q 2>&1 | tail -1
+Expected output:
+0
+11 passed, 1 skipped in ...
+11 passed, 1 skipped in ...
+The 0 means you removed the TODO comments once you completed them. If you are using the reference solution, it contains no TODOs.
+Task 7: Failure Artifacts, HTML/JUnit Reports and Parallel Execution
+A failed UI test with no evidence wastes engineering time. In this task you add a pytest hook that captures a screenshot and the page source the moment a test fails, and embeds the screenshot in the HTML report.
+Step 1: Add the failure-capture hook
+Replace conftest.py with the full version below. The fixtures are unchanged; the hook at the bottom is new.
+cd ~/selenium-lab/framework
+cat <<'EOF' > conftest.py
+import os
+import pathlib
+import re
+import pytest
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options as ChromeOptions
+from selenium.webdriver.firefox.options import Options as FirefoxOptions
+ARTIFACTS = pathlib.Path(os.getenv("ARTIFACTS_DIR", "artifacts"))
+def pytest_addoption(parser):
+    parser.addoption("--browser", default=os.getenv("BROWSER", "chrome"), choices=["chrome", "firefox"])
+    parser.addoption("--grid-url", default=os.getenv("GRID_URL", "http://localhost:4444"))
+    parser.addoption("--app-url", default=os.getenv("APP_URL", "http://webapp:5000"))
+def _options(browser):
+    if browser == "chrome":
+        opts = ChromeOptions()
+        opts.add_argument("--window-size=1280,900")
+    else:
+        opts = FirefoxOptions()
+        opts.add_argument("--width=1280")
+        opts.add_argument("--height=900")
+    return opts
+@pytest.fixture(scope="session")
+def browser_name(request):
+    return request.config.getoption("--browser")
+@pytest.fixture(scope="session")
+def base_url(request):
+    return request.config.getoption("--app-url").rstrip("/")
+@pytest.fixture
+def driver(request, browser_name):
+    drv = webdriver.Remote(command_executor=request.config.getoption("--grid-url"),
+                           options=_options(browser_name))
+    drv.implicitly_wait(0)
+    yield drv
+    drv.quit()
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """On a failure in the test body, save screenshot + DOM and attach the PNG to pytest-html."""
+    outcome = yield
+    report = outcome.get_result()
+    if report.when != "call" or not report.failed:
+        return
+    drv = item.funcargs.get("driver")
+    if drv is None:
+        return
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    browser = item.config.getoption("--browser")
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", item.name)
+    png = ARTIFACTS / f"FAILED_{browser}_{safe}.png"
+    drv.save_screenshot(str(png))
+    (ARTIFACTS / f"FAILED_{browser}_{safe}.html").write_text(drv.page_source, encoding="utf-8")
+    try:
+        import pytest_html
+        extras = getattr(report, "extras", [])
+        extras.append(pytest_html.extras.png(drv.get_screenshot_as_base64(), "failure screenshot"))
+        extras.append(pytest_html.extras.url(drv.current_url, "page URL"))
+        report.extras = extras
+    except ImportError:
+        pass
+EOF
+The hook works because pytest builds the report for the call phase before fixture teardown runs. At that moment the browser is still open, showing the failing state.
+Step 2: Trigger a controlled failure and produce reports
+FAIL_DEMO=1 pytest --browser chrome \
+  --html=artifacts/report.html --self-contained-html \
+  --junitxml=artifacts/junit.xml -q 2>&1 | tail -4
+echo "pytest exit code: ${PIPESTATUS[0]}"
+ls -1 artifacts/
+Expected output:
+FAILED tests/test_tasks.py::test_intentional_failure - AssertionError: assert 'My Tasks' == 'My Projects'
+...
+1 failed, 11 passed in 4x.xxs
+pytest exit code: 1
+FAILED_chrome_test_intentional_failure.html
+FAILED_chrome_test_intentional_failure.png
+junit.xml
+report.html
+Inspect the evidence without a browser:
+file artifacts/FAILED_chrome_test_intentional_failure.png
+grep -o "<h1>[^<]*</h1>" artifacts/FAILED_chrome_test_intentional_failure.html
+python3 - <<'EOF'
+import xml.etree.ElementTree as ET
+s = ET.parse("artifacts/junit.xml").getroot().find("testsuite")
+print({k: s.get(k) for k in ("tests", "failures", "errors", "skipped")})
+EOF
+Expected output:
+artifacts/FAILED_chrome_test_intentional_failure.png: PNG image data, ...
+<h1>My Tasks</h1>
+{'tests': '12', 'failures': '1', 'errors': '0', 'skipped': '0'}
+Step 3: Run in parallel across the Grid
+Each Chrome node has two slots. Compare serial and parallel execution:
+/usr/bin/time -f "serial:   %e s" pytest --browser chrome -q -p no:randomly 2>&1 | tail -1
+/usr/bin/time -f "parallel: %e s" pytest --browser chrome -q -n 2 2>&1 | tail -1
+Expected output (absolute times depend on your VM):
+serial:   45.xx s
+parallel: 26.xx s
+The parallel run is noticeably faster. This works safely because:
+• every test gets its own browser session through the function-scoped fixture,
+• TaskBoard stores data per session cookie, and
+• tests use unique titles generated with uuid.
+If you ran -n 4 with only two Chrome slots, the extra requests would wait in the Grid's session queue. While they wait, you can see the queue size with GraphQL { grid { sessionQueueSize } }.
+Verification
+cd ~/selenium-lab/framework
+test -s artifacts/report.html && echo "report ok"
+grep -c "test_intentional_failure" artifacts/report.html
+ls artifacts/FAILED_chrome_test_intentional_failure.png && echo "screenshot ok"
+pytest --browser firefox -q -n 2 2>&1 | tail -1
+Expected output:
+report ok
+<a number greater than 0>
+artifacts/FAILED_chrome_test_intentional_failure.png
+screenshot ok
+11 passed, 1 skipped in ...
+Task 8: Containerised Test Runner and CI Pipeline Script
+Build agents should not need a hand-crafted virtualenv. In this task you package the suite as an image, run it inside the Compose network, and orchestrate everything with a pipeline script that a CI system (Jenkins, GitLab CI, GitHub Actions) could call.
+Step 1: Test-runner image
+cd ~/selenium-lab/framework
+cat <<'EOF' > .dockerignore
+artifacts/
+__pycache__/
+**/__pycache__/
+.pytest_cache/
+EOF
+cat <<'EOF' > Dockerfile
+FROM python:3.10-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /tests
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+ENTRYPOINT ["pytest", "-p", "no:cacheprovider"]
+EOF
+Step 2: Final Compose file with a tests service
+cat <<'EOF' > ~/selenium-lab/docker-compose.yml
+services:
+  webapp:
+    build: ./app
+    image: taskboard:lab
+    ports:
+      - "5000:5000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+selenium-hub:
+    image: selenium/hub:4.18.1-20240224
+    ports:
+      - "4444:4444"
+chrome:
+    image: selenium/node-chrome:4.18.1-20240224
+    shm_size: "1gb"
+    depends_on:
+      - selenium-hub
+    environment:
+      SE_EVENT_BUS_HOST: selenium-hub
+      SE_EVENT_BUS_PUBLISH_PORT: "4442"
+      SE_EVENT_BUS_SUBSCRIBE_PORT: "4443"
+      SE_NODE_MAX_SESSIONS: "2"
+      SE_NODE_OVERRIDE_MAX_SESSIONS: "true"
+firefox:
+    image: selenium/node-firefox:4.18.1-20240224
+    shm_size: "1gb"
+    depends_on:
+      - selenium-hub
+    environment:
+      SE_EVENT_BUS_HOST: selenium-hub
+      SE_EVENT_BUS_PUBLISH_PORT: "4442"
+      SE_EVENT_BUS_SUBSCRIBE_PORT: "4443"
+      SE_NODE_MAX_SESSIONS: "2"
+      SE_NODE_OVERRIDE_MAX_SESSIONS: "true"
+tests:
+    build: ./framework
+    image: taskboard-tests:lab
+    profiles: ["tests"]
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    depends_on:
+      webapp:
+        condition: service_healthy
+      selenium-hub:
+        condition: service_started
+    environment:
+      GRID_URL: http://selenium-hub:4444
+      APP_URL: http://webapp:5000
+      ARTIFACTS_DIR: /tests/artifacts
+      BROWSER: chrome
+    volumes:
+      - ./artifacts/ci:/tests/artifacts
+EOF
+Notes on the tests service:
+• profiles: ["tests"] keeps the runner out of a plain docker compose up.
+• user: makes report files belong to you rather than root.
+• Inside the network the Grid is selenium-hub:4444, which is why GRID_URL differs from the host value.
+Step 3: Pipeline script with readiness gate, smoke gate and full matrix
+cat <<'EOF' > ~/selenium-lab/run_ci.sh
+#!/usr/bin/env bash
+# CI pipeline: start stack -> wait for Grid -> smoke gate -> full cross-browser suite.
+set -euo pipefail
+cd "$(dirname "$0")"
+export HOST_UID="$(id -u)" HOST_GID="$(id -g)"
+echo "==> Starting stack"
+docker compose up -d --build webapp selenium-hub chrome firefox
+docker compose build tests
+echo "==> Waiting for Selenium Grid (2 nodes)"
+ready=0
+for i in $(seq 1 60); do
+  if curl -sf http://localhost:4444/status | jq -e '.value.ready and (.value.nodes | length) == 2' >/dev/null; then
+    ready=1
+    break
+  fi
+  sleep 2
+done
+if [ "$ready" -ne 1 ]; then
+  echo "Grid did not become ready" >&2
+  docker compose logs --tail=30 selenium-hub chrome firefox >&2
+  exit 2
+fi
+echo "Grid ready"
+mkdir -p artifacts/ci
+rm -f artifacts/ci/*
+echo "==> Smoke gate (chrome)"
+if ! docker compose run --rm -e BROWSER=chrome tests -m smoke -q \
+      --junitxml=/tests/artifacts/junit-smoke.xml; then
+  echo "Smoke gate failed - skipping full suite" >&2
+  exit 1
+fi
+rc=0
+for b in chrome firefox; do
+  echo "==> Full suite on $b"
+  docker compose run --rm -e BROWSER="$b" tests -n 2 -q \
+    --html="/tests/artifacts/report-$b.html" --self-contained-html \
+    --junitxml="/tests/artifacts/junit-$b.xml" || rc=$?
+done
+echo "==> Pipeline finished with exit code $rc"
+exit "$rc"
+EOF
+chmod +x ~/selenium-lab/run_ci.sh
+cd ~/selenium-lab
+./run_ci.sh
+Expected output (key lines):
+==> Starting stack
+...
+==> Waiting for Selenium Grid (2 nodes)
+Grid ready
+==> Smoke gate (chrome)
+..                                                               [100%]
+2 passed, 10 deselected in ...
+==> Full suite on chrome
+...........s                                                     [100%]
+11 passed, 1 skipped in ...
+==> Full suite on firefox
+...........s                                                     [100%]
+11 passed, 1 skipped in ...
+==> Pipeline finished with exit code 0
+Step 4: Prove the pipeline fails correctly
+A pipeline that always returns 0 is worse than none. Inject the failure demo into the containerised run:
+cd ~/selenium-lab
+HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose run --rm -e FAIL_DEMO=1 -e BROWSER=firefox \
+  tests -q -k intentional_failure; echo "exit code: $?"
+ls artifacts/ci/ | grep FAILED
+Expected output:
+F                                                                [100%]
+...
+1 failed, 11 deselected in ...
+exit code: 1
+FAILED_firefox_test_intentional_failure.html
+FAILED_firefox_test_intentional_failure.png
+Re-run ./run_ci.sh so the CI artifacts reflect a clean run. The script clears artifacts/ci at the start.
+./run_ci.sh > /tmp/ci.log 2>&1; echo "exit code: $?"
+Expected output:
+exit code: 0
+Verification
+cd ~/selenium-lab
+ls -l artifacts/ci/
+for f in artifacts/ci/junit-chrome.xml artifacts/ci/junit-firefox.xml; do
+  python3 -c "import xml.etree.ElementTree as E,sys; s=E.parse(sys.argv[1]).getroot().find('testsuite'); print(sys.argv[1], s.get('tests'), 'tests,', s.get('failures'), 'failures,', s.get('skipped'), 'skipped')" "$f"
+done
+stat -c '%U' artifacts/ci/report-chrome.html
+Expected output:
+-rw-r--r-- 1 <you> <you> ... junit-chrome.xml
+-rw-r--r-- 1 <you> <you> ... junit-firefox.xml
+-rw-r--r-- 1 <you> <you> ... junit-smoke.xml
+-rw-r--r-- 1 <you> <you> ... report-chrome.html
+-rw-r--r-- 1 <you> <you> ... report-firefox.html
+artifacts/ci/junit-chrome.xml 12 tests, 0 failures, 1 skipped
+artifacts/ci/junit-firefox.xml 12 tests, 0 failures, 1 skipped
+<your username>
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	Your user's docker group membership is not active yet	Log out and reconnect over SSH. Check with id -nG | grep docker
+urllib3.exceptions.MaxRetryError ... localhost:4444 ... Connection refused	Hub container not running or still starting	docker compose ps, docker compose logs selenium-hub, then wait for /status to report ready: true
+/status shows ready: false or nodes length 0	Nodes cannot reach the event bus, or a wrong SE_EVENT_BUS_* value	docker compose logs chrome, check the env vars, then docker compose up -d --force-recreate chrome firefox
+WebDriverException: unknown error: net::ERR_CONNECTION_REFUSED or ERR_NAME_NOT_RESOLVED	The browser was given localhost:5000, or the test runner and Grid are on different networks	Use http://webapp:5000 for browser URLs. Run the test container through the same Compose project
+SessionNotCreatedException: Could not start a new session	Browser name has no matching node, or the node crashed	Check the stereotypes with curl -s localhost:4444/status | jq '.value.nodes[].slots[0].stereotype'
+Tests hang about 5 minutes and then fail on session creation	All slots are held by leaked sessions; new requests queue until timeout	Make sure every path calls driver.quit(). Delete leaked sessions with curl -X DELETE localhost:4444/session/<id> (Task 3)
+session deleted because of page crash / tab crashed	/dev/shm too small	Keep shm_size: "1gb" (or more) on the node services
+NoSuchElementException	Wrong locator, or the element is not rendered yet	Inspect the DOM with curl or driver.page_source. For dynamic content use WebDriverWait, not find_element
+TimeoutException: Message: (empty)	The wait condition never became true within the timeout	Check the condition is the right one (visible vs present), then raise the timeout to the realistic worst case
+UnexpectedAlertPresentException	A confirm() or alert() is open and a command was sent to the page	Wait with EC.alert_is_present(), then accept() or dismiss() before any other command
+StaleElementReferenceException	The page reloaded (for example after a form POST) and you reused an old element	Re-locate elements after navigation. Page objects store locators, not elements
+ModuleNotFoundError: No module named 'pages'	pytest run from the wrong directory, or pages/__init__.py missing	cd ~/selenium-lab/framework, check pytest.ini has pythonpath = ., then touch pages/__init__.py
+Test files in artifacts/ci are owned by root	HOST_UID/HOST_GID not exported before docker compose run	Use run_ci.sh, or prefix the command with HOST_UID=$(id -u) HOST_GID=$(id -g). To repair: sudo chown -R $USER: artifacts
+Parallel run slower than expected or the VM swaps	Too many concurrent browsers for 2 vCPU / 4 GB	Use -n 2, lower SE_NODE_MAX_SESSIONS, or stop the unused browser node
+HTML report has no embedded screenshot	pytest-html not installed in that environment, or the failure happened in setup rather than call	pip show pytest-html. The hook only handles report.when == "call"
+Challenge Extension
+Data-driven regression with a custom expected condition and a full browser matrix.
+Product management wants the login rules and the task workflow covered by a data table that non-programmers can edit. Implement the following without changing TaskBoard:
+1. Create framework/data/login_cases.csv with the columns username,password,expected. expected is either ok or error. Include at least six rows covering the following:
+• valid credentials,
+• a wrong password,
+• an unknown user,
+• empty fields,
+• case sensitivity (Admin),
+• surrounding whitespace in the username.
+2. Write framework/tests/test_login_data.py. It must load the CSV at collection time and use pytest.mark.parametrize with readable ids (for example admin-ok). Each case asserts either a successful landing on /tasks or the error message.
+3. Add a reusable custom wait condition class row_count_is(locator, n) in framework/pages/conditions.py. It must implement __call__(self, driver) and return the list of elements when exactly n match. Use it in a new test that adds three tasks with different priorities and waits for exactly five rows.
+4. Extend run_ci.sh so the browser list comes from a BROWSERS environment variable (default "chrome firefox"). The script must print a final summary table of tests/failures/skipped per browser, parsed from the JUnit XML files.
+Acceptance criteria:
+• pytest --browser chrome -k login_data -v shows one test per CSV row with readable IDs, and all of them pass.
+• Editing one CSV row's expected value to the wrong value makes exactly one test fail, with a screenshot in artifacts/.
+• BROWSERS=firefox ./run_ci.sh runs only Firefox and prints the summary table.
+Validation Checklist
+Run this script after finishing all tasks. It re-checks every task and prints PASS or FAIL for each.
+cat <<'EOF' > ~/selenium-lab/validate.sh
+#!/usr/bin/env bash
+cd ~/selenium-lab || exit 1
+source .venv/bin/activate
+pass=0; fail=0
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "PASS  $desc"; pass=$((pass+1));
+  else echo "FAIL  $desc"; fail=$((fail+1)); fi
+}
+gql() {
+  curl -s -X POST -H "Content-Type: application/json" --data "{\"query\":\"$1\"}" http://localhost:4444/graphql
+}
+export -f gql
+check "T1 webapp /healthz returns ok"        bash -c '[ "$(curl -s http://localhost:5000/healthz)" = "ok" ]'
+check "T1 webapp container healthy"          bash -c 'docker compose ps webapp | grep -q "(healthy)"'
+check "T2 grid ready with 2 nodes"           bash -c 'curl -s http://localhost:4444/status | jq -e ".value.ready and (.value.nodes|length)==2"'
+check "T2 grid exposes 4 slots"              bash -c 'gql "{ grid { totalSlots } }" | jq -e ".data.grid.totalSlots==4"'
+check "T3 home screenshot is a PNG"          bash -c 'file artifacts/home.png | grep -q "PNG image data"'
+check "T3 no leaked sessions on the grid"    bash -c 'gql "{ grid { sessionCount } }" | jq -e ".data.grid.sessionCount==0"'
+check "T4 login_flow.py completes all steps" bash -c 'python scripts/login_flow.py | grep -qF "[7] negative login error: Invalid username or password"'
+check "T5 dynamic.py handles waits+alerts"   bash -c 'python scripts/dynamic.py | grep -qF "[5] alert accepted, empty row text: No tasks"'
+check "T5 custom wait implemented"           bash -c 'python scripts/custom_wait.py | grep -q "custom wait ok: Total tasks:"'
+check "T6 TasksPage has no TODOs left"       bash -c '! grep -q TODO framework/pages/tasks_page.py'
+check "T6 suite passes on chrome"            bash -c 'cd framework && pytest -q -p no:cacheprovider -n 2 --browser chrome'
+check "T6 suite passes on firefox"           bash -c 'cd framework && pytest -q -p no:cacheprovider -n 2 --browser firefox'
+check "T7 failure screenshot captured"       bash -c 'file framework/artifacts/FAILED_chrome_test_intentional_failure.png | grep -q PNG'
+check "T7 HTML report generated"             test -s framework/artifacts/report.html
+check "T8 run_ci.sh is executable"           test -x run_ci.sh
+for b in chrome firefox; do
+  check "T8 CI report for $b exists"         test -s artifacts/ci/report-$b.html
+  check "T8 CI junit for $b has 0 failures"  python3 -c "import xml.etree.ElementTree as E,sys; s=E.parse('artifacts/ci/junit-$b.xml').getroot().find('testsuite'); sys.exit(0 if int(s.get('tests'))>0 and s.get('failures')=='0' and s.get('errors')=='0' else 1)"
+done
+check "T8 CI artifacts owned by student"     bash -c '[ "$(stat -c %U artifacts/ci/report-chrome.html)" = "$USER" ]'
+echo "--------------------------------------"
+echo "Passed: $pass   Failed: $fail"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x ~/selenium-lab/validate.sh
+~/selenium-lab/validate.sh
+Expected output:
+PASS  T1 webapp /healthz returns ok
+PASS  T1 webapp container healthy
+PASS  T2 grid ready with 2 nodes
+PASS  T2 grid exposes 4 slots
+PASS  T3 home screenshot is a PNG
+PASS  T3 no leaked sessions on the grid
+PASS  T4 login_flow.py completes all steps
+PASS  T5 dynamic.py handles waits+alerts
+PASS  T5 custom wait implemented
+PASS  T6 TasksPage has no TODOs left
+PASS  T6 suite passes on chrome
+PASS  T6 suite passes on firefox
+PASS  T7 failure screenshot captured
+PASS  T7 HTML report generated
+PASS  T8 run_ci.sh is executable
+PASS  T8 CI report for chrome exists
+PASS  T8 CI junit for chrome has 0 failures
+PASS  T8 CI report for firefox exists
+PASS  T8 CI junit for firefox has 0 failures
+PASS  T8 CI artifacts owned by student
+--------------------------------------
+Passed: 20   Failed: 0
+Cleanup
+Stop and remove the containers, the network and the locally built images:
+cd ~/selenium-lab
+docker compose --profile tests down --rmi local --remove-orphans
+docker compose ps -a
+Expected output:
+NAME      IMAGE     COMMAND   SERVICE   CREATED   STATUS    PORTS
+Optionally free the disk space used by the Selenium images (about 3 GB):
+docker image rm selenium/hub:4.18.1-20240224 selenium/node-chrome:4.18.1-20240224 selenium/node-firefox:4.18.1-20240224
+docker image prune -f
+Optionally remove the project and the virtual environment:
+deactivate 2>/dev/null || true
+rm -rf ~/selenium-lab
+Summary and Key Takeaways
+• Selenium WebDriver is an HTTP protocol client. Every Python call (get, find_element, click) becomes a W3C WebDriver REST request. Understanding the raw calls makes errors such as no such element or session not created easy to interpret.
+• Selenium Grid 4 in Docker is the headless-server answer. The images bundle browser, driver and virtual display. You operate the Grid through /status and GraphQL, and size it with SE_NODE_MAX_SESSIONS and shm_size.
+• Network context matters. The browser runs in a container, so the URLs it opens must be resolvable from inside the Compose network (webapp:5000), not from the host.
+• Locators should be stable and intentional. Prefer IDs and name attributes, scope CSS/XPath searches to a parent element, and diagnose failures from the live DOM.
+• Synchronise with explicit waits only. Use WebDriverWait with expected_conditions or custom callables. Avoid time.sleep, and never mix implicit and explicit waits.
+• Dropdowns and dialogs have dedicated APIs. Use Select for <select> elements, and EC.alert_is_present() with accept()/dismiss() for confirm() dialogs.
+• The Page Object Model and pytest fixtures make suites maintainable. Locators live in one place, tests read like specifications, and the driver lifecycle (including quit()) is guaranteed.
+• Failures must produce evidence. A pytest_runtest_makereport hook captures screenshots and DOM at the moment of failure. pytest-html and JUnit XML make the results consumable by people and by CI.
+• Parallelism needs isolation. Use one browser session per test, unique test data and per-session application state. The Grid queues any requests beyond the available slots.
+• Pipelines must be honest. A containerised runner, readiness polling, a smoke gate and propagated exit codes turn a test suite into a reliable quality gate.
+
+ 
