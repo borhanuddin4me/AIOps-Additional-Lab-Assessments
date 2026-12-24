@@ -1,0 +1,1513 @@
+RHEL SysOps Intensive: Package, Service, Storage and Firewall Administration on Rocky Linux Containers and an LVM Loop-Device Lab
+Overview
+Scenario. You are the on-call SysOps engineer at Acme Logistics. Two new RHEL-compatible servers must go into service today:
+• app01 (Rocky Linux 9) hosts the internal web portal.
+• bkp01 (AlmaLinux 9) is the backup server that pulls data from app01.
+The virtualisation host is your Ubuntu 22.04 machine. The storage team has given you two raw 1 GiB "disks", which are sparse files attached as loop devices. You will turn them into an LVM-backed backup volume, provision both servers, and secure them. When the backup volume nearly fills up, you will extend it online.
+Why containers and a host-side LVM lab? The two servers are systemd-enabled containers. They use the real RHEL tooling (dnf, rpm, systemctl, firewalld, NetworkManager, sshd, cron). They share the Ubuntu host kernel, which has three consequences:
+• Block-device work (partitioning, LVM, XFS, swap) is done on the host with the same commands RHEL uses.
+• SELinux cannot be enforced, because Ubuntu's kernel uses AppArmor. SELinux is covered as command and runbook practice against the real policy store.
+• Kernel modules are loaded on the host.
+What you will build
+            Ubuntu 22.04 host  (Docker, LVM, XFS, loop devices)
+ +------------------------------------------------------------------+
+ | disk1.img -> /dev/loopX -> loopXp1 (GPT) --+                       |
+ | disk2.img -> /dev/loopY -> loopYp1 (MBR) --+--> vg_lab             |
+ |                                            |    lv_backup (XFS)    |
+ |                                            |    lv_swap   (swap)   |
+ |   /srv/rhel-lab/backup  <-- lv_backup ------+                       |
+ |          |                                                       |
+ |   docker network rhelnet 172.30.0.0/24                           |
+ |   +---------------------------+     +---------------------------+ |
+ |   | app01  172.30.0.10        |<----| bkp01  172.30.0.20        | |
+ |   | Rocky Linux 9 (systemd)   | ssh | AlmaLinux 9 (systemd)     | |
+ |   | httpd :82, firewalld, NM  |rsync| timer + cron backups      | |
+ |   | users/ACL/sudo, sshd      |     | /backup = lv_backup       | |
+ |   +---------------------------+     +---------------------------+ |
+ +------------------------------------------------------------------+
+Estimated time: 2.5 to 3 hours.
+Part	Topic	Time
+Setup	Host tooling, Docker, kernel modules	15 min
+Task 1	Partitions, LVM, XFS, swap and fstab on loop devices	20 min
+Task 2	Build and boot systemd-enabled Rocky and Alma servers	15 min
+Task 3	Software management with dnf, rpm and a local repository	20 min
+Task 4	Users, groups, password policy, sudo and ACLs	25 min
+Task 5	systemd services, journal, troubleshooting, SELinux runbook	25 min
+Task 6	firewalld zones, services, rich rules and nmcli	25 min
+Task 7	SSH hardening, key auth, backups with systemd timers and cron	30 min
+Task 8	Capacity incident: online LVM and swap extension	15 min
+Learning Objectives
+By the end of this lab you will be able to:
+1. Partition block devices with parted (GPT) and fdisk (MBR), then build LVM physical volumes, volume groups and logical volumes.
+2. Create XFS file systems and swap, and mount them persistently by UUID in /etc/fstab with safe options.
+3. Extend a volume group and grow an XFS logical volume online, and explain why XFS cannot shrink.
+4. Run and inspect systemd-based RHEL-family systems: targets, unit status, drop-in overrides, restart policies and persistent journals.
+5. Manage software with dnf and rpm: query, verify, find which package provides a file, read transaction history, and publish and consume a GPG-checked local repository.
+6. Manage local users and groups, password aging (chage, login.defs), least-privilege sudo rules, and collaborative directories with setgid and POSIX ACLs.
+7. Configure firewalld with zones, predefined and custom services, rich rules, and runtime versus permanent configuration.
+8. Manage connections with nmcli, and bind interfaces to firewall zones.
+9. Harden OpenSSH with sshd_config.d drop-ins, use key-based authentication between hosts, and automate backups with rsync, tar, systemd timers and cron.
+10. Write the SELinux commands (semanage port, semanage fcontext, restorecon) that a non-standard web port and content directory need on an enforcing RHEL host.
+Prerequisites
+Knowledge
+• Comfortable with the Linux shell: navigation, file permissions, editing files, pipes and redirection.
+• Basic understanding of block devices, file systems, TCP ports and services.
+• You have used systemctl and a package manager at least once.
+Machine
+• Ubuntu 22.04 LTS x86_64, 2 vCPU, at least 4 GB RAM, at least 10 GB free disk.
+• A non-root user with passwordless sudo, and Internet access.
+Conventions used in this guide
+• The first line of every code block tells you where to run it:
+• # [host] means the Ubuntu SSH session.
+• # [app01] means inside the app01 container. Open it with docker exec -it app01 bash.
+• # [bkp01] means inside the bkp01 container. Open it with docker exec -it bkp01 bash.
+• Container shells run as root. Type exit to return to the host.
+• Loop device numbers such as /dev/loop10 are examples. Yours will differ.
+Lab Environment Setup
+Step 1: Check resources
+# [host]
+nproc; free -h | head -2; df -h ~ | tail -1
+stat -fc %T /sys/fs/cgroup/
+Expected output (key lines):
+2
+Mem:           3.8Gi ...
+/dev/sda1   29G  6.1G   23G  22% /
+cgroup2fs
+cgroup2fs confirms cgroup v2, which the container flags in Task 2 assume.
+Step 2: Install host tooling
+# [host]
+sudo apt-get update
+sudo apt-get install -y docker.io lvm2 xfsprogs parted fdisk util-linux acl rsync curl openssh-client
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+Group membership only applies to new logins. Log out of SSH, reconnect, and then continue.
+# [host]
+id -nG | grep -qw docker && echo "docker group active"
+docker version --format 'Client {{.Client.Version}} / Server {{.Server.Version}}'
+docker info --format 'cgroup driver={{.CgroupDriver}} cgroup version={{.CgroupVersion}}'
+lvm version | head -1
+xfs_repair -V
+Expected output (versions may be newer):
+docker group active
+Client 24.0.7 / Server 24.0.7
+cgroup driver=systemd cgroup version=2
+  LVM version:     2.03.11(2) (2021-01-08)
+xfs_repair version 5.13.0
+Step 3: Load the kernel modules the lab needs
+The containers share the host kernel and cannot load modules themselves.
+• firewalld (nftables backend) needs the nft_* modules.
+• nmcli dummy interfaces need dummy.
+• pvmove in the challenge needs dm_mirror.
+# [host]
+MODS="loop dummy dm_mirror nf_tables nft_ct nft_reject_inet nft_fib_inet nft_fib_ipv4 nft_fib_ipv6 nft_chain_nat nft_nat nft_masq nft_log nft_limit"
+for m in $MODS; do
+  sudo modprobe "$m" 2>/dev/null && echo "loaded:  $m" || echo "skipped: $m (built-in or not available)"
+done
+printf '%s\n' $MODS | sudo tee /etc/modules-load.d/rhel-lab.conf >/dev/null
+Expected output: mostly loaded: lines. A few skipped: lines are fine, because those features are built into the kernel.
+Step 4: Create the workspace
+# [host]
+mkdir -p ~/rhel-lab/disks ~/rhel-lab/image
+sudo mkdir -p /srv/rhel-lab/backup
+ls -ld ~/rhel-lab /srv/rhel-lab/backup
+Verification
+# [host]
+docker run --rm hello-world | grep -m1 'Hello from Docker'
+lsmod | grep -E '^(dummy|nf_tables)\b'
+Expected output:
+Hello from Docker!
+dummy                  16384  0
+nf_tables             2xxxxx  ...
+
+Task 1: Build LVM Storage on Loop Devices
+The storage team delivered two raw disks. You will:
+• Give disk1 a GPT label using parted.
+• Give disk2 an MBR label using fdisk.
+• Build vg_lab from disk1 only, and keep disk2 in reserve for Task 8.
+• Create an XFS backup volume and a swap volume.
+• Mount both persistently by UUID.
+Step 1: Create and attach the disks
+# [host]
+truncate -s 1G ~/rhel-lab/disks/disk1.img
+truncate -s 1G ~/rhel-lab/disks/disk2.img
+DISK1=$(sudo losetup -fP --show ~/rhel-lab/disks/disk1.img)
+DISK2=$(sudo losetup -fP --show ~/rhel-lab/disks/disk2.img)
+printf 'DISK1=%s\nDISK2=%s\n' "$DISK1" "$DISK2" > ~/rhel-lab/storage.env
+cat ~/rhel-lab/storage.env
+Expected output (numbers vary):
+DISK1=/dev/loop10
+DISK2=/dev/loop11
+-P enables partition scanning, so partitions appear as /dev/loopXp1. Whenever you open a new host shell later, run source ~/rhel-lab/storage.env.
+Step 2: Partition disk1 with parted (GPT)
+# [host]
+sudo parted -s "$DISK1" mklabel gpt
+sudo parted -s "$DISK1" mkpart lvmdata 1MiB 100%
+sudo parted -s "$DISK1" set 1 lvm on
+sudo udevadm settle
+sudo parted -s "$DISK1" print
+Expected output:
+Model: Loopback device (loopback)
+Disk /dev/loop10: 1074MB
+Sector size (logical/physical): 512B/512B
+Partition Table: gpt
+Disk Flags:
+Number  Start   End     Size    File system  Name     Flags
+ 1      1049kB  1073MB  1072MB               lvmdata  lvm
+Step 3: Partition disk2 with fdisk (MBR)
+fdisk is interactive. Here its answers are piped in. In order, they are:
+• o: new DOS label.
+• n, p, 1, Enter, Enter: new primary partition 1 using the whole disk.
+• t, 8e: set the type to Linux LVM.
+• w: write and exit.
+# [host]
+printf 'o\nn\np\n1\n\n\nt\n8e\nw\n' | sudo fdisk "$DISK2"
+sudo udevadm settle
+sudo fdisk -l "$DISK2"
+Expected output (key lines):
+Created a new partition 1 of type 'Linux' and of size 1023 MiB.
+Changed type of partition 'Linux' to 'Linux LVM'.
+The partition table has been altered.
+...
+Disklabel type: dos
+Device         Boot Start     End Sectors  Size Id Type
+/dev/loop11p1        2048 2097151 2095104 1023M 8e Linux LVM
+Step 4: Create the PV, VG and LVs from disk1 only
+# [host]
+sudo pvcreate "${DISK1}p1"
+sudo vgcreate vg_lab "${DISK1}p1"
+sudo lvcreate -y -n lv_backup -L 600M vg_lab
+sudo lvcreate -y -n lv_swap   -L 128M vg_lab
+sudo pvs; sudo vgs vg_lab; sudo lvs vg_lab
+Expected output (key lines):
+  Physical volume "/dev/loop10p1" successfully created.
+  Volume group "vg_lab" successfully created
+  Logical volume "lv_backup" created.
+  Logical volume "lv_swap" created.
+  PV            VG     Fmt  Attr PSize    PFree
+  /dev/loop10p1 vg_lab lvm2 a--  1020.00m 292.00m
+  VG     #PV #LV #SN Attr   VSize    VFree
+  vg_lab   1   2   0 wz--n- 1020.00m 292.00m
+  LV        VG     Attr       LSize
+  lv_backup vg_lab -wi-a----- 600.00m
+  lv_swap   vg_lab -wi-a----- 128.00m
+The size works out as follows:
+• The partition is about 1022 MiB.
+• LVM reserves 1 MiB for its metadata.
+• Space is allocated in 4 MiB extents, which gives 255 extents, or 1020 MiB.
+Step 5: Create the XFS file system and swap
+# [host]
+sudo mkfs.xfs -L backup /dev/vg_lab/lv_backup
+sudo mkswap -L labswap /dev/vg_lab/lv_swap
+Expected output (key lines):
+meta-data=/dev/vg_lab/lv_backup  isize=512    agcount=4, agsize=38400 blks
+data     =                       bsize=4096   blocks=153600, imaxpct=25
+Setting up swapspace version 1, size = 128 MiB (134213632 bytes)
+LABEL=labswap, UUID=1f0c...
+Step 6: Mount persistently by UUID
+Device names such as /dev/loop10p1 or /dev/dm-0 can change between boots, but UUIDs do not.
+Loop devices are not re-attached automatically after a reboot. The options below handle that safely:
+• nofail lets the host boot even when the lab volume is missing.
+• x-systemd.device-timeout=10s stops systemd waiting 90 seconds for it.
+# [host]
+BACKUP_UUID=$(sudo blkid -s UUID -o value /dev/vg_lab/lv_backup)
+SWAP_UUID=$(sudo blkid -s UUID -o value /dev/vg_lab/lv_swap)
+printf 'BACKUP_UUID=%s\nSWAP_UUID=%s\n' "$BACKUP_UUID" "$SWAP_UUID" >> ~/rhel-lab/storage.env
+sudo cp /etc/fstab /etc/fstab.rhel-lab.bak
+The heredoc below is intentionally unquoted, so the shell expands the two UUID variables.
+# [host]
+cat <<EOF | sudo tee -a /etc/fstab
+# rhel-lab: lab-only LVM volumes on loop devices (nofail keeps boot safe)
+UUID=${BACKUP_UUID}  /srv/rhel-lab/backup  xfs   defaults,nofail,x-systemd.device-timeout=10s  0 0
+UUID=${SWAP_UUID}  none  swap  defaults,nofail,x-systemd.device-timeout=10s  0 0
+EOF
+sudo systemctl daemon-reload
+sudo mount -a
+sudo swapon -a
+Verification
+# [host]
+source ~/rhel-lab/storage.env
+lsblk "$DISK1" "$DISK2"
+findmnt /srv/rhel-lab/backup
+swapon --show
+sudo umount /srv/rhel-lab/backup && sudo mount -a && findmnt -n -o SOURCE,FSTYPE /srv/rhel-lab/backup
+Expected output (key lines):
+NAME                 MAJ:MIN RM  SIZE RO TYPE MOUNTPOINTS
+loop10                 7:10   0    1G  0 loop
+└─loop10p1           259:0    0 1023M  0 part
+  ├─vg_lab-lv_backup 253:0    0  600M  0 lvm  /srv/rhel-lab/backup
+  └─vg_lab-lv_swap   253:1    0  128M  0 lvm  [SWAP]
+loop11                 7:11   0    1G  0 loop
+└─loop11p1           259:1    0 1023M  0 part
+TARGET               SOURCE                       FSTYPE OPTIONS
+/srv/rhel-lab/backup /dev/mapper/vg_lab-lv_backup xfs    rw,relatime,...
+NAME      TYPE      SIZE USED PRIO
+/dev/dm-1 partition 128M   0B   -2
+/dev/mapper/vg_lab-lv_backup xfs
+
+The last line proves that the fstab entry alone can remount the volume.
+
+Task 2: Provision systemd-enabled Rocky Linux and AlmaLinux Servers
+You will build one image definition that works for both distributions. It boots /usr/sbin/init, so systemctl and journalctl behave as they do on a VM.
+Because the containers are privileged, units that would touch the host kernel are masked: udev triggers, sysctl, binfmt and module loading.
+Step 1: Write the Dockerfile
+# [host]
+cat <<'EOF' > ~/rhel-lab/image/Dockerfile
+ARG BASE_IMAGE=rockylinux/rockylinux:9
+FROM ${BASE_IMAGE}
+ENV container=docker
+# Base tooling only; everything service-related is installed during the lab tasks.
+RUN dnf -y install systemd dbus sudo passwd shadow-utils acl procps-ng \
+        iproute iputils findutils which less vim-minimal hostname \
+        dnf-plugins-core util-linux diffutils file \
+    && (command -v curl >/dev/null || dnf -y install curl-minimal) \
+    && dnf clean all
+# These units must never run in a privileged container: they would write to the
+# host kernel (sysctl, binfmt, modules, udev) or wait for consoles that do not exist.
+RUN systemctl mask \
+        systemd-udevd.service systemd-udevd-control.socket systemd-udevd-kernel.socket \
+        systemd-udev-trigger.service systemd-udev-settle.service \
+        systemd-sysctl.service systemd-modules-load.service \
+        systemd-binfmt.service proc-sys-fs-binfmt_misc.automount proc-sys-fs-binfmt_misc.mount \
+        systemd-remount-fs.service dev-hugepages.mount sys-fs-fuse-connections.mount \
+        sys-kernel-config.mount sys-kernel-debug.mount sys-kernel-tracing.mount \
+        getty.target console-getty.service systemd-firstboot.service
+STOPSIGNAL SIGRTMIN+3
+CMD ["/usr/sbin/init"]
+EOF
+Step 2: Build both images and record the base digests
+# [host]
+docker build -t rhel-lab/rocky9-systemd --build-arg BASE_IMAGE=rockylinux/rockylinux:9 ~/rhel-lab/image
+docker build -t rhel-lab/alma9-systemd  --build-arg BASE_IMAGE=almalinux:9 ~/rhel-lab/image
+docker image inspect --format '{{index .RepoDigests 0}}' rockylinux/rockylinux:9 almalinux:9 | tee ~/rhel-lab/image-digests.txt
+docker images 'rhel-lab/*'
+Expected output (key lines):
+rockylinux/rockylinux@sha256:...
+almalinux@sha256:...
+REPOSITORY                TAG       IMAGE ID       CREATED          SIZE
+rhel-lab/alma9-systemd    latest    ...            ...              2xxMB
+rhel-lab/rocky9-systemd   latest    ...            ...              2xxMB
+The digest file pins exactly which base images this lab ran on. You can reuse it with FROM image@sha256:... for reproducible rebuilds.
+Step 3: Create the network and start the servers
+# [host]
+docker network create --subnet 172.30.0.0/24 rhelnet
+docker run -d --name app01 --hostname app01.lab.example \
+  --network rhelnet --ip 172.30.0.10 --network-alias app01.lab.example \
+  --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+  --tmpfs /run --tmpfs /run/lock \
+  rhel-lab/rocky9-systemd
+docker run -d --name bkp01 --hostname bkp01.lab.example \
+  --network rhelnet --ip 172.30.0.20 --network-alias bkp01.lab.example \
+  --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+  --tmpfs /run --tmpfs /run/lock \
+  -v /srv/rhel-lab/backup:/backup \
+  rhel-lab/alma9-systemd
+bkp01 receives the LVM volume from Task 1 as /backup. This is the container equivalent of presenting a SAN LUN to a server.
+Step 4: Explore the new systems
+# [host]
+timeout 90 docker exec app01 systemctl is-system-running --wait
+timeout 90 docker exec bkp01 systemctl is-system-running --wait
+docker exec -it app01 bash
+# [app01]
+grep PRETTY_NAME /etc/os-release
+uname -r
+rpm -q rocky-release systemd
+systemctl list-units --type=service --state=running --no-pager
+journalctl -b --no-pager | head -5
+systemctl --failed --no-pager
+exit
+Expected output (key lines):
+running
+PRETTY_NAME="Rocky Linux 9.x (Blue Onyx)"
+5.15.0-xx-generic
+rocky-release-9.x-...el9.noarch
+systemd-252-...el9.x86_64
+  dbus-broker.service      loaded active running D-Bus System Message Bus
+  systemd-journald.service loaded active running Journal Service
+  systemd-logind.service   loaded active running User Login Management
+  0 loaded units listed.
+Two things to notice:
+• uname -r shows the Ubuntu kernel. Containers share the host kernel, and that is why storage work happens on the host.
+• If is-system-running reports degraded, read the output of systemctl --failed. Investigating a failed unit is a normal SysOps task (see Troubleshooting).
+Verification
+# [host]
+docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
+docker exec bkp01 grep PRETTY_NAME /etc/os-release
+docker exec bkp01 findmnt -n -o SOURCE,FSTYPE /backup
+docker exec bkp01 getent hosts app01
+Expected output:
+NAMES   IMAGE                     STATUS
+bkp01   rhel-lab/alma9-systemd    Up 2 minutes
+app01   rhel-lab/rocky9-systemd   Up 2 minutes
+PRETTY_NAME="AlmaLinux 9.x (...)"
+/dev/mapper/vg_lab-lv_backup xfs
+172.30.0.10     app01
+
+Task 3: Software Management with dnf, rpm and a Local Repository
+On app01 you will:
+1. Install the web server.
+2. Investigate packages and detect configuration drift with rpm -V.
+3. Publish a small GPG-checked local repository, the kind used for air-gapped or change-controlled environments.
+# [host]
+docker exec -it app01 bash
+Step 1: Inspect repositories and install httpd
+# [app01]
+dnf repolist
+dnf info httpd | grep -E '^(Name|Version|Repository|Summary)'
+dnf -y install httpd
+rpm -q httpd
+Expected output (key lines):
+repo id                        repo name
+appstream                      Rocky Linux 9 - AppStream
+baseos                         Rocky Linux 9 - BaseOS
+extras                         Rocky Linux 9 - Extras
+Name         : httpd
+Version      : 2.4.xx
+Repository   : appstream
+Summary      : Apache HTTP Server
+Complete!
+httpd-2.4.xx-xx.el9.x86_64
+Step 2: Query the RPM database
+# [app01]
+rpm -qf /etc/httpd/conf/httpd.conf
+OWNER=$(rpm -qf --qf '%{NAME}\n' /etc/httpd/conf/httpd.conf); echo "OWNER=$OWNER"
+rpm -qcf /etc/httpd/conf/httpd.conf
+dnf provides /usr/sbin/semanage
+dnf history info last | grep -E '^(Command Line|Return-Code)'
+Expected output (key lines):
+httpd-core-2.4.xx-xx.el9.x86_64
+OWNER=httpd-core
+/etc/httpd/conf/httpd.conf
+/etc/httpd/conf.d/autoindex.conf
+...
+policycoreutils-python-utils-3.x-x.el9.noarch : SELinux policy core python utilities
+Repo        : appstream
+Matched from:
+Filename    : /usr/sbin/semanage
+Command Line   : -y install httpd
+Return-Code    : Success
+On recent EL9 minor releases, the configuration and binaries live in httpd-core. Older minors kept them in httpd. Using $OWNER keeps the next steps correct on both.
+Step 3: Detect and repair drift with rpm -V
+# [app01]
+rpm -V "$OWNER"; echo "exit=$?"
+sed -i 's/^ServerAdmin root@localhost/ServerAdmin webmaster@lab.example/' /etc/httpd/conf/httpd.conf
+chmod 0700 /usr/sbin/httpd
+rpm -V "$OWNER"
+Expected output:
+exit=0
+S.5....T.  c /etc/httpd/conf/httpd.conf
+.M.......    /usr/sbin/httpd
+How to read these lines:
+• S: size changed.
+• 5: checksum changed.
+• T: modification time changed.
+• M: mode (permissions) changed.
+• c: the file is a config file.
+The config change is intentional. The permission change is not, so repair it from the RPM database:
+# [app01]
+rpm --setperms "$OWNER"
+rpm -V "$OWNER"
+Expected output:
+S.5....T.  c /etc/httpd/conf/httpd.conf
+Step 4: Build a local repository
+# [app01]
+dnf -y install createrepo_c
+mkdir -p /srv/localrepo
+dnf download --destdir /srv/localrepo tree nano
+rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9
+rpm -K /srv/localrepo/*.rpm
+createrepo_c /srv/localrepo
+ls /srv/localrepo/repodata | head -3
+Expected output (key lines):
+/srv/localrepo/nano-5.6.1-x.el9.x86_64.rpm: digests signatures OK
+/srv/localrepo/tree-1.8.0-x.el9.x86_64.rpm: digests signatures OK
+Directory walk started
+Directory walk done - 2 packages
+...
+<hash>-filelists.xml.gz
+<hash>-other.xml.gz
+<hash>-primary.xml.gz
+Step 5: Write the repository definition yourself
+Specification for /etc/yum.repos.d/localrepo.repo:
+Key	Required value
+repo id (section name)	localrepo
+name	Acme Local Repository
+baseurl	a file:// URL pointing at the directory that contains repodata/
+enabled	on
+gpgcheck	on (packages must be signature-checked)
+gpgkey	the Rocky Linux 9 release key (hint: grep gpgkey /etc/yum.repos.d/rocky.repo)
+Starter (replace every TODO):
+# [app01]
+cat <<'EOF' > /etc/yum.repos.d/localrepo.repo
+[TODO-repo-id]
+name=TODO
+baseurl=TODO
+enabled=TODO
+gpgcheck=TODO
+gpgkey=TODO
+EOF
+Reference solution (compare with yours):
+[localrepo]
+name=Acme Local Repository
+baseurl=file:///srv/localrepo
+enabled=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9
+file:///srv/localrepo has three slashes: two from the URL scheme and one from the absolute path.
+Step 6: Install only from the local repository
+# [app01]
+dnf --disablerepo='*' --enablerepo=localrepo list available
+dnf -y --disablerepo='*' --enablerepo=localrepo install tree
+dnf list installed tree
+tree -L 1 /srv/localrepo
+Expected output (key lines):
+Available Packages
+nano.x86_64          5.6.1-x.el9          localrepo
+tree.x86_64          1.8.0-x.el9          localrepo
+...
+Installed Packages
+tree.x86_64          1.8.0-x.el9          @localrepo
+/srv/localrepo
+├── nano-5.6.1-x.el9.x86_64.rpm
+├── repodata
+└── tree-1.8.0-x.el9.x86_64.rpm
+
+Verification
+# [app01]
+dnf repolist --enabled | grep localrepo
+dnf list installed tree | grep '@localrepo'
+rpm -qi tree | grep -E '^(Name|Signature)'
+rpm -V "$OWNER"
+Expected output:
+localrepo          Acme Local Repository
+tree.x86_64        1.8.0-x.el9        @localrepo
+Name        : tree
+Signature   : RSA/SHA256, <date>, Key ID <16 hex digits>
+S.5....T.  c /etc/httpd/conf/httpd.conf
+
+Task 4: Users, Groups, Password Policy, sudo and ACLs
+The portal content lives in /srv/webcontent. The access requirements are:
+Who	Access
+webdev group (alice, carol)	read and write; new files stay group-owned by webdev and writable by the team
+auditors group (bob)	read-only
+backupops group (the backup account from Task 7)	read-only
+apache user	read-only (needed to serve pages)
+everyone else	no access
+Step 1: Create groups, users and a service account
+# [app01]
+groupadd -g 3000 webdev
+groupadd -g 3001 auditors
+groupadd -g 3002 backupops
+useradd -u 2001 -G webdev   -c "Alice - Web Developer" alice
+useradd -u 2002 -G auditors -c "Bob - Auditor"         bob
+useradd -u 2003 -G webdev   -c "Carol - Contractor"    carol
+useradd -r -s /sbin/nologin -c "Deployment service account" webdeploy
+for u in alice bob carol; do echo 'Acme-Lab-2024!x' | passwd --stdin "$u"; done
+id alice; id bob; getent passwd webdeploy
+Expected output (key lines):
+Changing password for user alice.
+passwd: all authentication tokens updated successfully.
+uid=2001(alice) gid=2001(alice) groups=2001(alice),3000(webdev)
+uid=2002(bob) gid=2002(bob) groups=2002(bob),3001(auditors)
+webdeploy:x:9xx:9xx:Deployment service account:/home/webdeploy:/sbin/nologin
+Step 2: Troubleshoot a classic group mistake
+Carol also needs the auditors group. A colleague ran the command below. Run it yourself and inspect the result:
+# [app01]
+usermod -G auditors carol
+id carol
+Expected output:
+uid=2003(carol) gid=2003(carol) groups=2003(carol),3001(auditors)
+Carol has lost webdev. Without -a, usermod -G replaces the whole supplementary group list instead of adding to it. Fix it:
+# [app01]
+usermod -aG webdev carol
+id carol
+Expected output:
+uid=2003(carol) gid=2003(carol) groups=2003(carol),3000(webdev),3001(auditors)
+Step 3: Password aging and account expiry
+The policy is:
+• alice: maximum 90 days, minimum 1 day, 7 days warning.
+• carol: is a contractor, so she must change her password at first login and her account expires on 2030-12-31.
+• All future accounts: default to a 90-day maximum.
+# [app01]
+chage -M 90 -m 1 -W 7 alice
+chage -d 0 -E 2030-12-31 carol
+grep ^PASS_MAX_DAYS /etc/login.defs
+sed -i -E 's/^PASS_MAX_DAYS[[:space:]]+.*/PASS_MAX_DAYS\t90/' /etc/login.defs
+useradd -c "Dave - left the company" dave
+usermod -L dave
+chage -l alice; chage -l carol | head -4
+chage -l dave | grep Maximum
+passwd -S dave
+Expected output (key lines):
+PASS_MAX_DAYS	99999
+Last password change					: <today>
+Password expires					: <today + 90 days>
+Minimum number of days between password change		: 1
+Maximum number of days between password change		: 90
+Number of days of warning before password expires	: 7
+Last password change					: password must be changed
+Password expires					: password must be changed
+Password inactive					: password must be changed
+Account expires						: Dec 31, 2030
+Maximum number of days between password change		: 90
+dave LK <date> 0 90 7 -1 (Password locked.)
+login.defs only affects accounts created after the change. dave inherited 90 days, but alice, bob and carol did not.
+Step 4: Build the collaborative directory
+# [app01]
+mkdir -p /srv/webcontent
+chown root:webdev /srv/webcontent
+chmod 2770 /srv/webcontent
+setfacl -m u:apache:rx,g:auditors:rx,g:backupops:rx /srv/webcontent
+setfacl -d -m g:webdev:rwx,u:apache:rx,g:auditors:rx,g:backupops:rx /srv/webcontent
+ls -ld /srv/webcontent
+getfacl -p /srv/webcontent
+Expected output:
+drwxrws---+ 2 root webdev 6 <date> /srv/webcontent
+# file: /srv/webcontent
+# owner: root
+# group: webdev
+# flags: -s-
+user::rwx
+user:apache:r-x
+group::rwx
+group:auditors:r-x
+group:backupops:r-x
+mask::rwx
+other::---
+default:user::rwx
+default:user:apache:r-x
+default:group::rwx
+default:group:webdev:rwx
+default:group:auditors:r-x
+default:group:backupops:r-x
+default:mask::rwx
+default:other::---
+These settings work together:
+• The s in rws is the setgid bit. New files inherit the group webdev.
+• The + shows that an ACL is present.
+• The default: entries are copied onto every new file and subdirectory.
+Step 5: Test the access model as each user
+# [app01]
+su - alice -c 'echo "<h1>Acme Internal Portal</h1>" > /srv/webcontent/index.html'
+su - carol -c 'echo "<p>Maintained by the web team</p>" >> /srv/webcontent/index.html'
+su - bob   -c 'cat /srv/webcontent/index.html'
+su - bob   -c 'touch /srv/webcontent/bob.txt'
+su - dave  -c 'ls /srv/webcontent'
+ls -l /srv/webcontent/index.html
+getfacl -p /srv/webcontent/index.html
+Expected output (key lines):
+<h1>Acme Internal Portal</h1>
+<p>Maintained by the web team</p>
+touch: cannot touch '/srv/webcontent/bob.txt': Permission denied
+ls: cannot open directory '/srv/webcontent': Permission denied
+-rw-rw----+ 1 alice webdev 64 <date> /srv/webcontent/index.html
+user::rw-
+user:apache:r-x			#effective:r--
+group::rwx			#effective:rw-
+group:webdev:rwx		#effective:rw-
+group:auditors:r-x		#effective:r--
+group:backupops:r-x		#effective:r--
+mask::rw-
+other::---
+The #effective column shows the ACL mask at work. A file created with mode 0666 gets the mask rw-, so no ACL entry can grant execute permission on it.
+Step 6: Least-privilege sudo for the web team
+Specification for /etc/sudoers.d/webdev:
+• Use a command alias named HTTPD_OPS.
+• Members of webdev may run exactly these commands, as root and without a password:
+• systemctl status httpd
+• systemctl restart httpd
+• systemctl reload httpd
+• journalctl -u httpd
+• Use absolute paths (/usr/bin/systemctl, /usr/bin/journalctl).
+Starter:
+# [app01]
+cat <<'EOF' > /etc/sudoers.d/webdev
+# Web team: manage httpd only
+# TODO: Cmnd_Alias HTTPD_OPS = <four comma-separated commands with absolute paths>
+# TODO: %<group> ALL=(<runas user>) NOPASSWD: <alias>
+EOF
+Reference solution:
+# Web team: manage httpd only
+Cmnd_Alias HTTPD_OPS = /usr/bin/systemctl status httpd, /usr/bin/systemctl restart httpd, /usr/bin/systemctl reload httpd, /usr/bin/journalctl -u httpd
+%webdev ALL=(root) NOPASSWD: HTTPD_OPS
+Always validate before relying on the file. A syntax error in sudoers can lock everyone out of sudo.
+# [app01]
+chmod 0440 /etc/sudoers.d/webdev
+visudo -cf /etc/sudoers.d/webdev
+visudo -c
+sudo -l -U alice | tail -2
+su - alice -c 'sudo -n /usr/bin/systemctl status httpd' | head -3
+su - alice -c 'sudo -n /usr/bin/systemctl stop sshd'
+Expected output (key lines):
+/etc/sudoers.d/webdev: parsed OK
+/etc/sudoers: parsed OK
+/etc/sudoers.d/webdev: parsed OK
+User alice may run the following commands on app01:
+    (root) NOPASSWD: /usr/bin/systemctl status httpd, /usr/bin/systemctl restart httpd, /usr/bin/systemctl reload httpd, /usr/bin/journalctl -u httpd
+○ httpd.service - The Apache HTTP Server
+     Loaded: loaded (/usr/lib/systemd/system/httpd.service; disabled; preset: disabled)
+     Active: inactive (dead)
+sudo: a password is required
+
+The final command is outside the rule, so sudo refuses it (with -n it cannot prompt).
+Verification
+# [app01]
+id -nG carol
+chage -l carol | grep 'Account expires'
+getfacl -p /srv/webcontent | grep '^default:group:webdev'
+sudo -l -U alice | grep -c 'httpd'
+exit
+Expected output:
+carol webdev auditors
+Account expires						: Dec 31, 2030
+default:group:webdev:rwx
+1
+
+Task 5: systemd Services, the Journal, Troubleshooting and an SELinux Runbook
+The portal must be served from /srv/webcontent on TCP port 82. It must survive crashes, and its logs must persist across restarts.
+# [host]
+docker exec -it app01 bash
+Step 1: Persistent journal and default target
+# [app01]
+mkdir -p /etc/systemd/journald.conf.d
+cat <<'EOF' > /etc/systemd/journald.conf.d/50-persistent.conf
+[Journal]
+Storage=persistent
+SystemMaxUse=100M
+EOF
+systemctl restart systemd-journald
+ls /var/log/journal/
+journalctl --disk-usage
+systemctl get-default
+systemctl set-default multi-user.target
+Expected output (key lines):
+<32-hex-digit machine id>
+Archived and active journals take 8.0M in the file system.
+graphical.target            (or multi-user.target)
+Created symlink /etc/systemd/system/default.target → /usr/lib/systemd/system/multi-user.target.
+
+Step 2: Configure the portal virtual host
+# [app01]
+cat <<'EOF' > /etc/httpd/conf.d/portal.conf
+# Acme internal portal - managed by SysOps
+Listen 82
+<VirtualHost *:82>
+    ServerName app01.lab.example
+    DocumentRoot /srv/webcontent
+    <Directory "/srv/webcontent">
+        Options -Indexes
+        AllowOverride None
+        Require all granted
+    </Directory>
+    ErrorLog logs/portal_error.log
+    CustomLog logs/portal_access.log combined
+</VirtualHost>
+EOF
+httpd -t
+systemctl enable --now httpd
+systemctl status httpd --no-pager | head -4
+ss -tlnp | grep httpd
+curl -s http://localhost:82/
+Expected output (key lines):
+Syntax OK
+Created symlink /etc/systemd/system/multi-user.target.wants/httpd.service → /usr/lib/systemd/system/httpd.service.
+● httpd.service - The Apache HTTP Server
+     Loaded: loaded (/usr/lib/systemd/system/httpd.service; enabled; preset: disabled)
+     Active: active (running) since ...
+LISTEN 0  511  *:80  *:*  users:(("httpd",pid=...))
+LISTEN 0  511  *:82  *:*  users:(("httpd",pid=...))
+<h1>Acme Internal Portal</h1>
+<p>Maintained by the web team</p>
+
+httpd -t may also print an AH00558 warning about the server's FQDN. It is harmless.
+Step 3: Troubleshooting drill with a broken configuration
+A colleague "fixed a typo" and broke the service. Reproduce the fault:
+# [app01]
+sed -i 's/^    DocumentRoot/    DocumentRot/' /etc/httpd/conf.d/portal.conf
+systemctl restart httpd
+Expected output:
+Job for httpd.service failed because the control process exited with error code.
+See "systemctl status httpd.service" and "journalctl -xeu httpd.service" for details.
+Diagnose it the way you would in production. Read the status first, then the unit's journal, then the configuration test:
+# [app01]
+systemctl is-active httpd
+journalctl -u httpd -n 15 --no-pager | grep -E 'AH0|Failed'
+httpd -t
+Expected output (key lines):
+failed
+... httpd[...]: AH00526: Syntax error on line 6 of /etc/httpd/conf.d/portal.conf:
+... systemd[1]: Failed to start The Apache HTTP Server.
+AH00526: Syntax error on line 6 of /etc/httpd/conf.d/portal.conf:
+Invalid command 'DocumentRot', perhaps misspelled or defined by a module not included in the server configuration
+Fix it yourself, prove the fix with httpd -t, then restart the service:
+# [app01]
+sed -i 's/^    DocumentRot /    DocumentRoot /' /etc/httpd/conf.d/portal.conf
+httpd -t && systemctl restart httpd && systemctl is-active httpd
+Expected output:
+Syntax OK
+active
+Step 4: Add a restart policy with a drop-in override
+Never edit /usr/lib/systemd/system/httpd.service, because a package update overwrites it. Use a drop-in instead (systemctl edit httpd does the same thing interactively).
+Specification: restart only when the service fails, and wait 5 seconds before restarting.
+Starter:
+# [app01]
+mkdir -p /etc/systemd/system/httpd.service.d
+cat <<'EOF' > /etc/systemd/system/httpd.service.d/override.conf
+[Service]
+# TODO: restart policy that triggers only on failure
+# TODO: delay of 5 seconds before a restart
+EOF
+Reference solution:
+[Service]
+Restart=on-failure
+RestartSec=5s
+Apply it and simulate a crash:
+# [app01]
+systemctl daemon-reload
+systemctl cat httpd | grep -A3 override.conf
+systemctl show httpd -p Restart -p RestartUSec
+OLD=$(systemctl show -p MainPID --value httpd)
+kill -9 "$OLD"
+sleep 8
+NEW=$(systemctl show -p MainPID --value httpd)
+echo "old=$OLD new=$NEW"
+systemctl show httpd -p NRestarts
+journalctl -u httpd -n 20 --no-pager | grep -E 'KILL|Scheduled restart'
+Expected output (key lines):
+# /etc/systemd/system/httpd.service.d/override.conf
+[Service]
+Restart=on-failure
+RestartSec=5s
+Restart=on-failure
+RestartUSec=5s
+old=412 new=468
+NRestarts=1
+... systemd[1]: httpd.service: Main process exited, code=killed, status=9/KILL
+... systemd[1]: httpd.service: Scheduled restart job, restart counter is at 1.
+Step 5: SELinux runbook (command practice against the real policy store)
+On a real RHEL host in enforcing mode, this configuration would fail. httpd may not bind to port 82, and it may not read /srv/webcontent until both are labelled.
+The Ubuntu kernel has no SELinux, so the container reports Disabled. You can still query the real targeted policy store and write the exact runbook you would execute on RHEL.
+# [app01]
+dnf -y install policycoreutils-python-utils selinux-policy-targeted
+getenforce
+semanage port -l | grep -w '^http_port_t'
+semanage port -l | grep -w ' 82' || echo "port 82 has no SELinux type yet"
+semanage fcontext -l | grep -F '/var/www(/.*)?' | head -2
+Expected output (key lines; scriptlet warnings during install can be ignored):
+Disabled
+http_port_t                    tcp      80, 81, 443, 488, 8008, 8009, 8443, 9000
+port 82 has no SELinux type yet
+/var/www(/.*)?                                     all files          system_u:object_r:httpd_sys_content_t:s0
+The context may be shown without the :s0 suffix because MLS is not active in this kernel.
+Specification for /root/selinux-httpd-runbook.sh:
+1. Persistently label TCP port 82 as http_port_t.
+2. Add a persistent file-context rule making /srv/webcontent and everything below it httpd_sys_content_t.
+3. Apply the rule to existing files, recursively and verbosely.
+4. Show the resulting label of the directory.
+Starter:
+# [app01]
+cat <<'EOF' > /root/selinux-httpd-runbook.sh
+#!/bin/bash
+# Run on a real RHEL/Rocky host with SELinux enforcing, after deploying portal.conf
+set -euo pipefail
+# TODO 1: semanage port ... (port 82, type http_port_t)
+# TODO 2: semanage fcontext ... ('/srv/webcontent(/.*)?')
+# TODO 3: restorecon ...
+# TODO 4: ls ... (show the context of the directory itself)
+EOF
+chmod 0750 /root/selinux-httpd-runbook.sh
+Reference solution:
+#!/bin/bash
+# Run on a real RHEL/Rocky host with SELinux enforcing, after deploying portal.conf
+set -euo pipefail
+semanage port -a -t http_port_t -p tcp 82 || semanage port -m -t http_port_t -p tcp 82
+semanage fcontext -a -t httpd_sys_content_t '/srv/webcontent(/.*)?'
+restorecon -Rv /srv/webcontent
+ls -Zd /srv/webcontent
+The || semanage port -m fallback makes the script safe to re-run, because -a fails if a definition already exists. Do not execute the runbook here. Only check its syntax:
+# [app01]
+bash -n /root/selinux-httpd-runbook.sh && echo "runbook syntax OK"
+Verification
+# [app01]
+systemctl is-enabled httpd; systemctl is-active httpd
+systemctl show -p Restart --value httpd
+ls /var/log/journal/*/system.journal
+curl -s http://localhost:82/ | head -1
+exit
+# [host]
+curl -s http://172.30.0.10:82/ | head -1
+Expected output:
+enabled
+active
+on-failure
+/var/log/journal/<machine-id>/system.journal
+<h1>Acme Internal Portal</h1>
+<h1>Acme Internal Portal</h1>
+
+Task 6: firewalld Zones, Services, Rich Rules and nmcli
+Security policy for app01:
+• Only HTTP (80) and the portal (82) are open to the network.
+• SSH is allowed only from the backup server bkp01 (172.30.0.20).
+• A management interface (simulated with a dummy interface) lives in the internal zone.
+# [host]
+docker exec -it app01 bash
+Step 1: Start firewalld and observe the default policy
+# [app01]
+dnf -y install firewalld
+systemctl enable --now firewalld
+firewall-cmd --state
+firewall-cmd --get-default-zone
+firewall-cmd --permanent --zone=public --add-interface=eth0
+firewall-cmd --reload
+firewall-cmd --list-all
+Expected output (key lines):
+running
+public
+success
+success
+public (active)
+  target: default
+  interfaces: eth0
+  services: cockpit dhcpv6-client ssh
+  ports:
+  rich rules:
+Before running the next block, predict what happens to bkp01 and to the host when they request port 82. Then test from the host:
+# [host]
+docker exec bkp01 curl -sS -m 5 http://app01:82/
+curl -sS -m 5 http://172.30.0.10:82/
+Expected output:
+curl: (7) Failed to connect to app01 port 82: No route to host
+curl: (7) Failed to connect to 172.30.0.10 port 82 after 2 ms: No route to host
+"No route to host" is firewalld's ICMP reject. It is not a routing problem, and that is a classic misdiagnosis.
+Step 2: Runtime versus permanent (troubleshooting trap)
+# [app01]
+firewall-cmd --add-port=9090/tcp
+firewall-cmd --list-ports
+firewall-cmd --reload
+firewall-cmd --list-ports
+Expected output:
+success
+9090/tcp
+success
+The rule vanished on reload because it existed only at runtime. Use --permanent together with --reload, or test at runtime first and then run firewall-cmd --runtime-to-permanent.
+Step 3: Define a custom service and apply the policy
+# [app01]
+firewall-cmd --permanent --new-service=acme-portal
+firewall-cmd --permanent --service=acme-portal --set-description="Acme internal portal (httpd on TCP 82)"
+firewall-cmd --permanent --service=acme-portal --add-port=82/tcp
+firewall-cmd --permanent --zone=public --add-service=http
+firewall-cmd --permanent --zone=public --add-service=acme-portal
+firewall-cmd --permanent --zone=public --remove-service=cockpit
+firewall-cmd --permanent --zone=public --remove-service=ssh
+firewall-cmd --permanent --zone=public --add-rich-rule='rule family="ipv4" source address="172.30.0.20" service name="ssh" accept'
+firewall-cmd --check-config
+firewall-cmd --reload
+firewall-cmd --list-all
+cat /etc/firewalld/services/acme-portal.xml
+Expected output (key lines):
+success
+...
+public (active)
+  target: default
+  interfaces: eth0
+  services: acme-portal dhcpv6-client http
+  ports:
+  rich rules:
+    rule family="ipv4" source address="172.30.0.20" service name="ssh" accept
+<?xml version="1.0" encoding="utf-8"?>
+<service>
+  <description>Acme internal portal (httpd on TCP 82)</description>
+  <port port="82" protocol="tcp"/>
+</service>
+The order of the services list may differ.
+Step 4: Add a management interface with nmcli
+NetworkManager must not touch Docker's eth0, or it would break the container's network. It must also not rewrite /etc/resolv.conf. Configure both limits before starting it:
+# [app01]
+dnf -y install NetworkManager
+cat <<'EOF' > /etc/NetworkManager/conf.d/90-lab.conf
+[main]
+dns=none
+no-auto-default=*
+[keyfile]
+unmanaged-devices=interface-name:eth0
+EOF
+systemctl enable --now NetworkManager
+nmcli general status
+nmcli device status
+Expected output (key lines):
+STATE      CONNECTIVITY  WIFI-HW  WIFI     WWAN-HW  WWAN
+...
+DEVICE  TYPE      STATE      CONNECTION
+eth0    ethernet  unmanaged  --
+A lo line may also appear, depending on the NetworkManager version.
+Create, modify and inspect a connection profile:
+# [app01]
+nmcli connection add type dummy ifname dummy0 con-name mgmt0 \
+  ipv4.method manual ipv4.addresses 192.168.150.10/24 ipv6.method disabled
+nmcli connection up mgmt0
+ip -br addr show dummy0
+nmcli connection modify mgmt0 +ipv4.addresses 192.168.150.11/24 \
+  ipv4.dns 192.168.150.1 ipv4.dns-search lab.example connection.zone internal
+nmcli connection up mgmt0
+ip -br addr show dummy0
+nmcli -f ipv4.method,ipv4.addresses,ipv4.dns,ipv4.dns-search,connection.zone connection show mgmt0
+firewall-cmd --get-active-zones
+grep -E '^(id|type|zone|address|method)' /etc/NetworkManager/system-connections/mgmt0.nmconnection
+Expected output (key lines):
+Connection 'mgmt0' (<uuid>) successfully added.
+Connection successfully activated (D-Bus active path: /org/freedesktop/NetworkManager/ActiveConnection/N)
+dummy0           UNKNOWN        192.168.150.10/24
+dummy0           UNKNOWN        192.168.150.10/24 192.168.150.11/24
+connection.zone:                        internal
+ipv4.method:                            manual
+ipv4.dns:                               192.168.150.1
+ipv4.dns-search:                        lab.example
+ipv4.addresses:                         192.168.150.10/24, 192.168.150.11/24
+internal
+  interfaces: dummy0
+public
+  interfaces: eth0
+id=mgmt0
+type=dummy
+zone=internal
+address1=192.168.150.10/24
+address2=192.168.150.11/24
+method=manual
+method=disabled
+NetworkManager stores the DNS settings in the profile, but with dns=none it does not write them to /etc/resolv.conf. That protects Docker's resolver.
+Verification
+# [app01]
+firewall-cmd --zone=public --list-services
+firewall-cmd --get-zone-of-interface=dummy0
+exit
+# [host]
+docker exec bkp01 curl -s -m 5 http://app01:82/ | head -1
+curl -s -m 5 -o /dev/null -w '%{http_code}\n' http://172.30.0.10:80/
+curl -s -m 5 http://172.30.0.10:82/ | head -1
+Expected output:
+acme-portal dhcpv6-client http
+internal
+<h1>Acme Internal Portal</h1>
+403
+<h1>Acme Internal Portal</h1>
+The 403 on port 80 is Apache's default test page, because /var/www/html is empty. It proves port 80 is reachable.
+
+Task 7: SSH Hardening, Key Authentication and Automated Backups
+bkp01 pulls the portal content and the httpd configuration from app01 over SSH every 15 minutes, using a dedicated unprivileged account bkpsvc with UID 2100 on both hosts. Cron handles retention and a usage report.
+Step 1: Prepare app01 (SSH server and backup account)
+# [host]
+docker exec -it app01 bash
+# [app01]
+dnf -y install openssh-server rsync
+useradd -u 2100 -G backupops -c "Backup pull account" bkpsvc
+systemctl enable --now sshd
+cat <<'EOF' > /etc/ssh/sshd_config.d/10-acme-hardening.conf
+# Acme baseline - processed before 50-redhat.conf; first value wins in sshd
+PermitRootLogin no
+PasswordAuthentication no
+MaxAuthTries 3
+AllowGroups webdev backupops
+EOF
+sshd -t && systemctl reload sshd
+sshd -T | grep -E '^(permitrootlogin|passwordauthentication|maxauthtries|allowgroups) '
+exit
+Expected output (key lines, order may differ):
+Created symlink /etc/systemd/system/multi-user.target.wants/sshd.service → /usr/lib/systemd/system/sshd.service.
+permitrootlogin no
+maxauthtries 3
+passwordauthentication no
+allowgroups webdev
+allowgroups backupops
+
+sshd -T prints the effective configuration after all includes are processed. It is the authoritative way to confirm that a drop-in took effect.
+Step 2: Prepare bkp01 and distribute the key
+# [host]
+docker exec -it bkp01 bash
+# [bkp01]
+dnf -y install openssh-clients rsync tar cronie
+systemctl enable --now crond
+useradd -u 2100 -c "Backup service account" bkpsvc
+install -d -o bkpsvc -g bkpsvc -m 0750 /backup/app01 /backup/app01/mirror /backup/app01/archive
+su - bkpsvc -c "mkdir -p -m 700 ~/.ssh && ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519 -C bkpsvc@bkp01"
+ls -l /home/bkpsvc/.ssh
+exit
+Expected output:
+-rw-------. 1 bkpsvc bkpsvc 411 <date> id_ed25519
+-rw-r--r--. 1 bkpsvc bkpsvc  95 <date> id_ed25519.pub
+Password authentication is disabled on app01, so ssh-copy-id cannot be used. Install the key out of band, the way configuration management would:
+# [host]
+docker exec bkp01 cat /home/bkpsvc/.ssh/id_ed25519.pub | \
+  docker exec -i app01 bash -c 'install -d -m 700 -o bkpsvc -g bkpsvc /home/bkpsvc/.ssh &&
+    cat >> /home/bkpsvc/.ssh/authorized_keys &&
+    chown bkpsvc:bkpsvc /home/bkpsvc/.ssh/authorized_keys &&
+    chmod 600 /home/bkpsvc/.ssh/authorized_keys'
+docker exec app01 ls -l /home/bkpsvc/.ssh/authorized_keys
+Expected output:
+-rw-------. 1 bkpsvc bkpsvc 95 <date> /home/bkpsvc/.ssh/authorized_keys
+Step 3: Test positive and negative SSH paths
+# [host]
+docker exec bkp01 su - bkpsvc -c "ssh -o StrictHostKeyChecking=accept-new bkpsvc@app01 'hostname; id; ls /srv/webcontent'"
+docker exec bkp01 ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@app01 true
+ssh -o ConnectTimeout=5 -o BatchMode=yes bkpsvc@172.30.0.10 true
+Expected output:
+Warning: Permanently added 'app01' (ED25519) to the list of known hosts.
+app01.lab.example
+uid=2100(bkpsvc) gid=2100(bkpsvc) groups=2100(bkpsvc),3002(backupops)
+index.html
+root@app01: Permission denied (publickey,gssapi-keyex,gssapi-with-mic).
+ssh: connect to host 172.30.0.10 port 22: No route to host
+Each line proves a separate control:
+• The key login works.
+• PermitRootLogin no and the disabled passwords block root.
+• The rich rule blocks every source except 172.30.0.20.
+Step 4: Write the backup script
+# [host]
+docker exec -it bkp01 bash
+Specification for /usr/local/bin/pull-app01-backup.sh:
+1. Use strict mode (set -euo pipefail).
+2. Use rsync with -a --delete over SSH, with options BatchMode=yes and StrictHostKeyChecking=yes, to mirror:
+• app01:/srv/webcontent/ to /backup/app01/mirror/webcontent/
+• app01:/etc/httpd/conf/ to /backup/app01/mirror/httpd-conf/
+• app01:/etc/httpd/conf.d/ to /backup/app01/mirror/httpd-conf.d/
+3. Create /backup/app01/archive/app01-YYYYmmdd-HHMMSS.tar.gz containing the mirror directory.
+4. Print Backup finished: <archive path> (<size>).
+Starter:
+# [bkp01]
+cat <<'EOF' > /usr/local/bin/pull-app01-backup.sh
+#!/bin/bash
+# Pull web content and httpd configuration from app01, then archive it.
+set -euo pipefail
+SRC="bkpsvc@app01"
+DEST="/backup/app01"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+SSH_CMD="ssh -o BatchMode=yes -o StrictHostKeyChecking=yes"
+ARCHIVE="$DEST/archive/app01-$STAMP.tar.gz"
+mkdir -p "$DEST/mirror/webcontent" "$DEST/mirror/httpd-conf" "$DEST/mirror/httpd-conf.d" "$DEST/archive"
+# TODO 1: rsync /srv/webcontent/ from app01 into $DEST/mirror/webcontent/  (hint: -e "$SSH_CMD")
+# TODO 2: rsync /etc/httpd/conf/ into $DEST/mirror/httpd-conf/
+# TODO 3: rsync /etc/httpd/conf.d/ into $DEST/mirror/httpd-conf.d/
+# TODO 4: tar + gzip the "mirror" directory into $ARCHIVE (hint: -C "$DEST")
+echo "Backup finished: $ARCHIVE ($(du -h "$ARCHIVE" | cut -f1))"
+EOF
+chmod 0755 /usr/local/bin/pull-app01-backup.sh
+Reference solution for the TODO lines:
+rsync -a --delete -e "$SSH_CMD" "$SRC:/srv/webcontent/"  "$DEST/mirror/webcontent/"
+rsync -a --delete -e "$SSH_CMD" "$SRC:/etc/httpd/conf/"   "$DEST/mirror/httpd-conf/"
+rsync -a --delete -e "$SSH_CMD" "$SRC:/etc/httpd/conf.d/" "$DEST/mirror/httpd-conf.d/"
+tar -czf "$ARCHIVE" -C "$DEST" mirror
+Run it once as the service account:
+# [bkp01]
+bash -n /usr/local/bin/pull-app01-backup.sh && echo "syntax OK"
+su - bkpsvc -c /usr/local/bin/pull-app01-backup.sh
+tar -tzf "$(ls -1t /backup/app01/archive/app01-*.tar.gz | head -1)" | head -8
+Expected output (key lines):
+syntax OK
+Backup finished: /backup/app01/archive/app01-20250101-101500.tar.gz (8.0K)
+mirror/
+mirror/webcontent/
+mirror/webcontent/index.html
+mirror/httpd-conf/
+mirror/httpd-conf/httpd.conf
+mirror/httpd-conf/magic
+mirror/httpd-conf.d/
+mirror/httpd-conf.d/README
+Step 5: Schedule it with a systemd timer
+Specification:
+• A oneshot service named app01-backup.service that runs the script as bkpsvc.
+• A timer named app01-backup.timer that fires every 15 minutes.
+• The timer catches up after downtime (Persistent=true) and adds up to 30 seconds of random delay.
+The service unit is given in full:
+# [bkp01]
+cat <<'EOF' > /etc/systemd/system/app01-backup.service
+[Unit]
+Description=Pull backup of app01 web content and httpd configuration
+Wants=network-online.target
+After=network-online.target
+[Service]
+Type=oneshot
+User=bkpsvc
+ExecStart=/usr/local/bin/pull-app01-backup.sh
+EOF
+Timer starter:
+# [bkp01]
+cat <<'EOF' > /etc/systemd/system/app01-backup.timer
+[Unit]
+Description=Run app01 backup every 15 minutes
+[Timer]
+# TODO: OnCalendar expression for "every 15 minutes"
+# TODO: catch up missed runs
+# TODO: random delay up to 30 seconds
+[Install]
+# TODO: target that timers belong to
+EOF
+Reference solution:
+[Unit]
+Description=Run app01 backup every 15 minutes
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+RandomizedDelaySec=30
+[Install]
+WantedBy=timers.target
+Check the calendar expression, then enable and test:
+# [bkp01]
+systemd-analyze calendar '*:0/15' | head -2
+systemd-analyze verify /etc/systemd/system/app01-backup.service /etc/systemd/system/app01-backup.timer && echo "units OK"
+systemctl daemon-reload
+systemctl enable --now app01-backup.timer
+systemctl start app01-backup.service
+systemctl list-timers app01-backup.timer --no-pager
+journalctl -u app01-backup.service -n 5 --no-pager | grep -E 'Backup finished|Finished'
+Expected output (key lines):
+  Original form: *:0/15
+Normalized form: *-*-* *:00/15:00
+units OK
+Created symlink /etc/systemd/system/timers.target.wants/app01-backup.timer → /etc/systemd/system/app01-backup.timer.
+NEXT                        LEFT       LAST  PASSED  UNIT                ACTIVATES
+<date> <time> UTC           9min left  -     -       app01-backup.timer  app01-backup.service
+... pull-app01-backup.sh[...]: Backup finished: /backup/app01/archive/app01-....tar.gz (8.0K)
+... systemd[1]: Finished Pull backup of app01 web content and httpd configuration.
+
+Step 6: Cron for retention and reporting
+This step uses both cron formats:
+• /etc/cron.d files include a user field.
+• User crontabs do not.
+# [bkp01]
+cat <<'EOF' > /etc/cron.d/app01-backup-retention
+# Remove app01 archives older than 7 days, daily at 03:30
+SHELL=/bin/bash
+PATH=/usr/sbin:/usr/bin
+30 3 * * * root find /backup/app01/archive -name 'app01-*.tar.gz' -mtime +7 -delete
+EOF
+chmod 0644 /etc/cron.d/app01-backup-retention
+cat <<'EOF' > /tmp/bkpsvc.cron
+# min hour dom mon dow  command
+0 6 * * 1-5 /usr/bin/df -h /backup >> /backup/app01/usage.log 2>&1
+EOF
+crontab -u bkpsvc /tmp/bkpsvc.cron && rm -f /tmp/bkpsvc.cron
+crontab -l -u bkpsvc
+Test the retention logic without waiting for 03:30. Create an old fake archive, dry-run the command with -print, then run it for real:
+# [bkp01]
+touch -d '10 days ago' /backup/app01/archive/app01-20000101-000000.tar.gz
+find /backup/app01/archive -name 'app01-*.tar.gz' -mtime +7 -print
+find /backup/app01/archive -name 'app01-*.tar.gz' -mtime +7 -delete
+ls /backup/app01/archive | grep -c 20000101 || true
+exit
+Expected output:
+# min hour dom mon dow  command
+0 6 * * 1-5 /usr/bin/df -h /backup >> /backup/app01/usage.log 2>&1
+/backup/app01/archive/app01-20000101-000000.tar.gz
+0
+Step 7: Restore drill
+A backup that has never been restored is not a backup. Restore the newest archive into a scratch directory on app01 and compare it with the live content:
+# [host]
+LATEST=$(docker exec bkp01 bash -c 'ls -1t /backup/app01/archive/app01-*.tar.gz | head -1')
+docker exec bkp01 cat "$LATEST" | docker exec -i app01 bash -c 'rm -rf /tmp/restore && mkdir -p /tmp/restore && tar -xzf - -C /tmp/restore'
+docker exec app01 diff -r /srv/webcontent /tmp/restore/mirror/webcontent && echo "RESTORE TEST PASSED"
+ls -ln /srv/rhel-lab/backup/app01/archive | head -3
+Expected output:
+RESTORE TEST PASSED
+total 16
+-rw-r--r--. 1 2100 2100 7xxx <date> app01-....tar.gz
+The host shows UID 2100 because it has no user with that UID. File ownership is stored as a number, which is why matching UIDs across servers matters for shared and backed-up storage.
+Verification
+# [host]
+docker exec app01 systemctl is-active sshd
+docker exec bkp01 systemctl is-enabled app01-backup.timer
+docker exec bkp01 su - bkpsvc -c "ssh -o BatchMode=yes bkpsvc@app01 true" && echo "key auth OK"
+docker exec bkp01 bash -c 'ls /backup/app01/archive/app01-*.tar.gz | wc -l'
+Expected output:
+active
+enabled
+key auth OK
+2
+The archive count is 1 or more.
+
+Task 8: Capacity Incident and Online LVM and Swap Extension
+Monitoring pages you: /backup on bkp01 is almost full. You must grow it without stopping bkp01. You must also grow swap without breaking /etc/fstab.
+Step 1: Reproduce the incident
+# [host]
+docker exec bkp01 fallocate -l 480M /backup/app01/archive/legacy-dump.bin
+docker exec bkp01 df -h /backup
+Expected output:
+Filesystem                    Size  Used Avail Use% Mounted on
+/dev/mapper/vg_lab-lv_backup  595M  518M   78M  87% /backup
+Step 2: Try to extend, then diagnose the failure
+# [host]
+source ~/rhel-lab/storage.env
+sudo vgs vg_lab
+sudo lvextend -r -L +600M vg_lab/lv_backup
+Expected output:
+  VG     #PV #LV #SN Attr   VSize    VFree
+  vg_lab   1   2   0 wz--n- 1020.00m 292.00m
+  Insufficient free space: 150 extents needed, but only 73 available
+The volume group has only 292 MiB free. Bring the reserved disk2 partition into the VG:
+# [host]
+sudo pvcreate "${DISK2}p1"
+sudo vgextend vg_lab "${DISK2}p1"
+sudo vgs vg_lab
+Expected output:
+  Physical volume "/dev/loop11p1" successfully created.
+  Volume group "vg_lab" successfully extended
+  VG     #PV #LV #SN Attr   VSize VFree
+  vg_lab   2   2   0 wz--n- 1.99g 1.28g
+Step 3: Grow the LV and XFS online
+-r resizes the file system together with the LV. For XFS this calls xfs_growfs on the mounted file system.
+# [host]
+sudo lvextend -r -L +600M vg_lab/lv_backup
+sudo lvs -o lv_name,lv_size,devices vg_lab
+docker exec bkp01 df -h /backup
+Expected output (key lines):
+  Size of logical volume vg_lab/lv_backup changed from 600.00 MiB (150 extents) to 1.17 GiB (300 extents).
+  Logical volume vg_lab/lv_backup successfully resized.
+data blocks changed from 153600 to 307200
+  LV        LSize   Devices
+  lv_backup   1.17g /dev/loop10p1(0)
+  lv_backup   1.17g /dev/loop10p1(182)
+  lv_backup   1.17g /dev/loop11p1(0)
+  lv_swap   128.00m /dev/loop10p1(150)
+Filesystem                    Size  Used Avail Use% Mounted on
+/dev/mapper/vg_lab-lv_backup  1.2G  526M  669M  44% /backup
+The LV now spans both physical disks, and bkp01 saw the new size without a restart.
+Step 4: Learn the XFS limitation (expected failure)
+# [host]
+sudo lvreduce -r -L -100M vg_lab/lv_backup
+sudo lvs -o lv_name,lv_size vg_lab/lv_backup
+Expected output (wording varies slightly by lvm2 version):
+fsadm: Xfs filesystem shrinking is unsupported.
+  /usr/sbin/fsadm failed: 1
+  Filesystem resize failed.
+  LV        LSize
+  lv_backup 1.17g
+XFS can only grow. To shrink it you must back up, recreate the file system and restore. Plan XFS sizes conservatively and grow them later.
+Step 5: Grow swap and keep the fstab UUID valid
+mkswap normally generates a new UUID, which would break the fstab entry from Task 1. Reuse the old UUID instead:
+# [host]
+source ~/rhel-lab/storage.env
+sudo swapoff /dev/vg_lab/lv_swap
+sudo lvextend -L +64M vg_lab/lv_swap
+sudo mkswap -U "$SWAP_UUID" -L labswap /dev/vg_lab/lv_swap
+sudo swapon -a
+swapon --show
+sudo blkid -s UUID -o value /dev/vg_lab/lv_swap | grep -qx "$SWAP_UUID" && echo "UUID preserved"
+Expected output (key lines):
+  Size of logical volume vg_lab/lv_swap changed from 128.00 MiB (32 extents) to 192.00 MiB (48 extents).
+mkswap: /dev/vg_lab/lv_swap: warning: wiping old swap signature.
+Setting up swapspace version 1, size = 192 MiB (201322496 bytes)
+LABEL=labswap, UUID=<same UUID as before>
+NAME      TYPE      SIZE USED PRIO
+/dev/dm-1 partition 192M   0B   -2
+UUID preserved
+swapon -a worked, which proves the fstab entry still matches.
+Step 6: Close the incident
+# [host]
+docker exec bkp01 rm -f /backup/app01/archive/legacy-dump.bin
+docker exec bkp01 systemctl start app01-backup.service
+docker exec bkp01 df -h /backup
+Verification
+# [host]
+sudo pvs -o pv_name,vg_name,pv_size,pv_free
+sudo lvs --units m -o lv_name,lv_size vg_lab
+docker exec bkp01 journalctl -u app01-backup.service -n 3 --no-pager | grep 'Backup finished'
+Expected output (key lines):
+  PV            VG     PSize    PFree
+  /dev/loop10p1 vg_lab 1020.00m    0
+  /dev/loop11p1 vg_lab 1020.00m 648.00m
+  LV        LSize
+  lv_backup 1200.00m
+  lv_swap    192.00m
+... Backup finished: /backup/app01/archive/app01-....tar.gz (8.0K)
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied while trying to connect to the Docker daemon socket	The new docker group membership is not active in the current login	Log out and reconnect over SSH, then check id -nG.
+Pool overlaps with other one on this address space when creating rhelnet	172.30.0.0/24 is already in use on your host	Choose another subnet, for example 172.31.50.0/24. Update every IP in the lab, including the rich rule.
+Container exits at once, or System has not been booted with systemd	Started without /usr/sbin/init or without the cgroup flags	docker rm -f app01, then rerun the exact docker run from Task 2. On a cgroup v1 host (stat -fc %T /sys/fs/cgroup shows tmpfs), use -v /sys/fs/cgroup:/sys/fs/cgroup:ro and drop --cgroupns=host.
+systemctl is-system-running reports degraded	A unit that is irrelevant in a container has failed	Run systemctl --failed and journalctl -u <unit>. If the unit is hardware- or kernel-related, systemctl mask --now <unit> and systemctl reset-failed.
+losetup: cannot find an unused loop device	No free loop devices, or the module is not loaded	sudo modprobe loop, then losetup -a to find stale devices and sudo losetup -d /dev/loopN to free one.
+/dev/loopXp1 does not exist after partitioning	Loop device attached without -P, or udev has not finished	sudo partprobe "$DISK1" and sudo udevadm settle, or detach and re-attach with losetup -fP.
+pvcreate says Cannot use /dev/loopXp1: device is partitioned or reports an old signature	The whole disk was used instead of the partition, or stale data is present	Use ${DISK}p1. If you are sure, remove old signatures with sudo wipefs -a ${DISK}p1.
+mount -a does nothing, or mounts the wrong volume	Wrong UUID in fstab	Compare sudo blkid /dev/vg_lab/lv_backup with /etc/fstab, fix the entry, then run sudo systemctl daemon-reload and sudo mount -a.
+After a host reboot, /srv/rhel-lab/backup is empty and the containers are stopped	Loop devices are not persistent; nofail let the boot continue	Run for f in ~/rhel-lab/disks/disk*.img; do sudo losetup -fP "$f"; done, then sudo vgchange -ay vg_lab, sudo mount -a, sudo swapon -a and docker start app01 bkp01. Update DISK1 and DISK2 in storage.env with the output of losetup -j.
+dnf: Cannot download repomd.xml for localrepo	createrepo_c was not run, or the baseurl is wrong	Run createrepo_c /srv/localrepo and use baseurl=file:///srv/localrepo (three slashes).
+dnf: Public key for tree... is not installed or a GPG check failure	The gpgkey path is wrong	Use the same gpgkey= as /etc/yum.repos.d/rocky.repo, then dnf clean all.
+visudo reports syntax error	A typo in the sudoers drop-in	Fix it and rerun visudo -cf /etc/sudoers.d/webdev. Never leave a file that fails this check in place.
+User in webdev cannot write an existing file	ACL mask restricts the named entries (see #effective in getfacl)	setfacl -m m::rw <file>, or recreate the file so the default ACL applies.
+Portal returns 403 Forbidden	apache cannot traverse or read /srv/webcontent	Check with getfacl -p /srv/webcontent. Run setfacl -m u:apache:rx /srv/webcontent and add the matching default entry.
+httpd.service fails to start	Configuration syntax error	Run httpd -t, then journalctl -u httpd -n 30 --no-pager. Fix the reported line.
+semanage: SELinux policy is not managed or store cannot be accessed	The policy store is not installed	dnf -y install selinux-policy-targeted policycoreutils-python-utils
+firewalld fails to start and the journal shows COMMAND_FAILED mentioning nftables	A required nft kernel module is not loaded on the host	Rerun the modprobe loop from Setup Step 3 on the host, then systemctl restart firewalld in app01. As a last resort, set IPv6_rpfilter=no in /etc/firewalld/firewalld.conf.
+curl: (7) ... No route to host	firewalld reject rule, not a routing issue	firewall-cmd --list-all. Add the needed service or port with --permanent, then --reload.
+A firewall rule disappears after --reload	It was added at runtime only	Add it with --permanent, or run firewall-cmd --runtime-to-permanent.
+nmcli connection up mgmt0 fails for the dummy device	The dummy module is not loaded on the host	sudo modprobe dummy on the host, then retry.
+Container loses network or DNS after starting NetworkManager	90-lab.conf was missing when NetworkManager first started	Recreate the file, systemctl restart NetworkManager. On the host, docker restart app01 restores eth0 and resolv.conf.
+Permission denied (publickey,...) for bkpsvc	Wrong permissions on .ssh or authorized_keys, or the user is not in an AllowGroups group	Directory must be 700 and the file 600, both owned by bkpsvc. Check id bkpsvc and journalctl -u sshd -n 20 on app01.
+SSH closes immediately after authentication; the journal shows pam_loginuid errors	The container cannot write the login UID	On app01: sed -i 's/^session\s\+required\s\+pam_loginuid.so/session optional pam_loginuid.so/' /etc/pam.d/sshd
+Timer job fails with Host key verification failed	bkpsvc has no known_hosts entry and the script uses StrictHostKeyChecking=yes	Run the interactive accept-new test from Task 7 Step 3 once as bkpsvc.
+lvextend: Insufficient free space	The VG is out of extents	Add capacity with pvcreate and vgextend, or reduce the request (-l +100%FREE).
+swapon -a fails after resizing swap	mkswap generated a new UUID	Rerun mkswap -U <old-uuid>, or update the fstab line to the new UUID.
+Challenge Extension
+Online disk migration with pvmove. The storage team says disk1 is failing. Without stopping bkp01 or unmounting /backup, move every extent off disk1 and remove it from the volume group.
+Requirements:
+1. Create ~/rhel-lab/disks/disk3.img (2 GiB). Attach it with partition scanning and give it a GPT label with a single LVM partition. Record it as DISK3= in storage.env.
+2. Make it a PV and add it to vg_lab.
+3. Move all extents from ${DISK1}p1 to the new PV while lv_backup is mounted and swap is active.
+4. Remove ${DISK1}p1 from the VG, wipe its PV label and detach the loop device.
+5. Prove there is no data loss: the backup service still runs and the restore drill from Task 7 still passes.
+Hints:
+• pvmove SOURCE_PV [DEST_PV] mirrors the extents and then switches over atomically.
+• pvs -o+pv_used shows what is still allocated on a PV.
+• vgreduce refuses to remove a PV that still holds extents.
+• Run pvmove with -i 5 to watch progress.
+Success criteria (all must hold):
+# [host]
+source ~/rhel-lab/storage.env
+sudo pvs -o pv_name,vg_name,pv_used
+sudo pvs "${DISK1}p1" 2>&1 | grep -q 'Failed to find' && echo "disk1 is no longer a PV"
+losetup -j ~/rhel-lab/disks/disk1.img | wc -l
+sudo lvs -o lv_name,devices vg_lab | grep -c "${DISK1}" || true
+docker exec bkp01 systemctl start app01-backup.service && echo "backup still works"
+Expected result:
+• Two PVs remain: ${DISK2}p1 and ${DISK3}p1.
+• The message disk1 is no longer a PV is printed.
+• The two counters print 0.
+• backup still works is printed.
+Validation Checklist
+Create and run the final checker on the host. It inspects the host and both containers for every task.
+# [host]
+cat <<'EOF' > ~/rhel-lab/validate.sh
+#!/usr/bin/env bash
+# validate.sh - final check for the RHEL SysOps Intensive lab (run on the Ubuntu host)
+set -u
+PASS=0
+FAIL=0
+check() {
+    local desc="$1"; shift
+    if "$@" >/dev/null 2>&1; then
+        printf '  [PASS] %s\n' "$desc"; PASS=$((PASS + 1))
+    else
+        printf '  [FAIL] %s\n' "$desc"; FAIL=$((FAIL + 1))
+    fi
+}
+on_app()   { docker exec app01 bash -c "$1"; }
+on_bkp()   { docker exec bkp01 bash -c "$1"; }
+lv_mb()    { sudo lvs --noheadings --units m --nosuffix -o lv_size "vg_lab/$1" 2>/dev/null | awk '{printf "%d", $1}'; }
+pv_count() { sudo vgs --noheadings -o pv_count vg_lab 2>/dev/null | tr -d ' '; }
+echo "Task 1 - LVM storage on loop devices"
+check "volume group vg_lab exists"                        sudo vgs vg_lab
+check "lv_backup is XFS mounted on /srv/rhel-lab/backup"  bash -c '[ "$(findmnt -n -o FSTYPE /srv/rhel-lab/backup)" = xfs ]'
+check "/etc/fstab mounts the backup LV by UUID"           grep -Eq '^UUID=[0-9a-f-]+[[:space:]]+/srv/rhel-lab/backup[[:space:]]+xfs' /etc/fstab
+check "lv_swap is active swap"                            bash -c 'swapon --show=NAME --noheadings | grep -qx "$(readlink -f /dev/vg_lab/lv_swap)"'
+echo "Task 2 - systemd servers"
+check "app01 is running"                  bash -c '[ "$(docker inspect -f "{{.State.Running}}" app01)" = true ]'
+check "bkp01 is running"                  bash -c '[ "$(docker inspect -f "{{.State.Running}}" bkp01)" = true ]'
+check "app01 is Rocky Linux 9 with systemd up" on_app 'grep -q "Rocky Linux 9" /etc/os-release && systemctl is-system-running | grep -Eqx "running|degraded"'
+check "bkp01 is AlmaLinux 9 with systemd up"   on_bkp 'grep -q "AlmaLinux 9" /etc/os-release && systemctl is-system-running | grep -Eqx "running|degraded"'
+check "bkp01 sees the XFS volume at /backup"   on_bkp '[ "$(findmnt -n -o FSTYPE /backup)" = xfs ]'
+echo "Task 3 - software management"
+check "httpd installed"                    on_app 'rpm -q httpd'
+check "localrepo enabled with gpgcheck=1"  on_app 'dnf -q repolist --enabled | grep -qw localrepo && grep -Eq "^gpgcheck[[:space:]]*=[[:space:]]*1" /etc/yum.repos.d/localrepo.repo'
+check "tree installed from localrepo"      on_app 'dnf list installed tree 2>/dev/null | grep -q "@localrepo"'
+echo "Task 4 - users, sudo, ACLs"
+check "alice in webdev, max age 90"        on_app 'id -nG alice | grep -qw webdev && chage -l alice | grep -Eq "^Maximum.*: 90$"'
+check "carol in webdev and auditors"       on_app 'id -nG carol | grep -qw webdev && id -nG carol | grep -qw auditors'
+check "carol account expires 2030"         on_app 'chage -l carol | grep -q "Account expires.*2030"'
+check "dave is locked"                     on_app 'passwd -S dave | grep -qw LK'
+check "webdeploy has nologin shell"        on_app 'getent passwd webdeploy | grep -q /sbin/nologin'
+check "default ACL gives webdev rwx"       on_app 'getfacl -p /srv/webcontent | grep -qx "default:group:webdev:rwx"'
+check "setgid set on /srv/webcontent"      on_app '[ -g /srv/webcontent ]'
+check "sudoers valid and alice may restart httpd" on_app 'visudo -c && sudo -l -U alice | grep -q "systemctl restart httpd"'
+echo "Task 5 - services and journal"
+check "httpd active and enabled"           on_app 'systemctl is-active httpd && systemctl is-enabled httpd'
+check "httpd drop-in Restart=on-failure"   on_app '[ "$(systemctl show -p Restart --value httpd)" = on-failure ]'
+check "portal answers on port 82"          on_app 'curl -s http://localhost:82/ | grep -q "Acme Internal Portal"'
+check "journal is persistent"              on_app 'ls /var/log/journal/*/system.journal'
+check "SELinux runbook valid"              on_app 'bash -n /root/selinux-httpd-runbook.sh && grep -q "http_port_t -p tcp 82" /root/selinux-httpd-runbook.sh && grep -q "restorecon" /root/selinux-httpd-runbook.sh'
+echo "Task 6 - firewall and networking"
+check "firewalld running"                  on_app 'firewall-cmd --state'
+check "acme-portal service maps to 82/tcp" on_app 'firewall-cmd --permanent --service=acme-portal --get-ports | grep -qw "82/tcp"'
+check "public allows http and acme-portal" on_app 'S=$(firewall-cmd --zone=public --list-services); echo "$S" | grep -qw http && echo "$S" | grep -qw acme-portal'
+check "ssh not open to everyone"           on_app '! firewall-cmd --zone=public --list-services | grep -qw ssh'
+check "rich rule allows ssh from bkp01"    on_app 'firewall-cmd --zone=public --list-rich-rules | grep -q "172.30.0.20"'
+check "bkp01 reaches the portal"           on_bkp 'curl -s -m 5 http://app01:82/ | grep -q "Acme Internal Portal"'
+check "mgmt0 connection activated"         on_app 'nmcli -t -f GENERAL.STATE connection show mgmt0 | grep -q activated'
+check "dummy0 is in the internal zone"     on_app '[ "$(firewall-cmd --get-zone-of-interface=dummy0)" = internal ]'
+echo "Task 7 - SSH and backups"
+check "sshd active"                        on_app 'systemctl is-active sshd'
+check "root login disabled"                on_app 'sshd -T | grep -qx "permitrootlogin no"'
+check "password auth disabled"             on_app 'sshd -T | grep -qx "passwordauthentication no"'
+check "key login bkp01 -> app01"           on_bkp 'su - bkpsvc -c "ssh -o BatchMode=yes bkpsvc@app01 true"'
+check "backup timer enabled and active"    on_bkp 'systemctl is-enabled app01-backup.timer && systemctl is-active app01-backup.timer'
+check "at least one archive exists"        on_bkp 'ls /backup/app01/archive/app01-*.tar.gz'
+check "retention cron job installed"       on_bkp 'grep -q "mtime +7" /etc/cron.d/app01-backup-retention'
+check "bkpsvc user crontab installed"      on_bkp 'crontab -l -u bkpsvc | grep -q "df -h /backup"'
+echo "Task 8 - online extension"
+check "vg_lab spans at least 2 PVs"        test "$(pv_count)" -ge 2
+check "lv_backup is at least 1100 MiB"     test "$(lv_mb lv_backup)" -ge 1100
+check "lv_swap is at least 190 MiB"        test "$(lv_mb lv_swap)" -ge 190
+check "bkp01 sees the larger filesystem"   on_bkp '[ "$(df -m --output=size /backup | tail -1 | tr -d " ")" -ge 1000 ]'
+echo
+echo "RESULT: ${PASS} passed, ${FAIL} failed"
+[ "$FAIL" -eq 0 ]
+EOF
+chmod +x ~/rhel-lab/validate.sh
+~/rhel-lab/validate.sh
+Expected output (abridged):
+Task 1 - LVM storage on loop devices
+  [PASS] volume group vg_lab exists
+  [PASS] lv_backup is XFS mounted on /srv/rhel-lab/backup
+...
+Task 8 - online extension
+  [PASS] vg_lab spans at least 2 PVs
+  [PASS] lv_backup is at least 1100 MiB
+  [PASS] lv_swap is at least 190 MiB
+  [PASS] bkp01 sees the larger filesystem
+RESULT: 44 passed, 0 failed
+Fix any [FAIL] line with the matching task's Verification step and the Troubleshooting table, then rerun the script.
+Cleanup
+Remove the containers first, then the storage, from the top of the stack downwards.
+# [host]
+source ~/rhel-lab/storage.env
+docker rm -f app01 bkp01
+docker network rm rhelnet
+docker image rm rhel-lab/rocky9-systemd rhel-lab/alma9-systemd
+sudo swapoff /dev/vg_lab/lv_swap 2>/dev/null || true
+sudo umount /srv/rhel-lab/backup 2>/dev/null || true
+sudo sed -i -e '/rhel-lab/d' -e "/${SWAP_UUID}/d" /etc/fstab
+sudo systemctl daemon-reload
+sudo vgremove -f vg_lab
+for img in ~/rhel-lab/disks/*.img; do
+  for dev in $(sudo losetup -j "$img" | cut -d: -f1); do
+    for part in "${dev}"p*; do
+      [ -b "$part" ] && sudo pvremove -y "$part" 2>/dev/null
+    done
+    sudo losetup -d "$dev"
+  done
+done
+sudo rm -f /etc/modules-load.d/rhel-lab.conf /etc/fstab.rhel-lab.bak
+sudo rm -rf /srv/rhel-lab
+rm -rf ~/rhel-lab
+Confirm the cleanup:
+# [host]
+docker ps -a --format '{{.Names}}' | grep -E 'app01|bkp01' || echo "containers removed"
+sudo vgs vg_lab 2>&1 | grep -q 'not found' && echo "vg_lab removed"
+losetup -a | grep -q rhel-lab || echo "loop devices detached"
+grep -q rhel-lab /etc/fstab || echo "fstab clean"
+swapon --show
+Expected output:
+containers removed
+vg_lab removed
+loop devices detached
+fstab clean
+swapon --show prints nothing, or only your host's original swap. Docker itself stays installed for later labs. Remove it with sudo apt-get purge -y docker.io if you no longer need it.
+Summary and Key Takeaways
+• Storage. The production LVM workflow is: partition (parted for GPT, fdisk for MBR), then pvcreate, vgcreate, lvcreate, mkfs.xfs or mkswap, then mount by UUID in fstab. Use nofail and a short device timeout for non-critical volumes.
+• Online growth. vgextend adds capacity and lvextend -r grows XFS online. XFS cannot shrink, so size it conservatively. When recreating swap, preserve the UUID with mkswap -U, or fstab breaks.
+• Software. dnf handles transactions, repositories and history. rpm answers "who owns this file" (-qf) and "what has changed" (-V). A local repository is just signed RPMs, createrepo_c metadata and a .repo file with gpgcheck=1.
+• Identity and access. usermod -G without -a silently replaces group membership. chage and login.defs control password aging, and login.defs only affects new accounts. Setgid plus default ACLs builds team directories. The ACL mask defines effective rights. Validate sudoers drop-ins with visudo -cf and keep them command-specific.
+• Services. Diagnose in this order: status, then journal, then the service's own configuration test. Customise units only with drop-ins in /etc/systemd/system/<unit>.d/. Restart=on-failure turns a crash into a logged, self-healing event. Persistent journals survive restarts.
+• Firewall. firewalld rejects unknown traffic, and clients see that as "No route to host". Custom services document intent better than raw ports. Rich rules restrict sources. Runtime changes are lost on reload unless made permanent.
+• Networking. nmcli profiles are stored as keyfiles under /etc/NetworkManager/system-connections/. The connection.zone property links a connection to a firewalld zone.
+• Remote access and automation. Harden sshd through sshd_config.d and confirm the result with sshd -T. Dedicated accounts with matching UIDs and key-only access make reliable backup paths. systemd timers give logging, catch-up and dependency handling, while cron remains the simple tool for housekeeping. Always run a restore drill.
+• SELinux. A non-standard web port needs semanage port, and a non-standard content path needs semanage fcontext followed by restorecon. Write these into the deployment runbook for any RHEL host that runs enforcing.
+
+
