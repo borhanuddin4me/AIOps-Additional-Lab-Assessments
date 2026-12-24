@@ -1,0 +1,1435 @@
+Professional Cloud Security I: Securing a Cloud-Native Workload End to End
+Overview
+Scenario
+You are a cloud security engineer at CloudCo. The company is moving its shop-api service and its finance-report storage to a cloud-native platform. Before go-live, the CISO wants a security baseline that covers four areas: data protection, identity and access, workload hardening, and detection and response. The baseline must be proven with evidence, not assertions.
+There are no cloud accounts. You will build a faithful local replica of the cloud control planes from free, open-source tools:
+Cloud concept	Local substitute used in this lab
+Infrastructure-as-Code (Terraform for AWS)	Terraform files scanned statically with Trivy (no AWS account needed)
+Object storage (S3), bucket policies, IAM users, SSE	MinIO server with built-in IAM and a single-key KMS
+Secrets Manager / KMS	OpenBao (open-source fork of HashiCorp Vault): KV, AppRole, Transit, audit device
+Container registry scanning	Trivy image scanning
+Managed Kubernetes (EKS/AKS/GKE)	k3s running in Docker via k3d, with Pod Security Admission, RBAC, NetworkPolicy and secrets encryption at rest
+CI/CD security gate	A bash gate script that combines all checks
+What you will build
+1. Scan and fix insecure Terraform and Kubernetes manifests before deployment (shift-left).
+2. Lock down object storage with least-privilege IAM, no anonymous access and server-side encryption. You will then verify on disk that the data is encrypted.
+3. Run a secrets manager with machine identity (AppRole), least-privilege policies, envelope-style encryption (Transit) and key rotation.
+4. Scan and harden a container image, and remove secrets baked into the image.
+5. Deploy the hardened image into a Kubernetes namespace that enforces the restricted Pod Security Standard and uses least-privilege RBAC.
+6. Segment the network with NetworkPolicies and prove that Kubernetes Secrets are encrypted at rest.
+7. Detect a leaked machine credential in the secrets-manager audit log, then contain the incident and rotate credentials.
+8. Automate all of the above in a pre-deployment security gate.
+Estimated time: 2.5 to 3 hours.
+Alignment. The tasks map to the practical objectives of the (ISC)2 CCSP domains and CSA CCM control families:
+Task	CCSP domain	CSA CCM family
+1, 4, 8	D4 Cloud Application Security	AIS, TVM, CCC
+2, 3, 6	D2 Cloud Data Security	DSP, CEK
+2, 3, 5	D3 Cloud Platform and Infrastructure Security	IAM, IVS
+6	D3 Cloud Platform and Infrastructure Security	IVS (segmentation)
+7	D5 Cloud Security Operations	LOG, SEF
+Learning Objectives
+By the end of this lab you will be able to:
+1. Detect and remediate cloud misconfigurations in Terraform and Kubernetes manifests using policy-as-code scanning.
+2. Write and test least-privilege IAM policies for object storage, including explicit deny statements and blocking of anonymous access.
+3. Configure and verify server-side encryption at rest with a KMS-backed key, and distinguish encoding from encryption.
+4. Use a secrets manager for machine authentication, scoped secret access, encryption-as-a-service and key rotation with minimum decryption versions.
+5. Reduce the container attack surface, and gate images on fixable HIGH/CRITICAL vulnerabilities.
+6. Enforce Pod Security Standards, least-privilege RBAC and default-deny network segmentation in Kubernetes.
+7. Investigate audit logs to detect credential misuse, and carry out containment and credential rotation.
+8. Combine controls into an automated, fail-closed security gate.
+Prerequisites
+• Comfortable with bash, editing files, environment variables and pipes.
+• Basic Docker usage: build, run, inspect.
+• Basic Kubernetes objects: Namespace, Deployment, Service, Pod, Secret.
+• Understanding of IAM concepts (principal, action, resource, allow/deny) and symmetric encryption.
+• The lab machine described by your instructor: Ubuntu 22.04, sudo, internet access, at least 4 GB RAM and about 10 GB free disk.
+Lab Environment Setup
+Step S.1: Install base packages
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq unzip git openssl
+Step S.2: Install Docker Engine from the official repository
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Disconnect from SSH and reconnect so that your new docker group membership takes effect. Then check that Docker works:
+docker run --rm hello-world | grep "Hello from Docker"
+Hello from Docker!
+Step S.3: Install pinned CLI tools (Trivy, kubectl, k3d, MinIO client)
+cd /tmp
+# Trivy 0.69.3
+curl -fsSLO https://github.com/aquasecurity/trivy/releases/download/v0.69.3/trivy_0.69.3_Linux-64bit.tar.gz
+tar -xzf trivy_0.69.3_Linux-64bit.tar.gz trivy
+sudo install -m 0755 trivy /usr/local/bin/trivy
+# kubectl 1.30.4 (matches the k3s version used later)
+curl -fsSLO https://dl.k8s.io/release/v1.30.4/bin/linux/amd64/kubectl
+sudo install -m 0755 kubectl /usr/local/bin/kubectl
+# k3d 5.7.4
+curl -fsSL -o k3d https://github.com/k3d-io/k3d/releases/download/v5.7.4/k3d-linux-amd64
+sudo install -m 0755 k3d /usr/local/bin/k3d
+# MinIO server and client. MinIO is archived upstream and no longer publishes binaries or Docker
+# images, so build both from the tagged source inside a throwaway Go container (about 2 to 8 minutes).
+mkdir -p /tmp/minio-build
+cat <<'EOF' > /tmp/minio-build/Dockerfile
+FROM golang:1.24-bookworm AS build
+ENV CGO_ENABLED=0 GOBIN=/out
+RUN go install github.com/minio/minio@RELEASE.2025-04-22T22-12-26Z
+RUN go install github.com/minio/mc@RELEASE.2025-04-16T18-13-26Z
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/minio /usr/local/bin/minio
+COPY --from=build /out/mc /usr/local/bin/mc
+ENTRYPOINT ["/usr/local/bin/minio"]
+EOF
+docker build -t seclab-minio:2025-04-22 /tmp/minio-build
+docker create --name mc-src seclab-minio:2025-04-22 >/dev/null
+docker cp mc-src:/usr/local/bin/mc /tmp/mc && docker rm mc-src >/dev/null
+sudo install -m 0755 /tmp/mc /usr/local/bin/mc
+Check the installed versions:
+trivy --version | head -1
+kubectl version --client | head -1
+k3d version | head -1
+mc --version | head -1
+Version: 0.69.3
+Client Version: v1.30.4
+k3d version v5.7.4
+mc version DEVELOPMENT.GOGET (commit-id=DEVELOPMENT.GOGET)
+Step S.4: Create the workspace, credentials file and helper functions
+mkdir -p ~/seclab/{iac/insecure,iac/fixed,k8s/insecure,k8s/app,k8s/rbac,k8s/tests,app,app-insecure,minio,bao,ir,minio-data}
+cd ~/seclab
+The next heredoc is deliberately unquoted (<<EOF). This lets the random values be generated when the file is written.
+cat <<EOF > ~/seclab/.env
+export MINIO_ROOT_USER=seclabadmin
+export MINIO_ROOT_PASSWORD=$(openssl rand -hex 16)
+export MINIO_KMS_KEY=$(head -c 32 /dev/urandom | base64)
+export ANALYST_PW=$(openssl rand -hex 12)
+export APPWRITER_PW=$(openssl rand -hex 12)
+export BAO_ROOT_TOKEN=root
+EOF
+chmod 600 ~/seclab/.env
+cat <<'EOF' > ~/seclab/helpers.sh
+# shellcheck shell=bash
+# Source this file in every new shell: source ~/seclab/helpers.sh
+source "$HOME/seclab/.env"
+export LAB="$HOME/seclab"
+export BAO_URL="http://127.0.0.1:8200"
+# Run the OpenBao CLI inside the openbao container as the admin (root) token
+bao() {
+  docker exec -i -e BAO_ADDR=http://127.0.0.1:8200 -e BAO_TOKEN="${BAO_ROOT_TOKEN:-root}" openbao bao "$@"
+}
+export -f bao
+EOF
+source ~/seclab/helpers.sh
+echo "LAB=$LAB"
+LAB=/home/<you>/seclab
+	Every time you open a new SSH session, run source ~/seclab/helpers.sh first.
+Step S.5: Pre-download the Trivy databases (saves time later)
+trivy image --download-db-only
+trivy config --severity CRITICAL /tmp >/dev/null 2>&1; echo "checks bundle ready"
+... Downloading vulnerability DB...
+checks bundle ready
+Task 1: Shift-Left IaC and Manifest Security Scanning
+Goal. A developer has submitted Terraform for an S3 bucket, a security group and an IAM policy, along with a Kubernetes Deployment. Both contain classic cloud misconfigurations. You will detect the problems with policy-as-code, fix them, and reach zero HIGH/CRITICAL findings.
+Step 1.1: Create the insecure Terraform
+cat <<'EOF' > ~/seclab/iac/insecure/main.tf
+terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "~> 5.0" }
+  }
+}
+provider "aws" {
+  region = "eu-west-1"
+}
+resource "aws_s3_bucket" "reports" {
+  bucket = "cloudco-finance-reports"
+}
+resource "aws_s3_bucket_acl" "reports" {
+  bucket = aws_s3_bucket.reports.id
+  acl    = "public-read"
+}
+resource "aws_security_group" "web" {
+  name        = "web-sg"
+  description = "Web tier"
+  vpc_id      = "vpc-12345678"
+ingress {
+    description = "SSH from anywhere"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+egress {
+    description = "All outbound"
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+resource "aws_iam_policy" "app" {
+  name = "shop-app-policy"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = "*"
+      Resource = "*"
+    }]
+  })
+}
+EOF
+Step 1.2: Create the insecure Kubernetes Deployment
+cat <<'EOF' > ~/seclab/k8s/insecure/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop-api
+  namespace: shop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: shop-api
+  template:
+    metadata:
+      labels:
+        app: shop-api
+    spec:
+      hostNetwork: true
+      containers:
+        - name: api
+          image: shop-api:latest
+          ports:
+            - containerPort: 8080
+          env:
+            - name: DB_PASSWORD
+              value: "SuperSecret123"
+          securityContext:
+            privileged: true
+            capabilities:
+              add: ["SYS_ADMIN"]
+EOF
+Step 1.3: Scan both and summarise the findings
+cd ~/seclab
+trivy config -q --severity HIGH,CRITICAL iac/insecure | grep -E "Failures:|^AVD-"
+Failures: 9 (HIGH: 6, CRITICAL: 3)
+AVD-AWS-0057 (HIGH): IAM policy document uses wildcarded action '*'
+AVD-AWS-0086 (HIGH): No public access block so not blocking public acls
+AVD-AWS-0087 (HIGH): No public access block so not blocking public policies
+AVD-AWS-0088 (HIGH): Bucket does not have encryption enabled
+AVD-AWS-0092 (HIGH): Bucket has a public ACL: "public-read"
+AVD-AWS-0104 (CRITICAL): Security group rule allows egress to multiple public internet addresses.
+AVD-AWS-0107 (CRITICAL): Security group rule allows ingress from public internet.
+...
+The exact counts and wording depend on the Trivy checks bundle version. The finding IDs above are the ones you must remove.
+Run the same scan against the Kubernetes manifest, and print a compact list:
+trivy config -q --severity HIGH,CRITICAL -f json k8s/insecure \
+  | jq -r '.Results[].Misconfigurations[]? | "\(.Severity)\t\(.ID)\t\(.Title)"' | sort -u
+HIGH    KSV005  SYS_ADMIN capability added
+HIGH    KSV009  Access to host network
+HIGH    KSV014  Root file system is not read-only
+HIGH    KSV017  Privileged container
+...
+	Analysis question: which of these findings would a cloud provider fix for you under the shared responsibility model? The answer is none. All of them sit in the customer's configuration layer.
+Step 1.4: Write the fixed Terraform (student work)
+The starter below is valid HCL but still insecure. Replace every line marked # TODO.
+Specification:
+• KMS key: automatic rotation enabled.
+• Bucket: no ACL resource. Add a public access block with all four settings true. Use SSE with aws:kms and the CMK ARN. Enable versioning.
+• Security group: SSH ingress only from 10.0.0.0/16. Egress only to TCP 443 at 10.0.0.0/16.
+• IAM: only s3:ListBucket on the bucket ARN and s3:GetObject on arn:aws:s3:::cloudco-finance-reports/*. No * actions.
+cat <<'EOF' > ~/seclab/iac/fixed/main.tf
+terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "~> 5.0" }
+  }
+}
+provider "aws" {
+  region = "eu-west-1"
+}
+resource "aws_kms_key" "reports" {
+  description             = "CMK for finance reports"
+  deletion_window_in_days = 30
+  enable_key_rotation     = false # TODO: enable rotation
+}
+resource "aws_s3_bucket" "reports" {
+  bucket = "cloudco-finance-reports"
+}
+resource "aws_s3_bucket_public_access_block" "reports" {
+  bucket                  = aws_s3_bucket.reports.id
+  block_public_acls       = false # TODO
+  block_public_policy     = false # TODO
+  ignore_public_acls      = false # TODO
+  restrict_public_buckets = false # TODO
+}
+resource "aws_s3_bucket_server_side_encryption_configuration" "reports" {
+  bucket = aws_s3_bucket.reports.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256" # TODO: use "aws:kms" and add kms_master_key_id = aws_kms_key.reports.arn
+    }
+  }
+}
+resource "aws_s3_bucket_versioning" "reports" {
+  bucket = aws_s3_bucket.reports.id
+  versioning_configuration {
+    status = "Suspended" # TODO: "Enabled"
+  }
+}
+resource "aws_security_group" "web" {
+  name        = "web-sg"
+  description = "Web tier"
+  vpc_id      = "vpc-12345678"
+ingress {
+    description = "SSH from the internal VPC range only"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"] # TODO: 10.0.0.0/16
+  }
+egress {
+    description = "HTTPS to internal services only"
+    from_port   = 0   # TODO: 443
+    to_port     = 0   # TODO: 443
+    protocol    = "-1" # TODO: "tcp"
+    cidr_blocks = ["0.0.0.0/0"] # TODO: 10.0.0.0/16
+  }
+}
+resource "aws_iam_policy" "app" {
+  name = "shop-app-policy"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "ListReportsBucket"
+        Effect   = "Allow"
+        Action   = "*" # TODO: ["s3:ListBucket"]
+        Resource = "*" # TODO: "arn:aws:s3:::cloudco-finance-reports"
+      },
+      {
+        Sid      = "ReadReports"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = "*" # TODO: "arn:aws:s3:::cloudco-finance-reports/*"
+      }
+    ]
+  })
+}
+EOF
+Edit the file (for example with nano ~/seclab/iac/fixed/main.tf), then re-scan. Repeat until the scan is clean:
+trivy config -q --severity HIGH,CRITICAL iac/fixed | grep -E "Failures:|^AVD-" || echo "no HIGH/CRITICAL findings"
+no HIGH/CRITICAL findings
+Step 1.5: Write the fixed Kubernetes manifests (student work)
+These manifests are deployed for real in Task 5. A mistake here will be caught twice: once by Trivy now, and once by the Pod Security Admission controller later.
+Specification for the api container and pod:
+• Pod: runAsNonRoot: true, UID/GID 10001, seccompProfile: RuntimeDefault. Do not mount the service-account token.
+• Container: allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, drop ALL capabilities. No hostNetwork, no privileged mode.
+• The image is pinned to shop-api:1.0, never latest.
+• Set resource requests and limits.
+• The DB password comes from the Secret shop-db, mounted as a file. It is never a plain environment value.
+cat <<'EOF' > ~/seclab/k8s/app/namespace.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+EOF
+cat <<'EOF' > ~/seclab/k8s/app/deployment.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: shop-api
+  namespace: shop
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop-api
+  namespace: shop
+  labels:
+    app: shop-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: shop-api
+  template:
+    metadata:
+      labels:
+        app: shop-api
+    spec:
+      serviceAccountName: shop-api
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: false        # TODO: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: Unconfined         # TODO: RuntimeDefault
+      containers:
+        - name: api
+          image: shop-api:1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          env:
+            - name: DB_PASSWORD_FILE
+              value: /run/secrets/db/password
+          securityContext:
+            allowPrivilegeEscalation: true   # TODO: false
+            readOnlyRootFilesystem: false    # TODO: true
+            capabilities:
+              drop: []                       # TODO: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: db-secret
+              mountPath: /run/secrets/db
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: db-secret
+          secret:
+            secretName: shop-db
+EOF
+cat <<'EOF' > ~/seclab/k8s/app/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop-api
+  namespace: shop
+spec:
+  selector:
+    app: shop-api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+EOF
+Fix the TODOs, then scan:
+trivy config -q --severity HIGH,CRITICAL k8s/app | grep -E "Failures:|KSV" || echo "no HIGH/CRITICAL findings"
+no HIGH/CRITICAL findings
+Verification
+cd ~/seclab
+trivy config -q --severity HIGH,CRITICAL --exit-code 1 iac/insecure >/dev/null; echo "insecure IaC exit=$?"
+trivy config -q --severity HIGH,CRITICAL --exit-code 1 iac/fixed    >/dev/null; echo "fixed IaC exit=$?"
+trivy config -q --severity HIGH,CRITICAL --exit-code 1 k8s/app      >/dev/null; echo "fixed K8s exit=$?"
+insecure IaC exit=1
+fixed IaC exit=0
+fixed K8s exit=0
+Task 2: Object Storage: Least-Privilege IAM, Public Access and Encryption at Rest
+Goal. Run an S3-compatible object store and give it the same controls you wrote in Terraform. You will create least-privilege users, block anonymous access, enable SSE with a KMS key, and inspect the raw disk to prove that encryption is applied.
+Step 2.1: Start MinIO with a KMS key
+source ~/seclab/helpers.sh
+docker run -d --name minio \
+  -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001 \
+  -e MINIO_ROOT_USER="$MINIO_ROOT_USER" \
+  -e MINIO_ROOT_PASSWORD="$MINIO_ROOT_PASSWORD" \
+  -e MINIO_KMS_SECRET_KEY="seclab-key:${MINIO_KMS_KEY}" \
+  -v "$LAB/minio-data:/data" \
+  seclab-minio:2025-04-22 server /data --console-address ":9001"
+sleep 5
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9000/minio/health/live
+200
+Ports are published on 127.0.0.1 only. Exposing storage endpoints on all interfaces is one of the most common cloud data-leak causes.
+Step 2.2: Configure the admin alias and create the buckets
+mc alias set local http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"
+mc mb local/finance-reports
+mc mb local/app-logs
+Added `local` successfully.
+Bucket created successfully `local/finance-reports`.
+Bucket created successfully `local/app-logs`.
+Step 2.3: Show what "unencrypted at rest" means
+echo "2025-01-15 checkout ok CARD=4111111111111111" > /tmp/app.log
+mc cp /tmp/app.log local/app-logs/app.log
+sudo grep -rl "CARD=4111111111111111" "$LAB/minio-data/app-logs/"
+/home/<you>/seclab/minio-data/app-logs/app.log/xl.meta
+Anyone who has the disk or a snapshot can read the card number.
+Step 2.4: Enable SSE on the finance bucket and prove it works
+mc encrypt set sse-s3 local/finance-reports
+mc encrypt info local/finance-reports
+printf 'quarter,revenue\nQ1,CONFIDENTIAL-Q1-REVENUE-1250000\n' > /tmp/q1-report.csv
+mc cp /tmp/q1-report.csv local/finance-reports/q1-report.csv
+mc stat local/finance-reports/q1-report.csv | grep -i -A1 encrypt
+Auto encryption configuration has been set successfully for local/finance-reports
+Auto encryption 'sse-s3' is enabled
+Encrypted  :
+  X-Amz-Server-Side-Encryption: AES256
+sudo grep -rl "CONFIDENTIAL-Q1-REVENUE" "$LAB/minio-data/finance-reports/" || echo "plaintext NOT found on disk"
+mc cat local/finance-reports/q1-report.csv
+plaintext NOT found on disk
+quarter,revenue
+Q1,CONFIDENTIAL-Q1-REVENUE-1250000
+The data is encrypted on disk but decrypted transparently for authorised callers. Encryption at rest protects against media theft and snapshot leaks. It does not protect against a principal that has excessive permissions. That is why the IAM steps below matter just as much.
+Step 2.5: Least-privilege read-only user for the finance analyst
+cat <<'EOF' > ~/seclab/minio/finance-readonly.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListFinanceBucket",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+      "Resource": ["arn:aws:s3:::finance-reports"]
+    },
+    {
+      "Sid": "ReadFinanceObjects",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject"],
+      "Resource": ["arn:aws:s3:::finance-reports/*"]
+    }
+  ]
+}
+EOF
+mc admin user add local analyst "$ANALYST_PW"
+mc admin policy create local finance-readonly ~/seclab/minio/finance-readonly.json
+mc admin policy attach local finance-readonly --user analyst
+Added user `analyst` successfully.
+Created policy `finance-readonly` successfully.
+Attached Policies: [finance-readonly]
+To User: analyst
+Step 2.6: Write-only policy for the application (student work)
+Specification for app-writer:
+• Can upload objects to app-logs only.
+• Cannot list, read or delete anything.
+• Delete must be explicitly denied on all buckets, so that a later broad Allow cannot override it.
+cat <<'EOF' > ~/seclab/minio/app-writer.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "WriteOnlyAppLogs",
+      "Effect": "Allow",
+      "Action": ["TODO"],
+      "Resource": ["TODO"]
+    },
+    {
+      "Sid": "DenyDeleteEverywhere",
+      "Effect": "Deny",
+      "Action": ["s3:DeleteObject"],
+      "Resource": ["TODO"]
+    }
+  ]
+}
+EOF
+Fill in the TODOs. The answers are the S3 put action, the object ARN pattern for app-logs, and arn:aws:s3:::*. Then create the user:
+mc admin user add local app-writer "$APPWRITER_PW"
+mc admin policy create local app-writer ~/seclab/minio/app-writer.json
+mc admin policy attach local app-writer --user app-writer
+If policy create returns an error mentioning an invalid action, you still have a TODO left.
+Step 2.7: Test the permission boundaries
+mc alias set analyst    http://127.0.0.1:9000 analyst    "$ANALYST_PW"
+mc alias set appwriter  http://127.0.0.1:9000 app-writer "$APPWRITER_PW"
+echo "--- analyst: allowed read"
+mc ls analyst/finance-reports
+echo "--- analyst: write must fail"
+echo "tamper" | mc --quiet pipe analyst/finance-reports/hack.txt
+echo "--- analyst: other bucket must fail"
+mc ls analyst/app-logs
+echo "--- app-writer: upload allowed"
+echo "app event $(date +%s)" | mc --quiet pipe appwriter/app-logs/event.log && echo "upload OK"
+echo "--- app-writer: list/read/delete must fail"
+mc ls appwriter/app-logs
+mc cat appwriter/app-logs/event.log
+mc rm appwriter/app-logs/event.log
+--- analyst: allowed read
+[2025-..]    52B STANDARD q1-report.csv
+--- analyst: write must fail
+mc: <ERROR> Failed to write to `analyst/finance-reports/hack.txt`. Access Denied.
+--- analyst: other bucket must fail
+mc: <ERROR> Unable to list folder. Access Denied.
+--- app-writer: upload allowed
+upload OK
+--- app-writer: list/read/delete must fail
+mc: <ERROR> Unable to list folder. Access Denied.
+mc: <ERROR> Unable to read from `appwriter/app-logs/event.log`. Access Denied.
+mc: <ERROR> Failed to remove `appwriter/app-logs/event.log`. Access Denied.
+Step 2.8: Simulate and revert a public-bucket misconfiguration
+URL=http://127.0.0.1:9000
+curl -s -o /dev/null -w 'anon finance: %{http_code}\n' $URL/finance-reports/q1-report.csv
+mc anonymous set download local/app-logs
+curl -s $URL/app-logs/app.log
+mc anonymous set none local/app-logs
+curl -s -o /dev/null -w 'anon app-logs after fix: %{http_code}\n' $URL/app-logs/app.log
+anon finance: 403
+Access permission for `local/app-logs` is set to `download`
+2025-01-15 checkout ok CARD=4111111111111111
+Access permission for `local/app-logs` is set to `none`
+anon app-logs after fix: 403
+A single policy command made sensitive data world-readable over HTTP. This is why Task 1 enforced a public access block in IaC, and why Task 8 checks for it continuously.
+Verification
+mc encrypt info local/finance-reports
+mc admin user info local analyst | grep -i policy
+mc admin user info local app-writer | grep -i policy
+mc anonymous get local/app-logs
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9000/finance-reports/q1-report.csv
+Auto encryption 'sse-s3' is enabled
+PolicyName: finance-readonly
+PolicyName: app-writer
+Access permission for `local/app-logs` is `none`
+403
+Task 3: Secrets Management, Machine Identity and Encryption-as-a-Service
+Goal. Store the database credential in a secrets manager. Give shop-api its own machine identity (AppRole) with a least-privilege policy. Use Transit to encrypt card data without the application ever holding the key, then rotate that key safely.
+Step 3.1: Start OpenBao (dev mode, in memory) and enable the audit device
+source ~/seclab/helpers.sh
+docker run -d --name openbao --cap-add=IPC_LOCK \
+  -p 127.0.0.1:8200:8200 \
+  -e BAO_DEV_ROOT_TOKEN_ID=root -e BAO_DEV_LISTEN_ADDRESS=0.0.0.0:8200 \
+  openbao/openbao:2.1.0 server -dev -dev-root-token-id=root -dev-listen-address=0.0.0.0:8200
+sleep 4
+docker logs openbao 2>&1 | grep -E "Root Token|Version"
+curl -s $BAO_URL/v1/sys/health | jq '{initialized, sealed, version}'
+             Version: OpenBao v2.1.0, built ...
+Root Token: root
+{
+  "initialized": true,
+  "sealed": false,
+  "version": "2.1.0"
+}
+	Dev mode keeps all data in memory and is unsealed automatically. That is fine for a lab and never acceptable in production. If the container restarts you must redo Task 3.
+Enable a file audit device. hmac_accessor=false keeps token accessors readable so that responders can revoke tokens later. Secret values are still HMAC-hashed.
+bao audit enable file file_path=/tmp/bao-audit.log hmac_accessor=false
+Success! Enabled the file audit device at: file/
+Step 3.2: Store secrets
+DBPASS=$(openssl rand -hex 16)
+bao kv put secret/shop/db username=shop_app password="$DBPASS"
+bao kv put secret/finance/bank iban=GB00CLOUD00000000000000 api_key="$(openssl rand -hex 20)"
+bao kv get -field=username secret/shop/db
+== Secret Path ==
+secret/data/shop/db
+...
+shop_app
+Step 3.3: Enable Transit and create the encryption key
+bao secrets enable transit
+bao write -f transit/keys/shop-key
+Success! Enabled the transit secrets engine at: transit/
+Key                       Value
+---                       -----
+...
+latest_version            1
+Step 3.4: Write the least-privilege policy (student work)
+Specification for policy shop-app:
+• read on everything under secret/data/shop/. Remember that KV v2 needs the data/ segment.
+• update on transit/encrypt/shop-key and transit/decrypt/shop-key.
+• Nothing else: no finance secrets, no key management, no listing.
+cat <<'EOF' > ~/seclab/bao/shop-app.hcl
+# Least-privilege policy for the shop-api workload
+path "TODO" {
+  capabilities = ["TODO"]
+}
+path "transit/encrypt/shop-key" {
+  capabilities = ["TODO"]
+}
+# TODO: add the decrypt path with the same capability
+EOF
+When you have finished:
+bao policy write shop-app - < ~/seclab/bao/shop-app.hcl
+bao policy read shop-app
+Success! Uploaded policy: shop-app
+path "secret/data/shop/*" {
+  capabilities = ["read"]
+}
+...
+Step 3.5: Create the AppRole machine identity and log in as the application
+bao auth enable approle
+bao write auth/approle/role/shop-app \
+  token_policies=shop-app token_ttl=15m token_max_ttl=30m \
+  secret_id_ttl=4h secret_id_num_uses=5
+ROLE_ID=$(bao read -field=role_id auth/approle/role/shop-app/role-id)
+SECRET_ID=$(bao write -f -field=secret_id auth/approle/role/shop-app/secret-id)
+echo "$ROLE_ID" > "$LAB/bao/role_id"; chmod 600 "$LAB/bao/role_id"
+APP_TOKEN=$(curl -s -X POST -d "{\"role_id\":\"$ROLE_ID\",\"secret_id\":\"$SECRET_ID\"}" \
+  $BAO_URL/v1/auth/approle/login | jq -r .auth.client_token)
+curl -s -H "X-Vault-Token: $APP_TOKEN" $BAO_URL/v1/auth/token/lookup-self \
+  | jq '{display_name: .data.display_name, policies: .data.policies, ttl: .data.ttl}'
+Success! Enabled approle auth method at: approle/
+Success! Data written to: auth/approle/role/shop-app
+{
+  "display_name": "approle",
+  "policies": ["default", "shop-app"],
+  "ttl": 899
+}
+Step 3.6: Test the policy boundaries as the application
+H="X-Vault-Token: $APP_TOKEN"
+echo "read own secret:"; curl -s -H "$H" $BAO_URL/v1/secret/data/shop/db | jq -r .data.data.username
+echo -n "write own secret: "; curl -s -o /dev/null -w '%{http_code}\n' -H "$H" -X POST \
+  -d '{"data":{"password":"hacked"}}' $BAO_URL/v1/secret/data/shop/db
+echo -n "read finance secret: "; curl -s -o /dev/null -w '%{http_code}\n' -H "$H" $BAO_URL/v1/secret/data/finance/bank
+read own secret:
+shop_app
+write own secret: 403
+read finance secret: 403
+Step 3.7: Encryption-as-a-service and key rotation
+PT=$(echo -n '4111-1111-1111-1111' | base64)
+CT1=$(curl -s -H "$H" -X POST -d "{\"plaintext\":\"$PT\"}" $BAO_URL/v1/transit/encrypt/shop-key | jq -r .data.ciphertext)
+echo "$CT1" | tee "$LAB/bao/ct_v1.txt"
+vault:v1:Qm9...<base64>...
+The v1 prefix records which key version encrypted the data. The prefix literally reads vault:; OpenBao keeps that format for compatibility. The application stores only this ciphertext and never sees the key.
+Rotate the key and check how old and new ciphertexts behave:
+bao write -f transit/keys/shop-key/rotate >/dev/null
+CT2=$(curl -s -H "$H" -X POST -d "{\"plaintext\":\"$PT\"}" $BAO_URL/v1/transit/encrypt/shop-key | jq -r .data.ciphertext)
+echo "$CT2" | cut -c1-12
+curl -s -H "$H" -X POST -d "{\"ciphertext\":\"$CT1\"}" $BAO_URL/v1/transit/decrypt/shop-key | jq -r .data.plaintext | base64 -d; echo
+vault:v2:...
+4111-1111-1111-1111
+Old data still decrypts after rotation. Re-wrap it to the new version, then retire version 1:
+CT1_REWRAPPED=$(bao write -field=ciphertext transit/rewrap/shop-key ciphertext="$CT1")
+echo "$CT1_REWRAPPED" > "$LAB/bao/ct_rewrapped.txt"
+bao write transit/keys/shop-key/config min_decryption_version=2 >/dev/null
+echo "old v1 ciphertext:"
+curl -s -H "$H" -X POST -d "{\"ciphertext\":\"$CT1\"}" $BAO_URL/v1/transit/decrypt/shop-key | jq -c .errors
+echo "rewrapped ciphertext:"
+curl -s -H "$H" -X POST -d "{\"ciphertext\":\"$CT1_REWRAPPED\"}" $BAO_URL/v1/transit/decrypt/shop-key | jq -r .data.plaintext | base64 -d; echo
+old v1 ciphertext:
+["ciphertext or signature version is disallowed by policy (too old)"]
+rewrapped ciphertext:
+4111-1111-1111-1111
+Verification
+bao audit list
+bao read -format=json transit/keys/shop-key | jq '{latest_version: .data.latest_version, min_decryption_version: .data.min_decryption_version}'
+bao policy list | grep shop-app
+docker exec -u 0 openbao sh -c 'wc -l < /tmp/bao-audit.log'
+Path     Type    Description
+----     ----    -----------
+file/    file    n/a
+{
+  "latest_version": 2,
+  "min_decryption_version": 2
+}
+shop-app
+<a number greater than 20>
+Task 4: Container Image Vulnerability Management and Hardening
+Goal. Compare a typical "it works" image with a hardened one. Find the vulnerable packages and the secret baked into the image, then gate on fixable HIGH/CRITICAL issues.
+Step 4.1: Create the application
+cat <<'EOF' > ~/seclab/app/app.py
+import os
+from flask import Flask, jsonify
+app = Flask(__name__)
+def secret_loaded() -> bool:
+    path = os.environ.get("DB_PASSWORD_FILE", "/run/secrets/db/password")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return len(fh.read().strip()) > 0
+    except OSError:
+        return False
+@app.get("/health")
+def health():
+    return jsonify(status="ok")
+@app.get("/")
+def index():
+    return jsonify(service="shop-api", version="1.0",
+                   db_secret_loaded=secret_loaded(), uid=os.getuid())
+EOF
+cat <<'EOF' > ~/seclab/app/requirements.txt
+flask==3.1.0
+werkzeug==3.1.3
+gunicorn==23.0.0
+EOF
+Step 4.2: Build the insecure image (the "before" state)
+cp ~/seclab/app/app.py ~/seclab/app-insecure/app.py
+cat <<'EOF' > ~/seclab/app-insecure/requirements.txt
+flask==0.12.2
+requests==2.19.1
+urllib3==1.23
+EOF
+cat <<'EOF' > ~/seclab/app-insecure/Dockerfile
+FROM python:3.7-slim
+ENV DB_PASSWORD=SuperSecret123
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+COPY app.py .
+EXPOSE 8080
+CMD ["python", "-m", "flask", "run", "--host=0.0.0.0", "--port=8080"]
+EOF
+docker build -t shop-api:insecure ~/seclab/app-insecure
+This image exists only to be scanned. Never run it.
+Step 4.3: Scan the insecure image
+trivy image -q --severity HIGH,CRITICAL -f json shop-api:insecure \
+  | jq -r '.Results[] | "\(.Target): \((.Vulnerabilities // []) | length) HIGH/CRITICAL"'
+trivy image -q --severity HIGH,CRITICAL -f json shop-api:insecure \
+  | jq -r '.Results[] | select(.Class=="lang-pkgs") | .Vulnerabilities[]? | "\(.PkgName) \(.InstalledVersion) \(.VulnerabilityID) \(.Severity) fixed:\(.FixedVersion)"' | sort -u
+docker inspect shop-api:insecure --format '{{json .Config.Env}}' | jq .
+trivy config -q --severity HIGH,CRITICAL ~/seclab/app-insecure | grep -E "^DS|Failures"
+shop-api:insecure (debian 12.x): <many> HIGH/CRITICAL
+Python: <several> HIGH/CRITICAL
+flask 0.12.2 CVE-2018-1000656 HIGH fixed:0.12.3
+flask 0.12.2 CVE-2019-1010083 HIGH fixed:1.0
+urllib3 1.23 CVE-2019-11324 HIGH fixed:1.24.2
+...
+[
+  "PATH=...",
+  ...
+  "DB_PASSWORD=SuperSecret123"
+]
+Failures: 1 (HIGH: 1, CRITICAL: 0)
+DS002 (HIGH): Specify at least 1 USER command in Dockerfile with non-root user as argument
+The numbers change daily as new CVEs are published. Three points matter here:
+• The base OS is end-of-life.
+• The libraries are outdated.
+• Anyone who can pull the image can read the password with docker inspect.
+Step 4.4: Write the hardened Dockerfile (student work)
+Specification:
+• Use a minimal, currently supported base: python:3.12-alpine3.20. Apply OS updates at build time.
+• Create user and group 10001 and run as USER 10001:10001.
+• Use no ENV values that contain secrets.
+• Set PYTHONDONTWRITEBYTECODE=1, so the image works with a read-only root filesystem.
+• Upgrade pip and install requirements with --no-cache-dir.
+• Add a HEALTHCHECK. Run gunicorn on 0.0.0.0:8080 with --worker-tmp-dir /tmp.
+cat <<'EOF' > ~/seclab/app/Dockerfile
+FROM python:3.12-alpine3.20
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+# TODO: apply OS package updates (apk upgrade --no-cache) and create group/user 10001
+#       e.g. addgroup -g 10001 app && adduser -D -u 10001 -G app app
+WORKDIR /app
+COPY requirements.txt .
+# TODO: upgrade pip, then install requirements, both with --no-cache-dir
+COPY app.py .
+# TODO: switch to the non-root user 10001:10001
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- http://127.0.0.1:8080/health || exit 1
+CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--workers", "1", "--worker-tmp-dir", "/tmp", "app:app"]
+EOF
+Complete the TODOs, then build:
+docker build --pull -t shop-api:1.0 ~/seclab/app
+docker inspect -f '{{.Config.User}}' shop-api:1.0
+10001:10001
+Step 4.5: Run with runtime hardening and scan
+docker run -d --name shop-api-test -p 127.0.0.1:18080:8080 \
+  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+  shop-api:1.0
+sleep 3
+curl -s http://127.0.0.1:18080/ | jq -c .
+docker rm -f shop-api-test >/dev/null
+trivy image -q --severity HIGH,CRITICAL --ignore-unfixed shop-api:1.0 | grep -E "Total:" 
+trivy config -q --severity HIGH,CRITICAL ~/seclab/app | grep -E "^DS|Failures" || echo "Dockerfile: no HIGH/CRITICAL findings"
+{"db_secret_loaded":false,"service":"shop-api","uid":10001,"version":"1.0"}
+Total: 0 (HIGH: 0, CRITICAL: 0)
+Total: 0 (HIGH: 0, CRITICAL: 0)
+Dockerfile: no HIGH/CRITICAL findings
+db_secret_loaded is false for now because no secret is mounted. Task 5 changes this.
+--ignore-unfixed is a deliberate risk decision: you gate on vulnerabilities that you can fix today. Unfixed ones are tracked, not ignored. To see them, run the scan without the flag.
+Verification
+trivy image -q --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 shop-api:1.0 >/dev/null; echo "hardened gate exit=$?"
+trivy image -q --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 shop-api:insecure >/dev/null; echo "insecure gate exit=$?"
+docker inspect shop-api:1.0 --format '{{json .Config.Env}}' | grep -Eic 'password|secret|token'
+docker images shop-api --format '{{.Tag}} {{.Size}}'
+hardened gate exit=0
+insecure gate exit=1
+0
+1.0 7xMB
+insecure 1xxMB
+Task 5: Kubernetes Admission Control, Workload Identity and RBAC
+Goal. Create a local "managed Kubernetes" cluster with secrets encryption enabled. Enforce the restricted Pod Security Standard, grant a CI deployer least-privilege RBAC, and deploy the hardened app with its credential sourced from OpenBao.
+Step 5.1: Create the cluster
+k3d cluster create seclab \
+  --image rancher/k3s:v1.30.4-k3s1 \
+  --servers 1 --agents 0 \
+  --k3s-arg "--disable=traefik@server:0" \
+  --k3s-arg "--secrets-encryption@server:0" \
+  --wait
+kubectl config current-context
+kubectl get nodes
+INFO[...] Cluster 'seclab' created successfully!
+k3d-seclab
+NAME                  STATUS   ROLES                  AGE   VERSION
+k3d-seclab-server-0   Ready    control-plane,master   30s   v1.30.4+k3s1
+Step 5.2: Create the restricted namespace and test admission
+kubectl apply -f ~/seclab/k8s/app/namespace.yaml
+kubectl get ns shop --show-labels
+kubectl -n shop run bad --image=nginx:1.27 --privileged
+namespace/shop created
+NAME   STATUS   AGE   LABELS
+shop   Active   2s    ...,pod-security.kubernetes.io/enforce=restricted,...
+Error from server (Forbidden): pods "bad" is forbidden: violates PodSecurity "restricted:latest": privileged (container "bad" must not set securityContext.privileged=true), allowPrivilegeEscalation != false (...), unrestricted capabilities (...), runAsNonRoot != true (...), seccompProfile (...)
+Now try the insecure Deployment from Task 1. Note that a Deployment is accepted, but its Pods are not:
+kubectl apply -f ~/seclab/k8s/insecure/deployment.yaml
+sleep 3
+kubectl -n shop get events --field-selector reason=FailedCreate -o custom-columns=MSG:.message --no-headers | head -1
+kubectl -n shop delete deployment shop-api
+Warning: would violate PodSecurity "restricted:latest": host namespaces (hostNetwork=true), privileged (...), ...
+deployment.apps/shop-api created
+Error creating: pods "shop-api-xxxxx" is forbidden: violates PodSecurity "restricted:latest": host namespaces (hostNetwork=true), privileged ...
+deployment.apps "shop-api" deleted
+	Troubleshooting insight: when a Deployment shows 0/1 READY and there are no Pods at all, look at ReplicaSet events. Do not look at Pod logs, because the Pods were never created.
+Step 5.3: Least-privilege RBAC for the CI deployer (student work)
+Specification for ServiceAccount shop-deployer in shop:
+• On deployments (API group apps): get, list, watch, patch, update. It cannot create or delete them.
+• On pods and pods/log (core group): read-only (get, list, watch).
+• No access to secrets, no pods/exec, no access outside shop.
+cat <<'EOF' > ~/seclab/k8s/rbac/deployer.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: shop-deployer
+  namespace: shop
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: shop-deployer
+  namespace: shop
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["TODO"]
+  - apiGroups: [""]
+    resources: ["TODO"]
+    verbs: ["TODO"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: shop-deployer
+  namespace: shop
+subjects:
+  - kind: ServiceAccount
+    name: shop-deployer
+    namespace: shop
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: shop-deployer
+EOF
+Fill in the TODOs, then apply and test using impersonation:
+kubectl apply -f ~/seclab/k8s/rbac/deployer.yaml
+SA=system:serviceaccount:shop:shop-deployer
+for check in "patch deployments -n shop" "get pods/log -n shop" "create deployments -n shop" \
+             "get secrets -n shop" "create pods/exec -n shop" "get deployments -n default" \
+             "delete namespaces"; do
+  printf '%-32s %s\n' "$check" "$(kubectl auth can-i $check --as=$SA)"
+done
+patch deployments -n shop        yes
+get pods/log -n shop             yes
+create deployments -n shop       no
+get secrets -n shop              no
+create pods/exec -n shop         no
+get deployments -n default       no
+delete namespaces                no
+Step 5.4: Deliver the secret from OpenBao and deploy the hardened app
+source ~/seclab/helpers.sh
+k3d image import shop-api:1.0 -c seclab
+DBPASS=$(bao kv get -field=password secret/shop/db)
+kubectl -n shop create secret generic shop-db --from-literal=password="$DBPASS"
+kubectl apply -f ~/seclab/k8s/app/
+kubectl -n shop rollout status deploy/shop-api --timeout=90s
+INFO[...] Successfully imported 1 image(s) into 1 cluster(s)
+secret/shop-db created
+namespace/shop unchanged
+deployment.apps/shop-api created
+serviceaccount/shop-api created
+service/shop-api created
+deployment "shop-api" successfully rolled out
+If the rollout hangs, run kubectl -n shop get events --sort-by=.lastTimestamp | tail. A PodSecurity message means a Task 1.5 TODO is still wrong.
+kubectl -n shop port-forward svc/shop-api 18081:8080 >/dev/null 2>&1 &
+PF_PID=$!; sleep 3
+curl -s http://127.0.0.1:18081/ | jq -c .
+kill $PF_PID
+{"db_secret_loaded":true,"service":"shop-api","uid":10001,"version":"1.0"}
+Verification
+kubectl get ns shop -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}{"\n"}'
+kubectl -n shop get deploy shop-api -o jsonpath='{.status.availableReplicas}{"\n"}'
+kubectl -n shop get pod -l app=shop-api -o jsonpath='{.items[0].spec.automountServiceAccountToken}{" "}{.items[0].spec.containers[0].securityContext.readOnlyRootFilesystem}{"\n"}'
+kubectl auth can-i get secrets -n shop --as=system:serviceaccount:shop:shop-api
+restricted
+1
+false true
+no
+Task 6: Network Segmentation and Secrets Encryption at Rest
+Goal. Prove two claims that auditors commonly challenge. First, that Kubernetes Secrets are encrypted in the datastore, and not merely base64-encoded. Second, that only the frontend tier can reach shop-api.
+Step 6.1: Base64 is not encryption
+kubectl -n shop get secret shop-db -o jsonpath='{.data.password}{"\n"}'
+kubectl -n shop get secret shop-db -o jsonpath='{.data.password}' | base64 -d; echo
+ZDNh...==
+d3a1...   (your DB password, recovered instantly)
+Anyone with get secrets permission sees the value. That is why Task 5 denied this permission to every workload identity.
+Step 6.2: Prove encryption at rest in the k3s datastore
+docker exec k3d-seclab-server-0 k3s secrets-encrypt status
+kubectl -n shop create configmap public-settings --from-literal=banner=MARKER-PLAINTEXT-CM-12345
+sleep 3
+rm -rf /tmp/k3s-db && mkdir /tmp/k3s-db
+docker cp k3d-seclab-server-0:/var/lib/rancher/k3s/server/db/. /tmp/k3s-db/
+DBPASS=$(kubectl -n shop get secret shop-db -o jsonpath='{.data.password}' | base64 -d)
+echo "secret value occurrences:   $(cat /tmp/k3s-db/state.db* | grep -a -o "$DBPASS" | wc -l)"
+echo "encrypted envelopes:        $(cat /tmp/k3s-db/state.db* | grep -a -o 'k8s:enc:aescbc:v1:aescbckey' | wc -l)"
+echo "configmap marker (control): $(cat /tmp/k3s-db/state.db* | grep -a -o 'MARKER-PLAINTEXT-CM-12345' | wc -l)"
+Encryption Status: Enabled
+Current Rotation Stage: start
+Server Encryption Hashes: All hashes match
+Active  Key Type  Name
+------  --------  ----
+ *      AES-CBC   aescbckey
+configmap/public-settings created
+secret value occurrences:   0
+encrypted envelopes:        2 (or more)
+configmap marker (control): 1 (or more)
+The ConfigMap is your control sample. It proves that the datastore files are readable and that unencrypted resources do appear in plaintext. Never put credentials in ConfigMaps.
+Step 6.3: Deploy test clients (frontend and intruder)
+cat <<'EOF' > ~/seclab/k8s/tests/clients.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: frontend
+  namespace: shop
+  labels:
+    role: frontend
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: shell
+      image: busybox:1.36
+      command: ["sh", "-c", "sleep 36000"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        limits: { cpu: 50m, memory: 32Mi }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: intruder
+  namespace: shop
+  labels:
+    role: batch
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: shell
+      image: busybox:1.36
+      command: ["sh", "-c", "sleep 36000"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        limits: { cpu: 50m, memory: 32Mi }
+EOF
+kubectl apply -f ~/seclab/k8s/tests/clients.yaml
+kubectl -n shop wait --for=condition=Ready pod/frontend pod/intruder --timeout=90s
+API=http://shop-api.shop.svc.cluster.local:8080/health
+for p in frontend intruder; do echo -n "$p -> "; kubectl -n shop exec $p -- wget -qO- -T 3 $API; echo; done
+pod/frontend created
+pod/intruder created
+pod/frontend condition met
+pod/intruder condition met
+frontend -> {"status":"ok"}
+intruder -> {"status":"ok"}
+Without policies, the cluster network is flat. A compromised batch job can reach any service.
+Step 6.4: Default-deny plus an explicit allow (student work)
+Specification:
+• default-deny-ingress selects all pods in shop and denies all ingress (provided below).
+• allow-frontend-to-api selects pods with app: shop-api. It allows ingress only from pods labelled role: frontend in the same namespace, on TCP 8080.
+cat <<'EOF' > ~/seclab/k8s/app/networkpolicy.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-frontend-to-api
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app: TODO
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              role: TODO
+      ports:
+        - protocol: TCP
+          port: 0   # TODO
+EOF
+Complete the TODOs, then apply and re-test. k3s enforces NetworkPolicy with its embedded kube-router controller.
+kubectl apply -f ~/seclab/k8s/app/networkpolicy.yaml
+sleep 5
+for p in frontend intruder; do echo -n "$p -> "; kubectl -n shop exec $p -- wget -qO- -T 3 $API || echo "BLOCKED (exit $?)"; echo; done
+networkpolicy.networking.k8s.io/default-deny-ingress created
+networkpolicy.networking.k8s.io/allow-frontend-to-api created
+frontend -> {"status":"ok"}
+intruder -> wget: download timed out
+BLOCKED (exit 1)
+Depending on how the packet is rejected, the intruder message may instead be can't connect to remote host ... Connection refused or Host is unreachable. Any non-zero exit means the policy works.
+Verification
+kubectl -n shop get networkpolicy
+kubectl -n shop exec frontend -- wget -qO- -T 3 $API >/dev/null && echo "frontend allowed: OK"
+kubectl -n shop exec intruder -- wget -qO- -T 3 $API >/dev/null 2>&1 || echo "intruder blocked: OK"
+trivy config -q --severity HIGH,CRITICAL --exit-code 1 ~/seclab/k8s/app >/dev/null && echo "manifests still clean: OK"
+NAME                    POD-SELECTOR   AGE
+allow-frontend-to-api   app=shop-api   20s
+default-deny-ingress    <none>         20s
+frontend allowed: OK
+intruder blocked: OK
+manifests still clean: OK
+Task 7: Detection and Incident Response for a Leaked Machine Credential
+Goal. A secret_id for the shop-app AppRole was pasted into a public chat. An attacker uses it to probe the secrets manager. You will detect the activity from the audit log, then contain it, eradicate the credential and recover. The response follows the NIST SP 800-61 lifecycle.
+Step 7.1: Simulate the attacker
+source ~/seclab/helpers.sh
+ROLE_ID=$(cat "$LAB/bao/role_id")
+LEAKED_SID=$(bao write -f -field=secret_id auth/approle/role/shop-app/secret-id)
+echo "$LEAKED_SID" > "$LAB/ir/leaked_secret_id"; chmod 600 "$LAB/ir/leaked_secret_id"
+ATK=$(curl -s -X POST -d "{\"role_id\":\"$ROLE_ID\",\"secret_id\":\"$LEAKED_SID\"}" \
+  $BAO_URL/v1/auth/approle/login | jq -r .auth.client_token)
+for path in secret/data/finance/bank secret/data/shop/db sys/policies/acl/shop-app \
+            transit/keys/shop-key sys/auth secret/data/finance/payroll; do
+  printf '%-32s %s\n' "$path" "$(curl -s -o /dev/null -w '%{http_code}' -H "X-Vault-Token: $ATK" $BAO_URL/v1/$path)"
+done
+secret/data/finance/bank         403
+secret/data/shop/db              200
+sys/policies/acl/shop-app        403
+transit/keys/shop-key            403
+sys/auth                         403
+secret/data/finance/payroll      403
+Least privilege limited the blast radius. The attacker obtained only the shop DB credential. That credential is now compromised and must be rotated.
+Step 7.2: Detect: hunt for permission-denied bursts in the audit log
+docker exec -u 0 openbao cat /tmp/bao-audit.log > "$LAB/ir/bao-audit.json"
+jq -c 'select(.type=="response" and ((.error // "") | test("permission denied")))
+       | {time, accessor: .auth.accessor, role: .auth.metadata.role_name, op: .request.operation,
+          path: .request.path, remote: .request.remote_address}' "$LAB/ir/bao-audit.json" | tail -5
+{"time":"...","accessor":"<accessor-A>","role":"shop-app","op":"read","path":"secret/data/finance/bank","remote":"172.17.0.1"}
+...
+Now aggregate per token. A threshold of 3 denials separates the legitimate app token (2 denials during Task 3 testing) from the attacker.
+jq -s '[ .[] | select(.type=="response" and ((.error // "") | test("permission denied"))) ]
+       | group_by(.auth.accessor)
+       | map({accessor: .[0].auth.accessor, role: .[0].auth.metadata.role_name,
+              denials: length, first: (map(.time) | min), last: (map(.time) | max),
+              paths: (map(.request.path) | unique)})
+       | map(select(.denials >= 3))' "$LAB/ir/bao-audit.json" | tee "$LAB/ir/findings.json"
+BAD_ACC=$(jq -r '.[0].accessor' "$LAB/ir/findings.json"); echo "suspicious accessor: $BAD_ACC"
+[
+  {
+    "accessor": "<accessor-A>",
+    "role": "shop-app",
+    "denials": 5,
+    "first": "...",
+    "last": "...",
+    "paths": ["secret/data/finance/bank","secret/data/finance/payroll","sys/auth","sys/policies/acl/shop-app","transit/keys/shop-key"]
+  }
+]
+suspicious accessor: <accessor-A>
+Confirm what the attacker successfully read:
+jq -c --arg a "$BAD_ACC" 'select(.type=="response" and .auth.accessor==$a and .error==null) | {time, path: .request.path}' "$LAB/ir/bao-audit.json"
+grep -c "$(cat "$LAB/ir/leaked_secret_id")" "$LAB/ir/bao-audit.json"
+{"time":"...","path":"secret/data/shop/db"}
+0
+The raw secret_id never appears in the log. The audit device HMACs sensitive values, so the log itself does not become a credential leak.
+Step 7.3: Contain and eradicate
+# 1. Revoke the attacker's token
+bao token revoke -accessor "$BAD_ACC"
+# 2. Destroy every outstanding secret_id for the role (the leaked one included)
+for acc in $(bao list -format=json auth/approle/role/shop-app/secret-id 2>/dev/null | jq -r '.[]'); do
+  bao write auth/approle/role/shop-app/secret-id-accessor/destroy secret_id_accessor="$acc" >/dev/null && echo "destroyed $acc"
+done
+# 3. Verify containment
+curl -s -o /dev/null -w 'attacker token now: %{http_code}\n' -H "X-Vault-Token: $ATK" $BAO_URL/v1/secret/data/shop/db
+curl -s -X POST -d "{\"role_id\":\"$ROLE_ID\",\"secret_id\":\"$(cat $LAB/ir/leaked_secret_id)\"}" $BAO_URL/v1/auth/approle/login | jq -c .errors
+Success! Revoked token (if it existed)
+destroyed <accessor-1>
+destroyed <accessor-2>
+attacker token now: 403
+["invalid role or secret ID"]
+The exact error wording may differ slightly. What matters is that the login is refused.
+As a precaution, the analyst's storage key was shared in the same chat. Disable it:
+mc admin user disable local analyst
+mc ls analyst/finance-reports || echo "analyst access disabled"
+Disabled user `analyst` successfully.
+mc: <ERROR> Unable to list folder. ...
+analyst access disabled
+Step 7.4: Recover by rotating the exposed DB credential end to end
+NEWPASS=$(openssl rand -hex 16)
+bao kv put secret/shop/db username=shop_app password="$NEWPASS" >/dev/null
+bao kv metadata get -format=json secret/shop/db | jq '.data.current_version'
+kubectl -n shop create secret generic shop-db --from-literal=password="$NEWPASS" \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n shop rollout restart deploy/shop-api
+kubectl -n shop rollout status deploy/shop-api --timeout=90s
+kubectl -n shop exec frontend -- wget -qO- -T 3 http://shop-api.shop.svc.cluster.local:8080/
+echo
+2
+secret/shop-db configured
+deployment.apps/shop-api restarted
+deployment "shop-api" successfully rolled out
+{"db_secret_loaded":true,"service":"shop-api","uid":10001,"version":"1.0"}
+In a real environment you would also change the password in the database itself. Better still, use dynamic database credentials, so that a leaked password expires on its own.
+Step 7.5: Write the incident report (student work)
+cat <<'EOF' > ~/seclab/ir/incident-report.md
+# Incident Report: Leaked AppRole secret_id (shop-app)
+## Summary
+TODO: two sentences: what happened, impact, current status.
+## Timeline (UTC, from bao-audit.json)
+- TODO first malicious request time:
+- TODO last malicious request time:
+- TODO containment time (token revoked):
+## Indicators
+- Token accessor: TODO
+- Source address: TODO
+- Paths attempted: TODO
+## Impact
+- Data successfully accessed: TODO
+- Data protected by least privilege: TODO
+## Containment and eradication
+- TODO list each action taken in Task 7.3
+## Recovery
+- TODO list the rotation steps from Task 7.4
+## Lessons learned / preventive controls
+- TODO at least three (e.g. secret_id_bound_cidrs, response wrapping, shorter secret_id_ttl, alert on >=3 denials/5 min)
+EOF
+Replace every TODO using the evidence in ~/seclab/ir/findings.json and bao-audit.json.
+Verification
+curl -s -o /dev/null -w '%{http_code}\n' -H "X-Vault-Token: $ATK" $BAO_URL/v1/secret/data/shop/db
+bao kv metadata get -format=json secret/shop/db | jq '.data.current_version'
+mc admin user info local analyst | grep -i status
+grep -c TODO ~/seclab/ir/incident-report.md
+403
+2
+Status: disabled
+0
+Task 8: Automated Pre-Deployment Security Gate
+Goal. Convert the controls from Tasks 1 to 6 into one fail-closed script that a CI pipeline can run before every deployment. It returns exit 0 only if every check passes.
+Step 8.1: Create the gate (student work)
+Specification. Each check prints PASS <name> or FAIL <name>. The script exits with 1 if any check fails. The inputs can be overridden through IAC_DIR, K8S_DIR, APP_DIR and IMAGE. Implement TODOs 1 to 7.
+cat <<'EOF' > ~/seclab/security-gate.sh
+#!/usr/bin/env bash
+# security-gate.sh - fail-closed pre-deployment cloud security gate
+set -uo pipefail
+LAB="${LAB:-$HOME/seclab}"
+IAC_DIR="${IAC_DIR:-$LAB/iac/fixed}"
+K8S_DIR="${K8S_DIR:-$LAB/k8s/app}"
+APP_DIR="${APP_DIR:-$LAB/app}"
+IMAGE="${IMAGE:-shop-api:1.0}"
+S3_URL="${S3_URL:-http://127.0.0.1:9000}"
+FAILS=0
+pass() { printf 'PASS  %s\n' "$1"; }
+fail() { printf 'FAIL  %s\n' "$1"; FAILS=$((FAILS + 1)); }
+check() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then pass "$name"; else fail "$name"; fi; }
+# ---- helper functions for checks that need more than one command ----
+anon_blocked() {
+  # TODO 4: return 0 only if an anonymous GET of $S3_URL/finance-reports/q1-report.csv returns HTTP 403
+  return 1
+}
+psa_restricted() {
+  # TODO 5: return 0 only if namespace "shop" has label pod-security.kubernetes.io/enforce=restricted
+  return 1
+}
+no_secret_env() {
+  # TODO 7: return 0 only if the image config Env contains no PASSWORD, SECRET or TOKEN (case-insensitive)
+  return 1
+}
+echo "== Cloud security gate: image=$IMAGE iac=$IAC_DIR"
+check "IaC has no HIGH/CRITICAL misconfigurations" \
+  trivy config -q --severity HIGH,CRITICAL --exit-code 1 "$IAC_DIR"
+# TODO 1: same check for the Kubernetes manifests in $K8S_DIR
+# TODO 2: same check for the Dockerfile directory $APP_DIR
+# TODO 3: image $IMAGE has no fixable HIGH/CRITICAL vulnerabilities (trivy image ... --ignore-unfixed --exit-code 1)
+check "Object storage blocks anonymous reads" anon_blocked
+check "Namespace enforces restricted PSS" psa_restricted
+# TODO 6: NetworkPolicy default-deny-ingress exists in namespace shop (kubectl -n shop get networkpolicy ...)
+check "Image has no secrets in ENV" no_secret_env
+echo "----"
+if [ "$FAILS" -eq 0 ]; then echo "GATE RESULT: PASSED"; exit 0; fi
+echo "GATE RESULT: FAILED ($FAILS check(s))"; exit 1
+EOF
+chmod +x ~/seclab/security-gate.sh
+Hints:
+• For TODO 4, curl -s -o /dev/null -w '%{http_code}'.
+• For TODO 5, kubectl get ns shop -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}'.
+• For TODO 7, docker inspect "$IMAGE" --format '{{json .Config.Env}}' piped to ! grep -Eiq ....
+Step 8.2: Run the gate against the good build
+cd ~/seclab && ./security-gate.sh; echo "exit=$?"
+== Cloud security gate: image=shop-api:1.0 iac=/home/<you>/seclab/iac/fixed
+PASS  IaC has no HIGH/CRITICAL misconfigurations
+PASS  Kubernetes manifests have no HIGH/CRITICAL misconfigurations
+PASS  Dockerfile has no HIGH/CRITICAL misconfigurations
+PASS  Image has no fixable HIGH/CRITICAL vulnerabilities
+PASS  Object storage blocks anonymous reads
+PASS  Namespace enforces restricted PSS
+PASS  NetworkPolicy default-deny-ingress present
+PASS  Image has no secrets in ENV
+----
+GATE RESULT: PASSED
+exit=0
+Step 8.3: Prove the gate fails closed
+IMAGE=shop-api:insecure IAC_DIR=$HOME/seclab/iac/insecure APP_DIR=$HOME/seclab/app-insecure ./security-gate.sh; echo "exit=$?"
+FAIL  IaC has no HIGH/CRITICAL misconfigurations
+PASS  Kubernetes manifests have no HIGH/CRITICAL misconfigurations
+FAIL  Dockerfile has no HIGH/CRITICAL misconfigurations
+FAIL  Image has no fixable HIGH/CRITICAL vulnerabilities
+PASS  Object storage blocks anonymous reads
+PASS  Namespace enforces restricted PSS
+PASS  NetworkPolicy default-deny-ingress present
+FAIL  Image has no secrets in ENV
+----
+GATE RESULT: FAILED (4 check(s))
+exit=1
+Also test the runtime checks by temporarily breaking one:
+mc anonymous set download local/finance-reports
+./security-gate.sh | grep "anonymous"
+mc anonymous set none local/finance-reports
+FAIL  Object storage blocks anonymous reads
+Verification
+./security-gate.sh >/dev/null; echo "good build exit=$?"
+IMAGE=shop-api:insecure ./security-gate.sh >/dev/null; echo "bad image exit=$?"
+grep -c TODO ~/seclab/security-gate.sh
+good build exit=0
+bad image exit=1
+0
+Troubleshooting
+Symptom	Likely cause	Fix
+go install fails with a timeout reaching proxy.golang.org while building the MinIO image	Temporary DNS or network problem inside the build container	Re-run the same docker build command; completed layers are cached
+permission denied while trying to connect to the Docker daemon socket	Group membership not yet active	Disconnect and reconnect SSH, then check id shows docker
+Trivy: TOOMANYREQUESTS or DB download failure	Registry rate limit	Retry, or add --db-repository public.ecr.aws/aquasecurity/trivy-db and --checks-bundle-repository public.ecr.aws/aquasecurity/trivy-checks
+Hardened image suddenly fails the Trivy gate	A new fixable CVE was published for Alpine or a Python package	Rebuild with docker build --pull --no-cache. If the fix is in a library, bump the pin in requirements.txt. Document any accepted risk in a .trivyignore with a justification
+trivy config reports 0 tests on a file you edited	HCL/YAML syntax error, so the file is skipped	Run with --debug and fix the parse error. Check that no TODO placeholders broke the syntax
+MinIO container exits right after start	MINIO_KMS_SECRET_KEY malformed (must be name:base64-of-32-bytes)	docker logs minio. Regenerate with head -c 32 /dev/urandom | base64
+mc encrypt set says KMS is not configured	MinIO was started without the KMS variable	docker rm -f minio, then rerun Step 2.1 with the env var
+mc admin policy create fails with an invalid action or resource	A TODO is left in the JSON	Replace it with s3:PutObject, arn:aws:s3:::app-logs/* and arn:aws:s3:::*
+bao commands fail with permission denied or missing client token	Root token is not root	docker logs openbao | grep "Root Token", then set BAO_ROOT_TOKEN in ~/seclab/.env
+All OpenBao data gone	The dev-mode container restarted (state is in memory)	Redo Task 3. In production use integrated storage with auto-unseal
+App token gets 403 on its own secret	Token TTL (15 min) expired, or the policy path is missing data/	Log in again (Step 3.5). Check bao policy read shop-app
+k3d cluster create hangs, or pods fail with too many open files	Low inotify limits	sudo sysctl fs.inotify.max_user_instances=512 fs.inotify.max_user_watches=524288
+Pod ErrImageNeverPull or ImagePullBackOff for shop-api:1.0	Image not imported into k3d	k3d image import shop-api:1.0 -c seclab
+Deployment 0/1 and no pods exist	Pod Security Admission rejected the pod template	kubectl -n shop get events --field-selector reason=FailedCreate, then fix the securityContext
+shop-api CrashLoopBackOff with a read-only filesystem error	/tmp emptyDir missing, or gunicorn not using --worker-tmp-dir /tmp	Restore the tmp volume and mount
+Pod stuck ContainerCreating with secret "shop-db" not found	Secret not created before the Deployment	Create it (Step 5.4). The pod starts automatically
+Intruder can still reach the API	Labels in the allow policy do not match, or the policy is in the wrong namespace	kubectl -n shop describe networkpolicy. Compare with kubectl -n shop get pods --show-labels
+Secret value found in state.db	Cluster created without --secrets-encryption	Recreate the cluster with the flag (Step 5.1) and re-apply the manifests
+bao list ... secret-id prints nothing in Step 7.3	No outstanding secret IDs (already destroyed)	Expected after the first run. Continue
+Challenge Extension
+Envelope encryption for object storage, plus egress control. The finance team wants client-side encryption, so that even a MinIO administrator cannot read reports. They also want shop-api to be unable to exfiltrate data to the internet.
+Specification:
+1. Write ~/seclab/challenge/envelope.sh with two modes, encrypt <file> and decrypt <object>:
+• encrypt calls transit/datakey/plaintext/shop-key (as root, or a new policy envelope with update on that path and on transit/decrypt/shop-key). It receives a plaintext data key and a wrapped data key. It then encrypts the file locally with openssl enc -aes-256-cbc -pbkdf2 -pass using the plaintext key, uploads the ciphertext to local/finance-reports/<name>.enc, and uploads the wrapped key to <name>.key. The plaintext data key must never be written to disk; unset it after use.
+• decrypt downloads both objects, unwraps the data key via transit/decrypt/shop-key, and decrypts to stdout.
+2. Prove three properties:
+• mc cat local/finance-reports/<name>.enc shows only ciphertext.
+• After bao write transit/keys/shop-key/config deletion_allowed=true and a further rotation and rewrap of the .key object, decryption still works.
+• Revoking the envelope token makes decryption impossible. This is crypto-shredding by key access.
+3. Add a default-deny-egress NetworkPolicy in shop that allows only DNS (UDP/TCP 53 to kube-system) and frontend-to-api traffic. Show that kubectl -n shop exec frontend -- wget -qO- -T 3 http://example.com fails, while frontend-to-api still succeeds.
+Expected result: ./envelope.sh decrypt q2-report prints the original CSV, the .enc object contains no plaintext markers, and the egress test shows blocked internet access with working internal traffic.
+Validation Checklist
+Run this script at the end. Every line should print [PASS].
+cat <<'EOF' > ~/seclab/validate.sh
+#!/usr/bin/env bash
+set -uo pipefail
+source "$HOME/seclab/helpers.sh"
+cd "$LAB" || exit 1
+P=0; F=0
+ok() { echo "[PASS] $1"; P=$((P+1)); }
+ko() { echo "[FAIL] $1"; F=$((F+1)); }
+t()  { local d="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else ko "$d"; fi; }
+API=http://shop-api.shop.svc.cluster.local:8080/health
+# Task 1
+t "T1 insecure IaC is detected"            bash -c "! trivy config -q --severity HIGH,CRITICAL --exit-code 1 $LAB/iac/insecure"
+t "T1 fixed IaC clean"                     trivy config -q --severity HIGH,CRITICAL --exit-code 1 "$LAB/iac/fixed"
+t "T1 fixed K8s manifests clean"           trivy config -q --severity HIGH,CRITICAL --exit-code 1 "$LAB/k8s/app"
+# Task 2
+t "T2 SSE-S3 on finance-reports"           bash -c "mc encrypt info local/finance-reports | grep -qi sse-s3"
+t "T2 no plaintext on disk"                bash -c "! sudo grep -rq CONFIDENTIAL-Q1-REVENUE $LAB/minio-data/finance-reports"
+t "T2 anonymous read blocked"              bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:9000/finance-reports/q1-report.csv)" = 403 ]'
+t "T2 app-logs not public"                 bash -c "mc anonymous get local/app-logs | grep -q none"
+t "T2 analyst policy attached"             bash -c "mc admin user info local analyst | grep -q finance-readonly"
+t "T2 app-writer policy attached"          bash -c "mc admin user info local app-writer | grep -q app-writer"
+# Task 3
+t "T3 audit device enabled"                bash -c "bao audit list -format=json | jq -e 'has(\"file/\")'"
+t "T3 shop-app policy scoped"              bash -c "bao policy read shop-app | grep -q 'secret/data/shop/' && ! bao policy read shop-app | grep -q finance"
+t "T3 transit rotated + v1 retired"        bash -c "bao read -format=json transit/keys/shop-key | jq -e '.data.latest_version>=2 and .data.min_decryption_version>=2'"
+# Task 4
+t "T4 image runs as 10001"                 bash -c '[ "$(docker inspect -f "{{.Config.User}}" shop-api:1.0)" = "10001:10001" ]'
+t "T4 image passes vuln gate"              trivy image -q --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 shop-api:1.0
+# Task 5
+t "T5 namespace enforces restricted"       bash -c '[ "$(kubectl get ns shop -o jsonpath="{.metadata.labels.pod-security\.kubernetes\.io/enforce}")" = restricted ]'
+t "T5 shop-api available"                  kubectl -n shop rollout status deploy/shop-api --timeout=60s
+t "T5 deployer can patch deployments"      kubectl auth can-i patch deployments -n shop --as=system:serviceaccount:shop:shop-deployer
+t "T5 deployer cannot read secrets"        bash -c "! kubectl auth can-i get secrets -n shop --as=system:serviceaccount:shop:shop-deployer"
+# Task 6
+t "T6 secrets encryption enabled"          bash -c "docker exec k3d-seclab-server-0 k3s secrets-encrypt status | grep -q 'Encryption Status: Enabled'"
+t "T6 frontend reaches api"                kubectl -n shop exec frontend -- wget -qO- -T 3 "$API"
+t "T6 intruder blocked"                    bash -c "! kubectl -n shop exec intruder -- wget -qO- -T 3 $API"
+# Task 7
+t "T7 leaked secret_id unusable"           bash -c "curl -s -X POST -d '{\"role_id\":\"'\$(cat $LAB/bao/role_id)'\",\"secret_id\":\"'\$(cat $LAB/ir/leaked_secret_id)'\"}' $BAO_URL/v1/auth/approle/login | jq -e '.errors'"
+t "T7 DB credential rotated"               bash -c "bao kv metadata get -format=json secret/shop/db | jq -e '.data.current_version>=2'"
+t "T7 k8s secret matches rotated value"    bash -c '[ "$(kubectl -n shop get secret shop-db -o jsonpath="{.data.password}" | base64 -d)" = "$(bao kv get -field=password secret/shop/db)" ]'
+t "T7 analyst disabled"                    bash -c "mc admin user info local analyst | grep -qi disabled"
+t "T7 incident report complete"            bash -c "test -s $LAB/ir/incident-report.md && ! grep -q TODO $LAB/ir/incident-report.md"
+# Task 8
+t "T8 gate passes good build"              "$LAB/security-gate.sh"
+t "T8 gate fails bad image"                bash -c "! IMAGE=shop-api:insecure $LAB/security-gate.sh"
+echo "--------------------------------"
+echo "Passed: $P   Failed: $F"
+[ "$F" -eq 0 ]
+EOF
+chmod +x ~/seclab/validate.sh
+~/seclab/validate.sh
+[PASS] T1 insecure IaC is detected
+[PASS] T1 fixed IaC clean
+...
+[PASS] T8 gate fails bad image
+--------------------------------
+Passed: 28   Failed: 0
+Cleanup
+k3d cluster delete seclab
+docker rm -f minio openbao shop-api-test 2>/dev/null
+docker rmi shop-api:1.0 shop-api:insecure python:3.7-slim python:3.12-alpine3.20 \
+  seclab-minio:2025-04-22 openbao/openbao:2.1.0 busybox:1.36 nginx:1.27 2>/dev/null
+mc alias remove local; mc alias remove analyst; mc alias remove appwriter
+sudo rm -rf ~/seclab/minio-data
+rm -rf ~/seclab /tmp/k3s-db /tmp/app.log /tmp/q1-report.csv
+docker system prune -f
+Optionally remove the CLI tools:
+sudo rm -f /usr/local/bin/{trivy,kubectl,k3d,mc}
+rm -rf ~/.cache/trivy ~/.mc
+Summary and Key Takeaways
+• Shared responsibility in practice. Every finding in this lab sat in the customer layer: public ACLs, open security groups, wildcard IAM, privileged pods, vulnerable images and plaintext secrets. Providers secure the platform. You secure your configuration, identities, data and workloads.
+• Shift-left catches most issues cheaply. Policy-as-code scanning of Terraform, Kubernetes YAML and Dockerfiles found the same problems that admission control and runtime checks later enforced. Defence in depth means a control exists at each stage.
+• Least privilege limits blast radius. The leaked AppRole credential exposed one secret instead of every secret, because policies were scoped by path and capability. The same applied to MinIO users and Kubernetes RBAC. Explicit deny statements protect against future over-broad allows.
+• Encryption at rest must be verified, not assumed. Inspecting the raw MinIO disk and the k3s datastore produced evidence. Base64-encoded Kubernetes Secrets are not encrypted. Encryption also does not replace access control.
+• Keys have a lifecycle. Transit showed versioned keys, rotation, rewrapping and a minimum decryption version for retiring old keys. In a KMS these are the controls auditors ask about.
+• Network segmentation starts from default deny. A flat cluster network lets any compromised pod reach every service. A default-deny policy with explicit allows contains lateral movement.
+• Audit logs make detection and response possible. Denied-request bursts in the secrets-manager audit log identified the attacker's token. Containment (revoke tokens, destroy credentials, disable users) and recovery (rotate secrets end to end) followed a repeatable process.
+• Automate the baseline. A fail-closed gate turns a one-off hardening exercise into a control that runs on every deployment and fails visibly when someone reintroduces a misconfiguration.
+
+ 
