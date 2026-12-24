@@ -1,0 +1,889 @@
+
+Designing and Validating a Layered Security Architecture: PKI, IAM, Segmentation and Control Assurance with Open-Source Tools
+Overview
+Scenario. You are the security architect for Northwind Health, a small clinical services provider. The organisation is replacing a flat, single-host patient-records system. You must design, build and validate a layered reference architecture before the board approves it. The board's risk committee wants proof that each architectural control works, not just a diagram.
+You will build and assess the following:
+Layer	Architectural control	Tooling
+Governance and modelling	Threat model with trust boundaries and data flows, plus a control traceability matrix	pytm, graphviz
+Cryptography and PKI	Two-tier PKI: an offline root CA (openssl) and an online issuing CA (step-ca) with short-lived certificates	openssl, step, step-ca
+Infrastructure	Three-zone network segmentation (edge, app, data) and a host firewall policy	docker compose, nftables, nmap
+Identity and access	Central IdP with RBAC, password policy and brute-force protection	Keycloak (kcadm.sh, REST API), curl, jq
+Application	WAF in front of a token-validating API that enforces least privilege	nginx with ModSecurity and OWASP CRS, PyJWT
+Supply chain	Image vulnerability and IaC misconfiguration scanning, plus an SBOM	trivy
+Security operations and assurance	Host hardening assessment and compliance scanning against a benchmark	lynis, OpenSCAP with SCAP Security Guide
+The target architecture:
+                Internet / clients (host curl)
+                          |
+                    :8443 TLS (cert from step-ca)
+   +----------------------v----------------------+   edge   172.30.10.0/24
+   |      waf  (nginx + ModSecurity + CRS)       |
+   +----------------------+----------------------+
+                          | HTTP :8000
+   +----------------------v------+  +-----------+   app    172.30.20.0/24
+   |  api (JWT + RBAC enforce)   |--| keycloak  |<-- 127.0.0.1:8080 (host only)
+   +----------------------+------+  +-----------+
+                          | TCP :5432
+   +----------------------v----------------------+   data   172.30.30.0/24 (internal, no egress)
+   |               db (PostgreSQL)               |
+   +---------------------------------------------+
+   Host: step-ca :9000 (reachable from app zone only, enforced with nftables)
+Estimated time: 2.5 to 3 hours.
+Learning Objectives
+By the end of this lab you will be able to:
+1. Model a system with trust boundaries and data flows, and derive threats from the model with pytm (ISSAP: Security Architecture Modeling).
+2. Design and operate a two-tier PKI with an offline root and a policy-constrained online issuing CA.
+3. Implement zone-based segmentation with container networks and a host-level nftables policy, then validate it with nmap.
+4. Configure an identity provider for RBAC, password policy and brute-force protection, and validate the tokens it issues.
+5. Place a WAF with the OWASP Core Rule Set in front of an API. You will also be able to tell WAF denials apart from application authorisation denials.
+6. Gate container images and Dockerfiles with trivy, and produce an SBOM.
+7. Assess host hardening with lynis and OpenSCAP, remediate a failed rule, and re-verify it.
+8. Build a control traceability matrix that links each control to automated evidence.
+Prerequisites
+• Comfortable with the Linux shell, file permissions, systemd basics and sudo.
+• Basic understanding of TLS, X.509, OAuth2/OIDC tokens, TCP/IP subnets and firewalls.
+• An Ubuntu 22.04 server with passwordless sudo, internet access and about 10 GB of free disk space.
+Lab Environment Setup
+Step 1: Install base packages
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg jq nmap nftables graphviz \
+  python3-venv python3-pip unzip wget lynis libopenscap8 libxml2-utils
+Step 2: Install Docker Engine and the compose plugin from Docker's repository
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+Log out and SSH back in so the group membership applies. Then run:
+docker version --format '{{.Server.Version}}'
+docker compose version
+26.x.x            (any recent version)
+Docker Compose version v2.2x.x
+Step 3: Install step CLI and step-ca (pinned to 0.25.2)
+cd /tmp
+wget -q https://github.com/smallstep/cli/releases/download/v0.25.2/step-cli_0.25.2_amd64.deb
+wget -q https://github.com/smallstep/certificates/releases/download/v0.25.2/step-ca_0.25.2_amd64.deb
+sudo dpkg -i step-cli_0.25.2_amd64.deb step-ca_0.25.2_amd64.deb
+step version; step-ca version
+Smallstep CLI/0.25.2 (linux/amd64)
+Smallstep CA/0.25.2 (linux/amd64)
+Step 4: Install trivy from Aqua Security's apt repository
+wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | gpg --dearmor | sudo tee /usr/share/keyrings/trivy.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" \
+  | sudo tee /etc/apt/sources.list.d/trivy.list >/dev/null
+sudo apt-get update && sudo apt-get install -y trivy
+trivy --version | head -1
+Step 5: Create the workspace and a shared environment file
+mkdir -p ~/nw/{model,certs,api,scanner,nft,keycloak,reports,controls} ~/pki/root
+cat <<'EOF' > ~/nw/env.sh
+# Northwind lab environment - source this in every new shell
+export NW=$HOME/nw
+export PKI=$HOME/pki
+export STEPPATH=$PKI/step
+export ROOT_CRT=$PKI/root/root_ca.crt
+export KC="docker exec nw-keycloak /opt/keycloak/bin/kcadm.sh"
+export KC_URL=http://localhost:8080
+export APP_URL=https://app.northwind.lab:8443
+export CURL_APP="curl -s --cacert $PKI/root/root_ca.crt --resolve app.northwind.lab:8443:127.0.0.1"
+jwt_payload() { python3 -c 'import sys,json,base64;p=sys.argv[1].split(".")[1];p+="="*(-len(p)%4);print(json.dumps(json.loads(base64.urlsafe_b64decode(p))))' "$1"; }
+EOF
+echo 'source ~/nw/env.sh' >> ~/.bashrc
+source ~/nw/env.sh
+Step 6: Create the pytm virtual environment (pinned)
+python3 -m venv ~/nw/.venv
+~/nw/.venv/bin/pip install --quiet --upgrade pip
+~/nw/.venv/bin/pip install --quiet pytm==1.3.1
+~/nw/.venv/bin/pip show pytm | grep Version
+Version: 1.3.1
+
+Task 1: Model the Architecture and Derive Threats (pytm)
+An ISSAP architect starts from a model, not from tools. You will encode the zones and flows shown above, generate a data-flow diagram, and list the threats pytm derives. You will then record your design decisions as controls and measure how the threat surface changes.
+Step 1: Create the model
+Write the model file. The --hardened section contains TODO markers that you will complete in Step 4.
+cat <<'EOF' > ~/nw/model/tm.py
+#!/usr/bin/env python3
+"""Northwind Records Platform - threat model (pytm 1.3.1)."""
+import sys
+from pytm import TM, Actor, Boundary, Server, Datastore, Dataflow
+HARDENED = "--hardened" in sys.argv
+if HARDENED:
+    sys.argv.remove("--hardened")
+tm = TM("Northwind Records Platform")
+tm.description = "Three-zone records platform with WAF, IdP, issuing CA and DB."
+tm.isOrdered = True
+tm.mergeResponses = True
+internet  = Boundary("Internet")
+edge      = Boundary("Edge zone 172.30.10.0/24")
+app_zone  = Boundary("App zone 172.30.20.0/24")
+data_zone = Boundary("Data zone 172.30.30.0/24")
+clinician = Actor("Clinician");                 clinician.inBoundary = internet
+waf       = Server("WAF reverse proxy");        waf.inBoundary = edge;      waf.OS = "Linux"
+api       = Server("Records API");              api.inBoundary = app_zone;  api.OS = "Linux"
+idp       = Server("Keycloak IdP");             idp.inBoundary = app_zone
+ca        = Server("step-ca issuing CA");       ca.inBoundary  = app_zone
+db        = Datastore("Patient DB");            db.inBoundary  = data_zone; db.isSQL = True
+f_login = Dataflow(clinician, idp, "OIDC token request"); f_login.protocol = "HTTPS"; f_login.dstPort = 8080
+f_req   = Dataflow(clinician, waf, "Records request");    f_req.protocol   = "HTTPS"; f_req.dstPort   = 8443
+f_proxy = Dataflow(waf, api, "Proxied request");          f_proxy.protocol = "HTTP";  f_proxy.dstPort = 8000
+f_jwks  = Dataflow(api, idp, "JWKS key fetch");           f_jwks.protocol  = "HTTP";  f_jwks.dstPort  = 8080
+f_sql   = Dataflow(api, db, "SQL query");                 f_sql.protocol   = "PostgreSQL"; f_sql.dstPort = 5432
+f_enrol = Dataflow(waf, ca, "Certificate enrolment");     f_enrol.protocol = "HTTPS"; f_enrol.dstPort = 9000
+if HARDENED:
+    # TODO 1: WAF - it sanitises and validates input and is a hardened image
+    # TODO 2: API - it authorises the source (JWT), has access control (RBAC),
+    #         validates input and encodes output
+    # TODO 3: DB - hardened and only reachable from the app zone
+    # TODO 4: Client-facing flows (f_login, f_req) are encrypted (TLS)
+    pass
+if "--findings" in sys.argv:
+    tm.check()
+    tm.resolve()
+    for f in tm.findings:
+        print(f"{f.threat_id}\t{f.severity}\t{f.target}")
+    print(f"TOTAL\t{len(tm.findings)}")
+else:
+    tm.process()
+EOF
+Step 2: Generate the data-flow diagram
+cd ~/nw/model
+~/nw/.venv/bin/python tm.py --dfd > dfd.dot
+dot -Tsvg dfd.dot -o dfd.svg
+grep -c -- '->' dfd.dot
+grep -o 'cluster_[A-Za-z0-9_]*' dfd.dot | sort -u
+6
+cluster_...   (one cluster per boundary, 4 in total)
+The .svg file is your architecture artefact. You cannot view it here, but grep proves it contains the four boundaries and six flows.
+Step 3: Derive the baseline threats
+~/nw/.venv/bin/python tm.py --findings > ~/nw/reports/threats-baseline.tsv
+tail -1 ~/nw/reports/threats-baseline.tsv
+cut -f1 ~/nw/reports/threats-baseline.tsv | grep -v TOTAL | sort | uniq -c | sort -rn | head
+TOTAL   1xx          (exact number depends on the pytm threat library; well over 50)
+      6 INP02 ...    (input-handling threats appear against several elements)
+Step 4: Record your design decisions as controls
+Replace the TODO block with your own code. Follow this specification:
+• waf.controls: set sanitizesInput, validatesInput and isHardened to True.
+• api.controls: set authorizesSource, hasAccessControl, validatesInput and encodesOutput to True.
+• db.controls: set isHardened to True.
+• f_login.controls and f_req.controls: set isEncrypted to True.
+Then run:
+~/nw/.venv/bin/python tm.py --hardened --findings > ~/nw/reports/threats-hardened.tsv
+echo "baseline: $(tail -1 ~/nw/reports/threats-baseline.tsv | cut -f2)  hardened: $(tail -1 ~/nw/reports/threats-hardened.tsv | cut -f2)"
+baseline: 1xx  hardened: <a smaller number>
+Some threats will remain. For example, f_proxy and f_jwks are plaintext HTTP inside the app zone. Note them as accepted residual risk, with a justification, in ~/nw/reports/residual-risk.md. The Challenge Extension addresses them.
+cat <<'EOF' > ~/nw/reports/residual-risk.md
+# Residual risk register (initial)
+| ID | Flow / element | Threat | Decision | Justification / compensating control |
+|----|----------------|--------|----------|--------------------------------------|
+| R1 | WAF -> API (HTTP) | Sniffing / tampering inside app zone | Accept (temporary) | Segmented internal network; mTLS planned |
+| R2 | API -> IdP JWKS (HTTP) | Key substitution | Accept (temporary) | Same zone; pin JWKS over TLS planned |
+EOF
+Verification
+test -s ~/nw/model/dfd.svg && echo "DFD OK"
+B=$(tail -1 ~/nw/reports/threats-baseline.tsv | cut -f2); H=$(tail -1 ~/nw/reports/threats-hardened.tsv | cut -f2)
+[ "$H" -lt "$B" ] && echo "Hardened model reduces findings: $B -> $H"
+DFD OK
+Hardened model reduces findings: 1xx -> xx
+
+Task 2: Build a Two-Tier PKI (Offline Root plus Online Issuing CA)
+The design requirements are:
+• The root CA key is encrypted at rest and is only ever decrypted into RAM during a key ceremony.
+• The online issuing CA (step-ca) holds only an intermediate key and issues certificates valid for 24 hours at most.
+Step 1: Create the offline root CA with openssl
+cd $PKI/root
+openssl rand -base64 32 > root-pass.txt && chmod 600 root-pass.txt
+cat <<'EOF' > root.cnf
+[req]
+distinguished_name = dn
+prompt             = no
+x509_extensions    = v3_root
+[dn]
+C  = GB
+O  = Northwind Health Lab
+CN = Northwind Root CA
+[v3_root]
+basicConstraints     = critical,CA:TRUE,pathlen:1
+keyUsage             = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+EOF
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+  -aes256 -pass file:root-pass.txt -out root_ca.key.enc
+openssl req -x509 -new -key root_ca.key.enc -passin file:root-pass.txt \
+  -days 3650 -sha256 -config root.cnf -out root_ca.crt
+chmod 600 root_ca.key.enc
+openssl x509 -in root_ca.crt -noout -subject -dates -ext basicConstraints,keyUsage
+head -1 root_ca.key.enc
+subject=C = GB, O = Northwind Health Lab, CN = Northwind Root CA
+notBefore=...
+notAfter=...  (10 years later)
+X509v3 Basic Constraints: critical
+    CA:TRUE, pathlen:1
+X509v3 Key Usage: critical
+    Certificate Sign, CRL Sign
+-----BEGIN ENCRYPTED PRIVATE KEY-----
+Step 2: Run the key ceremony and initialise step-ca with an intermediate signed by the root
+The decrypted root key goes to /dev/shm (tmpfs in RAM), and you destroy it immediately afterwards.
+openssl rand -base64 24 > $PKI/ca-pass.txt
+openssl rand -base64 24 > $PKI/prov-pass.txt
+chmod 600 $PKI/*.txt
+openssl pkey -in $PKI/root/root_ca.key.enc -passin file:$PKI/root/root-pass.txt -out /dev/shm/root_ca.key
+chmod 600 /dev/shm/root_ca.key
+step ca init --deployment-type standalone \
+  --name "Northwind Issuing CA" \
+  --dns "ca.northwind.lab,localhost" \
+  --address ":9000" \
+  --provisioner "admin@northwind.lab" \
+  --root $PKI/root/root_ca.crt --key /dev/shm/root_ca.key \
+  --password-file $PKI/ca-pass.txt \
+  --provisioner-password-file $PKI/prov-pass.txt
+shred -u /dev/shm/root_ca.key
+ls /dev/shm/root_ca.key 2>&1
+Key lines of the expected output:
+Root certificate: /home/<you>/pki/step/certs/root_ca.crt
+Root fingerprint: <hex>
+Intermediate certificate: /home/<you>/pki/step/certs/intermediate_ca.crt
+...
+Your PKI is ready to go.
+ls: cannot access '/dev/shm/root_ca.key': No such file or directory
+Confirm that step-ca has no root private key:
+ls $STEPPATH/secrets/
+intermediate_ca_key
+Step 3: Start the issuing CA
+nohup step-ca $STEPPATH/config/ca.json --password-file $PKI/ca-pass.txt > $PKI/step-ca.log 2>&1 &
+sleep 3
+curl -s --cacert $ROOT_CRT https://localhost:9000/health; echo
+{"status":"ok"}
+Step 4: Issue the server certificate for the WAF and test the lifetime policy
+First, request a 30-day certificate. The policy should reject it:
+step ca certificate app.northwind.lab $NW/certs/app.crt $NW/certs/app.key \
+  --san app.northwind.lab --san localhost --not-after 720h \
+  --provisioner admin@northwind.lab --provisioner-password-file $PKI/prov-pass.txt
+... requested duration of 720h0m0s is more than the authorized maximum certificate duration of 24h1m0s
+This failure is intentional. Short-lived certificates are an architectural control: they reduce reliance on revocation. Now issue a certificate within the policy:
+step ca certificate app.northwind.lab $NW/certs/app.crt $NW/certs/app.key \
+  --san app.northwind.lab --san localhost --not-after 24h \
+  --provisioner admin@northwind.lab --provisioner-password-file $PKI/prov-pass.txt
+grep -c 'BEGIN CERTIFICATE' $NW/certs/app.crt
+Your certificate has been saved in /home/<you>/nw/certs/app.crt.
+Your private key has been saved in /home/<you>/nw/certs/app.key.
+2
+The file contains two certificates: the leaf followed by the intermediate. This full chain is what the WAF must serve.
+Step 5: Prepare a copy of the key for the WAF container
+The WAF image runs nginx as UID 101, so it needs its own readable copy of the key:
+cp $NW/certs/app.key $NW/certs/waf.key
+sudo chown 101:101 $NW/certs/waf.key && sudo chmod 600 $NW/certs/waf.key
+Verification
+openssl verify -CAfile $ROOT_CRT $STEPPATH/certs/intermediate_ca.crt
+openssl verify -CAfile $ROOT_CRT -untrusted $NW/certs/app.crt $NW/certs/app.crt
+step certificate inspect $NW/certs/app.crt --short
+openssl x509 -in $STEPPATH/certs/intermediate_ca.crt -noout -ext basicConstraints
+/home/<you>/pki/step/certs/intermediate_ca.crt: OK
+/home/<you>/nw/certs/app.crt: OK
+X.509v3 TLS Certificate (ECDSA P-256) [Serial: ...]
+  Subject:     app.northwind.lab
+  Issuer:      Northwind Issuing CA Intermediate CA
+  Valid from:  ...
+          to:  ... (24h later)
+X509v3 Basic Constraints: critical
+    CA:TRUE, pathlen:0
+
+Task 3: Deploy the Segmented Platform (Three Zones)
+Step 1: Create the API service
+The API validates Keycloak JWTs against the JWKS endpoint and enforces RBAC per route:
+• /records requires the clinician role.
+• /audit requires the auditor role.
+cat <<'EOF' > $NW/api/app.py
+import json, os, socket
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import jwt
+JWKS_URL = os.environ["JWKS_URL"]
+ISS_SUFFIX = "/realms/northwind"
+ROUTES = {"/records": "clinician", "/audit": "auditor"}
+jwks = jwt.PyJWKClient(JWKS_URL, cache_keys=True)
+def db_reachable():
+    try:
+        socket.create_connection(("db", 5432), timeout=2).close()
+        return True
+    except OSError:
+        return False
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/health":
+            return self._send(200, {"status": "ok", "db_reachable": db_reachable()})
+        if path not in ROUTES:
+            return self._send(404, {"error": "not_found"})
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            return self._send(401, {"error": "missing_token"})
+        token = auth[7:]
+        try:
+            key = jwks.get_signing_key_from_jwt(token).key
+            claims = jwt.decode(token, key, algorithms=["RS256"], options={"verify_aud": False})
+        except jwt.PyJWTError as e:
+            return self._send(401, {"error": "invalid_token", "detail": type(e).__name__})
+        if not claims.get("iss", "").endswith(ISS_SUFFIX):
+            return self._send(401, {"error": "wrong_issuer"})
+        roles = claims.get("realm_access", {}).get("roles", [])
+        if ROUTES[path] not in roles:
+            return self._send(403, {"error": "forbidden", "required_role": ROUTES[path]})
+        return self._send(200, {"resource": path, "user": claims.get("preferred_username"),
+                                "granted_by_role": ROUTES[path]})
+def log_message(self, fmt, *args):
+        print("api: " + fmt % args, flush=True)
+if __name__ == "__main__":
+    ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+EOF
+cat <<'EOF' > $NW/api/Dockerfile
+FROM python:3.12-slim
+WORKDIR /app
+RUN pip install --no-cache-dir "pyjwt[crypto]==2.8.0"
+COPY app.py .
+EXPOSE 8000
+CMD ["python", "app.py"]
+EOF
+	This Dockerfile intentionally contains a weakness. You will find and fix it in Task 7.
+Step 2: Write the compose file
+Each zone is a separate bridge network with a fixed subnet. The data zone is internal, so it has no route out. Keycloak is published on loopback only.
+The WAF image tag is floating (nginx-alpine), so you will record its digest in Step 3 as evidence of exactly what you tested.
+cat <<'EOF' > $NW/docker-compose.yml
+name: nw
+networks:
+  edge:
+    ipam: { config: [ { subnet: 172.30.10.0/24 } ] }
+  app:
+    ipam: { config: [ { subnet: 172.30.20.0/24 } ] }
+  data:
+    internal: true
+    ipam: { config: [ { subnet: 172.30.30.0/24 } ] }
+services:
+  db:
+    image: postgres:16.3-alpine
+    container_name: nw-db
+    environment:
+      POSTGRES_PASSWORD: lab-only-change-me
+      POSTGRES_DB: records
+    networks: [data]
+api:
+    build: ./api
+    image: nw-api:1.0
+    container_name: nw-api
+    environment:
+      JWKS_URL: http://keycloak:8080/realms/northwind/protocol/openid-connect/certs
+    networks: [app, data]
+    depends_on: [db, keycloak]
+keycloak:
+    image: quay.io/keycloak/keycloak:24.0.5
+    container_name: nw-keycloak
+    command: start-dev
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: Adm1n-Lab-Only!
+      KC_HEALTH_ENABLED: "true"
+    ports: ["127.0.0.1:8080:8080"]
+    networks: [app]
+waf:
+    image: owasp/modsecurity-crs:nginx-alpine
+    container_name: nw-waf
+    environment:
+      BACKEND: http://api:8000
+      PORT: "8080"
+      SSL_PORT: "8443"
+      MODSEC_RULE_ENGINE: "On"
+      BLOCKING_PARANOIA: "1"
+      PROXY_SSL_CERT: /etc/nginx/conf/server.crt
+      PROXY_SSL_CERT_KEY: /etc/nginx/conf/server.key
+    volumes:
+      - ./certs/app.crt:/etc/nginx/conf/server.crt:ro
+      - ./certs/waf.key:/etc/nginx/conf/server.key:ro
+    ports: ["8443:8443"]
+    networks: [edge, app]
+    depends_on: [api]
+EOF
+Step 3: Start the stack
+Keycloak takes 30 to 90 seconds to become ready.
+cd $NW
+docker compose up -d --build
+until curl -sf $KC_URL/health/ready >/dev/null; do sleep 5; done; echo "Keycloak ready"
+docker compose ps --format 'table {{.Name}}\t{{.Status}}'
+docker image inspect owasp/modsecurity-crs:nginx-alpine --format '{{index .RepoDigests 0}}' | tee $NW/reports/waf-digest.txt
+Keycloak ready
+NAME          STATUS
+nw-api        Up ...
+nw-db         Up ...
+nw-keycloak   Up ...
+nw-waf        Up ... (healthy)
+owasp/modsecurity-crs@sha256:...
+Step 4: Build a scanner image to test reachability from inside each zone
+cat <<'EOF' > $NW/scanner/Dockerfile
+FROM alpine:3.20
+RUN apk add --no-cache nmap nmap-scripts curl bind-tools
+EOF
+docker build -q -t nw-scanner:1.0 $NW/scanner
+Step 5: Validate the zone policy
+Test reachability from the edge zone. The edge must reach only the WAF.
+docker run --rm --network nw_edge nw-scanner:1.0 nmap -Pn -p 8080,8443 waf
+docker run --rm --network nw_edge nw-scanner:1.0 nmap -Pn -p 8000,5432 api db
+PORT     STATE SERVICE
+8080/tcp open  http-proxy
+8443/tcp open  https-alt
+...
+Failed to resolve "api".
+Failed to resolve "db".
+Test reachability from the app zone. The app zone can reach the API but not the DB directly.
+docker run --rm --network nw_app nw-scanner:1.0 nmap -Pn -p 8000 api
+docker run --rm --network nw_app nw-scanner:1.0 nmap -Pn -p 5432 db
+8000/tcp open  irdmi
+Failed to resolve "db".
+Test egress from the data zone. The data zone must have no internet access.
+docker run --rm --network nw_data nw-scanner:1.0 sh -c 'curl -m 5 -sS https://example.com || echo EGRESS-BLOCKED'
+curl: (6) Could not resolve host: example.com
+EGRESS-BLOCKED
+Confirm that the API is the only bridge between the app and data zones:
+docker exec nw-api python -c "import urllib.request;print(urllib.request.urlopen('http://localhost:8000/health').read().decode())"
+{"status": "ok", "db_reachable": true}
+Verification
+docker network inspect nw_data --format '{{.Internal}} {{(index .IPAM.Config 0).Subnet}}'
+for n in edge app data; do echo -n "$n: "; docker network inspect nw_$n --format '{{range .Containers}}{{.Name}} {{end}}'; echo; done
+true 172.30.30.0/24
+edge: nw-waf
+app: nw-api nw-keycloak nw-waf
+data: nw-db nw-api
+Container order in each line may vary.
+
+Task 4: Enforce Host-Level Segmentation with nftables
+Container networks do not protect services that run on the host itself. step-ca listens on :9000, so every zone can currently reach it, and so can the edge zone, which handles hostile traffic.
+The policy you will implement is:
+• Edge containers must not reach any host service.
+• step-ca (:9000) is reachable from loopback and the app zone only.
+Step 1: Observe the current exposure
+docker run --rm --network nw_edge nw-scanner:1.0 nmap -Pn -p 22,9000 172.30.10.1
+22/tcp   open  ssh
+9000/tcp open  cslistener
+This is a finding: a compromised WAF could attack the CA and SSH directly.
+Step 2: Write the policy
+Complete the TODO lines in the starter below.
+	Warning: Do not enable nftables.service with Ubuntu's default /etc/nftables.conf. That file begins with flush ruleset, which deletes Docker's rules. This lab loads its own table only.
+cat <<'EOF' > $NW/nft/nw_host.nft
+# Idempotent: create-then-delete so reloads start clean
+table inet nw_host {}
+delete table inet nw_host
+table inet nw_host {
+  chain input {
+    type filter hook input priority filter - 5; policy accept;
+# Replies to connections the host initiated (e.g. docker-proxy -> waf) must pass
+    ct state established,related accept
+    iifname "lo" accept
+# TODO A: drop and count ANY new traffic from the edge subnet 172.30.10.0/24 to the host
+    # TODO B: accept tcp/9000 from the app subnet 172.30.20.0/24
+    # TODO C: drop and count all other tcp/9000 traffic
+  }
+}
+EOF
+Specification. Each TODO is one rule. Use ip saddr, tcp dport, counter, drop and accept. Rule order matters: TODO A must come before TODO B.
+Reference solution (try it yourself first):
+    ip saddr 172.30.10.0/24 counter drop
+    tcp dport 9000 ip saddr 172.30.20.0/24 accept
+    tcp dport 9000 counter drop
+Load and inspect the policy:
+sudo nft -c -f $NW/nft/nw_host.nft && sudo nft -f $NW/nft/nw_host.nft
+sudo nft list table inet nw_host
+table inet nw_host {
+        chain input {
+                type filter hook input priority filter - 5; policy accept;
+                ct state established,related accept
+                iifname "lo" accept
+                ip saddr 172.30.10.0/24 counter packets 0 bytes 0 drop
+                tcp dport 9000 ip saddr 172.30.20.0/24 accept
+                tcp dport 9000 counter packets 0 bytes 0 drop
+        }
+}
+Step 3: Re-test from each zone
+docker run --rm --network nw_edge nw-scanner:1.0 nmap -Pn -p 22,9000 172.30.10.1
+docker run --rm --network nw_app -v $PKI/root:/r:ro nw-scanner:1.0 \
+  curl -s --cacert /r/root_ca.crt --resolve ca.northwind.lab:9000:172.30.20.1 https://ca.northwind.lab:9000/health; echo
+curl -s --cacert $ROOT_CRT https://localhost:9000/health; echo
+22/tcp   filtered ssh
+9000/tcp filtered cslistener
+{"status":"ok"}
+{"status":"ok"}
+Step 4: Troubleshooting exercise
+Temporarily remove the ct state established,related accept line, reload the policy, and run:
+curl -s -m 5 --cacert $ROOT_CRT --resolve app.northwind.lab:8443:127.0.0.1 https://app.northwind.lab:8443/health || echo "TIMEOUT"
+The request times out. Docker's userland proxy connects from the host to the WAF on 172.30.10.x, so the WAF's replies enter the host's input hook with an edge source address and hit TODO A.
+Restore the line and reload:
+sudo nft -f $NW/nft/nw_host.nft
+Verification
+sudo nft list table inet nw_host | grep -E 'counter packets [1-9]'
+$CURL_APP -o /dev/null -w '%{http_code}\n' $APP_URL/health
+ip saddr 172.30.10.0/24 counter packets 4 bytes 240 drop
+200
+
+Task 5: Configure the Identity Provider (Keycloak)
+Step 1: Authenticate the admin CLI
+$KC config credentials --server http://localhost:8080 --realm master --user admin --password 'Adm1n-Lab-Only!'
+Logging into http://localhost:8080 as user admin of realm master
+Step 2: Create the realm with policy controls
+$KC create realms -s realm=northwind -s enabled=true \
+  -s bruteForceProtected=true -s failureFactor=5 -s maxFailureWaitSeconds=900 \
+  -s accessTokenLifespan=300 \
+  -s 'passwordPolicy=length(12) and digits(1) and upperCase(1) and specialChars(1) and notUsername'
+$KC get realms/northwind --fields realm,bruteForceProtected,failureFactor,accessTokenLifespan,passwordPolicy
+{
+  "realm" : "northwind",
+  "accessTokenLifespan" : 300,
+  "bruteForceProtected" : true,
+  "failureFactor" : 5,
+  "passwordPolicy" : "length(12) and digits(1) and upperCase(1) and specialChars(1) and notUsername(undefined)"
+}
+Step 3: Create roles, a client and users (RBAC)
+The users exercise separation of duties: a clinician must not read audit data, and an auditor must not read records.
+$KC create roles -r northwind -s name=clinician -s 'description=Read patient records'
+$KC create roles -r northwind -s name=auditor   -s 'description=Read audit trail'
+$KC create clients -r northwind -s clientId=records-portal -s enabled=true \
+  -s publicClient=true -s directAccessGrantsEnabled=true -s standardFlowEnabled=false
+for u in alice:Alice:Lee bob:Bob:Khan; do
+  IFS=: read -r user first last <<< "$u"
+  $KC create users -r northwind -s username=$user -s enabled=true -s emailVerified=true \
+    -s email=$user@northwind.lab -s firstName=$first -s lastName=$last
+done
+Test the password policy:
+$KC set-password -r northwind --username alice --new-password 'short1'
+Invalid password: minimum length 12.
+Set compliant passwords and assign roles:
+$KC set-password -r northwind --username alice --new-password 'Clin1cian-Pass!2024'
+$KC set-password -r northwind --username bob   --new-password 'Aud1tor-Pass!2024'
+$KC add-roles -r northwind --uname alice --rolename clinician
+$KC add-roles -r northwind --uname bob   --rolename auditor
+Step 4: Obtain and inspect tokens
+get_token() { curl -s -X POST $KC_URL/realms/northwind/protocol/openid-connect/token \
+  -d grant_type=password -d client_id=records-portal \
+  --data-urlencode "username=$1" --data-urlencode "password=$2" | jq -r .access_token; }
+ALICE=$(get_token alice 'Clin1cian-Pass!2024')
+BOB=$(get_token bob 'Aud1tor-Pass!2024')
+jwt_payload "$ALICE" | jq '{iss, azp, preferred_username, roles: .realm_access.roles, ttl: (.exp - .iat)}'
+{
+  "iss": "http://localhost:8080/realms/northwind",
+  "azp": "records-portal",
+  "preferred_username": "alice",
+  "roles": ["clinician", "offline_access", "default-roles-northwind", "uma_authorization"],
+  "ttl": 300
+}
+Role order may vary.
+	Architect's note: The resource-owner password grant is used here only because there is no browser. In production you would use the authorisation-code flow with PKCE and disable directAccessGrantsEnabled.
+Step 5: Test brute-force protection
+Send five wrong passwords for bob, then the correct one:
+for i in 1 2 3 4 5; do get_token bob 'Wrong-Pass!000' >/dev/null; done
+curl -s -X POST $KC_URL/realms/northwind/protocol/openid-connect/token \
+  -d grant_type=password -d client_id=records-portal -d username=bob \
+  --data-urlencode 'password=Aud1tor-Pass!2024' | jq -c '{error, error_description}'
+BOB_ID=$($KC get users -r northwind -q username=bob --fields id | jq -r '.[0].id')
+$KC get attack-detection/brute-force/users/$BOB_ID -r northwind
+{"error":"invalid_grant","error_description":"Invalid user credentials"}
+{ "numFailures" : 5, "disabled" : true, ... }
+Keycloak deliberately returns the same generic error for a locked account as for a wrong password, so the lockout does not reveal which accounts exist. Unlock bob and refresh his token:
+$KC delete attack-detection/brute-force/users/$BOB_ID -r northwind
+BOB=$(get_token bob 'Aud1tor-Pass!2024'); echo "${BOB:0:20}..."
+Step 6: Run an access review through the raw Admin REST API
+ADM=$(curl -s -X POST $KC_URL/realms/master/protocol/openid-connect/token \
+  -d grant_type=password -d client_id=admin-cli -d username=admin \
+  --data-urlencode 'password=Adm1n-Lab-Only!' | jq -r .access_token)
+for r in clinician auditor; do
+  echo -n "$r: "
+  curl -s -H "Authorization: Bearer $ADM" $KC_URL/admin/realms/northwind/roles/$r/users | jq -r '[.[].username]|join(",")'
+done | tee $NW/reports/access-review.txt
+clinician: alice
+auditor: bob
+Verification
+$KC get realms/northwind --fields bruteForceProtected | jq .bruteForceProtected
+jwt_payload "$ALICE" | jq -e '.realm_access.roles | index("clinician")' >/dev/null && echo "alice has clinician"
+jwt_payload "$BOB" | jq -e '.realm_access.roles | index("clinician") | not' >/dev/null && echo "bob lacks clinician"
+true
+alice has clinician
+bob lacks clinician
+
+Task 6: Validate the Application Layer (WAF plus Token-Based Authorisation)
+Step 1: Verify TLS at the edge with your PKI
+echo | openssl s_client -connect 127.0.0.1:8443 -servername app.northwind.lab -CAfile $ROOT_CRT 2>/dev/null \
+  | grep -E 'Verify return code|subject=|issuer='
+$CURL_APP $APP_URL/health; echo
+subject=CN = app.northwind.lab
+issuer=O = Northwind Issuing CA, CN = Northwind Issuing CA Intermediate CA
+Verify return code: 0 (ok)
+{"status": "ok", "db_reachable": true}
+Step 2: Exercise the authorisation matrix
+Remember that tokens expire after 300 seconds. Refresh them with get_token if needed.
+code() { $CURL_APP -o /tmp/body -w '%{http_code}' "$@"; echo " $(head -c 120 /tmp/body)"; }
+echo -n "no token   /records: "; code $APP_URL/records
+echo -n "alice      /records: "; code -H "Authorization: Bearer $ALICE" $APP_URL/records
+echo -n "alice      /audit:   "; code -H "Authorization: Bearer $ALICE" $APP_URL/audit
+echo -n "bob        /audit:   "; code -H "Authorization: Bearer $BOB" $APP_URL/audit
+echo -n "tampered   /records: "; code -H "Authorization: Bearer ${ALICE%.*}.AAAA" $APP_URL/records
+no token   /records: 401 {"error": "missing_token"}
+alice      /records: 200 {"resource": "/records", "user": "alice", "granted_by_role": "clinician"}
+alice      /audit:   403 {"error": "forbidden", "required_role": "auditor"}
+bob        /audit:   200 {"resource": "/audit", "user": "bob", "granted_by_role": "auditor"}
+tampered   /records: 401 {"error": "invalid_token", "detail": "InvalidSignatureError"}
+Step 3: Send attacks through the WAF
+echo -n "SQLi: "; code -H "Authorization: Bearer $ALICE" "$APP_URL/records?id=1%27%20OR%20%271%27%3D%271"
+echo -n "XSS:  "; code -H "Authorization: Bearer $ALICE" "$APP_URL/records?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E"
+echo -n "LFI:  "; code "$APP_URL/records?file=../../../../etc/passwd"
+SQLi: 403 <html> ... 403 Forbidden ...
+XSS:  403 <html> ... 403 Forbidden ...
+LFI:  403 <html> ... 403 Forbidden ...
+Compare these responses with Step 2. A WAF denial is an nginx HTML 403, and it happens before the API sees the request. An application denial is a JSON 403 from the API. Distinguishing the two matters when you triage incidents and when you investigate false positives.
+Step 4: Correlate the denials with CRS rule IDs
+docker logs nw-waf 2>&1 | grep -oE '(id "|"ruleId":")9[0-9]{5}' | grep -oE '9[0-9]{5}' | sort | uniq -c | sort -rn | head
+      3 949110    (inbound anomaly score exceeded - the blocking rule)
+      1 942100    (SQL injection detected via libinjection)
+      1 941100    (XSS detected via libinjection)
+      1 930120    (OS file access attempt / LFI)
+Exact counts and the set of rule IDs vary slightly by CRS version.
+Step 5: Independent problem
+Some clinicians report that a legitimate search, GET /records?q=O'Brien, is blocked. Do the following:
+9. Reproduce the request:
+code -H "Authorization: Bearer $ALICE" "$APP_URL/records?q=O%27Brien"
+10. Determine whether the WAF or the API made the decision. Note: at paranoia level 1, this request usually passes.
+11. In ~/nw/reports/waf-tuning.md, write down the rule ID you would tune and how you would narrow the exclusion. The exclusion should cover only the argument q on /records, and it must not disable the rule globally.
+Verification
+[ "$($CURL_APP -o /dev/null -w '%{http_code}' "$APP_URL/records?id=1%27%20OR%20%271%27%3D%271")" = 403 ] && echo "WAF blocks SQLi"
+[ "$($CURL_APP -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" $APP_URL/audit)" = 403 ] && echo "RBAC denies alice /audit"
+WAF blocks SQLi
+RBAC denies alice /audit
+
+Task 7: Supply-Chain Assurance with trivy
+Step 1: Scan the Dockerfile for misconfigurations (IaC)
+trivy config --severity HIGH,CRITICAL $NW/api
+Dockerfile (dockerfile)
+Tests: ... (SUCCESSES: .., FAILURES: 1, ...)
+Failures: 1 (HIGH: 1, CRITICAL: 0)
+HIGH: Specify at least 1 USER command in Dockerfile with non-root user as argument
+...
+AVD-DS-0002
+Confirm the finding at runtime:
+docker exec nw-api id
+uid=0(root) gid=0(root) groups=0(root)
+Step 2: Scan the image for vulnerabilities and generate an SBOM
+trivy image --quiet --severity HIGH,CRITICAL --ignore-unfixed nw-api:1.0 | tail -n 15
+trivy image --quiet --format cyclonedx -o $NW/reports/nw-api-sbom.cdx.json nw-api:1.0
+jq -r '.components[] | select(.name=="pyjwt" or .name=="PyJWT" or .name=="cryptography") | "\(.name) \(.version)"' $NW/reports/nw-api-sbom.cdx.json
+Total: N (HIGH: x, CRITICAL: y)      (varies daily with the vulnerability database)
+PyJWT 2.8.0
+cryptography 4x.x.x
+Step 3: Fix the Dockerfile
+Edit the starter below. The specification is:
+• Create a system user app with UID 10001 and no home directory or login shell.
+• Run the container as that user.
+• Add a HEALTHCHECK that calls /health using Python's urllib, since no curl is available in the slim image.
+cat <<'EOF' > $NW/api/Dockerfile
+FROM python:3.12-slim
+WORKDIR /app
+RUN pip install --no-cache-dir "pyjwt[crypto]==2.8.0"
+# TODO 1: create user 'app' with UID 10001 (useradd -r -u 10001 -s /usr/sbin/nologin app)
+COPY app.py .
+EXPOSE 8000
+# TODO 2: HEALTHCHECK --interval=30s --timeout=3s CMD python -c "import urllib.request;urllib.request.urlopen('http://localhost:8000/health')"
+# TODO 3: switch to the non-root user
+CMD ["python", "app.py"]
+EOF
+Once your edits are in, rebuild, recreate the container and gate the result:
+cd $NW && docker compose up -d --build api
+trivy config --severity HIGH,CRITICAL --exit-code 1 $NW/api && echo "IaC GATE PASSED"
+sleep 35; docker exec nw-api id; docker inspect nw-api --format '{{.State.Health.Status}}'
+Failures: 0 (HIGH: 0, CRITICAL: 0)
+IaC GATE PASSED
+uid=10001(app) gid=... groups=...
+healthy
+Step 4: Define a CI-style gate for the vulnerability scan
+trivy image --quiet --severity CRITICAL --ignore-unfixed --exit-code 1 nw-api:1.0 \
+  && echo "IMAGE GATE PASSED" || echo "IMAGE GATE FAILED - rebuild on a patched base or record an exception"
+If the gate fails, the architectural answer is a patched or minimal base image, or a documented and time-boxed exception in .trivyignore. Silently lowering the threshold is not an acceptable response.
+Verification
+trivy config --quiet --severity HIGH,CRITICAL --exit-code 1 $NW/api >/dev/null && echo "DS002 fixed"
+[ "$(docker exec nw-api id -u)" != 0 ] && echo "API runs non-root"
+test -s $NW/reports/nw-api-sbom.cdx.json && echo "SBOM present"
+$CURL_APP -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $(get_token alice 'Clin1cian-Pass!2024')" $APP_URL/records
+DS002 fixed
+API runs non-root
+SBOM present
+200
+
+Task 8: Host Assurance (lynis, OpenSCAP) and the Control Traceability Matrix
+Step 1: Establish a lynis baseline
+sudo lynis audit system --quick --no-colors > $NW/reports/lynis.txt 2>&1
+grep -E 'Hardening index|Tests performed' $NW/reports/lynis.txt
+sudo grep -c '^suggestion\[\]' /var/log/lynis-report.dat
+  Hardening index : 6x [############        ]
+  Tests performed : 2xx
+4x
+Step 2: Download the SCAP Security Guide content (pinned)
+cd $NW/reports
+wget -q https://github.com/ComplianceAsCode/content/releases/download/v0.1.73/scap-security-guide-0.1.73.zip
+unzip -q -o scap-security-guide-0.1.73.zip 'scap-security-guide-0.1.73/ssg-ubuntu2204-ds.xml'
+DS=$NW/reports/scap-security-guide-0.1.73/ssg-ubuntu2204-ds.xml
+oscap info --profiles $DS | grep -i cis
+xccdf_org.ssgproject.content_profile_cis_level1_server:CIS Ubuntu 22.04 Level 1 Server Benchmark
+...
+Step 3: Evaluate the full CIS Level 1 Server profile
+This takes 3 to 8 minutes. A non-zero exit code is normal when rules fail.
+PROFILE=xccdf_org.ssgproject.content_profile_cis_level1_server
+sudo oscap xccdf eval --profile $PROFILE --results $NW/reports/oscap-results.xml \
+  --report $NW/reports/oscap-report.html $DS > /dev/null 2>&1
+grep -oE '<result>[a-z]+</result>' $NW/reports/oscap-results.xml | sort | uniq -c
+    1xx <result>fail</result>
+     xx <result>notapplicable</result>
+     xx <result>notselected</result>
+    1xx <result>pass</result>
+Step 4: Remediate one targeted rule and re-verify it
+Remediation in this step means changing the host configuration, applying it, and then re-running the scanner on the same rule to confirm the fix.
+The rule to remediate requires that the host does not send ICMP redirects. This host is not a router for clients. Docker still needs ip_forward, so you must not blanket-disable forwarding.
+RULE=xccdf_org.ssgproject.content_rule_sysctl_net_ipv4_conf_all_send_redirects
+sudo oscap xccdf eval --profile $PROFILE --rule $RULE $DS 2>/dev/null | grep -E '^(Title|Result)'
+Title   Disable Kernel Parameter for Sending ICMP Redirects on all IPv4 Interfaces
+Result  fail
+Apply the remediation persistently:
+cat <<'EOF' | sudo tee /etc/sysctl.d/60-northwind-hardening.conf
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+EOF
+sudo sysctl --system > /dev/null
+sudo oscap xccdf eval --profile $PROFILE --rule $RULE $DS 2>/dev/null | grep -E '^Result'
+docker exec nw-api python -c "print('docker networking still fine')"
+Result  pass
+docker networking still fine
+Step 5: Build the control traceability matrix
+The matrix links each ISSAP domain to the control you built and to a command that proves the control works. This is the artefact the risk committee asked for.
+Complete the two TODO rows. Each row has the format ID|Domain|Control|Evidence command, and the evidence command must exit 0 when the control is effective.
+cat <<'EOF' > $NW/controls/matrix.txt
+C01|Governance & Risk|Threat model with residual-risk register|test -s $NW/model/dfd.svg && test -s $NW/reports/residual-risk.md
+C02|Modeling|Hardened model reduces threat findings|[ $(tail -1 $NW/reports/threats-hardened.tsv|cut -f2) -lt $(tail -1 $NW/reports/threats-baseline.tsv|cut -f2) ]
+C03|Infrastructure|Root CA key encrypted at rest, not held by issuing CA|head -1 $PKI/root/root_ca.key.enc | grep -q ENCRYPTED && ! ls $STEPPATH/secrets | grep -q root
+C04|Infrastructure|Leaf certificate chains to offline root|openssl verify -CAfile $ROOT_CRT -untrusted $NW/certs/app.crt $NW/certs/app.crt
+C05|Infrastructure|Data zone has no egress|[ "$(docker network inspect nw_data --format '{{.Internal}}')" = true ]
+C06|Infrastructure|Edge zone cannot reach host CA|! docker run --rm --network nw_edge nw-scanner:1.0 nmap -Pn -p 9000 172.30.10.1 | grep -q '9000/tcp open'
+C07|IAM|Brute-force protection enabled|$KC get realms/northwind --fields bruteForceProtected | grep -q true
+C08|IAM|Password policy min length 12|$KC get realms/northwind --fields passwordPolicy | grep -q 'length(12)'
+C09|AppSec|WAF blocks SQL injection|[ "$($CURL_APP -o /dev/null -w '%{http_code}' "$APP_URL/records?id=1%27%20OR%20%271%27%3D%271")" = 403 ]
+C10|AppSec|API rejects unauthenticated access|[ "$($CURL_APP -o /dev/null -w '%{http_code}' $APP_URL/records)" = 401 ]
+C11|AppSec|Images run non-root (IaC gate)|trivy config --quiet --severity HIGH,CRITICAL --exit-code 1 $NW/api >/dev/null
+C12|SecOps|TODO: OpenSCAP send_redirects rule passes|TODO
+C13|SecOps|TODO: Keycloak admin port bound to loopback only|TODO
+EOF
+cat <<'EOF' > $NW/controls/assure.sh
+#!/usr/bin/env bash
+source ~/nw/env.sh
+pass=0; fail=0
+printf "%-4s %-16s %-55s %s\n" ID DOMAIN CONTROL RESULT
+while IFS='|' read -r id domain control cmd; do
+  [ -z "$id" ] && continue
+  if bash -c "source ~/nw/env.sh; $cmd" >/dev/null 2>&1; then r=PASS; pass=$((pass+1)); else r=FAIL; fail=$((fail+1)); fi
+  printf "%-4s %-16s %-55s %s\n" "$id" "$domain" "${control:0:55}" "$r"
+done < ~/nw/controls/matrix.txt
+echo "PASS=$pass FAIL=$fail"
+[ "$fail" -eq 0 ]
+EOF
+chmod +x $NW/controls/assure.sh
+Reference evidence commands for the TODO rows:
+C12: sudo oscap xccdf eval --profile xccdf_org.ssgproject.content_profile_cis_level1_server --rule xccdf_org.ssgproject.content_rule_sysctl_net_ipv4_conf_all_send_redirects $NW/reports/scap-security-guide-0.1.73/ssg-ubuntu2204-ds.xml 2>/dev/null | grep -q 'Result.*pass'
+C13: [ "$(docker port nw-keycloak 8080/tcp)" = "127.0.0.1:8080" ]
+Verification
+$NW/controls/assure.sh
+ID   DOMAIN           CONTROL                                                 RESULT
+C01  Governance & Risk Threat model with residual-risk register               PASS
+...
+C13  SecOps           Keycloak admin port bound to loopback only              PASS
+PASS=13 FAIL=0
+
+Troubleshooting
+Symptom	Likely cause	Fix
+permission denied ... /var/run/docker.sock	The new docker group membership has not been applied	Log out and SSH back in, or run newgrp docker
+step ca init prompts for a password	Encrypted root key passed, or a password file is missing	Pass the decrypted key from /dev/shm and both --password-file and --provisioner-password-file
+step ca certificate returns connection refused	step-ca is not running (for example after a reboot)	Re-run the nohup step-ca ... command from Task 2 Step 3
+authorized maximum certificate duration	The requested lifetime exceeds the 24h policy	Use --not-after 24h. Re-issue daily (see the Challenge Extension)
+WAF container restarts, log shows cannot load certificate key or Permission denied	nginx (UID 101) cannot read the key	sudo chown 101:101 ~/nw/certs/waf.key, then docker compose restart waf
+Client gets SSL certificate problem: certificate has expired	The 24h leaf certificate expired	Re-issue with step, re-copy waf.key, then docker compose restart waf
+Token request returns Account is not fully set up	The Keycloak 24 user profile requires email, firstName and lastName	$KC update users/<id> -r northwind -s firstName=.. -s lastName=.. -s email=..
+API returns 401 invalid_token / ExpiredSignatureError	The access token is older than 300s	Fetch a new token with get_token
+API returns 401 PyJWKClientConnectionError	The API cannot reach Keycloak, or the realm does not exist	Confirm the realm exists, then run docker logs nw-api and docker logs nw-keycloak
+Host curl to :8443 hangs after loading nftables	The ct state established,related accept rule is missing	Restore the rule and run sudo nft -f ~/nw/nft/nw_host.nft
+All Docker networking breaks after enabling nftables	nftables.service loaded /etc/nftables.conf, which runs flush ruleset	sudo systemctl disable --now nftables && sudo systemctl restart docker, then reload the lab table
+oscap shows many error results or OVAL warnings	Version mismatch between libopenscap8 1.3.x and the SSG content	Use the targeted --rule evaluations. If needed, try SSG v0.1.72
+kcadm.sh returns HTTP 401	The CLI session expired	Re-run $KC config credentials ...
+Keycloak never becomes ready	Low memory (the JVM needs about 1 GB)	free -m. Stop other workloads and run docker compose restart keycloak
+Challenge Extension
+Close residual risks R1 and R2 with internal mTLS and automated certificate renewal.
+12. Issue a client certificate for the WAF (waf.internal) and a server certificate for the API (api.internal, SAN api) from step-ca.
+13. Change the API to serve TLS with ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER) and require client certificates (verify_mode = ssl.CERT_REQUIRED). Load the root CA into it.
+14. Override the WAF's upstream configuration to use proxy_pass https://api:8000, proxy_ssl_certificate, proxy_ssl_certificate_key, proxy_ssl_trusted_certificate and proxy_ssl_verify on.
+15. Prove that a container on nw_app without a client certificate cannot get a response from https://api:8000/health, while the WAF path still returns 200.
+16. Add an X.509 name-constraint policy to step-ca's ca.json ("policy": {"x509": {"allow": {"dns": ["*.northwind.lab", "*.internal", "api"]}}}). Show that a request for evil.example.com is refused.
+17. Automate renewal with step ca renew --daemon (or a systemd timer) and restart the WAF on renewal.
+18. Update tm.py to set isEncrypted on f_proxy and f_jwks. Show the findings count drop, mark R1 and R2 as closed, and add matrix rows C14 and C15 with evidence commands.
+Validation Checklist
+Run this final script. It re-checks every task independently of the matrix.
+cat <<'EOF' > ~/nw/validate_lab.sh
+#!/usr/bin/env bash
+source ~/nw/env.sh
+ok=0; bad=0
+check() { if bash -c "$2" >/dev/null 2>&1; then echo "[PASS] $1"; ok=$((ok+1)); else echo "[FAIL] $1"; bad=$((bad+1)); fi; }
+export -f jwt_payload 2>/dev/null
+TOK=$(curl -s -X POST $KC_URL/realms/northwind/protocol/openid-connect/token -d grant_type=password \
+  -d client_id=records-portal -d username=alice --data-urlencode 'password=Clin1cian-Pass!2024' | jq -r .access_token)
+export TOK
+check "T1 DFD and threat reports exist"        "test -s $NW/model/dfd.svg && test -s $NW/reports/threats-hardened.tsv"
+check "T1 hardened model has fewer findings"   "[ \$(tail -1 $NW/reports/threats-hardened.tsv|cut -f2) -lt \$(tail -1 $NW/reports/threats-baseline.tsv|cut -f2) ]"
+check "T2 root key encrypted"                  "head -1 $PKI/root/root_ca.key.enc | grep -q ENCRYPTED"
+check "T2 no root key on issuing CA"           "! ls $STEPPATH/secrets | grep -q root"
+check "T2 step-ca healthy"                     "curl -sf --cacert $ROOT_CRT https://localhost:9000/health | grep -q ok"
+check "T2 leaf chains to root"                 "openssl verify -CAfile $ROOT_CRT -untrusted $NW/certs/app.crt $NW/certs/app.crt"
+check "T3 four containers running"             "[ \$(docker ps --filter name=nw- --format '{{.Names}}' | grep -cE 'nw-(api|db|keycloak|waf)$') -eq 4 ]"
+check "T3 data network internal"               "[ \"\$(docker network inspect nw_data --format '{{.Internal}}')\" = true ]"
+check "T3 edge cannot resolve db"              "! docker run --rm --network nw_edge nw-scanner:1.0 nslookup db"
+check "T4 nftables table loaded"               "sudo nft list table inet nw_host"
+check "T4 edge cannot reach host :9000"        "! docker run --rm --network nw_edge nw-scanner:1.0 nmap -Pn -p 9000 172.30.10.1 | grep -q '9000/tcp open'"
+check "T5 realm brute-force protection"        "$KC get realms/northwind --fields bruteForceProtected | grep -q true"
+check "T5 alice token has clinician role"      "[ -n \"\$TOK\" ] && [ \"\$TOK\" != null ] && jwt_payload \"\$TOK\" | jq -e '.realm_access.roles|index(\"clinician\")'"
+check "T6 WAF blocks SQLi (403)"               "[ \"\$($CURL_APP -o /dev/null -w '%{http_code}' \"$APP_URL/records?id=1%27%20OR%20%271%27%3D%271\")\" = 403 ]"
+check "T6 alice allowed /records (200)"        "[ \"\$($CURL_APP -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer \$TOK\" $APP_URL/records)\" = 200 ]"
+check "T6 alice denied /audit (403)"           "[ \"\$($CURL_APP -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer \$TOK\" $APP_URL/audit)\" = 403 ]"
+check "T7 IaC gate passes"                     "trivy config --quiet --severity HIGH,CRITICAL --exit-code 1 $NW/api"
+check "T7 API non-root and SBOM present"       "[ \"\$(docker exec nw-api id -u)\" != 0 ] && test -s $NW/reports/nw-api-sbom.cdx.json"
+check "T8 send_redirects remediated"           "[ \"\$(sysctl -n net.ipv4.conf.all.send_redirects)\" = 0 ]"
+check "T8 OpenSCAP results present"            "test -s $NW/reports/oscap-results.xml && test -s $NW/reports/lynis.txt"
+check "T8 control matrix all PASS"             "$NW/controls/assure.sh"
+echo "----"; echo "PASSED=$ok FAILED=$bad"
+EOF
+chmod +x ~/nw/validate_lab.sh
+~/nw/validate_lab.sh
+[PASS] T1 DFD and threat reports exist
+...
+[PASS] T8 control matrix all PASS
+----
+PASSED=21 FAILED=0
+Cleanup
+cd ~/nw && docker compose down -v
+docker rmi nw-api:1.0 nw-scanner:1.0 2>/dev/null
+sudo nft delete table inet nw_host
+pkill -f 'step-ca /home/.*/pki/step/config/ca.json'
+# Optional: revert the sysctl hardening (keeping it is recommended)
+# sudo rm /etc/sysctl.d/60-northwind-hardening.conf && sudo sysctl --system
+# Optional: remove all lab material, including the PKI (irreversible)
+# rm -rf ~/nw ~/pki
+Summary and Key Takeaways
+• Model first, then build. The pytm model made trust boundaries explicit and turned design decisions into measurable threat reduction. Whatever the model still flagged went into a residual-risk register, so risks were consciously accepted rather than ignored.
+• A PKI's strength lies in its hierarchy and its policy. The root key was encrypted at rest, decrypted only into RAM during the ceremony, and never held by the online CA. The issuing CA enforced 24-hour lifetimes, which turns revocation into a rarely needed backstop.
+• Segmentation needs several layers. Container networks isolated the zones and the internal network removed egress. The nftables policy closed the gap those networks leave open: host services such as the CA and SSH. Each layer was proven from the attacker's vantage point with nmap.
+• Identity is the control plane. Keycloak centralised authentication and the password and lockout policies. The API enforced least privilege from signed token claims, and the access review was produced from the API rather than from memory.
+• Defence in depth at the application layer. The WAF and CRS stopped generic attacks before they reached the API, and the API stopped authorisation abuse. You learned to tell the two apart by their response signatures and by CRS rule IDs.
+• Assurance is continuous and evidence-based. trivy gated the image build, lynis and OpenSCAP measured the host against a benchmark, and a remediated rule was re-verified. The traceability matrix ties every ISSAP domain to an executable proof that can run in CI or before every architecture review.
+
+ 
+
